@@ -41,7 +41,7 @@ data "libredev_parameter" "image" {
   display_name = "Container image"
   description  = "Image used for the workspace container. It must include code-server, Node.js, npm, and the libredev agent binaries."
   type         = "string"
-  default      = "ghcr.io/willuhmjs/libredev:workspace-sha-55025335e9cd42a88af7e9a640c7536b0f0a4c5d"
+  default      = "ghcr.io/willuhmjs/libredev:workspace-sha-b1ecabaf312fa734cb95890aafe370d7373e7b12"
   mutable      = true
 
   validation {
