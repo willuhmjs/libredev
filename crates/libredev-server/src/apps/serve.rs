@@ -1103,7 +1103,8 @@ async fn read_response_head(reader: &mut UpstreamReader) -> Result<Option<Respon
             .next()
             .and_then(|code| code.parse().ok())
             .ok_or_else(|| "upstream status code is not numeric".to_owned())?;
-        if (100..200).contains(&code) {
+        // 101 is a final protocol-switch response, not an interim response.
+        if (100..200).contains(&code) && code != StatusCode::SWITCHING_PROTOCOLS.as_u16() {
             continue;
         }
         status = StatusCode::from_u16(code).map_err(|_| format!("invalid status code {code}"))?;
@@ -1339,6 +1340,102 @@ impl tokio_tungstenite::tungstenite::client::IntoClientRequest for UpstreamWsReq
     }
 }
 
+fn response_header<'a>(head: &'a ResponseHead, name: &str) -> Option<&'a [u8]> {
+    head.headers
+        .iter()
+        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name.as_bytes()))
+        .map(|(_, value)| value.as_slice())
+}
+
+fn validate_upstream_handshake(
+    head: &ResponseHead,
+    key: &str,
+    offered_protocols: &[String],
+) -> Result<Option<String>, String> {
+    if head.status != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(format!("upstream returned HTTP {}", head.status));
+    }
+    if !response_header(head, "upgrade")
+        .is_some_and(|value| value.eq_ignore_ascii_case(b"websocket"))
+    {
+        return Err("upstream response has no valid Upgrade header".into());
+    }
+    if !response_header(head, "connection").is_some_and(|value| {
+        value
+            .split(|byte| *byte == b',')
+            .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+    }) {
+        return Err("upstream response has no valid Connection header".into());
+    }
+    let expected = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    if response_header(head, "sec-websocket-accept") != Some(expected.as_bytes()) {
+        return Err("upstream response has an invalid Sec-WebSocket-Accept".into());
+    }
+
+    let selected = response_header(head, "sec-websocket-protocol")
+        .map(|value| {
+            std::str::from_utf8(value)
+                .map(str::to_owned)
+                .map_err(|_| "upstream subprotocol is not UTF-8".to_owned())
+        })
+        .transpose()?;
+    if let Some(protocol) = selected.as_deref()
+        && !offered_protocols.iter().any(|offered| offered == protocol)
+    {
+        return Err(format!(
+            "upstream selected unoffered subprotocol {protocol:?}"
+        ));
+    }
+    // No selection is valid even when the client offered protocols. Tungstenite's
+    // client handshake rejects that case, so this proxy validates it explicitly.
+    Ok(selected)
+}
+
+async fn upstream_websocket_handshake(
+    request: UpstreamWsRequest,
+    upstream: MeshStream,
+    offered_protocols: &[String],
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<MeshStream>,
+        Option<String>,
+    ),
+    String,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let request = request
+        .into_client_request()
+        .map_err(|error| format!("cannot build upstream request: {error}"))?;
+    let (head, key) = tokio_tungstenite::tungstenite::handshake::client::generate_request(request)
+        .map_err(|error| format!("cannot encode upstream request: {error}"))?;
+    let (read_half, mut write_half) = tokio::io::split(upstream);
+    write_half
+        .write_all(&head)
+        .await
+        .map_err(|error| format!("upstream handshake write failed: {error}"))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|error| format!("upstream handshake flush failed: {error}"))?;
+
+    let mut reader = BufReader::new(read_half);
+    let response = read_response_head(&mut reader)
+        .await?
+        .ok_or_else(|| "upstream closed before its handshake response".to_owned())?;
+    let selected = validate_upstream_handshake(&response, &key, offered_protocols)?;
+    let tail = reader.buffer().to_vec();
+    let upstream = reader.into_inner().unsplit(write_half);
+    let socket = tokio_tungstenite::WebSocketStream::from_partially_read(
+        upstream,
+        tail,
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    Ok((socket, selected))
+}
+
 /// Bridge a browser WebSocket to the upstream through the dialed mesh
 /// stream. The upstream handshake happens before the 101 is answered, so
 /// failures are honest 502s, not half-open upgrades.
@@ -1357,15 +1454,6 @@ async fn relay_websocket(
     forward_cookie: Option<String>,
     response_cookie: Option<String>,
 ) -> Response {
-    // Echo the first client-offered subprotocol in our 101 (the upstream
-    // handshake receives the same preference list and will typically
-    // select the same one).
-    let browser = if offered_protocols.is_empty() {
-        browser
-    } else {
-        browser.protocols(offered_protocols.to_vec())
-    };
-
     listener::strip_request_headers(
         &mut headers,
         &client_ip.to_string(),
@@ -1411,8 +1499,8 @@ async fn relay_websocket(
         uri: format!("{}://{host}{target}", if secure { "wss" } else { "ws" }),
         headers: wire,
     };
-    let (upstream_ws, _response) =
-        match tokio_tungstenite::client_async_with_config(request, upstream, None).await {
+    let (upstream_ws, selected_protocol) =
+        match upstream_websocket_handshake(request, upstream, offered_protocols).await {
             Ok(pair) => pair,
             Err(error) => {
                 tracing::warn!(%error, "upstream WebSocket handshake failed");
@@ -1424,6 +1512,12 @@ async fn relay_websocket(
                 );
             }
         };
+    // Relay the upstream's actual selection. In particular, an absent
+    // selection is valid even when the browser offered subprotocols.
+    let browser = match selected_protocol {
+        Some(protocol) => browser.protocols([protocol]),
+        None => browser,
+    };
 
     let relay_session = session.duplicated();
     let mut response = browser.on_upgrade(move |socket| async move {
@@ -1524,6 +1618,60 @@ fn escape_html(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod websocket_handshake_tests {
+    use super::*;
+
+    const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
+
+    fn response(protocol: Option<&str>) -> ResponseHead {
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(KEY.as_bytes());
+        let mut headers = vec![
+            (b"upgrade".to_vec(), b"websocket".to_vec()),
+            (b"connection".to_vec(), b"keep-alive, Upgrade".to_vec()),
+            (b"sec-websocket-accept".to_vec(), accept.as_bytes().to_vec()),
+        ];
+        if let Some(protocol) = protocol {
+            headers.push((
+                b"sec-websocket-protocol".to_vec(),
+                protocol.as_bytes().to_vec(),
+            ));
+        }
+        ResponseHead {
+            status: StatusCode::SWITCHING_PROTOCOLS,
+            headers,
+        }
+    }
+
+    #[test]
+    fn accepts_no_subprotocol_and_relays_the_actual_selection() {
+        let offered = vec!["Management".to_owned(), "ExtensionHost".to_owned()];
+        assert_eq!(
+            validate_upstream_handshake(&response(None), KEY, &offered).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_upstream_handshake(&response(Some("ExtensionHost")), KEY, &offered).unwrap(),
+            Some("ExtensionHost".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_unoffered_subprotocols_and_bad_accept_keys() {
+        let offered = vec!["Management".to_owned()];
+        assert!(
+            validate_upstream_handshake(&response(Some("ExtensionHost")), KEY, &offered)
+                .unwrap_err()
+                .contains("unoffered")
+        );
+        assert!(
+            validate_upstream_handshake(&response(None), "wrong-key", &offered)
+                .unwrap_err()
+                .contains("Sec-WebSocket-Accept")
+        );
+    }
 }
 
 #[cfg(test)]
