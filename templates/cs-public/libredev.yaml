@@ -1,0 +1,8 @@
+version: 1
+name: cs-public
+description: A basic Kubernetes Node.js and npm workspace with persistent storage, VS Code Web, and VS Code Desktop.
+icon: /icon/code.svg
+tags: [linux, kubernetes, node, npm, vscode]
+ignore:
+  - .terraform
+  - "*.tfstate*"

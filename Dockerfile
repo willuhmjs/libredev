@@ -328,9 +328,6 @@ FROM ${CODE_SERVER_IMAGE} AS workspace-image
 # authorizes every tunnel before bytes reach this listener.
 COPY --from=workspace-ssh-build /out/libredev-coder-ssh /usr/local/bin/libredev-coder-ssh
 COPY deploy/workspace/ssh-start.sh /usr/local/bin/libredev-workspace-ssh
-USER root
-RUN chmod 0755 /usr/local/bin/libredev-coder-ssh /usr/local/bin/libredev-workspace-ssh
-USER 1000
 
 # The code-server base bundles its own Node runtime but does not expose node,
 # npm, or npx to workspace shells. Copy the pinned Node 22 userland beside it
@@ -345,3 +342,14 @@ COPY --from=workspace-node /usr/local/lib/node_modules /usr/local/lib/node_modul
 # non-root default user (uid 1000) carry the runtime expectations.
 COPY --from=rust-build /out/usr/local/bin/libredev /usr/local/bin/libredev
 COPY --from=rust-build /out/usr/local/bin/libredev_agent /usr/local/bin/libredev_agent
+
+# code-server ships regular npm/npx files. Replace them explicitly with the
+# pinned Node symlinks; copying over the existing files leaves npm resolving
+# ../lib/cli.js relative to /usr/local/bin instead of its package directory.
+USER root
+RUN chmod 0755 /usr/local/bin/libredev-coder-ssh /usr/local/bin/libredev-workspace-ssh && \
+    rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack && \
+    ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && \
+    ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack
+USER 1000
