@@ -161,6 +161,7 @@
 					class="text-action text-sm hover:underline"
 					href={oidcSignInHref(returnPath)}
 					onclick={cancelStepUp}
+					data-sveltekit-reload
 				>
 					Sign in with your identity provider, then run this action again
 				</a>

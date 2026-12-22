@@ -192,6 +192,7 @@
 			<a
 				class="border-line bg-surface text-content hover:bg-canvas mt-4 inline-flex h-9 w-full items-center justify-center rounded-md border text-sm font-medium transition-colors"
 				href={oidcSignInHref(target)}
+				data-sveltekit-reload
 			>
 				Continue with single sign-on
 			</a>
