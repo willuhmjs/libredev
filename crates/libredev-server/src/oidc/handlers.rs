@@ -272,7 +272,13 @@ async fn complete_callback(
     // accounts alike, after claim mapping and before any provisioning.
     // Empty config = allow all.
     if !settings.group_access_allowed(&mapped.groups) {
-        tracing::info!(%ip, "oidc login refused: no permitted group membership");
+        tracing::info!(
+            %ip,
+            groups = ?mapped.groups,
+            allowed = ?settings.allowed_groups,
+            group_field = ?settings.claims.group_field,
+            "oidc login refused: no permitted group membership"
+        );
         return Err(ApiError::from(libredev_common::Error::forbidden(
             "Your account is not a member of a group permitted to sign in.",
         )));
