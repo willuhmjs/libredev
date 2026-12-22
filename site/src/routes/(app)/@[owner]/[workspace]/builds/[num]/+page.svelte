@@ -23,19 +23,19 @@
 	const buildNum = $derived(Number(params.num ?? ''));
 	const validBuildNum = $derived(Number.isInteger(buildNum) && buildNum > 0);
 	const workspace = reactiveQuery(() => workspaceByNameQueryOptions(owner, parsed.name));
-	const build = reactiveQuery(() => workspaceBuildByNumQueryOptions($workspace.data?.id, buildNum));
+	const build = reactiveQuery(() => workspaceBuildByNumQueryOptions(workspace.data?.id, buildNum));
 	const previous = reactiveQuery(() =>
-		previousWorkspaceBuildQueryOptions($workspace.data?.id, buildNum)
+		previousWorkspaceBuildQueryOptions(workspace.data?.id, buildNum)
 	);
 	const notFoundHref = $derived.by(() => {
-		const ws = $workspace.data;
+		const ws = workspace.data;
 		if (!ws) return '/workspaces';
 		const ref = { owner: ws.owner.username, workspace: ws.name };
-		return $previous.data ? buildHref(ref, $previous.data.build_number) : workspaceHref(ref);
+		return previous.data ? buildHref(ref, previous.data.build_number) : workspaceHref(ref);
 	});
 	const notFoundLabel = $derived.by(() => {
-		if ($previous.data) return `Previous build #${$previous.data.build_number}`;
-		return $workspace.data ? 'Back to workspace' : 'Back to workspaces';
+		if (previous.data) return `Previous build #${previous.data.build_number}`;
+		return workspace.data ? 'Back to workspace' : 'Back to workspaces';
 	});
 
 	// Live log tail: SSE pump on the delivered /builds/{id}/logs route. The
@@ -48,7 +48,7 @@
 	let terminalStatus = $state<string | null>(null);
 	let logPane = $state<HTMLElement | null>(null);
 	let lastLogId = 0;
-	const streamBuildId = $derived($build.data?.id);
+	const streamBuildId = $derived(build.data?.id);
 
 	$effect(() => {
 		const buildId = streamBuildId;
@@ -88,39 +88,39 @@
 		warn: 'text-[var(--ld-warning)]',
 		error: 'text-[var(--ld-danger)]',
 	};
-	const jobStatus = $derived($build.data?.job.status ?? '');
-	const resources = $derived($build.data?.resources ?? null);
+	const jobStatus = $derived(build.data?.job.status ?? '');
+	const resources = $derived(build.data?.resources ?? null);
 </script>
 
 <QueryState
-	pending={Boolean(owner && parsed.name) && $workspace.isPending}
-	error={$workspace.error}
-	hasData={Boolean($workspace.data)}
+	pending={Boolean(owner && parsed.name) && workspace.isPending}
+	error={workspace.error}
+	hasData={Boolean(workspace.data)}
 	notFound={!owner ||
 		!parsed.name ||
-		(!$workspace.data && !$workspace.isPending && !$workspace.isError)}
+		(!workspace.data && !workspace.isPending && !workspace.isError)}
 	loadingText="Loading workspace…"
 	errorTitle="Workspace unavailable"
 	notFoundTitle="Workspace not found"
 	actionHref="/workspaces"
 	actionLabel="Back to workspaces"
 >
-	{#if $workspace.data}
-		{@const ws = $workspace.data}
+	{#if workspace.data}
+		{@const ws = workspace.data}
 		<QueryState
-			pending={validBuildNum && $build.isPending}
-			error={$build.error ?? $previous.error}
-			hasData={Boolean($build.data)}
-			notFound={!validBuildNum || (!$build.data && !$build.isPending && !$build.isError)}
+			pending={validBuildNum && build.isPending}
+			error={build.error ?? previous.error}
+			hasData={Boolean(build.data)}
+			notFound={!validBuildNum || (!build.data && !build.isPending && !build.isError)}
 			loadingText="Loading build…"
-			errorTitle={$build.error ? 'Build unavailable' : 'Previous build unavailable'}
+			errorTitle={build.error ? 'Build unavailable' : 'Previous build unavailable'}
 			notFoundTitle="Build not found"
 			notFoundDescription={`Build #${params.num ?? ''} does not exist on this workspace.`}
 			actionHref={notFoundHref}
 			actionLabel={notFoundLabel}
 		>
-			{#if $build.data}
-				{@const b = $build.data}
+			{#if build.data}
+				{@const b = build.data}
 				<div class="mb-6 flex flex-wrap items-start justify-between gap-4">
 					<div>
 						<p class="text-content-muted text-sm">
@@ -141,8 +141,8 @@
 							{/if}
 						</div>
 					</div>
-					{#if $previous.data}
-						{@const previousBuild = $previous.data}
+					{#if previous.data}
+						{@const previousBuild = previous.data}
 						<Button
 							variant="outline"
 							onclick={() =>

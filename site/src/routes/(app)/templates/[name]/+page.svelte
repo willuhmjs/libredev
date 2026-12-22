@@ -13,18 +13,18 @@
 
 	const name = $derived($page.params.name ?? '');
 	const template = reactiveQuery(() => templateByNameQueryOptions(name));
-	const versions = reactiveQuery(() => templateVersionsQueryOptions($template.data?.id));
-	const items = $derived($versions.data ?? []);
+	const versions = reactiveQuery(() => templateVersionsQueryOptions(template.data?.id));
+	const items = $derived(versions.data ?? []);
 	const activeVersion = $derived(
-		items.find((version) => version.id === $template.data?.active_version_id)
+		items.find((version) => version.id === template.data?.active_version_id)
 	);
 </script>
 
 <QueryState
-	pending={$template.isPending}
-	error={$template.error}
-	hasData={Boolean($template.data)}
-	notFound={!$template.data && !$template.isPending && !$template.isError}
+	pending={template.isPending}
+	error={template.error}
+	hasData={Boolean(template.data)}
+	notFound={!template.data && !template.isPending && !template.isError}
 	loadingText="Loading template…"
 	errorTitle="Template unavailable"
 	notFoundTitle="Template not found"
@@ -32,8 +32,8 @@
 	actionHref="/templates"
 	actionLabel="Back to templates"
 >
-	{#if $template.data}
-		{@const tpl = $template.data}
+	{#if template.data}
+		{@const tpl = template.data}
 		<div class="mb-6 flex flex-wrap items-start justify-between gap-4">
 			<div>
 				<h1 class="text-content text-lg font-semibold">{tpl.display_name || tpl.name}</h1>
@@ -63,9 +63,9 @@
 			</div>
 			<div class="mt-3">
 				<QueryState
-					pending={$versions.isPending}
-					error={$versions.error}
-					hasData={Boolean($versions.data)}
+					pending={versions.isPending}
+					error={versions.error}
+					hasData={Boolean(versions.data)}
 					empty={items.length === 0}
 					loadingText="Loading versions…"
 					errorTitle="Versions unavailable"

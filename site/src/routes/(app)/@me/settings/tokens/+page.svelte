@@ -16,10 +16,10 @@
 
 	const TOKENS_QUERY_KEY = ['tokens'];
 
-	const tokens = createQuery(tokensQueryOptions());
+	const tokens = createQuery(() => tokensQueryOptions());
 	const queryClient = useQueryClient();
-	const mint = createMutation(createTokenMutationOptions());
-	const revoke = createMutation(deleteTokenMutationOptions());
+	const mint = createMutation(() => createTokenMutationOptions());
+	const revoke = createMutation(() => deleteTokenMutationOptions());
 
 	let createOpen = $state(false);
 	let tokenName = $state('');
@@ -29,10 +29,10 @@
 
 	async function mintToken(event: SubmitEvent) {
 		event.preventDefault();
-		if (!tokenName.trim() || $mint.isPending) return;
+		if (!tokenName.trim() || mint.isPending) return;
 		formError = null;
 		try {
-			const created = await $mint.mutateAsync({ name: tokenName.trim() });
+			const created = await mint.mutateAsync({ name: tokenName.trim() });
 			createdSecret = created.token;
 			tokenName = '';
 			await queryClient.invalidateQueries({ queryKey: TOKENS_QUERY_KEY });
@@ -51,7 +51,7 @@
 	async function revokeToken(id: string) {
 		revokingId = id;
 		try {
-			await $revoke.mutateAsync(id);
+			await revoke.mutateAsync(id);
 			await queryClient.invalidateQueries({ queryKey: TOKENS_QUERY_KEY });
 			toast.success('Token revoked');
 		} catch (err) {
@@ -81,14 +81,14 @@
 	<Button onclick={() => (createOpen = true)}>Create token</Button>
 </div>
 
-{#if $tokens.data && $tokens.data.length > 0}
-	{#if $tokens.isError}
+{#if tokens.data && tokens.data.length > 0}
+	{#if tokens.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$tokens.error?.message ?? 'Could not refresh tokens.'}
+			Refresh failed: {tokens.error?.message ?? 'Could not refresh tokens.'}
 		</p>
 	{/if}
 	<Card class="divide-y divide-[var(--ld-border)]">
-		{#each $tokens.data as token (token.id)}
+		{#each tokens.data as token (token.id)}
 			<div class="flex flex-wrap items-center justify-between gap-4 p-4 text-sm">
 				<span class="text-content font-medium">{token.name}</span>
 				<span class="font-code text-content-muted text-xs">{token.scopes.join(' ')}</span>
@@ -108,12 +108,12 @@
 			</div>
 		{/each}
 	</Card>
-{:else if $tokens.isPending}
+{:else if tokens.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading tokens…</p>
-{:else if $tokens.isError}
+{:else if tokens.isError}
 	<EmptyState
 		title="Tokens unavailable"
-		description={$tokens.error?.message ?? 'Could not load tokens.'}
+		description={tokens.error?.message ?? 'Could not load tokens.'}
 	/>
 {:else}
 	<EmptyState
@@ -147,7 +147,7 @@
 			{/if}
 			<div class="flex justify-end gap-2">
 				<Button type="button" variant="outline" onclick={closeCreateDialog}>Close</Button>
-				<Button type="submit" loading={$mint.isPending}>Create</Button>
+				<Button type="submit" loading={mint.isPending}>Create</Button>
 			</div>
 		</form>
 	{/if}

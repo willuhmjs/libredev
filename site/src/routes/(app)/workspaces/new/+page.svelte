@@ -22,11 +22,11 @@
 
 	const templates = reactiveQuery(templatesQueryOptions);
 	const examples = reactiveQuery(templateExamplesQueryOptions);
-	const templateItems = $derived($templates.data?.items ?? []);
-	const exampleItems = $derived($examples.data?.examples ?? []);
+	const templateItems = $derived(templates.data?.items ?? []);
+	const exampleItems = $derived(examples.data?.examples ?? []);
 
 	const queryClient = useQueryClient();
-	const creation = createMutation(createWorkspaceMutationOptions());
+	const creation = createMutation(() => createWorkspaceMutationOptions());
 
 	let templateId = $state('');
 	let versionId = $state('');
@@ -36,7 +36,7 @@
 
 	const selectedTemplate = $derived(templateItems.find((tpl) => tpl.id === templateId) ?? null);
 	const versions = reactiveQuery(() => templateVersionsQueryOptions(selectedTemplate?.id));
-	const versionItems = $derived($versions.data ?? []);
+	const versionItems = $derived(versions.data ?? []);
 
 	// Keep the picked version valid when the template changes: prefer the
 	// active version, else the newest import that already succeeded.
@@ -48,7 +48,7 @@
 	});
 
 	const canSubmit = $derived(
-		Boolean(templateId && workspaceName.trim() && !nameError && !$creation.isPending)
+		Boolean(templateId && workspaceName.trim() && !nameError && !creation.isPending)
 	);
 
 	function validateName(value: string): string | null {
@@ -63,10 +63,10 @@
 	async function submit(event: FormSubmitEvent) {
 		event.preventDefault();
 		nameError = validateName(workspaceName);
-		if (nameError || !selectedTemplate || $creation.isPending) return;
+		if (nameError || !selectedTemplate || creation.isPending) return;
 		submissionError = null;
 		try {
-			const workspace = await $creation.mutateAsync({
+			const workspace = await creation.mutateAsync({
 				name: workspaceName.trim(),
 				template_id: selectedTemplate.id,
 				...(versionId ? { template_version_id: versionId } : {}),
@@ -93,10 +93,10 @@
 	// 503 means it is mounted without a database. Both read as control-plane
 	// not available rather than "no templates".
 	const listUnavailable = $derived(
-		$templates.error instanceof ApiError &&
-			($templates.error.status === 404 ||
-				$templates.error.status === 503 ||
-				$templates.error.status === 0)
+		templates.error instanceof ApiError &&
+			(templates.error.status === 404 ||
+				templates.error.status === 503 ||
+				templates.error.status === 0)
 	);
 </script>
 
@@ -109,9 +109,9 @@
 </div>
 
 <QueryState
-	pending={$templates.isPending}
-	error={$templates.error}
-	hasData={Boolean($templates.data)}
+	pending={templates.isPending}
+	error={templates.error}
+	hasData={Boolean(templates.data)}
 	empty={templateItems.length === 0}
 	loadingText="Loading templates…"
 	errorTitle={listUnavailable ? CONTROL_PLANE_TITLE : 'Templates unavailable'}
@@ -193,7 +193,7 @@
 			<Button variant="outline" onclick={() => void goto(resolve('/(app)/workspaces'))}>
 				Cancel
 			</Button>
-			<Button type="submit" loading={$creation.isPending} disabled={!canSubmit}>
+			<Button type="submit" loading={creation.isPending} disabled={!canSubmit}>
 				Create workspace
 			</Button>
 		</div>
@@ -208,9 +208,9 @@
 		job), which lands separately from this form.
 	</p>
 	<QueryState
-		pending={$examples.isPending}
-		error={$examples.error}
-		hasData={Boolean($examples.data)}
+		pending={examples.isPending}
+		error={examples.error}
+		hasData={Boolean(examples.data)}
 		empty={exampleItems.length === 0}
 		loadingText="Loading starters…"
 		errorTitle="Starter catalog unavailable"

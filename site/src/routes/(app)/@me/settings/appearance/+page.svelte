@@ -6,13 +6,13 @@
 	import { ApiError } from '$lib/api/client';
 	import { toast } from '$lib/toast';
 
-	const appearance = createQuery(appearanceQueryOptions());
+	const appearance = createQuery(() => appearanceQueryOptions());
 
 	let theme = $state<'system' | 'light' | 'dark'>('system');
 	let saving = $state(false);
 
 	$effect(() => {
-		const stored = $appearance.data?.theme_option;
+		const stored = appearance.data?.theme_option;
 		if (stored === 'light' || stored === 'dark' || stored === 'system') theme = stored;
 	});
 

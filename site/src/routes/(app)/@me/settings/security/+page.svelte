@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
-	import { derived } from 'svelte/store';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import type { HTMLFormAttributes } from 'svelte/elements';
@@ -29,18 +28,18 @@
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
 	const queryClient = useQueryClient();
-	const methods = createQuery(authMethodsQueryOptions());
-	const mfaEnabled = $derived($methods.data?.mfa === true);
+	const methods = createQuery(() => authMethodsQueryOptions());
+	const mfaEnabled = $derived(methods.data?.mfa === true);
 	// Gated on the capability flag so a deployment without the MFA module is
 	// never probed; the screens stay on their honest "not enabled" copy.
-	// `createQuery` takes a store of options, so the flag rides in via `derived`.
-	const mfaGates = derived(methods, ($methods) => $methods.data?.mfa === true);
-	const status = createQuery(
-		derived(mfaGates, ($enabled) => ({ ...mfaStatusQueryOptions(), enabled: $enabled }))
-	);
-	const passkeys = createQuery(
-		derived(mfaGates, ($enabled) => ({ ...passkeysQueryOptions(), enabled: $enabled }))
-	);
+	const status = createQuery(() => ({
+		...mfaStatusQueryOptions(),
+		enabled: mfaEnabled,
+	}));
+	const passkeys = createQuery(() => ({
+		...passkeysQueryOptions(),
+		enabled: mfaEnabled,
+	}));
 
 	function refreshSecurity() {
 		void queryClient.invalidateQueries({ queryKey: mfaKeys.all });
@@ -279,9 +278,9 @@
 				<h2 class="text-content text-sm font-semibold">Authenticator app (TOTP)</h2>
 				{#if mfaEnabled}
 					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs">
-						{$status.data?.totp_enabled
+						{status.data?.totp_enabled
 							? 'on'
-							: $status.data?.totp_staged
+							: status.data?.totp_staged
 								? 'awaiting setup'
 								: 'off'}
 					</span>
@@ -297,11 +296,11 @@
 					Multi-factor authentication is not enabled on this deployment. No authenticator has been
 					registered.
 				</p>
-			{:else if $status.isPending}
+			{:else if status.isPending}
 				<p class="text-content-muted mt-2 text-sm" role="status">Checking authenticator state…</p>
-			{:else if $status.isError && !$status.data}
+			{:else if status.isError && !status.data}
 				<p class="mt-2 text-sm text-[var(--ld-danger)]" role="alert">
-					The authenticator service did not answer: {apiMessage($status.error, 'unknown error')}
+					The authenticator service did not answer: {apiMessage(status.error, 'unknown error')}
 				</p>
 			{:else if issuedCodes && issuedCodes.length > 0}
 				<p class="text-content-muted mt-2 text-sm" role="status">
@@ -343,13 +342,13 @@
 						</Button>
 					</div>
 				</form>
-			{:else if $status.data?.totp_enabled}
+			{:else if status.data?.totp_enabled}
 				<p class="text-content-muted mt-2 text-sm">
 					Your account requires a code from this authenticator when signing in from a new session
 					that needs a fresh proof.
 				</p>
 				<p class="text-content-muted mt-2 text-sm">
-					Recovery codes left: {$status.data.recovery_codes_remaining}. Codes are hashed at rest, so
+					Recovery codes left: {status.data.recovery_codes_remaining}. Codes are hashed at rest, so
 					they cannot be shown again. Removing the authenticator burns every code; confirming a
 					fresh enrollment issues a new set (codes spent during a sign-in are only replaced when
 					that sign-in completes a pending enrollment).
@@ -362,7 +361,7 @@
 				<p class="text-content-faint mt-2 text-xs">
 					Removing also deletes every recovery code on this account.
 				</p>
-			{:else if $status.data?.totp_staged}
+			{:else if status.data?.totp_staged}
 				<p class="text-content-muted mt-2 text-sm">
 					An authenticator setup is waiting for confirmation. Generate a new setup key to replace
 					it, or remove and re-add to start over.
@@ -389,9 +388,9 @@
 		<Card class="p-5">
 			<div class="flex items-center justify-between">
 				<h2 class="text-content text-sm font-semibold">Passkeys</h2>
-				{#if mfaEnabled && $passkeys.data}
+				{#if mfaEnabled && passkeys.data}
 					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs">
-						{$passkeys.data.length}/10
+						{passkeys.data.length}/10
 					</span>
 				{/if}
 			</div>
@@ -400,14 +399,14 @@
 				<p class="text-content-muted mt-2 text-sm">
 					Passkeys are not enabled on this deployment. No passkey has been registered.
 				</p>
-			{:else if $passkeys.isPending}
+			{:else if passkeys.isPending}
 				<p class="text-content-muted mt-2 text-sm" role="status">Loading passkeys…</p>
-			{:else if $passkeys.isError && !$passkeys.data}
+			{:else if passkeys.isError && !passkeys.data}
 				<p class="mt-2 text-sm text-[var(--ld-danger)]" role="alert">
-					The passkey service did not answer: {apiMessage($passkeys.error, 'unknown error')}
+					The passkey service did not answer: {apiMessage(passkeys.error, 'unknown error')}
 				</p>
 			{:else}
-				{#if $passkeys.data && $passkeys.data.length === 0}
+				{#if passkeys.data && passkeys.data.length === 0}
 					<div class="mt-3">
 						<EmptyState
 							title="No passkeys registered"
@@ -416,7 +415,7 @@
 					</div>
 				{:else}
 					<ul class="mt-3 flex flex-col gap-2">
-						{#each $passkeys.data ?? [] as key (key.id)}
+						{#each passkeys.data ?? [] as key (key.id)}
 							<li
 								class="border-line flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-sm"
 							>

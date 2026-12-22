@@ -38,7 +38,7 @@
 	// object would tear down and re-open the watch on pure identity churn.
 	const agentId = $derived(agent.id);
 	const containers = reactiveQuery(() => agentDevcontainersQueryOptions(agentId));
-	const rows = $derived($containers.data ?? []);
+	const rows = $derived(containers.data ?? []);
 
 	// Follow the SSE watch while this block is mounted (spec 38 replaces the
 	// WS watch with the spec-21 SSE stream; unmounted route degrades to
@@ -48,14 +48,14 @@
 		return () => releaseAgentDevcontainers(agentId);
 	});
 
-	const recreate = createMutation(recreateDevcontainerMutationOptions());
-	const remove = createMutation(deleteDevcontainerMutationOptions());
+	const recreate = createMutation(() => recreateDevcontainerMutationOptions());
+	const remove = createMutation(() => deleteDevcontainerMutationOptions());
 	let busy = $state<{ id: string; verb: 'recreate' | 'delete' } | null>(null);
 	let actionFailure = $state<string | null>(null);
 	let pendingDelete = $state<Devcontainer | null>(null);
 	let confirmOpen = $state(false);
 
-	const error = $derived($containers.error);
+	const error = $derived(containers.error);
 	// 404 on the list route means the devcontainer control plane is not
 	// mounted in this build; render that honestly instead of an empty list.
 	const notMounted = $derived(error instanceof ApiError && error.status === 404);
@@ -75,7 +75,7 @@
 		actionFailure = null;
 		busy = { id: container.id, verb: 'recreate' };
 		try {
-			await $recreate.mutateAsync({ agentId: agent.id, id: container.id });
+			await recreate.mutateAsync({ agentId: agent.id, id: container.id });
 			await invalidate();
 		} catch (err) {
 			actionFailure = err instanceof Error ? err.message : String(err);
@@ -90,7 +90,7 @@
 		actionFailure = null;
 		busy = { id: target.id, verb: 'delete' };
 		try {
-			await $remove.mutateAsync({ agentId: agent.id, id: target.id });
+			await remove.mutateAsync({ agentId: agent.id, id: target.id });
 			confirmOpen = false;
 			pendingDelete = null;
 			await invalidate();

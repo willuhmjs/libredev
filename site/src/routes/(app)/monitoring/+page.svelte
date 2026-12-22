@@ -4,7 +4,7 @@
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import { insightsQueryOptions } from '$lib/api/queries/directories';
 
-	const insights = createQuery(insightsQueryOptions());
+	const insights = createQuery(() => insightsQueryOptions());
 </script>
 
 <div class="mb-6">
@@ -15,16 +15,16 @@
 <div class="grid gap-6 md:grid-cols-3">
 	<Card class="p-5">
 		<h2 class="text-content text-sm font-semibold">Active users</h2>
-		<p class="font-code mt-2 text-2xl">{$insights.data?.active_user_count ?? '—'}</p>
+		<p class="font-code mt-2 text-2xl">{insights.data?.active_user_count ?? '—'}</p>
 	</Card>
 	<Card class="p-5">
 		<h2 class="text-content text-sm font-semibold">Workspaces</h2>
-		<p class="font-code mt-2 text-2xl">{$insights.data?.workspace_count ?? '—'}</p>
+		<p class="font-code mt-2 text-2xl">{insights.data?.workspace_count ?? '—'}</p>
 	</Card>
 	<Card class="p-5">
 		<h2 class="text-content text-sm font-semibold">Period</h2>
 		<p class="font-code text-content-muted mt-2 text-xs">
-			{$insights.data?.period_start ?? '—'} → {$insights.data?.period_end ?? '—'}
+			{insights.data?.period_start ?? '—'} → {insights.data?.period_end ?? '—'}
 		</p>
 	</Card>
 </div>

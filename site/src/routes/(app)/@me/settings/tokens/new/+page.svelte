@@ -14,7 +14,7 @@
 
 	const TOKENS_QUERY_KEY = ['tokens'];
 
-	const mint = createMutation(createTokenMutationOptions());
+	const mint = createMutation(() => createTokenMutationOptions());
 	const queryClient = useQueryClient();
 
 	let tokenName = $state('');
@@ -30,10 +30,10 @@
 
 	async function submit(event: FormSubmitEvent) {
 		event.preventDefault();
-		if (!tokenName.trim() || $mint.isPending) return;
+		if (!tokenName.trim() || mint.isPending) return;
 		errorMessage = null;
 		try {
-			const created = await $mint.mutateAsync({
+			const created = await mint.mutateAsync({
 				name: tokenName.trim(),
 				...(lifetimeMs ? { lifetime_ms: lifetimeMs } : {}),
 			});
@@ -114,7 +114,7 @@
 			{/if}
 			<div class="flex justify-end gap-2">
 				<Button type="button" variant="outline" onclick={backToTokens}>Cancel</Button>
-				<Button type="submit" loading={$mint.isPending} disabled={!tokenName.trim()}>
+				<Button type="submit" loading={mint.isPending} disabled={!tokenName.trim()}>
 					Create token
 				</Button>
 			</div>

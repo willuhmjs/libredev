@@ -9,8 +9,8 @@
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
 
 	const templates = reactiveQuery(templatesQueryOptions);
-	const items = $derived($templates.data?.items ?? []);
-	const failure = $derived(errorPresentation($templates.error, true));
+	const items = $derived(templates.data?.items ?? []);
+	const failure = $derived(errorPresentation(templates.error, true));
 
 	const thClass =
 		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
@@ -30,9 +30,9 @@
 </div>
 
 <QueryState
-	pending={$templates.isPending}
-	error={$templates.error}
-	hasData={Boolean($templates.data)}
+	pending={templates.isPending}
+	error={templates.error}
+	hasData={Boolean(templates.data)}
 	empty={items.length === 0}
 	loadingText="Loading templates…"
 	errorTitle={failure.kind === 'unavailable' ? CONTROL_PLANE_TITLE : 'Templates unavailable'}

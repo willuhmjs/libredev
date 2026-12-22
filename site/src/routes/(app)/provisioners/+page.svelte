@@ -7,7 +7,7 @@
 	import type { ProvisionerStatus } from '$lib/api/types.gen';
 
 	// Daemon inventory polls at 10 s (heartbeat driven, spec 12).
-	const provisioners = createQuery(provisionersQueryOptions());
+	const provisioners = createQuery(() => provisionersQueryOptions());
 
 	const thClass =
 		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
@@ -29,7 +29,7 @@
 	</div>
 </div>
 
-{#if $provisioners.data && $provisioners.data.length > 0}
+{#if provisioners.data && provisioners.data.length > 0}
 	<Table>
 		<thead>
 			<tr>
@@ -39,7 +39,7 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each $provisioners.data as daemon (daemon.id)}
+			{#each provisioners.data as daemon (daemon.id)}
 				<tr>
 					<td class={`${tdClass} font-medium`}>{daemon.name}</td>
 					<td class={`${tdClass} ${statusClass(daemon.status)}`}>{daemon.status ?? 'unknown'}</td>
@@ -52,7 +52,7 @@
 			{/each}
 		</tbody>
 	</Table>
-{:else if $provisioners.isPending}
+{:else if provisioners.isPending}
 	<p class="text-content-muted text-sm">Loading provisioner daemons…</p>
 {:else}
 	<EmptyState

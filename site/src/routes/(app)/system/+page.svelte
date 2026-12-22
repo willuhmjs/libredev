@@ -14,11 +14,11 @@
 	const buildFromData = $derived(
 		($page.data as { buildInfo?: LocalBuildInfo | null }).buildInfo ?? undefined
 	);
-	const buildInfo = createQuery(buildInfoQueryOptions());
-	const health = createQuery(healthQueryOptions());
+	const buildInfo = createQuery(() => buildInfoQueryOptions());
+	const health = createQuery(() => healthQueryOptions());
 
-	const info = $derived($buildInfo.data ?? buildFromData);
-	const report = $derived($health.data);
+	const info = $derived(buildInfo.data ?? buildFromData);
+	const report = $derived(health.data);
 	const sections = $derived(report?.sections ?? []);
 
 	function severityClass(severity: HealthSeverity | undefined): string {
@@ -27,7 +27,7 @@
 		return 'text-[var(--ld-danger)]';
 	}
 
-	const healthError = $derived($health.error instanceof ApiError ? $health.error : undefined);
+	const healthError = $derived(health.error instanceof ApiError ? health.error : undefined);
 
 	const thClass =
 		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
@@ -42,9 +42,9 @@
 <div class="grid gap-6 lg:grid-cols-2">
 	<Card class="p-5">
 		<h2 class="text-content text-sm font-semibold">Server build</h2>
-		{#if $buildInfo.isError && !info}
+		{#if buildInfo.isError && !info}
 			<p class="mt-3 text-sm text-[var(--ld-danger)]" role="alert">
-				Build info unavailable: {$buildInfo.error?.message ?? 'The request failed.'}
+				Build info unavailable: {buildInfo.error?.message ?? 'The request failed.'}
 			</p>
 		{:else}
 			<dl class="mt-3 space-y-2 text-sm">
@@ -148,7 +148,7 @@
 					The health report completed without any section results.
 				</p>
 			{/if}
-		{:else if $health.isError}
+		{:else if health.isError}
 			<p class="mt-3 text-sm text-[var(--ld-danger)]" role="alert">
 				Health report unavailable: {healthError?.message ?? 'The request failed.'}
 				{#if healthError?.requestId}

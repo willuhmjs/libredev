@@ -5,7 +5,7 @@
 	import Table from '$lib/components/ui/table.svelte';
 	import { auditLogsQueryOptions } from '$lib/api/queries/directories';
 
-	const logs = createQuery(auditLogsQueryOptions());
+	const logs = createQuery(() => auditLogsQueryOptions());
 	const queryClient = useQueryClient();
 
 	const thClass =
@@ -26,7 +26,7 @@
 	>
 </div>
 
-{#if $logs.data && $logs.data.length > 0}
+{#if logs.data && logs.data.length > 0}
 	<Table>
 		<thead>
 			<tr>
@@ -38,7 +38,7 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each $logs.data as entry (entry.id)}
+			{#each logs.data as entry (entry.id)}
 				<tr>
 					<td class={`${tdClass} font-code text-xs`}>{entry.time}</td>
 					<td class={tdClass}>{entry.user?.username ?? '—'}</td>
@@ -49,7 +49,7 @@
 			{/each}
 		</tbody>
 	</Table>
-{:else if $logs.isPending}
+{:else if logs.isPending}
 	<p class="text-content-muted text-sm">Loading audit log…</p>
 {:else}
 	<EmptyState

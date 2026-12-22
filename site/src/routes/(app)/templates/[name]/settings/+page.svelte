@@ -9,13 +9,13 @@
 	const template = reactiveQuery(() => templateByNameQueryOptions(name));
 </script>
 
-{#if $template.data}
-	{@const tpl = $template.data}
+{#if template.data}
+	{@const tpl = template.data}
 	<h2 class="text-content text-base font-semibold">General</h2>
 	<p class="text-content-muted mt-1 text-sm">Template identity and defaults.</p>
-	{#if $template.isError}
+	{#if template.isError}
 		<p class="mt-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$template.error?.message ?? 'Could not refresh the template.'}
+			Refresh failed: {template.error?.message ?? 'Could not refresh the template.'}
 		</p>
 	{/if}
 	<Card class="mt-5 p-5">
@@ -52,12 +52,12 @@
 			description="A template-update mutation factory is required. These values have not been changed."
 		/>
 	</div>
-{:else if $template.isPending}
+{:else if template.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading template settings…</p>
-{:else if $template.isError}
+{:else if template.isError}
 	<EmptyState
 		title="Settings unavailable"
-		description={$template.error?.message ?? 'Could not load this template.'}
+		description={template.error?.message ?? 'Could not load this template.'}
 	/>
 {:else}
 	<EmptyState title="Template not found" description="No template matched this name." />

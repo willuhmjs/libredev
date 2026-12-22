@@ -21,10 +21,10 @@
 
 	const name = $derived($page.params.name ?? '');
 	const template = reactiveQuery(() => templateByNameQueryOptions(name));
-	const versions = reactiveQuery(() => templateVersionsQueryOptions($template.data?.id));
-	const versionItems = $derived($versions.data ?? []);
+	const versions = reactiveQuery(() => templateVersionsQueryOptions(template.data?.id));
+	const versionItems = $derived(versions.data ?? []);
 	const queryClient = useQueryClient();
-	const creation = createMutation(createWorkspaceMutationOptions());
+	const creation = createMutation(() => createWorkspaceMutationOptions());
 
 	let versionId = $state('');
 	let workspaceName = $state('');
@@ -34,7 +34,7 @@
 	// Default to the active version, else the newest import that already
 	// succeeded; the server rejects builds on versions still importing.
 	$effect(() => {
-		const active = $template.data?.active_version_id ?? '';
+		const active = template.data?.active_version_id ?? '';
 		if (!versionItems.some((version) => version.id === versionId)) {
 			versionId = active || versionItems.find((v) => v.job_status === 'succeeded')?.id || '';
 		}
@@ -51,13 +51,13 @@
 
 	async function submit(event: FormSubmitEvent) {
 		event.preventDefault();
-		const tpl = $template.data;
+		const tpl = template.data;
 		nameError = validateName(workspaceName);
-		if (nameError || !tpl || $creation.isPending) return;
+		if (nameError || !tpl || creation.isPending) return;
 
 		submissionError = null;
 		try {
-			const workspace = await $creation.mutateAsync({
+			const workspace = await creation.mutateAsync({
 				name: workspaceName.trim(),
 				template_id: tpl.id,
 				...(versionId ? { template_version_id: versionId } : {}),
@@ -82,18 +82,18 @@
 </script>
 
 <QueryState
-	pending={$template.isPending}
-	error={$template.error}
-	hasData={Boolean($template.data)}
-	notFound={!$template.data && !$template.isPending && !$template.isError}
+	pending={template.isPending}
+	error={template.error}
+	hasData={Boolean(template.data)}
+	notFound={!template.data && !template.isPending && !template.isError}
 	loadingText="Loading template…"
 	errorTitle="Template unavailable"
 	notFoundTitle="Template not found"
 	actionHref="/templates"
 	actionLabel="Back to templates"
 >
-	{#if $template.data}
-		{@const tpl = $template.data}
+	{#if template.data}
+		{@const tpl = template.data}
 		<div class="mb-6">
 			<p class="text-content-muted text-sm">
 				<a class="text-action hover:underline" href={resolve('/(app)/templates/[name]', { name })}
@@ -107,9 +107,9 @@
 		</div>
 
 		<QueryState
-			pending={$versions.isPending}
-			error={$versions.error}
-			hasData={Boolean($versions.data)}
+			pending={versions.isPending}
+			error={versions.error}
+			hasData={Boolean(versions.data)}
 			empty={versionItems.length === 0}
 			loadingText="Loading versions…"
 			errorTitle="Versions unavailable"
@@ -180,7 +180,7 @@
 						>
 							Cancel
 						</Button>
-						<Button type="submit" loading={$creation.isPending} disabled={!workspaceName.trim()}>
+						<Button type="submit" loading={creation.isPending} disabled={!workspaceName.trim()}>
 							Create workspace
 						</Button>
 					</div>

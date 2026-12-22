@@ -17,7 +17,7 @@
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
-	const status = createQuery(mfaStatusQueryOptions());
+	const status = createQuery(() => mfaStatusQueryOptions());
 	const queryClient = useQueryClient();
 
 	let code = $state('');
@@ -49,7 +49,7 @@
 			const response = await verifyMfaCode(normalized);
 			// The server consumed exactly this code and set the session cookie;
 			// spending a code on a staged enrollment mints a brand-new set.
-			outcome = recoveryOutcomeAfterUse($status.data?.recovery_codes_remaining ?? 0, response);
+			outcome = recoveryOutcomeAfterUse(status.data?.recovery_codes_remaining ?? 0, response);
 			code = '';
 		} catch (err) {
 			errorMessage = err instanceof ApiError ? err.message : 'The verification request failed.';
@@ -109,8 +109,8 @@
 		<h1 class="text-content text-base font-semibold">Use a recovery code</h1>
 		<p class="text-content-muted mt-1 text-sm">
 			Each recovery code works once and finishes this sign-in.
-			{#if $status.data}
-				{$status.data.recovery_codes_remaining} left on this account.
+			{#if status.data}
+				{status.data.recovery_codes_remaining} left on this account.
 			{/if}
 		</p>
 

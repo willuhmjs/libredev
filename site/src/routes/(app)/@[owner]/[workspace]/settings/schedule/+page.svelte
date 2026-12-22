@@ -18,11 +18,11 @@
 <h2 class="text-content text-base font-semibold">Schedule</h2>
 <p class="text-content-muted mt-1 text-sm">Autostart and shutdown policy for {workspaceName}.</p>
 
-{#if $workspace.data}
-	{@const ws = $workspace.data}
-	{#if $workspace.isError}
+{#if workspace.data}
+	{@const ws = workspace.data}
+	{#if workspace.isError}
 		<p class="mt-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$workspace.error?.message ?? 'Could not refresh the workspace.'}
+			Refresh failed: {workspace.error?.message ?? 'Could not refresh the workspace.'}
 		</p>
 	{/if}
 	<Card class="mt-5 p-5">
@@ -51,13 +51,13 @@
 			description="No workspace-update endpoint is served yet, so autostart and TTL are read-only here. The displayed policy has not been changed."
 		/>
 	</div>
-{:else if $workspace.isPending}
+{:else if workspace.isPending}
 	<p class="text-content-muted mt-5 text-sm" role="status">Loading schedule…</p>
-{:else if $workspace.isError}
+{:else if workspace.isError}
 	<div class="mt-5">
 		<EmptyState
 			title="Schedule unavailable"
-			description={$workspace.error?.message ?? 'Could not load this workspace.'}
+			description={workspace.error?.message ?? 'Could not load this workspace.'}
 		/>
 	</div>
 {:else}

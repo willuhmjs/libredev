@@ -13,11 +13,11 @@
 	let requested = $state(false);
 	let errorMessage = $state<string | null>(null);
 
-	const methods = createQuery(authMethodsQueryOptions());
+	const methods = createQuery(() => authMethodsQueryOptions());
 
 	async function submit(event: SubmitEvent) {
 		event.preventDefault();
-		if (!email.trim() || ($methods.data && !$methods.data.password)) return;
+		if (!email.trim() || (methods.data && !methods.data.password)) return;
 		busy = true;
 		errorMessage = null;
 		try {
@@ -36,7 +36,7 @@
 <Card class="p-6">
 	<h1 class="text-content text-base font-semibold">Reset password</h1>
 
-	{#if $methods.data && !$methods.data.password}
+	{#if methods.data && !methods.data.password}
 		<p class="text-content-muted mt-4 text-sm">
 			Password authentication is disabled for this deployment. Contact an administrator for account
 			recovery.
@@ -63,14 +63,14 @@
 					bind:value={email}
 					required
 					autocomplete="email"
-					disabled={$methods.isPending}
+					disabled={methods.isPending}
 				/>
 			</label>
 			{#if errorMessage}
 				<p class="text-sm text-[var(--ld-danger)]" role="alert">{errorMessage}</p>
 			{/if}
 			<div>
-				<Button type="submit" loading={busy} disabled={$methods.isPending}>Request passcode</Button>
+				<Button type="submit" loading={busy} disabled={methods.isPending}>Request passcode</Button>
 			</div>
 		</form>
 	{/if}

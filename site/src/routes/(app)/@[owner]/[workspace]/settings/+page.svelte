@@ -14,13 +14,13 @@
 	const workspace = reactiveQuery(() => workspaceByNameQueryOptions(owner, workspaceName));
 </script>
 
-{#if $workspace.data}
-	{@const ws = $workspace.data}
+{#if workspace.data}
+	{@const ws = workspace.data}
 	<h2 class="text-content text-base font-semibold">General</h2>
 	<p class="text-content-muted mt-1 text-sm">Workspace identity and current build state.</p>
-	{#if $workspace.isError}
+	{#if workspace.isError}
 		<p class="mt-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$workspace.error?.message ?? 'Could not refresh the workspace.'}
+			Refresh failed: {workspace.error?.message ?? 'Could not refresh the workspace.'}
 		</p>
 	{/if}
 	<Card class="mt-5 p-5">
@@ -62,12 +62,12 @@
 			A workspace-update mutation factory is required. The current name has not been changed.
 		</p>
 	</Card>
-{:else if $workspace.isPending}
+{:else if workspace.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading workspace settings…</p>
-{:else if $workspace.isError}
+{:else if workspace.isError}
 	<EmptyState
 		title="Workspace unavailable"
-		description={$workspace.error?.message ?? 'Could not load this workspace.'}
+		description={workspace.error?.message ?? 'Could not load this workspace.'}
 	/>
 {:else}
 	<EmptyState title="Workspace unavailable" description="No workspace matched this address." />

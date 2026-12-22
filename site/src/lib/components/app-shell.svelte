@@ -4,7 +4,6 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/stores';
 	import type { Snippet } from 'svelte';
-	import { get } from 'svelte/store';
 	import { authorizationCheckQueryOptions, logout } from '$lib/api/queries/auth';
 	import { edgesQueryOptions, healthQueryOptions } from '$lib/api/queries/meta';
 	import { inboxQueryOptions } from '$lib/api/queries/directories';
@@ -66,22 +65,24 @@
 
 	const nav = NAV.map((item) => ({
 		...item,
-		check: item.permission ? createQuery(authorizationCheckQueryOptions(item.permission)) : null,
+		check: item.permission
+			? createQuery(() => authorizationCheckQueryOptions(item.permission!))
+			: null,
 	}));
 
-	const edges = createQuery(edgesQueryOptions());
-	const inbox = createQuery(inboxQueryOptions());
-	const unreadCountQuery = createQuery(notificationsUnreadCountQueryOptions());
-	const health = createQuery(healthQueryOptions());
+	const edges = createQuery(() => edgesQueryOptions());
+	const inbox = createQuery(() => inboxQueryOptions());
+	const unreadCountQuery = createQuery(() => notificationsUnreadCountQueryOptions());
+	const health = createQuery(() => healthQueryOptions());
 
 	$effect(() => {
-		if ($health.isSuccess) reportRequestSuccess();
-		else if ($health.isError) reportRequestFailure();
+		if (health.isSuccess) reportRequestSuccess();
+		else if (health.isError) reportRequestFailure();
 	});
 
 	function can(item: (typeof nav)[number]): boolean {
 		if (!item.check) return true;
-		const result = get(item.check).data;
+		const result = item.check.data;
 		return result ? result.allowed : true;
 	}
 
@@ -137,19 +138,19 @@
 		return out;
 	});
 
-	const unreadCount = $derived($unreadCountQuery.data?.count ?? 0);
+	const unreadCount = $derived(unreadCountQuery.data?.count ?? 0);
 
 	const edgeItems = $derived(
-		($edges.data ?? []).map((edge) => ({
+		(edges.data ?? []).map((edge) => ({
 			label: edge.display_name ?? edge.name,
 			href: edge.url,
 		}))
 	);
 
 	const bellItems = $derived(
-		$inbox.data?.length
+		inbox.data?.length
 			? [
-					...$inbox.data.slice(0, 6).map((n) => ({
+					...inbox.data.slice(0, 6).map((n) => ({
 						label: n.read ? n.title : `${n.title} (new)`,
 						disabled: true,
 					})),

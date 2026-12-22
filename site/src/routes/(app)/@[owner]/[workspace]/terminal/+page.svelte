@@ -23,12 +23,12 @@
 	const parsed = $derived(parseWorkspaceSegment(workspaceParam));
 	const workspace = reactiveQuery(() => workspaceByNameQueryOptions(owner, parsed.name));
 	const agents = $derived(
-		($workspace.data?.latest_build?.resources ?? []).flatMap((resource) => resource.agents ?? [])
+		(workspace.data?.latest_build?.resources ?? []).flatMap((resource) => resource.agents ?? [])
 	);
 	// BuildView.resources is optional on the delivered wire DTO; absence means
 	// the agent inventory is not served, not that the workspace has no agents.
 	const resourcesServed = $derived(
-		$workspace.data?.latest_build ? $workspace.data.latest_build.resources !== undefined : false
+		workspace.data?.latest_build ? workspace.data.latest_build.resources !== undefined : false
 	);
 	const selectedAgent = $derived.by(() => {
 		if (parsed.agent) return agents.find((agent) => agent.name === parsed.agent);
@@ -179,13 +179,13 @@
 					Back to workspace
 				</Button>
 			</TerminalState>
-		{:else if !session || ($workspace.isPending && !$workspace.data)}
+		{:else if !session || (workspace.isPending && !workspace.data)}
 			<p class="flex flex-1 items-center justify-center p-6 text-sm opacity-70" role="status">
 				Loading terminal…
 			</p>
-		{:else if $workspace.data}
-			{@const ws = $workspace.data}
-			{#if $workspace.isError}
+		{:else if workspace.data}
+			{@const ws = workspace.data}
+			{#if workspace.isError}
 				<p class="border-line border-b px-4 py-2 text-xs text-[var(--ld-term-red)]" role="alert">
 					Could not refresh workspace details. Showing cached data.
 				</p>
@@ -260,10 +260,10 @@
 					/>
 				{/key}
 			{/if}
-		{:else if $workspace.isError}
+		{:else if workspace.isError}
 			<TerminalState
 				title="Workspace not found"
-				description={$workspace.error?.message ??
+				description={workspace.error?.message ??
 					'It may have been deleted, or you may not have access to it.'}
 			>
 				<Button variant="outline" onclick={() => goto(resolve('/(app)/workspaces'))}>

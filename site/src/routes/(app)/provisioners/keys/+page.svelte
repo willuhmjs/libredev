@@ -5,8 +5,8 @@
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import Table from '$lib/components/ui/table.svelte';
 
-	const keys = createQuery(provisionerKeysQueryOptions());
-	const keyList = $derived($keys.data ?? []);
+	const keys = createQuery(() => provisionerKeysQueryOptions());
+	const keyList = $derived(keys.data ?? []);
 	const thClass =
 		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
 	const tdClass = 'border-b border-line px-4 py-2.5';
@@ -17,15 +17,15 @@
 		<h1 class="text-content text-lg font-semibold">Provisioner keys</h1>
 		<p class="text-content-muted text-sm">Scoped credentials used by provisioners</p>
 	</div>
-	<Button variant="outline" loading={$keys.isFetching} onclick={() => void $keys.refetch()}
+	<Button variant="outline" loading={keys.isFetching} onclick={() => void keys.refetch()}
 		>Refresh</Button
 	>
 </div>
 
 {#if keyList.length > 0}
-	{#if $keys.isError}
+	{#if keys.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$keys.error?.message ?? 'Could not refresh provisioner keys.'}
+			Refresh failed: {keys.error?.message ?? 'Could not refresh provisioner keys.'}
 		</p>
 	{/if}
 	<Table>
@@ -50,14 +50,14 @@
 			{/each}
 		</tbody>
 	</Table>
-{:else if $keys.isPending}
+{:else if keys.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading provisioner keys…</p>
-{:else if $keys.isError}
+{:else if keys.isError}
 	<EmptyState
 		title="Provisioner keys unavailable"
-		description={$keys.error?.message ?? 'Could not load provisioner keys.'}
+		description={keys.error?.message ?? 'Could not load provisioner keys.'}
 	>
-		<Button variant="outline" onclick={() => void $keys.refetch()}>Try again</Button>
+		<Button variant="outline" onclick={() => void keys.refetch()}>Try again</Button>
 	</EmptyState>
 {:else}
 	<EmptyState

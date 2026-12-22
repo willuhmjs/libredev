@@ -16,10 +16,10 @@
 <h2 class="text-content text-base font-semibold">Sharing</h2>
 <p class="text-content-muted mt-1 text-sm">Collaborator access for {workspaceName}.</p>
 
-{#if $workspace.data}
-	{#if $workspace.isError}
+{#if workspace.data}
+	{#if workspace.isError}
 		<p class="mt-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$workspace.error?.message ?? 'Could not refresh the workspace.'}
+			Refresh failed: {workspace.error?.message ?? 'Could not refresh the workspace.'}
 		</p>
 	{/if}
 	<div class="mt-5">
@@ -28,13 +28,13 @@
 			description="A workspace-ACL query factory is required to list collaborators. No sharing changes have been made."
 		/>
 	</div>
-{:else if $workspace.isPending}
+{:else if workspace.isPending}
 	<p class="text-content-muted mt-5 text-sm" role="status">Loading sharing settings…</p>
-{:else if $workspace.isError}
+{:else if workspace.isError}
 	<div class="mt-5">
 		<EmptyState
 			title="Sharing unavailable"
-			description={$workspace.error?.message ?? 'Could not load this workspace.'}
+			description={workspace.error?.message ?? 'Could not load this workspace.'}
 		/>
 	</div>
 {:else}

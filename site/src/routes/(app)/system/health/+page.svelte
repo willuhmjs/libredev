@@ -7,9 +7,9 @@
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import Table from '$lib/components/ui/table.svelte';
 
-	const health = createQuery(healthQueryOptions());
-	const sections = $derived($health.data?.sections ?? []);
-	const apiError = $derived($health.error instanceof ApiError ? $health.error : undefined);
+	const health = createQuery(() => healthQueryOptions());
+	const sections = $derived(health.data?.sections ?? []);
+	const apiError = $derived(health.error instanceof ApiError ? health.error : undefined);
 	const requestId = $derived(apiError?.requestId);
 
 	const thClass =
@@ -28,13 +28,13 @@
 		<h1 class="text-content text-lg font-semibold">System health</h1>
 		<p class="text-content-muted text-sm">Control-plane checks and active warnings</p>
 	</div>
-	<Button variant="outline" loading={$health.isFetching} onclick={() => void $health.refetch()}
+	<Button variant="outline" loading={health.isFetching} onclick={() => void health.refetch()}
 		>Refresh</Button
 	>
 </div>
 
-{#if $health.data}
-	{@const report = $health.data}
+{#if health.data}
+	{@const report = health.data}
 	<div
 		class="border-line bg-surface mb-5 flex flex-wrap items-center justify-between gap-4 rounded-lg border p-4"
 	>
@@ -44,9 +44,9 @@
 		</span>
 		<span class={severityClass(report.severity)} role="status">{report.severity}</span>
 	</div>
-	{#if $health.isError}
+	{#if health.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$health.error?.message ?? 'Could not refresh health.'}
+			Refresh failed: {health.error?.message ?? 'Could not refresh health.'}
 			{#if requestId}
 				<span class="font-code block text-xs">Request ID: {requestId}</span>
 			{/if}
@@ -108,17 +108,17 @@
 			description="A health-settings query and mutation factory are required. No warnings have been muted."
 		/>
 	</div>
-{:else if $health.isPending}
+{:else if health.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading system health…</p>
-{:else if $health.isError}
+{:else if health.isError}
 	<EmptyState
 		title="Health report unavailable"
-		description={$health.error?.message ?? 'Could not load system health.'}
+		description={health.error?.message ?? 'Could not load system health.'}
 	>
 		{#if requestId}
 			<p class="font-code text-content-muted text-xs">Request ID: {requestId}</p>
 		{/if}
-		<Button variant="outline" onclick={() => void $health.refetch()}>Try again</Button>
+		<Button variant="outline" onclick={() => void health.refetch()}>Try again</Button>
 	</EmptyState>
 {:else}
 	<EmptyState title="No health report" description="The health endpoint returned no report." />

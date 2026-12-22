@@ -11,10 +11,10 @@
 <h2 class="text-content text-base font-semibold">Insights</h2>
 <p class="text-content-muted mt-1 text-sm">Usage, active users, and latency for this template.</p>
 
-{#if $template.data}
-	{#if $template.isError}
+{#if template.data}
+	{#if template.isError}
 		<p class="mt-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$template.error?.message ?? 'Could not refresh the template.'}
+			Refresh failed: {template.error?.message ?? 'Could not refresh the template.'}
 		</p>
 	{/if}
 	<div class="mt-5">
@@ -23,13 +23,13 @@
 			description="A template-insights query factory is required for DAU and latency series. The general usage summary is not a substitute, and no polling has been started."
 		/>
 	</div>
-{:else if $template.isPending}
+{:else if template.isPending}
 	<p class="text-content-muted mt-5 text-sm" role="status">Loading template insights…</p>
-{:else if $template.isError}
+{:else if template.isError}
 	<div class="mt-5">
 		<EmptyState
 			title="Insights unavailable"
-			description={$template.error?.message ?? 'Could not load this template.'}
+			description={template.error?.message ?? 'Could not load this template.'}
 		/>
 	</div>
 {:else}

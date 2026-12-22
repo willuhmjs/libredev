@@ -30,11 +30,11 @@
 	let moreError = $state<string | null>(null);
 	let localRead = $state<Set<string>>(new Set());
 
-	const markRead = createMutation(markNotificationsReadMutationOptions());
+	const markRead = createMutation(() => markNotificationsReadMutationOptions());
 	const queryClient = useQueryClient();
 
 	const items = $derived.by(() => {
-		const merged = [...($firstPage.data?.items ?? []), ...olderPages.flatMap((p) => p.items)];
+		const merged = [...(firstPage.data?.items ?? []), ...olderPages.flatMap((p) => p.items)];
 		return merged.filter((item) => (filter === 'unread' ? !isRead(item) : true));
 	});
 
@@ -44,13 +44,13 @@
 
 	const unreadVisible = $derived(items.filter((item) => !isRead(item)).length);
 
-	const failure = $derived(errorPresentation($firstPage.error, true));
+	const failure = $derived(errorPresentation(firstPage.error, true));
 	const unavailable = $derived(failure.kind === 'unavailable');
 
 	function oldestCursor(): string | null {
 		const last = olderPages[olderPages.length - 1];
 		if (last) return last.next_cursor;
-		return $firstPage.data?.next_cursor ?? null;
+		return firstPage.data?.next_cursor ?? null;
 	}
 
 	async function loadOlder() {
@@ -75,7 +75,7 @@
 	async function markReadIds(ids: string[]) {
 		if (ids.length === 0) return;
 		try {
-			await $markRead.mutateAsync(ids);
+			await markRead.mutateAsync(ids);
 			localRead = new Set([...localRead, ...ids]);
 			await queryClient.invalidateQueries({ queryKey: notificationKeys.all });
 		} catch {
@@ -118,7 +118,7 @@
 		</div>
 		<Button
 			variant="outline"
-			disabled={unreadVisible === 0 || $markRead.isPending}
+			disabled={unreadVisible === 0 || markRead.isPending}
 			onclick={() => void markReadIds(items.filter((item) => !isRead(item)).map((item) => item.id))}
 		>
 			Mark all visible read
@@ -127,9 +127,9 @@
 </div>
 
 <QueryState
-	pending={$firstPage.isPending}
-	error={$firstPage.error}
-	hasData={Boolean($firstPage.data)}
+	pending={firstPage.isPending}
+	error={firstPage.error}
+	hasData={Boolean(firstPage.data)}
 	empty={items.length === 0}
 	loadingText="Loading inbox…"
 	errorTitle={unavailable ? CONTROL_PLANE_TITLE : 'Inbox unavailable'}
@@ -168,7 +168,7 @@
 						></span>
 						<Button
 							variant="outline"
-							disabled={$markRead.isPending}
+							disabled={markRead.isPending}
 							onclick={() => void markReadIds([item.id])}
 						>
 							Mark read

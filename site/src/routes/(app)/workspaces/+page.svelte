@@ -10,8 +10,8 @@
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
 	import { workspaceHref } from '$lib/urls';
 
-	const workspaces = createQuery(workspacesQueryOptions());
-	const items = $derived($workspaces.data ?? []);
+	const workspaces = createQuery(() => workspacesQueryOptions());
+	const items = $derived(workspaces.data ?? []);
 
 	// Prebuild pool members are workspaces too; when the list contains any
 	// (visible to whoever owns them), a local filter keeps them out of the
@@ -26,7 +26,7 @@
 	// control-plane state, not "nothing found".
 	// Named away from `state`: a local `state` binding makes the compiler
 	// read the `$state` rune as a store subscription to it.
-	const presentation = $derived(errorPresentation($workspaces.error, true));
+	const presentation = $derived(errorPresentation(workspaces.error, true));
 	const unavailable = $derived(presentation.kind === 'unavailable');
 	const errorTitle = $derived(unavailable ? CONTROL_PLANE_TITLE : 'Workspaces unavailable');
 	const errorDescription = $derived(
@@ -47,9 +47,9 @@
 </div>
 
 <QueryState
-	pending={$workspaces.isPending}
-	error={$workspaces.error}
-	hasData={Boolean($workspaces.data)}
+	pending={workspaces.isPending}
+	error={workspaces.error}
+	hasData={Boolean(workspaces.data)}
 	empty={visibleItems.length === 0}
 	loadingText="Loading workspaces…"
 	{errorTitle}

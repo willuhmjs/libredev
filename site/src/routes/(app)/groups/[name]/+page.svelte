@@ -9,11 +9,11 @@
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { formatDurationMs } from '$lib/status';
 
-	const me = createQuery(meQueryOptions());
-	const organizationId = $derived($me.data?.organization_ids[0]);
+	const me = createQuery(() => meQueryOptions());
+	const organizationId = $derived(me.data?.organization_ids[0]);
 	const groups = reactiveQuery(() => groupsQueryOptions(organizationId));
 	const name = $derived($page.params.name ?? '');
-	const groupList = $derived($groups.data ?? []);
+	const groupList = $derived(groups.data ?? []);
 	const group = $derived(
 		groupList.find((item) => item.name === name || item.display_name === name)
 	);
@@ -30,9 +30,9 @@
 			href={resolve('/(app)/groups/[name]/settings', { name: group.name })}>Group settings</a
 		>
 	</div>
-	{#if $groups.isError}
+	{#if groups.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$groups.error?.message ?? 'Could not refresh this group.'}
+			Refresh failed: {groups.error?.message ?? 'Could not refresh this group.'}
 		</p>
 	{/if}
 	<Card class="p-5">
@@ -61,24 +61,24 @@
 			description="A group-members query factory is required. Membership has not been changed."
 		/>
 	</div>
-{:else if $me.isPending}
+{:else if me.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading account…</p>
-{:else if $me.isError}
+{:else if me.isError}
 	<EmptyState
 		title="Group unavailable"
-		description={$me.error?.message ?? 'Could not load the current account.'}
+		description={me.error?.message ?? 'Could not load the current account.'}
 	/>
 {:else if !organizationId}
 	<EmptyState
 		title="No organization"
 		description="Your account does not report an organization for group lookup."
 	/>
-{:else if $groups.isPending}
+{:else if groups.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading group…</p>
-{:else if $groups.isError}
+{:else if groups.isError}
 	<EmptyState
 		title="Group unavailable"
-		description={$groups.error?.message ?? 'Could not load groups.'}
+		description={groups.error?.message ?? 'Could not load groups.'}
 	/>
 {:else if groupList.length === 0}
 	<EmptyState title="No groups" description="This organization has no groups." />

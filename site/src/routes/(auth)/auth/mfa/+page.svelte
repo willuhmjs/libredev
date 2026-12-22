@@ -18,7 +18,7 @@
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
-	const status = createQuery(mfaStatusQueryOptions());
+	const status = createQuery(() => mfaStatusQueryOptions());
 	const queryClient = useQueryClient();
 
 	let code = $state('');
@@ -35,17 +35,17 @@
 	let completionCodes = $state<string[] | null>(null);
 
 	const target = $derived(loginRedirectTarget($page.url.searchParams));
-	const choices = $derived(pendingFactorChoices($status.data));
+	const choices = $derived(pendingFactorChoices(status.data));
 	const noFactor = $derived(
-		!$status.isPending && !$status.isError && choices.length === 0 && !completionCodes
+		!status.isPending && !status.isError && choices.length === 0 && !completionCodes
 	);
 
 	// The pending gate is carried only by its 5-minute cookie; a 401 means it
 	// expired or was completed elsewhere, so starting over is the only truth.
 	const expired = $derived(
-		$status.isError &&
-			$status.error instanceof ApiError &&
-			($status.error.status === 401 || $status.error.status === 403)
+		status.isError &&
+			status.error instanceof ApiError &&
+			(status.error.status === 401 || status.error.status === 403)
 	);
 
 	async function finishSignIn(): Promise<void> {
@@ -221,7 +221,7 @@
 			</div>
 		{/if}
 
-		{#if !$status.isPending && !$status.isError && choices.length > 0}
+		{#if !status.isPending && !status.isError && choices.length > 0}
 			<ul class="text-content-muted mt-6 flex flex-col gap-2 text-sm">
 				{#if choices.includes('recovery')}
 					<li>

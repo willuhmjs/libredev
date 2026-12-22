@@ -29,12 +29,12 @@
 	const owner = $derived(resolveOwner(params.owner, $page.data.me));
 	const parsed = $derived(parseWorkspaceSegment(params.workspace ?? ''));
 	const workspace = reactiveQuery(() => workspaceByNameQueryOptions(owner, parsed.name));
-	const builds = reactiveQuery(() => workspaceBuildsQueryOptions($workspace.data?.id));
-	const buildItems = $derived($builds.data ?? []);
+	const builds = reactiveQuery(() => workspaceBuildsQueryOptions(workspace.data?.id));
+	const buildItems = $derived(builds.data ?? []);
 
 	const queryClient = useQueryClient();
-	const enqueue = createMutation(workspaceBuildMutationOptions($workspace.data?.id));
-	const remove = createMutation(deleteWorkspaceMutationOptions());
+	const enqueue = createMutation(() => workspaceBuildMutationOptions(workspace.data?.id));
+	const remove = createMutation(() => deleteWorkspaceMutationOptions());
 	let actionFailure = $state<unknown>(null);
 	const actionError = $derived(
 		actionFailure instanceof Error
@@ -45,7 +45,7 @@
 	);
 	const conflict = $derived(isActiveBuildConflict(actionFailure));
 
-	const ws = $derived($workspace.data);
+	const ws = $derived(workspace.data);
 	const latestBuild = $derived(ws?.latest_build);
 	const agents = $derived(
 		(latestBuild?.resources ?? []).flatMap((resource) => resource.agents ?? [])
@@ -57,7 +57,7 @@
 	const resourcesServed = $derived(latestBuild ? latestBuild.resources !== undefined : false);
 	const ttlLabel = $derived(formatDurationMs(ws?.ttl_ms));
 
-	const failure = $derived(errorPresentation($workspace.error, false));
+	const failure = $derived(errorPresentation(workspace.error, false));
 
 	async function refresh() {
 		await queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
@@ -66,7 +66,7 @@
 	async function act(transition: 'start' | 'stop') {
 		actionFailure = null;
 		try {
-			await $enqueue.mutateAsync({ transition });
+			await enqueue.mutateAsync({ transition });
 			await refresh();
 		} catch (error) {
 			actionFailure = error;
@@ -77,7 +77,7 @@
 		if (!ws) return;
 		actionFailure = null;
 		try {
-			await $remove.mutateAsync({ workspaceId: ws.id });
+			await remove.mutateAsync({ workspaceId: ws.id });
 			await refresh();
 			await goto(resolve('/(app)/workspaces'));
 		} catch (error) {
@@ -85,17 +85,17 @@
 		}
 	}
 
-	const busy = $derived($enqueue.isPending || $remove.isPending);
+	const busy = $derived(enqueue.isPending || remove.isPending);
 	const activeBuild = $derived(Boolean(ws && isWorkspaceStatusActive(ws.status)));
 </script>
 
 <QueryState
-	pending={Boolean(owner && parsed.name) && $workspace.isPending}
-	error={$workspace.error}
-	hasData={Boolean($workspace.data)}
+	pending={Boolean(owner && parsed.name) && workspace.isPending}
+	error={workspace.error}
+	hasData={Boolean(workspace.data)}
 	notFound={!owner ||
 		!parsed.name ||
-		(!$workspace.data && !$workspace.isPending && !$workspace.isError)}
+		(!workspace.data && !workspace.isPending && !workspace.isError)}
 	loadingText="Loading workspace…"
 	errorTitle={failure.kind === 'unavailable'
 		? 'Control plane not yet available'
@@ -314,9 +314,9 @@
 				<h2 class="text-content mt-6 text-sm font-semibold">Builds</h2>
 				<div class="mt-3">
 					<QueryState
-						pending={$builds.isPending}
-						error={$builds.error}
-						hasData={Boolean($builds.data)}
+						pending={builds.isPending}
+						error={builds.error}
+						hasData={Boolean(builds.data)}
 						empty={buildItems.length === 0}
 						loadingText="Loading builds…"
 						errorTitle="Build history unavailable"

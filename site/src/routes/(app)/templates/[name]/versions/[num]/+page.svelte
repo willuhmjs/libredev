@@ -12,14 +12,14 @@
 	const name = $derived($page.params.name ?? '');
 	const versionParam = $derived($page.params.num ?? '');
 	const template = reactiveQuery(() => templateByNameQueryOptions(name));
-	const versions = reactiveQuery(() => templateVersionsQueryOptions($template.data?.id));
-	const versionList = $derived($versions.data ?? []);
+	const versions = reactiveQuery(() => templateVersionsQueryOptions(template.data?.id));
+	const versionList = $derived(versions.data ?? []);
 	const version = $derived(
 		versionList.find((item) => item.name === versionParam || item.id === versionParam)
 	);
 </script>
 
-{#if $template.data}
+{#if template.data}
 	{#if version}
 		<div class="mb-5 flex items-center justify-between gap-4">
 			<div>
@@ -31,9 +31,9 @@
 				href={resolve('/(app)/templates/[name]/versions', { name })}>All versions</a
 			>
 		</div>
-		{#if $versions.isError}
+		{#if versions.isError}
 			<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-				Refresh failed: {$versions.error?.message ?? 'Could not refresh this version.'}
+				Refresh failed: {versions.error?.message ?? 'Could not refresh this version.'}
 			</p>
 		{/if}
 		<Card class="p-5">
@@ -66,12 +66,12 @@
 				description="The delivered log stream is per workspace build; the import job's logs have no read endpoint. Nothing is shown in its place."
 			/>
 		</div>
-	{:else if $versions.isPending}
+	{:else if versions.isPending}
 		<p class="text-content-muted text-sm" role="status">Loading version…</p>
-	{:else if $versions.isError}
+	{:else if versions.isError}
 		<EmptyState
 			title="Version unavailable"
-			description={$versions.error?.message ?? 'Could not load this version.'}
+			description={versions.error?.message ?? 'Could not load this version.'}
 		/>
 	{:else}
 		<EmptyState
@@ -79,12 +79,12 @@
 			description="No published version of this template matched this name or id. The delivered versions list is complete, so a missing entry means the version does not exist here."
 		/>
 	{/if}
-{:else if $template.isPending}
+{:else if template.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading template…</p>
-{:else if $template.isError}
+{:else if template.isError}
 	<EmptyState
 		title="Template unavailable"
-		description={$template.error?.message ?? 'Could not load this template.'}
+		description={template.error?.message ?? 'Could not load this template.'}
 	/>
 {:else}
 	<EmptyState title="Template not found" description="No template matched this name." />

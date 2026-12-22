@@ -11,14 +11,14 @@
 	const userParam = $derived($page.params.user ?? '');
 	const user = reactiveQuery(() => userQueryOptions(userParam));
 
-	const failure = $derived(errorPresentation($user.error, false));
+	const failure = $derived(errorPresentation(user.error, false));
 </script>
 
 <QueryState
-	pending={Boolean(userParam) && $user.isPending}
-	error={$user.error}
-	hasData={Boolean($user.data)}
-	notFound={!userParam || (!$user.data && !$user.isPending && !$user.isError)}
+	pending={Boolean(userParam) && user.isPending}
+	error={user.error}
+	hasData={Boolean(user.data)}
+	notFound={!userParam || (!user.data && !user.isPending && !user.isError)}
 	loadingText="Loading user…"
 	errorTitle={failure.kind === 'unavailable' ? CONTROL_PLANE_TITLE : 'User unavailable'}
 	errorDescription={failure.description}
@@ -27,15 +27,15 @@
 	actionHref="/users"
 	actionLabel="Back to users"
 >
-	{#if $user.data}
-		{@const profile = $user.data}
+	{#if user.data}
+		{@const profile = user.data}
 		<div class="mb-6">
 			<h1 class="text-content text-lg font-semibold">@{profile.username}</h1>
 			<p class="text-content-muted text-sm">User details and access</p>
 		</div>
-		{#if $user.isError}
+		{#if user.isError}
 			<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-				Refresh failed: {$user.error?.message ?? 'Could not refresh this user.'}
+				Refresh failed: {user.error?.message ?? 'Could not refresh this user.'}
 			</p>
 		{/if}
 		<Card class="p-5">

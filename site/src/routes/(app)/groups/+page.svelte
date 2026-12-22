@@ -11,8 +11,8 @@
 	const orgId = $derived($page.data.me?.organization_ids[0]);
 	const groups = reactiveQuery(() => groupsQueryOptions(orgId));
 	const quotas = reactiveQuery(() => quotasQueryOptions(orgId));
-	const groupItems = $derived($groups.data ?? []);
-	const quotaItems = $derived($quotas.data ?? []);
+	const groupItems = $derived(groups.data ?? []);
+	const quotaItems = $derived(quotas.data ?? []);
 
 	const thClass =
 		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
@@ -32,9 +32,9 @@
 <div class="grid gap-6 lg:grid-cols-3">
 	<div class="lg:col-span-2">
 		<QueryState
-			pending={Boolean(orgId) && $groups.isPending}
-			error={$groups.error}
-			hasData={Boolean($groups.data)}
+			pending={Boolean(orgId) && groups.isPending}
+			error={groups.error}
+			hasData={Boolean(groups.data)}
 			empty={!orgId || groupItems.length === 0}
 			loadingText="Loading groups…"
 			errorTitle="Groups unavailable"
@@ -70,9 +70,9 @@
 		<p class="text-content-muted mt-1 text-xs">Consumed / allowance uptime per policy owner.</p>
 		<div class="mt-3">
 			<QueryState
-				pending={Boolean(orgId) && $quotas.isPending}
-				error={$quotas.error}
-				hasData={Boolean($quotas.data)}
+				pending={Boolean(orgId) && quotas.isPending}
+				error={quotas.error}
+				hasData={Boolean(quotas.data)}
 				empty={!orgId || quotaItems.length === 0}
 				loadingText="Loading quotas…"
 				errorTitle="Quotas unavailable"

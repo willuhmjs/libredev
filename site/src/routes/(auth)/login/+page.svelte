@@ -19,7 +19,7 @@
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
-	const methods = createQuery(authMethodsQueryOptions());
+	const methods = createQuery(() => authMethodsQueryOptions());
 
 	let email = $state('');
 	let password = $state('');
@@ -164,13 +164,13 @@
 			{/if}
 
 			<QueryState
-				pending={$methods.isPending}
-				error={$methods.error}
-				hasData={Boolean($methods.data)}
+				pending={methods.isPending}
+				error={methods.error}
+				hasData={Boolean(methods.data)}
 				loadingText="Checking sign-in methods…"
 				errorTitle="Sign-in methods unavailable"
 			>
-				{#if $methods.data && !$methods.data.password}
+				{#if methods.data && !methods.data.password}
 					<p class="text-content-muted text-sm" role="status">
 						Password sign-in is disabled on this deployment; use the configured identity provider.
 					</p>
@@ -181,13 +181,13 @@
 				type="submit"
 				class="mt-2 w-full"
 				loading={submitting}
-				disabled={$methods.isSuccess && !$methods.data.password}
+				disabled={methods.isSuccess && !methods.data.password}
 			>
 				Sign in
 			</Button>
 		</form>
 
-		{#if showOidcSignIn($methods.data)}
+		{#if showOidcSignIn(methods.data)}
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- OIDC entry point is a server route, not a SvelteKit page -->
 			<a
 				class="border-line bg-surface text-content hover:bg-canvas mt-4 inline-flex h-9 w-full items-center justify-center rounded-md border text-sm font-medium transition-colors"
@@ -198,7 +198,7 @@
 			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		{/if}
 
-		{#if $methods.data?.mfa}
+		{#if methods.data?.mfa}
 			<Button
 				variant="outline"
 				class="mt-2 w-full"
@@ -209,7 +209,7 @@
 			</Button>
 		{/if}
 
-		{#if $methods.data?.password}
+		{#if methods.data?.password}
 			<button
 				type="button"
 				class="text-content-muted mt-4 text-xs hover:underline"

@@ -26,11 +26,11 @@
 	let loadingMore = $state(false);
 
 	const items = $derived([
-		...($firstPage.data?.items ?? []),
+		...(firstPage.data?.items ?? []),
 		...olderPages.flatMap((page) => page.items),
 	]);
 	const oldestCursor = $derived(
-		olderPages.at(-1)?.next_cursor ?? $firstPage.data?.next_cursor ?? null
+		olderPages.at(-1)?.next_cursor ?? firstPage.data?.next_cursor ?? null
 	);
 
 	async function loadOlder() {
@@ -51,7 +51,7 @@
 		}
 	}
 
-	const failure = $derived(errorPresentation($firstPage.error, true));
+	const failure = $derived(errorPresentation(firstPage.error, true));
 	const unavailable = $derived(failure.kind === 'unavailable');
 
 	const thClass =
@@ -101,9 +101,9 @@
 </div>
 
 <QueryState
-	pending={$firstPage.isPending}
-	error={$firstPage.error}
-	hasData={Boolean($firstPage.data)}
+	pending={firstPage.isPending}
+	error={firstPage.error}
+	hasData={Boolean(firstPage.data)}
 	empty={items.length === 0}
 	loadingText="Loading users…"
 	errorTitle={unavailable ? CONTROL_PLANE_TITLE : 'Users unavailable'}

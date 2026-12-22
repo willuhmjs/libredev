@@ -29,21 +29,20 @@
 
 	const name = $derived($page.params.name ?? '');
 	const template = reactiveQuery(() => templateByNameQueryOptions(name));
-	const templateId = $derived($template.data?.id);
+	const templateId = $derived(template.data?.id);
 
 	const pools = reactiveQuery(() => prebuildPoolsQueryOptions(templateId));
 	const statuses = reactiveQuery(() => prebuildPoolStatusesQueryOptions(templateId));
-	const poolItems = $derived($pools.data ?? []);
-	const statusByPool = $derived(new Map(($statuses.data ?? []).map((s) => [s.pool_id, s])));
+	const poolItems = $derived(pools.data ?? []);
+	const statusByPool = $derived(new Map((statuses.data ?? []).map((s) => [s.pool_id, s])));
 
 	const queryClient = useQueryClient();
-	// Getter options: svelte-query freezes the options object at
-	// createMutation time, and the template query has not resolved when this
-	// page initializes, so the mutation reads the derived id when it runs.
-	const save = createMutation(putPrebuildPoolMutationOptions(() => templateId));
-	const remove = createMutation(deletePrebuildPoolMutationOptions(() => templateId));
+	// The template query has not resolved when this page initializes, so each
+	// mutation reads the latest derived id when it runs.
+	const save = createMutation(() => putPrebuildPoolMutationOptions(() => templateId));
+	const remove = createMutation(() => deletePrebuildPoolMutationOptions(() => templateId));
 
-	const hasActiveVersion = $derived(Boolean($template.data?.active_version_id));
+	const hasActiveVersion = $derived(Boolean(template.data?.active_version_id));
 
 	let presetId = $state('');
 	let minReady = $state('0');
@@ -107,9 +106,9 @@
 	async function submit(event: FormSubmitEvent) {
 		event.preventDefault();
 		const request = validate();
-		if (!request || $save.isPending) return;
+		if (!request || save.isPending) return;
 		try {
-			await $save.mutateAsync(request);
+			await save.mutateAsync(request);
 			await queryClient.invalidateQueries({ queryKey: prebuildKeys.all });
 			editingPresetId = null;
 		} catch (error) {
@@ -118,9 +117,9 @@
 	}
 
 	async function destroy(poolId: string) {
-		if ($remove.isPending) return;
+		if (remove.isPending) return;
 		try {
-			await $remove.mutateAsync(poolId);
+			await remove.mutateAsync(poolId);
 			await queryClient.invalidateQueries({ queryKey: prebuildKeys.all });
 		} catch {
 			// The pools query keeps rendering the row; a failed delete needs no
@@ -129,12 +128,12 @@
 	}
 
 	const listUnavailable = $derived(
-		isControlPlaneUnavailable($pools.error, true) ||
-			isControlPlaneUnavailable($template.error, true)
+		isControlPlaneUnavailable(pools.error, true) ||
+			isControlPlaneUnavailable(template.error, true)
 	);
-	const refreshError = $derived($pools.error ?? $statuses.error);
+	const refreshError = $derived(pools.error ?? statuses.error);
 	const refreshErrorMessage = $derived(
-		$pools.isError || $statuses.isError
+		pools.isError || statuses.isError
 			? refreshError instanceof Error
 				? refreshError.message
 				: 'Could not refresh the pools.'
@@ -155,9 +154,9 @@
 
 <div class="mt-5">
 	<QueryState
-		pending={$pools.isPending && !$pools.data}
-		error={$pools.error}
-		hasData={Boolean($pools.data)}
+		pending={pools.isPending && !pools.data}
+		error={pools.error}
+		hasData={Boolean(pools.data)}
 		empty={poolItems.length === 0}
 		loadingText="Loading prebuild pools…"
 		errorTitle={listUnavailable ? 'Control plane not yet available' : 'Pools unavailable'}
@@ -241,7 +240,7 @@
 								<Button
 									variant="destructive"
 									size="sm"
-									disabled={$remove.isPending}
+									disabled={remove.isPending}
 									onclick={() => void destroy(pool.id)}
 								>
 									Delete
@@ -325,7 +324,7 @@
 				<p class="text-sm text-[var(--ld-danger)]" role="alert">{formError}</p>
 			{/if}
 			<div class="flex items-center gap-2">
-				<Button type="submit" loading={$save.isPending} disabled={!templateId}>
+				<Button type="submit" loading={save.isPending} disabled={!templateId}>
 					{editingPresetId ? 'Save pool' : 'Create pool'}
 				</Button>
 				{#if editingPresetId}

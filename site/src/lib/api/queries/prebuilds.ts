@@ -44,9 +44,9 @@ export const prebuildPoolStatusesQueryOptions = (templateId: string | undefined)
  * outside the template's organization, and 409 when the template has no
  * active version to attach prebuilds to.
  *
- * The template id arrives as a getter: svelte-query freezes the options
- * object at `createMutation` time, so pages must not bake a not-yet-loaded
- * derived id into the closure (the getter reads it at mutation time).
+ * The template id arrives as a getter because the template query may not have
+ * resolved when the page initializes; the getter reads the latest id when the
+ * mutation runs.
  */
 export const putPrebuildPoolMutationOptions = (
 	getTemplateId: () => string | undefined

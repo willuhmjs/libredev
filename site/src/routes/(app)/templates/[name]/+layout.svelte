@@ -15,15 +15,15 @@
 	const current = $derived($page.url.pathname);
 </script>
 
-{#if $template.data}
-	{@const tpl = $template.data}
+{#if template.data}
+	{@const tpl = template.data}
 	<div class="mb-6">
 		<h1 class="text-content text-lg font-semibold">{tpl.display_name || tpl.name}</h1>
 		<p class="text-content-muted text-sm">{tpl.description || 'No description provided.'}</p>
 	</div>
-	{#if $template.isError}
+	{#if template.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
-			Refresh failed: {$template.error?.message ?? 'Could not refresh the template.'}
+			Refresh failed: {template.error?.message ?? 'Could not refresh the template.'}
 		</p>
 	{/if}
 	<nav class="border-line mb-6 border-b" aria-label="Template sections">
@@ -49,12 +49,12 @@
 		</ul>
 	</nav>
 	{@render children()}
-{:else if $template.isPending}
+{:else if template.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading template…</p>
-{:else if $template.isError}
+{:else if template.isError}
 	<EmptyState
 		title="Template unavailable"
-		description={$template.error?.message ?? 'Could not load this template.'}
+		description={template.error?.message ?? 'Could not load this template.'}
 	/>
 {:else}
 	<EmptyState title="Template not found" description="No template matched this name." />
