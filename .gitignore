@@ -9,3 +9,4 @@ dist
 !deploy/compose/.env.example
 .DS_Store
 *.log
+.terraform/
