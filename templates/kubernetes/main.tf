@@ -234,6 +234,18 @@ resource "kubernetes_deployment_v1" "workspace" {
             EOT
           ]
 
+          # Downward API pod IP: the daemon-rendered agent script advertises
+          # ${POD_IP}:9090 as its mesh endpoint (no `hostname` binary is
+          # guaranteed inside the workspace image).
+          env {
+            name = "POD_IP"
+            value_from {
+              field_ref {
+                field_path = "status.podIP"
+              }
+            }
+          }
+
           env {
             name  = "LIBREDEV_AGENT_TOKEN"
             value = libredev_agent.main[0].token
@@ -242,6 +254,17 @@ resource "kubernetes_deployment_v1" "workspace" {
           env {
             name  = "LIBREDEV_INIT_SCRIPT"
             value = libredev_agent.main[0].init_script
+          }
+
+          # namespace-enforced Pod Security "restricted" posture.
+          security_context {
+            allow_privilege_escalation = false
+            capabilities {
+              drop = ["ALL"]
+            }
+            seccomp_profile {
+              type = "RuntimeDefault"
+            }
           }
 
           port {
