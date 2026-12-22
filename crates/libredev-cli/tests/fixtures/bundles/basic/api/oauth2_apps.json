@@ -1,0 +1,10 @@
+{
+  "apps": [
+    {
+      "id": "77777777-7777-4777-8777-777777777777",
+      "name": "grafana",
+      "callback_url": "https://grafana.example.com/login/generic_oauth",
+      "client_id": "grafana-cid"
+    }
+  ]
+}

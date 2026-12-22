@@ -1,0 +1,69 @@
+name: CI
+
+# One runner per change: keep the executable test suites, but leave lint,
+# formatting, dependency audits, release binaries, and heavyweight integration
+# gates to local development so hosted-runner minutes stay bounded.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: libredev
+          POSTGRES_PASSWORD: libredev
+          POSTGRES_DB: libredev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      LIBREDEV_TEST_PG: postgres://libredev:libredev@localhost:5432/libredev
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Rust tests
+        run: cargo test --workspace --locked
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11.22.0
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: |
+            site/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+      - name: Install JavaScript dependencies and Chromium
+        run: |
+          pnpm --dir site install --frozen-lockfile
+          pnpm --dir e2e install --frozen-lockfile
+          pnpm --dir e2e exec playwright install --with-deps chromium
+      - name: Run site tests
+        run: pnpm --dir site test
+      - name: Run browser contracts
+        run: |
+          pnpm --dir e2e exec tsc --noEmit
+          pnpm --dir e2e test

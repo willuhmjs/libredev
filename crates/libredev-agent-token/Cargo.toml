@@ -1,0 +1,16 @@
+[package]
+name = "libredev-agent-token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libredev-crypto = { path = "../libredev-crypto" }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -1,0 +1,83 @@
+{{- if .Values.migration.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "libredev.fullname" . }}-migrate-{{ .Release.Revision }}
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migration
+  annotations:
+    # A bundled database does not exist during a fresh pre-install hook, so
+    # its first migration runs post-install. Upgrades still migrate before
+    # the server changes. The runner serializes overlap with an advisory lock.
+    {{- if .Values.postgresql.enabled }}
+    helm.sh/hook: post-install,pre-upgrade
+    {{- else }}
+    helm.sh/hook: pre-install,pre-upgrade
+    {{- end }}
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    {{- with .Values.migration.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  backoffLimit: {{ .Values.migration.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.migration.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "libredev.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "libredev.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "libredev.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Packaged migration verb (spec 19); SQL files ship in the image
+          # and LIBREDEV_MIGRATIONS_DIR is baked into its ENV.
+          args:
+            - server
+            - migrate
+          env:
+            {{- include "libredev.postgresEnv" . | nindent 12 -}}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.migration.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # Keep the CLI's data root writable for the read-only-rootfs
+            # container (XDG default $HOME/.config/libredev, specs 22/11).
+            # The migrate verb itself only needs Postgres, but the CLI may
+            # touch its data root on any code path.
+            - name: home
+              mountPath: /home/libredev/.config/libredev
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

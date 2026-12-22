@@ -1,0 +1,26 @@
+# Development override: enable the spec 38 devcontainer controller.
+# The base stack already mounts /var/run/docker.sock into `libredev` (see its
+# security banner); this overlay only turns the feature on and points the
+# controller at the socket plus the agent binary packaged in the runtime
+# image (/out/usr/local/bin from the rust-build stage).
+#   docker compose \
+#     -f deploy/compose/docker-compose.yaml \
+#     -f deploy/compose/dev/docker-compose.build.yaml \
+#     -f deploy/compose/dev/docker-compose.devcontainers.yaml \
+#     up -d
+# Registry policy stays at the config defaults (docker.io, ghcr.io,
+# mcr.microsoft.com allow; empty deny), which covers the devcontainer
+# fixtures and the example template.
+services:
+  libredev:
+    # The controller needs the daemon for its whole life. The base stack
+    # mounts the socket and grants the DOCKER_GID supplementary group (the
+    # Linux posture); Docker Desktop VMs serve /var/run/docker.sock as
+    # root:root 0660, so take primary group 0 exactly like the provisioner
+    # daemon (dev/docker-compose.provisioner.yaml). Without this every
+    # daemon ping fails with LDC01 and the controller freezes management.
+    user: "1000:0"
+    environment:
+      LIBREDEV_DEVCONTAINERS_ENABLED: "true"
+      LIBREDEV_DEVCONTAINERS_DOCKER_HOST: "unix:///var/run/docker.sock"
+      LIBREDEV_DEVCONTAINERS_AGENT_BINARY: /usr/local/bin/libredev_agent

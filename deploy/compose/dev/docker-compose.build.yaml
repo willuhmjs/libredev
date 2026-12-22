@@ -1,0 +1,51 @@
+# Development override: build the local image while retaining the base stack.
+# Run from the repository root:
+#   docker compose \
+#     -f deploy/compose/docker-compose.yaml \
+#     -f deploy/compose/dev/docker-compose.build.yaml \
+#     up -d --build
+services:
+  libredev:
+    image: libredev/libredev:dev
+    build:
+      # Compose resolves paths relative to the first (base) Compose file.
+      context: ../..
+      dockerfile: Dockerfile
+      # Pin the control-plane stage. Without an explicit target, BuildKit
+      # builds the FINAL stage, which is `provisionerd`; the control plane
+      # would then boot as a daemon missing --server-url and crash-loop.
+      target: runtime
+  seed-admin:
+    image: libredev/libredev:dev
+  seed-template:
+    image: libredev/libredev:dev
+  # Defined by dev/docker-compose.provisioner.yaml. The daemon needs the
+  # provisioner-capable target (OpenTofu + provider bundle), not the slim
+  # control-plane image; keep the ref in sync with LIBREDEV_PROVISIONER_IMAGE
+  # in dev/docker-compose.provisioner.yaml.
+  provisionerd:
+    image: libredev/libredev:dev-provisionerd
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: provisionerd
+  # Bundled workspace images for local/demo builds: the `docker-local`
+  # starter defaults to libredev/workspace:latest, while :dev is available
+  # for explicit development use. Both one-shot services restore the tags
+  # from BuildKit's layer cache; the images are the point.
+  workspace-image:
+    image: libredev/workspace:latest
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: workspace-image
+    command: ["true"]
+    restart: "no"
+  workspace-image-dev:
+    image: libredev/workspace:dev
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: workspace-image
+    command: ["true"]
+    restart: "no"

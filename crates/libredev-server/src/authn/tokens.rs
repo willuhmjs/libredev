@@ -1,0 +1,454 @@
+//! Minting, parsing, and canonical peppered-HMAC storage hashes for `ldv_`
+//! credentials.
+//!
+//! Token secrets are 256-bit full-entropy values, so they are stored as
+//! `sequence(4BE) || HMAC-SHA256(k_tok(sequence), secret)` against the
+//! `token_hash` keyring (spec 35 section 3.1), never argon2id. The legacy
+//! argon2id token hasher is removed without a feature flag (spec 35 section
+//! 3.4: no durable argon2 token rows ever existed): [`TokenHasher::verify`]
+//! accepts only the `v1:<seq-hex>:<base64url>` form and rejects
+//! `$argon2id$` records. Low-entropy material (passwords, OTPs) stays
+//! argon2id in [`super::passwords`].
+
+use std::{fmt, sync::Arc, time::SystemTime};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use libredev_crypto::ring::{self, FEATURE_TOKEN_HASH, FIRST_SEQUENCE, KeyEntry, KeyRing};
+
+pub const TOKEN_PREFIX: &str = "ldv_";
+pub const ID_LEN: usize = 12;
+pub const SECRET_LEN: usize = 43;
+pub const TOKEN_TYPES: [&str; 6] = ["at", "pat", "ot", "ag", "pr", "dl"];
+
+const SECRET_BYTES: usize = 32;
+
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    #[error("token is malformed: expected `ldv_<type>_<id12>_<secret43>`")]
+    Malformed,
+    #[error("unknown token type segment")]
+    UnknownType,
+    #[error("random bytes unavailable: {0}")]
+    Entropy(#[from] getrandom::Error),
+    #[error("token hash failed: {0}")]
+    Hash(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TokenParts<'a> {
+    pub kind: &'a str,
+    pub id: &'a str,
+    pub secret: &'a str,
+}
+
+impl fmt::Debug for TokenParts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenParts")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// # Errors
+///
+/// Returns an error when the operating system random source fails.
+pub fn rand_bytes(buf: &mut [u8]) -> Result<(), TokenError> {
+    getrandom::fill(buf)?;
+    Ok(())
+}
+
+/// # Errors
+///
+/// Returns an error when the operating system random source fails.
+pub fn random_base64url<const N: usize>() -> Result<String, TokenError> {
+    let mut bytes = [0u8; N];
+    rand_bytes(&mut bytes)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn sample_base62(len: usize) -> Result<String, TokenError> {
+    const UNBIASED_LIMIT: u16 = 248;
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 128];
+    while out.len() < len {
+        rand_bytes(&mut buf)?;
+        for byte in buf {
+            if u16::from(byte) < UNBIASED_LIMIT {
+                out.push(BASE62[usize::from(byte) % BASE62.len()] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `(id, secret, full)`. Only a hash of `secret` is persisted.
+///
+/// # Errors
+///
+/// Returns an error when the operating system random source fails or `kind` is
+/// not registered.
+pub fn mint(kind: &str) -> Result<(String, String, String), TokenError> {
+    if !TOKEN_TYPES.contains(&kind) {
+        return Err(TokenError::UnknownType);
+    }
+    let id = sample_base62(ID_LEN)?;
+    let secret = random_base64url::<32>()?;
+    let full = format!("{TOKEN_PREFIX}{kind}_{id}_{secret}");
+    Ok((id, secret, full))
+}
+
+/// # Errors
+///
+/// Returns an error for a non-canonical layout, alphabet, length, or type.
+pub fn parse(raw: &str) -> Result<TokenParts<'_>, TokenError> {
+    let rest = raw
+        .strip_prefix(TOKEN_PREFIX)
+        .ok_or(TokenError::Malformed)?;
+    let (kind, rest) = rest.split_once('_').ok_or(TokenError::Malformed)?;
+    if !TOKEN_TYPES.contains(&kind) {
+        return Err(TokenError::UnknownType);
+    }
+    let (id, secret) = rest.split_once('_').ok_or(TokenError::Malformed)?;
+    if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(TokenError::Malformed);
+    }
+    if secret.len() != SECRET_LEN
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || URL_SAFE_NO_PAD
+            .decode(secret)
+            .map_or(true, |decoded| decoded.len() != 32)
+    {
+        return Err(TokenError::Malformed);
+    }
+    Ok(TokenParts { kind, id, secret })
+}
+
+fn decode_secret(secret: &str) -> Result<[u8; SECRET_BYTES], TokenError> {
+    let decoded = URL_SAFE_NO_PAD
+        .decode(secret)
+        .map_err(|_| TokenError::Malformed)?;
+    let fixed: [u8; SECRET_BYTES] = decoded.try_into().map_err(|_| TokenError::Malformed)?;
+    if URL_SAFE_NO_PAD.encode(fixed) != secret {
+        return Err(TokenError::Malformed);
+    }
+    Ok(fixed)
+}
+
+/// Canonical peppered-HMAC hasher over the `token_hash` keyring
+/// (spec 35 section 3). Stateless apart from the ring snapshot.
+#[derive(Debug, Clone)]
+pub struct TokenHasher {
+    ring: Arc<KeyRing>,
+}
+
+impl Default for TokenHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenHasher {
+    /// Development hasher with one fresh random ring sequence that dies with
+    /// the process: tokens minted here stop verifying on restart (spec 35
+    /// section 2's ephemeral-key rule). Durable assemblies must construct via
+    /// [`Self::from_root_key`] or [`Self::with_ring`]; the server boot
+    /// assembly owns that choice and its refusal rules.
+    ///
+    /// # Panics
+    ///
+    /// If the operating-system RNG fails, which is fatal for credential
+    /// hashing anyway.
+    #[must_use]
+    pub fn new() -> Self {
+        let key = libredev_crypto::rng::random::<SECRET_BYTES>()
+            .expect("operating-system entropy is required to hash credentials");
+        Self::with_ring(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, FIRST_SEQUENCE, key)])
+                .expect("one fresh entry cannot conflict"),
+        )
+    }
+
+    /// Durable boot path: a first-boot ring seeded deterministically from the
+    /// deployment root key (spec 35 sections 2 and 4.5). Callers persist the
+    /// seeded `(token_hash, 1)` row through the database store; the
+    /// derivation is deterministic so concurrent first boots converge.
+    #[must_use]
+    pub fn from_root_key(root_key: &[u8; SECRET_BYTES]) -> Self {
+        Self::with_ring(ring::first_boot_ring(root_key, SystemTime::now()))
+    }
+
+    /// Full ring view, including rotation history, loaded by the store.
+    #[must_use]
+    pub fn with_ring(ring: KeyRing) -> Self {
+        Self {
+            ring: Arc::new(ring),
+        }
+    }
+
+    /// Cheap deterministic hasher for tests. Test-only: never select this in
+    /// server assembly (spec 18 section 6 item 2's test-params rule).
+    #[must_use]
+    pub fn test_default() -> Self {
+        Self::from_root_key(&[3; SECRET_BYTES])
+    }
+
+    /// Sequence new hashes carry, when any live sequence exists.
+    #[must_use]
+    pub fn active_sequence(&self) -> Option<u32> {
+        self.ring
+            .active_entry(FEATURE_TOKEN_HASH, SystemTime::now())
+            .map(KeyEntry::sequence)
+    }
+
+    /// Canonical section 3.1 bytes (`sequence(4BE) || HMAC-SHA256(...)`) for
+    /// bytea columns such as `api_keys.hashed_secret`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TokenError::Malformed`] for a non-canonical secret,
+    /// [`TokenError::Hash`] when the ring has no active sequence or the MAC
+    /// fails.
+    pub fn hash_secret_bytes(&self, secret: &str) -> Result<Vec<u8>, TokenError> {
+        self.ring
+            .hash(
+                FEATURE_TOKEN_HASH,
+                &decode_secret(secret)?,
+                SystemTime::now(),
+            )
+            .map_err(|error| TokenError::Hash(error.to_string()))
+    }
+
+    /// Text-column form `v1:<seq-hex>:<base64url hmac>` (spec 35 section
+    /// 3.5), used for the in-memory store and `one_time_keys` login codes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hash_secret_bytes`].
+    pub fn hash_secret(&self, secret: &str) -> Result<String, TokenError> {
+        let stored = self.hash_secret_bytes(secret)?;
+        ring::encode_text(&stored).map_err(|error| TokenError::Hash(error.to_string()))
+    }
+
+    #[must_use]
+    pub fn verify(&self, secret: &str, stored_hash: &str) -> bool {
+        // `$argon2id$` records (and anything else non-canonical) fail closed:
+        // argon2 token hashing was removed outright (spec 35 section 3.4).
+        let Ok(stored) = ring::decode_text(stored_hash) else {
+            return false;
+        };
+        self.verify_bytes(secret, &stored)
+    }
+
+    /// Bytea-form verification against the raw section 3.1 layout.
+    #[must_use]
+    pub fn verify_bytes(&self, secret: &str, stored_hash: &[u8]) -> bool {
+        let Ok(secret) = decode_secret(secret) else {
+            return false;
+        };
+        self.ring
+            .verify(FEATURE_TOKEN_HASH, &secret, stored_hash, SystemTime::now())
+            .unwrap_or(false)
+    }
+
+    /// Sliding re-hash (spec 35 section 3.3): when `stored_hash` verifies
+    /// under a retired-but-not-deleted sequence, return the re-hashed value
+    /// under the active sequence for the caller to persist best-effort on
+    /// the same request path. `None` means nothing to do (current, invalid,
+    /// or unavailable).
+    #[must_use]
+    pub fn rehash_if_stale(&self, secret: &str, stored_hash: &str) -> Option<String> {
+        let secret = decode_secret(secret).ok()?;
+        let stored = ring::decode_text(stored_hash).ok()?;
+        let rehashed = self
+            .ring
+            .rehash_if_stale(FEATURE_TOKEN_HASH, &secret, &stored, SystemTime::now())
+            .ok()??;
+        ring::encode_text(&rehashed).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    /// base64url of bytes 32..=63, the secret the independent HMAC vectors in
+    /// libredev-crypto's ring suite are computed over.
+    const RING_VECTOR_SECRET: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+
+    fn wrong_secret() -> String {
+        SECRET.replacen('E', "F", 1)
+    }
+
+    #[test]
+    fn mint_parse_roundtrip_across_registered_types() {
+        for kind in ["at", "pat", "ot", "pr"] {
+            let (id, secret, full) = mint(kind).unwrap();
+            let parts = parse(&full).unwrap();
+            assert_eq!(
+                (parts.kind, parts.id, parts.secret),
+                (kind, id.as_str(), secret.as_str())
+            );
+        }
+        assert!(matches!(mint("zz"), Err(TokenError::UnknownType)));
+        assert!(mint("lic").is_err());
+    }
+
+    #[test]
+    fn parser_rejects_mutations() {
+        let (id, secret, full) = mint("pat").unwrap();
+        assert!(parse(&full).is_ok());
+        assert!(parse(&full.replacen("ldv_", "other_", 1)).is_err());
+        assert!(parse(&format!("ldv_pat_{}_{}", &id[..11], secret)).is_err());
+        assert!(parse(&format!("ldv_pat_{id}_{}", &secret[..42])).is_err());
+        assert!(parse(&format!("{full}_trailing")).is_err());
+        assert!(parse(&format!("ldv_zzz_{id}_{secret}")).is_err());
+    }
+
+    #[test]
+    fn stored_hash_is_the_canonical_text_format() {
+        // Byte pin through the ring: sequence 1 big-endian plus the
+        // independent HMAC vector, expressed as the section 3.5 text form.
+        let key: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).expect("small key"));
+        let hasher = TokenHasher::with_ring(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, key)]).expect("entry"),
+        );
+
+        let stored = hasher.hash_secret(RING_VECTOR_SECRET).expect("hash");
+        assert_eq!(
+            stored,
+            "v1:00000001:2cWr0_fJPqQL8hYpVPEYwdw5B48zw1ZKFHuqaBKjgeI"
+        );
+        assert_eq!(
+            hex::encode(hasher.hash_secret_bytes(RING_VECTOR_SECRET).expect("bytes")),
+            "00000001d9c5abd3f7c93ea40bf2162954f118c1dc39078f33c3564a147baa6812a381e2"
+        );
+        assert_eq!(hasher.active_sequence(), Some(1));
+        assert!(hasher.verify(RING_VECTOR_SECRET, &stored));
+        assert!(!hasher.verify(&wrong_secret(), &stored));
+    }
+
+    #[test]
+    fn root_key_derivation_is_deterministic_across_hashers() {
+        // Independent vector: root 0..31 seeds row material a0a47d816840a87e
+        // and therefore this sequence-1 hash.
+        let root: [u8; 32] = core::array::from_fn(|index| u8::try_from(index).unwrap_or(u8::MAX));
+        let first = TokenHasher::from_root_key(&root);
+        let second = TokenHasher::from_root_key(&root);
+        let stored = first.hash_secret(SECRET).expect("hash");
+        assert_eq!(
+            stored,
+            "v1:00000001:SK-m1T9a5RnV1S7PIh_DvPcDxF8elGV_HbQL4j3I00Y"
+        );
+        assert!(second.verify(SECRET, &stored));
+        assert!(!TokenHasher::from_root_key(&[4; 32]).verify(SECRET, &stored));
+    }
+
+    #[test]
+    fn test_default_uses_the_same_canonical_construction() {
+        let hasher = TokenHasher::test_default();
+        let stored = hasher.hash_secret(SECRET).expect("hash");
+        assert_eq!(
+            stored,
+            "v1:00000001:CDa-sviYw5dHu_7p1PxnNvUiJkTEvsUaLtfyYQ3b9Zg"
+        );
+        assert!(hasher.verify(SECRET, &stored));
+    }
+
+    #[test]
+    fn argon2id_token_hashes_are_removed_not_feature_flagged() {
+        // No durable argon2 token rows ever existed (spec 35 section 3.4),
+        // so old-format records simply fail closed. There is no code path
+        // that can verify them: absence asserted by behavior.
+        let hasher = TokenHasher::test_default();
+        let legacy = "$argon2id$v=19$m=8192,t=1,p=1$c2FsdHNhbHRzYWx0MTI$0hZU77hfG4K3kQ0P";
+        assert!(!hasher.verify(SECRET, legacy));
+        assert!(!hasher.verify(SECRET, ""));
+        assert!(!hasher.verify(
+            SECRET,
+            "000000012cWr0_fJPqQL8hYpVPEYwdw5B48zw1ZKFHuqaBKjgeI"
+        ));
+        assert!(
+            TokenHasher::test_default()
+                .hash_secret(SECRET)
+                .expect("hash")
+                .starts_with("v1:00000001:")
+        );
+        assert!(!legacy.starts_with("v1:"));
+    }
+
+    #[test]
+    fn hash_and_verify_reject_noncanonical_secrets() {
+        let hasher = TokenHasher::test_default();
+        assert!(matches!(
+            hasher.hash_secret("not-base64!!"),
+            Err(TokenError::Malformed)
+        ));
+        assert!(matches!(
+            hasher.hash_secret(&SECRET[..42]),
+            Err(TokenError::Malformed)
+        ));
+        assert!(!hasher.verify(
+            "short",
+            "v1:00000001:2cWr0_fJPqQL8hYpVPEYwdw5B48zw1ZKFHuqaBKjgeI"
+        ));
+    }
+
+    #[test]
+    fn rotation_rehashes_stale_sequences_and_honors_deletes_at() {
+        let key_one: [u8; 32] = [0xA1; 32];
+        let key_two: [u8; 32] = [0xB2; 32];
+        // 2100-01-01; `from_hours` (clippy's pick) is not stable yet.
+        #[allow(clippy::duration_suboptimal_units)]
+        let future = std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_102_444_800);
+        let stale_ring = KeyRing::new([
+            KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one),
+            KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two).with_starts_at(future),
+        ])
+        .expect("ring");
+        let stale = TokenHasher::with_ring(stale_ring);
+        let stored = stale.hash_secret(SECRET).expect("hash under sequence 1");
+        assert!(stored.starts_with("v1:00000001:"));
+
+        let rotated = KeyRing::new([
+            KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one),
+            KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two),
+        ])
+        .expect("ring");
+        let rotated = TokenHasher::with_ring(rotated);
+        assert!(rotated.verify(SECRET, &stored));
+        let rehashed = rotated
+            .rehash_if_stale(SECRET, &stored)
+            .expect("stale row re-hashes");
+        assert!(rehashed.starts_with("v1:00000002:"));
+        assert!(rotated.verify(SECRET, &rehashed));
+        assert!(rotated.rehash_if_stale(SECRET, &rehashed).is_none());
+        assert!(rotated.rehash_if_stale(&wrong_secret(), &stored).is_none());
+
+        let deleted = KeyRing::new([
+            KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one).with_deletes_at(std::time::UNIX_EPOCH),
+            KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two),
+        ])
+        .expect("ring");
+        let deleted = TokenHasher::with_ring(deleted);
+        assert!(!deleted.verify(SECRET, &stored));
+        assert!(deleted.rehash_if_stale(SECRET, &stored).is_none());
+    }
+
+    #[test]
+    fn random_dev_hashers_never_verify_each_others_tokens() {
+        let stored = TokenHasher::new().hash_secret(SECRET).expect("hash");
+        assert!(!TokenHasher::new().verify(SECRET, &stored));
+        assert!(!TokenHasher::test_default().verify(SECRET, &stored));
+    }
+}

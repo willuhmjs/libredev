@@ -1,0 +1,56 @@
+[package]
+name = "libredev-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+boringtun = { workspace = true }
+ed25519-dalek = "3"
+getrandom = { workspace = true }
+hex = { workspace = true }
+libredev-proto = { path = "../libredev-proto" }
+prost = { workspace = true }
+prost-types = "0.14"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tracing = { workspace = true }
+tun = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["v7"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+
+[features]
+default = []
+# Real `tun` device support. Off by default so CI never touches host
+# networking; the gated device variant is exercised manually with
+# `cargo test -p libredev-mesh --features tun-device -- --ignored`.
+tun-device = ["dep:tun"]
+# WebSocket coordination transport (client and embedded bridge). Production
+# deployments use the server's axum coordinate route; the bridge exists for
+# embedded coordinators and for loopback tests without an HTTP stack.
+ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
+full = ["tun-device", "ws"]
+
+[[test]]
+name = "ping_e2e"
+path = "tests/ping_e2e.rs"
+
+[[test]]
+name = "ws_coordinate"
+path = "tests/ws_coordinate.rs"
+required-features = ["ws"]

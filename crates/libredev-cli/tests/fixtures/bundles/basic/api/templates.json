@@ -1,0 +1,25 @@
+{
+  "templates": [
+    {
+      "id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "name": "base",
+      "display_name": "Base VM",
+      "description": "The base workspace template",
+      "icon": "/icon/tf.svg",
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "default_active_version_id": "11111111-0000-4000-8000-000000000002",
+      "deprecated": ""
+    },
+    {
+      "id": "0f0f0f0f-0f0f-4f0f-9f0f-0f0f0f0f0f0f",
+      "name": "acl-demo",
+      "display_name": "",
+      "description": "Template with an entry ACL",
+      "icon": "",
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "default_active_version_id": "11111111-0000-4000-8000-000000000003",
+      "deprecated": "",
+      "user_acl": [{ "user_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "role": "use" }]
+    }
+  ]
+}

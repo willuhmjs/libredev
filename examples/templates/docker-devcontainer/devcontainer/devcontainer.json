@@ -1,0 +1,11 @@
+{
+  "name": "libredev-app",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:22-bookworm",
+  "remoteUser": "node",
+  "containerEnv": {
+    "APP_ENV": "development"
+  },
+  "forwardPorts": [3000],
+  "postStartCommand": "nohup node -e \"require('http').createServer((_req, res) => { res.setHeader('content-type', 'text/plain'); res.end('libredev devcontainer example\\n'); }).listen(3000, '0.0.0.0')\" >/tmp/app.log 2>&1 &",
+  "postCreateCommand": "node --version"
+}

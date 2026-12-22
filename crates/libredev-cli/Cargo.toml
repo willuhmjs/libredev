@@ -1,0 +1,59 @@
+[package]
+name = "libredev-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "libredev command-line interface"
+
+[features]
+default = []
+# Standard OTLP trace export (spec 17 section 2.4) compiled into the server
+# ops seam this binary boots through. Off by default: the delivered binary
+# keeps zero outbound trace capability (spec 17 section 2.8), and CI gates
+# the feature with `cargo check -p libredev-cli --features otel`.
+otel = ["libredev-server/otel"]
+
+# The delivered binary is `libredev` (spec 11), not the package name.
+[[bin]]
+name = "libredev"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+dirs = { workspace = true }
+libredev-common = { path = "../libredev-common" }
+libredev-config = { path = "../libredev-config", features = ["cli"] }
+libredev-db = { path = "../libredev-db" }
+libredev-provisioner-terraform = { path = "../libredev-provisioner-terraform" }
+libredev-provisionerd = { path = "../libredev-provisionerd" }
+libredev-server = { path = "../libredev-server" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = "0.4"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+sqlx = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+# NOTE: cargo forbids layering overrides on `workspace = true`, so this mirrors
+# the workspace base (all + pedantic warn) and adds crate-scoped dispositions.
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Wave-6 lint sweep: the migrate ETL functions plan-apply-report in one
+# readable pass; splitting is tracked as a follow-up (libredev-specs STATUS).
+too_many_lines = "allow"

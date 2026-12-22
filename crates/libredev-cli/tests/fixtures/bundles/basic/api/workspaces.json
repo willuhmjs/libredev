@@ -1,0 +1,17 @@
+{
+  "workspaces": [
+    {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "name": "gpu",
+      "owner_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "owner_name": "Alice Anderson",
+      "owner_username": "alice",
+      "template_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "template_name": "base",
+      "autostart_schedule": "30 7 * * 1-5",
+      "ttl_ms": 28800000,
+      "last_used_at": "2026-01-04T08:00:00Z",
+      "favorite": true
+    }
+  ]
+}

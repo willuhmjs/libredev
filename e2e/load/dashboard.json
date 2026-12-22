@@ -1,0 +1,58 @@
+{
+  "__comment": "libredev-loadtest companion dashboard (spec 21 section 3). Metric names mirror [target.metrics] in e2e/load/*.toml; edit both together. PR-SCALE runs and GA runs share the dashboard; environment.scale labels which evidence tier a result document belongs to.",
+  "title": "libredev loadtest (spec 21 s.3)",
+  "uid": "libredev-loadtest",
+  "schemaVersion": 39,
+  "editable": true,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Pubsub RTT probe (GA bar: p99 < 150 ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "libredev_pubsub_probe_rtt_ms", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Pubsub publish/dropped (NOTIFY ceiling 100/s; Dropped < 0.01%)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "rate(libredev_pubsub_publish_total[30s])", "legendFormat": "publish/s" },
+        { "expr": "rate(libredev_pubsub_dropped_total[30s])", "legendFormat": "dropped/s" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Rollup singleton (exactly one runner per interval)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "rate(libredev_rollup_runs_total[1m]) * 30", "legendFormat": "runners per 30 s interval" },
+        { "expr": "libredev_rollup_duration_seconds", "legendFormat": "duration s" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Replica failure: shard rehome (GA bar: < 20 s)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "libredev_shard_rehome_seconds", "legendFormat": "rehome s" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Ghost connected rows (must be 0)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "max(libredev_agent_ghost_rows)", "legendFormat": "ghost rows" }
+      ]
+    }
+  ]
+}

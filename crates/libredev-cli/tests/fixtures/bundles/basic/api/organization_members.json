@@ -1,0 +1,19 @@
+{
+  "members": [
+    {
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "roles": ["organization-admin"]
+    },
+    {
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "user_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "roles": []
+    },
+    {
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "user_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "roles": []
+    }
+  ]
+}

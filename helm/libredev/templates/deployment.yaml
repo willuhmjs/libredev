@@ -1,0 +1,146 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "libredev.fullname" . }}
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+    {{- include "libredev.serverLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- if .Values.persistence.enabled }}
+  # The data root is one RWO volume, so rolling updates would wedge the new
+  # pod on an attached-but-held volume; replace the pod instead.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "libredev.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "libredev.selectorLabels" . | nindent 8 }}
+        {{- include "libredev.serverLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- if and (not .Values.postgres.existingSecret) (or (not .Values.postgresql.enabled) (not .Values.postgresql.auth.existingSecret)) }}
+        checksum/postgres-secret: {{ toYaml (dict "postgres" .Values.postgres "postgresql" .Values.postgresql.auth) | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "libredev.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: server
+          image: {{ include "libredev.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The image entrypoint is `libredev`; `server` boots the control
+          # plane on one port (spec 31 F7). Metrics are configured by env.
+          args:
+            - server
+          env:
+            - name: LIBREDEV_HTTP_ADDRESS
+              value: {{ .Values.httpAddress | quote }}
+            {{- if .Values.accessUrl }}
+            - name: LIBREDEV_ACCESS_URL
+              value: {{ .Values.accessUrl | quote }}
+            {{- end }}
+            {{- if .Values.wildcardDomain }}
+            - name: LIBREDEV_WILDCARD_DOMAIN
+              value: {{ .Values.wildcardDomain | quote }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            # F7 metrics listener on the only bind the server accepts today
+            # (loopback; see the values comment). No Service port or scrape
+            # annotations: pod-IP scraping cannot reach a loopback bind.
+            - name: LIBREDEV_METRICS_ENABLE
+              value: "true"
+            - name: LIBREDEV_METRICS_ADDRESS
+              value: {{ printf "%s:%d" .Values.metrics.address (int .Values.metrics.port) | quote }}
+            {{- end }}
+            {{- include "libredev.postgresEnv" . | nindent 12 -}}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            # One published port (spec 31 F7): API, web UI, agents, relay.
+            # The health (9120) and metrics (9121) listeners are loopback-only
+            # inside the container, so they get no containerPort: nothing
+            # outside the pod can reach them and a port claim would be a lie.
+            - name: http
+              containerPort: 3001
+              protocol: TCP
+          {{- if .Values.probes.readiness.enabled }}
+          # Direct container probe (spec 31 F7): execs the packaged verb
+          # against the loopback health listener, no token, same command as
+          # the image HEALTHCHECK. Exec by necessity: kubelet HTTP probes
+          # target the pod IP and the ops listener is loopback-only by
+          # contract.
+          readinessProbe:
+            exec:
+              command:
+                {{- toYaml .Values.probes.command | nindent 16 }}
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.liveness.enabled }}
+          # Deliberately off by default: the packaged probe is database-aware,
+          # so a DB blip plus liveness evicts every replica at once. Enable
+          # only when restarting on dependency loss is what you want. A pure
+          # /healthz (process-up) liveness needs the server-side ops token
+          # seam that will make httpGet on 9120 viable; until then there is
+          # no DB-free in-container probe verb.
+          livenessProbe:
+            exec:
+              command:
+                {{- toYaml .Values.probes.command | nindent 16 }}
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath | quote }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "libredev.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

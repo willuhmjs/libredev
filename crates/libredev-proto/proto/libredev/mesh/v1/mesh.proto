@@ -1,0 +1,141 @@
+// libredev mesh coordination protocol (spec 08).
+syntax = "proto3";
+
+package libredev.mesh.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// One length-prefixed WebSocket binary message carries one CoordFrame.
+message CoordFrame {
+  oneof msg {
+    CoordRequest request = 1;
+    CoordResponse response = 2;
+  }
+}
+
+message CoordRequest {
+  oneof msg {
+    Hello hello = 1;
+    Node upsert_self = 2;
+    DeleteSelf delete_self = 3;
+    Subscribe subscribe = 4;
+    Subscribe unsubscribe = 5;
+    bytes ready_for_handshake = 6;
+    ResumeRefresh resume = 7;
+  }
+}
+
+message Hello {
+  string node_id = 1;
+  bytes identity_pub = 2;
+  bytes node_proof = 3;
+  optional string resume_token = 4;
+  // The node key is proved against the nonce assigned to this connection.
+  bytes node_pub = 5;
+  // Clients echo the connection nonce when the transport provides it out of band.
+  bytes session_nonce = 6;
+  bool destination = 7;
+  // Replay cursor for journals retained while this node was disconnected.
+  uint64 last_seq = 8;
+}
+
+message DeleteSelf {
+  string reason = 1;
+}
+
+message Subscribe {
+  string node_id = 1;
+}
+
+message ResumeRefresh {
+  string resume_token = 1;
+  uint64 last_seq = 2;
+}
+
+message Init {
+  uint64 epoch = 1;
+  string node_id = 2;
+  RelayMap relay_map = 3;
+  bool resumed = 4;
+}
+
+message CoordResponse {
+  oneof msg {
+    Init init = 1;
+    PeerUpdate peer_update = 2;
+    RelayMapUpdate relay_map = 3;
+    RelayToken relay_token = 4;
+    ResumeToken refreshed = 5;
+    string error = 6;
+  }
+}
+
+message PeerUpdate {
+  string node_id = 1;
+  Node node = 2;
+  Kind kind = 3;
+  uint64 epoch = 4;
+  string reason = 5;
+  // Per-connection replay cursor. It is not the coordinator-wide node sequence.
+  uint64 seq = 6;
+
+  enum Kind {
+    UPSERT = 0;
+    DISCONNECTED = 1;
+    LOST = 2;
+    READY_FOR_HANDSHAKE = 3;
+  }
+}
+
+message Node {
+  uint64 node_seq = 1;
+  bytes node_pub = 2;
+  string mesh_addr = 3;
+  repeated string endpoints = 4;
+  int32 preferred_relay = 5;
+  map<int32, uint32> relay_latency_ms = 6;
+  bool allow_direct = 7;
+  google.protobuf.Timestamp as_of = 8;
+}
+
+message RelayMapUpdate {
+  RelayMap relay_map = 1;
+}
+
+message RelayMap {
+  repeated RelayRegion regions = 1;
+}
+
+message RelayRegion {
+  int32 region_id = 1;
+  string name = 2;
+  string code = 3;
+  bool embedded = 4;
+  repeated RelayNode nodes = 5;
+  RelayHomeParams home_params = 6;
+}
+
+message RelayNode {
+  string name = 1;
+  string host = 2;
+  uint32 stun_port = 3;
+  uint32 tcp_port = 4;
+  string wss_path = 5;
+  bool stun_only = 6;
+}
+
+message RelayHomeParams {
+  int32 preferred_relay = 1;
+  map<int32, uint32> relay_latency_ms = 2;
+}
+
+message RelayToken {
+  string token = 1;
+  int64 expires_at = 2;
+}
+
+message ResumeToken {
+  string token = 1;
+  int64 expires_at = 2;
+  int64 refresh_in = 3;
+}

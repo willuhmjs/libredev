@@ -1,0 +1,8 @@
+version: 1
+name: docker-local
+description: A local Docker container workspace with one agent and code-server.
+icon: /icon/docker.svg
+tags: [linux, docker]
+ignore:
+  - .terraform
+  - "*.tfstate*"

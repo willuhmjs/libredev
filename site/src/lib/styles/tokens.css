@@ -1,0 +1,147 @@
+/*
+ * Compatibility aliases for existing consumers.
+ * Values, font faces, and theme selection are owned by $lib/tokens/tokens.css.
+ */
+
+:root {
+	/* Brand ramp; only 500 has consumers (app-shell, wordmark, notifications). */
+	--ld-accent-500: var(--color-brand-500);
+
+	/* Typography. */
+	--ld-font-sans: var(--font-ui);
+	--ld-font-mono: var(--font-mono);
+	--ld-tracking-wordmark: var(--tracking-wordmark);
+
+	/* Spacing. */
+	--ld-space-0: var(--space-0);
+	--ld-space-1: var(--space-1);
+	--ld-space-2: var(--space-2);
+	--ld-space-3: var(--space-3);
+	--ld-space-4: var(--space-4);
+	--ld-space-5: var(--space-5);
+	--ld-space-6: var(--space-6);
+	--ld-space-8: var(--space-8);
+	--ld-space-10: var(--space-10);
+	--ld-space-12: var(--space-12);
+	--ld-space-16: var(--space-16);
+
+	/* Radii. */
+	--ld-radius-xs: var(--radius-xs);
+	--ld-radius-sm: var(--radius-sm);
+	--ld-radius-md: var(--radius-md);
+	--ld-radius-lg: var(--radius-lg);
+	--ld-radius-xl: var(--radius-xl);
+	--ld-radius-full: var(--radius-full);
+
+	/* Motion. */
+	--ld-duration-fast: var(--duration-fast);
+	--ld-duration-base: var(--duration-base);
+	--ld-duration-slow: var(--duration-slow);
+	--ld-ease-out: var(--ease-out);
+	--ld-ease-in-out: var(--ease-in-out);
+
+	/* Terminal palette. */
+	--ld-term-bg: var(--color-terminal-bg);
+	--ld-term-fg: var(--color-terminal-fg);
+	--ld-term-cursor: var(--color-cursor);
+	--ld-term-selection: var(--color-terminal-selection);
+	--ld-term-black: var(--color-terminal-black);
+	--ld-term-red: var(--color-terminal-red);
+	--ld-term-green: var(--color-terminal-green);
+	--ld-term-yellow: var(--color-terminal-yellow);
+	--ld-term-blue: var(--color-terminal-blue);
+	--ld-term-magenta: var(--color-terminal-magenta);
+	--ld-term-cyan: var(--color-terminal-cyan);
+	--ld-term-white: var(--color-terminal-white);
+	--ld-term-bright-black: var(--color-terminal-bright-black);
+	--ld-term-bright-red: var(--color-terminal-bright-red);
+	--ld-term-bright-green: var(--color-terminal-bright-green);
+	--ld-term-bright-yellow: var(--color-terminal-bright-yellow);
+	--ld-term-bright-blue: var(--color-terminal-bright-blue);
+	--ld-term-bright-magenta: var(--color-terminal-bright-magenta);
+	--ld-term-bright-cyan: var(--color-terminal-bright-cyan);
+	--ld-term-bright-white: var(--color-terminal-bright-white);
+
+	/* Semantic colors. */
+	--ld-bg: var(--color-canvas);
+	--ld-surface: var(--color-surface);
+	--ld-surface-raised: var(--color-surface-raised);
+	--ld-text: var(--color-ink);
+	--ld-text-muted: var(--color-ink-muted);
+	--ld-border: var(--color-border);
+	--ld-action: var(--color-action);
+	--ld-action-hover: var(--color-action-hover);
+	--ld-action-contrast: var(--color-action-contrast);
+	--ld-success: var(--color-success);
+	--ld-warning: var(--color-warning);
+	--ld-danger: var(--color-danger);
+	--ld-info: var(--color-info);
+	--ld-focus-ring: var(--color-focus-ring);
+	--ld-shadow-sm: var(--shadow-sm);
+	--ld-shadow-md: var(--shadow-md);
+	--ld-shadow-lg: var(--shadow-lg);
+
+	/* Status tones rendered by the .ld-status--* classes below; every tone has
+	   live consumers through status.ts and the workspace, template, and build
+	   routes. stopped/starting/failed stay in the exception block until the
+	   canonical sheet adopts their softer hues. */
+	--ld-status-running: var(--color-action);
+	--ld-status-deleting: var(--color-border-strong);
+
+	/* legacy-exceptions:start */
+	/* Keep these values until the canonical sheet adopts them. */
+	/* light-dark() preserves the existing OS-theme values without local theme selectors. */
+	--ld-z-base: 0;
+	--ld-z-raised: 1;
+	--ld-z-dropdown: 1000;
+	--ld-z-sticky: 1020;
+	--ld-z-overlay: 1040;
+	--ld-z-modal: 1060;
+	--ld-z-popover: 1080;
+	--ld-z-toast: 1100;
+	--ld-duration-none: 0ms;
+	--ld-status-stopped: light-dark(#475569, #94a3b8);
+	--ld-status-starting: light-dark(#b45309, #f59e0b);
+	--ld-status-failed: light-dark(#dc2626, #f87171);
+	/* legacy-exceptions:end */
+}
+
+/* Workspace status helpers. Pair color with a text label. */
+@keyframes ld-pulse {
+	0%,
+	100% {
+		opacity: 1;
+	}
+
+	50% {
+		opacity: 0.45;
+	}
+}
+
+.ld-status--running {
+	color: var(--ld-status-running);
+}
+
+.ld-status--stopped {
+	color: var(--ld-status-stopped);
+}
+
+.ld-status--starting {
+	color: var(--ld-status-starting);
+	animation: ld-pulse 1.6s var(--ld-ease-in-out) infinite;
+}
+
+.ld-status--failed {
+	color: var(--ld-status-failed);
+}
+
+.ld-status--deleting {
+	color: var(--ld-status-deleting);
+	text-decoration: line-through;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ld-status--starting {
+		animation: none;
+	}
+}

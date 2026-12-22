@@ -1,0 +1,18 @@
+{
+  "11111111-0000-4000-8000-000000000002": [
+    {
+      "name": "region",
+      "description": "Cloud region",
+      "default": "us-east-1",
+      "sensitive": false,
+      "type": "string"
+    },
+    {
+      "name": "token",
+      "description": "Registry token",
+      "default": "",
+      "sensitive": true,
+      "type": "string"
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+<script lang="ts">
+	import { resolve } from '$app/paths';
+	import Button from '$lib/components/ui/button.svelte';
+	import QueryState from '$lib/components/query-state.svelte';
+	import Table from '$lib/components/ui/table.svelte';
+	import Input from '$lib/components/ui/input.svelte';
+	import { listUsers } from '$lib/api/users';
+	import { usersPageQueryOptions } from '$lib/api/queries/users';
+	import type { User } from '$lib/api/types.gen';
+	import { reactiveQuery } from '$lib/query.svelte';
+	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
+
+	// Search and status ride the delivered `GET /users` filters; the query key
+	// changes so each keystroke (debounced by the input's onchange) refetches.
+	let search = $state('');
+	let status = $state('');
+	const firstPage = reactiveQuery(() =>
+		usersPageQueryOptions({
+			q: search.trim() || undefined,
+			status: status || undefined,
+		})
+	);
+
+	type UserPage = { items: User[]; next_cursor: string | null };
+	let olderPages = $state<UserPage[]>([]);
+	let loadingMore = $state(false);
+
+	const items = $derived([
+		...($firstPage.data?.items ?? []),
+		...olderPages.flatMap((page) => page.items),
+	]);
+	const oldestCursor = $derived(
+		olderPages.at(-1)?.next_cursor ?? $firstPage.data?.next_cursor ?? null
+	);
+
+	async function loadOlder() {
+		if (!oldestCursor || loadingMore) return;
+		loadingMore = true;
+		try {
+			const page = await listUsers({
+				limit: 50,
+				after: oldestCursor,
+				q: search.trim() || undefined,
+				status: status || undefined,
+			});
+			olderPages = [...olderPages, page];
+		} catch {
+			// The Load more button stays visible; the first page is unaffected.
+		} finally {
+			loadingMore = false;
+		}
+	}
+
+	const failure = $derived(errorPresentation($firstPage.error, true));
+	const unavailable = $derived(failure.kind === 'unavailable');
+
+	const thClass =
+		'border-b border-line px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wide text-content-muted';
+	const tdClass = 'border-b border-line px-4 py-2.5';
+</script>
+
+<div class="mb-6 flex flex-wrap items-center justify-between gap-4">
+	<div>
+		<h1 class="text-content text-lg font-semibold">Users</h1>
+		<p class="text-content-muted text-sm">Everyone with access to this instance.</p>
+	</div>
+	<div class="flex items-center gap-2">
+		<form
+			class="flex items-center gap-2"
+			onsubmit={(event) => {
+				event.preventDefault();
+			}}
+		>
+			<Input
+				name="q"
+				bind:value={search}
+				autocomplete="off"
+				placeholder="Search name, username, email"
+				onchange={() => {
+					olderPages = [];
+				}}
+			/>
+			<select
+				class="border-line bg-surface text-content h-9 rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-[var(--ld-focus-ring)] focus-visible:outline-none"
+				name="status"
+				bind:value={status}
+				onchange={() => {
+					olderPages = [];
+				}}
+			>
+				<option value="">All statuses</option>
+				<option value="active">Active</option>
+				<option value="dormant">Dormant</option>
+				<option value="suspended">Suspended</option>
+			</select>
+		</form>
+		<Button variant="secondary" disabled title="User creation lands with the users API"
+			>Invite user</Button
+		>
+	</div>
+</div>
+
+<QueryState
+	pending={$firstPage.isPending}
+	error={$firstPage.error}
+	hasData={Boolean($firstPage.data)}
+	empty={items.length === 0}
+	loadingText="Loading users…"
+	errorTitle={unavailable ? CONTROL_PLANE_TITLE : 'Users unavailable'}
+	errorDescription={unavailable ? CONTROL_PLANE_DESCRIPTION : failure.description}
+	notFoundTitle={CONTROL_PLANE_TITLE}
+	notFoundDescription={CONTROL_PLANE_DESCRIPTION}
+	emptyTitle={search || status ? 'No matching users' : 'No users found'}
+	emptyDescription={search || status
+		? 'No user matches the current search and status filter.'
+		: 'Users appear here after bootstrap or identity sync.'}
+>
+	<Table>
+		<thead>
+			<tr>
+				<th class={thClass}>User</th>
+				<th class={thClass}>Email</th>
+				<th class={thClass}>Status</th>
+				<th class={thClass}>Roles</th>
+			</tr>
+		</thead>
+		<tbody>
+			{#each items as user (user.id)}
+				<tr>
+					<td class={`${tdClass} font-medium`}>
+						<a
+							class="text-action hover:underline"
+							href={resolve('/(app)/users/[user]', { user: user.username })}
+						>
+							@{user.username}
+						</a>
+					</td>
+					<td class={`${tdClass} text-content-muted`}>{user.email}</td>
+					<td class={tdClass}>
+						<span
+							class={user.status === 'suspended'
+								? 'text-[var(--ld-danger)]'
+								: 'text-[var(--ld-success)]'}
+						>
+							{user.status}
+						</span>
+					</td>
+					<td class={`${tdClass} font-code text-xs`}>
+						{user.roles.map((role) => role.display_name || role.name).join(', ') || 'None'}
+					</td>
+				</tr>
+			{/each}
+		</tbody>
+	</Table>
+
+	<div class="mt-4">
+		{#if oldestCursor}
+			<Button variant="outline" disabled={loadingMore} onclick={() => void loadOlder()}>
+				{loadingMore ? 'Loading…' : 'Load more'}
+			</Button>
+		{/if}
+	</div>
+</QueryState>

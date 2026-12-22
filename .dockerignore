@@ -1,0 +1,23 @@
+# Allowlist style (spec 19 section 2): only what the Docker build stages need.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!.cargo/
+!.cargo/**
+!crates/
+!crates/**
+!site/
+!site/**
+!templates/
+!templates/**
+!deploy/
+!deploy/**
+
+# Generated trees never belong in the build context.
+**/target/**
+site/node_modules/**
+site/.svelte-kit/**
+site/out/**
+site/dist/**

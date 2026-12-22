@@ -1,0 +1,96 @@
+[package]
+name = "libredev-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# NOTE: cargo forbids layering overrides on `workspace = true`, so this mirrors
+# the workspace base (all + pedantic warn) and adds crate-scoped dispositions.
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Wave-6 lint sweep dispositions (libredev-specs STATUS): these pedantic volume
+# classes fired across lane-delivered modules; the tracked follow-up lane fixes
+# them for real and removes these lines.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+
+[features]
+default = []
+# Serve the built site (site/out) from the router. Placeholder until the
+# frontend build lands (spec 19 packaging); kept as a cargo feature so CI can
+# compile-gate it.
+embed-site = []
+# Standard OTLP trace export (spec 17 section 2.4) through the common
+# tracing_setup. Off by default: an unconfigured binary compiles with zero
+# outbound capability (spec 17 section 2.8).
+otel = ["libredev-common/otel"]
+
+[dependencies]
+argon2 = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+flate2 = "1"
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+hmac = "0.13"
+http = { workspace = true }
+libredev-agent-api = { path = "../libredev-agent-api" }
+libredev-agent-token = { path = "../libredev-agent-token" }
+libredev-common = { path = "../libredev-common" }
+libredev-config = { path = "../libredev-config" }
+# Canonical token hashing (spec 35 section 3.4): authn/tokens delegates to
+# the crypto crate's key ring instead of duplicating the MAC construction.
+libredev-crypto = { path = "../libredev-crypto" }
+libredev-db = { path = "../libredev-db" }
+libredev-mesh = { path = "../libredev-mesh" }
+libredev-mesh-proto = { path = "../libredev-mesh-proto" }
+libredev-provisionerd = { path = "../libredev-provisionerd" }
+libredev-proto = { path = "../libredev-proto" }
+libredev-types = { path = "../libredev-types" }
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest"] }
+prometheus = { version = "0.14", default-features = false }
+prost = { workspace = true }
+reqwest = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+subtle = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = "0.26"
+tokio-stream = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+tonic = { workspace = true }
+totp-rs = { workspace = true }
+tower = { workspace = true, features = ["limit"] }
+tower-http = { workspace = true, features = ["add-extension", "trace", "fs"] }
+tracing = { workspace = true }
+url = { workspace = true }
+webauthn-rs = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = "0.6"
+libredev-agent = { path = "../libredev-agent" }
+proptest = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

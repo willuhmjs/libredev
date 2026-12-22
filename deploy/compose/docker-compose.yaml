@@ -1,0 +1,248 @@
+# =============================================================================
+# SECURITY BANNER: this stack mounts /var/run/docker.sock into the `libredev`
+# service. The Docker API is root-equivalent on the host: whoever controls the
+# daemon the server talks to can launch privileged containers, read every file
+# the daemon user can read, and escape to the host. Run this only on hosts you
+# fully trust (your own laptop, a disposable VM). NEVER expose the Docker
+# socket or the control plane to an untrusted network because of this mount,
+# and never run this compose file as the deployment mode for a shared or
+# internet-facing instance. Production installs use the Helm chart or a
+# sandboxed provisioner.
+# =============================================================================
+#
+# libredev demo stack (spec 23, BINDING compose design). Postgres 17 + the
+# control plane on 3001 (spec 31 F7), wired so the Docker provisioner creates
+# workspace containers as siblings of this stack on the `libredev-workspaces`
+# network. The overlays under dev/ layer the setup-token, provisioner, build,
+# and devcontainers planes for local demonstration and manual testing.
+#
+# Quick start:
+#   cp .env.example .env   # set POSTGRES_PASSWORD and LIBREDEV_SECRET_KEY
+#   docker compose up -d --wait
+#   docker compose logs libredev | grep "one-time setup token"
+#   open http://localhost:3001   # first-account form; no admin is seeded
+#
+# Spec 35 section 5.3: a database-backed server refuses to boot without a
+# root key, so LIBREDEV_SECRET_KEY is required (`openssl rand -hex 32`).
+# Keep the value: it seals stored credentials, and rotating it without a
+# rewrap makes existing secrets unreadable.
+#
+# First run is gated by decision C11: the first-account form (and
+# POST /api/v1/bootstrap) requires the setup token. This default file
+# deliberately does NOT reference LIBREDEV_SETUP_TOKEN, so the server mints
+# a one-time token at first boot and prints it exactly once to its stderr
+# (boot.rs ONE_TIME_SETUP_TOKEN_PREFIX); harvest the line above. To give the
+# stack a known token instead (useful for `--profile seed` and scripted local
+# bootstraps), also pass -f dev/docker-compose.setup-token.yaml, which
+# hard-gates LIBREDEV_SETUP_TOKEN. Never set it to an empty value:
+# an empty configured token mints no one-time token and refuses every
+# bootstrap (authn/service.rs bootstrap_allowed), locking the stack out.
+#
+# Workspace builds and template imports need a provisioner daemon to claim
+# the jobs; this default file deliberately wires none (a PSK without a
+# daemon, or a daemon without a PSK, is a silently broken stack). Layer
+# dev/docker-compose.provisioner.yaml, which hard-gates
+# LIBREDEV_PROVISIONER_PSK and runs the daemon plane against this control
+# plane.
+
+# Stable project name: independent of the checkout directory, so the networks
+# and volumes below keep the same names across `down`/`up` and from any cwd.
+name: libredev
+
+services:
+  database:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: libredev
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: libredev
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # No published port: the database is reachable only on the stack network.
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U libredev -d libredev -h 127.0.0.1",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    networks:
+      - libredev
+
+  libredev:
+    image: ${LIBREDEV_IMAGE:-ghcr.io/willuhmjs/libredev}:${LIBREDEV_VERSION:-latest}
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      LIBREDEV_HTTP_ADDRESS: 0.0.0.0:3001
+      LIBREDEV_PG_CONNECTION_URL: postgres://libredev:${POSTGRES_PASSWORD}@database:5432/libredev
+      # The demo has no wildcard DNS: workspace apps are reached through
+      # this service's reverse proxy on the F6 path grammar
+      # `/@{owner}/{workspace}.{agent}/apps/{slug}` (spec 19 compose demo).
+      LIBREDEV_PATH_APPS: "true"
+      # Deployment-wide second-factor policy; opt in explicitly for local
+      # MFA testing. The server default remains off.
+      LIBREDEV_REQUIRE_MFA: ${LIBREDEV_REQUIRE_MFA:-off}
+      # Dedicated loopback listeners stay inside the container. Health is not
+      # metrics: the packaged probe targets 9120, while metrics use 9121 and
+      # remain disabled unless the runtime configuration explicitly enables them.
+      LIBREDEV_HEALTHCHECK_ADDRESS: 127.0.0.1:9120
+      LIBREDEV_METRICS_ADDRESS: 127.0.0.1:9121
+      LIBREDEV_METRICS_ENABLE: "false"
+      # Browser-facing URL (spec 31 F6/F7). Agents do NOT dial this: workspace
+      # containers are siblings on the `libredev-workspaces` network and dial
+      # the agent-access-url `http://libredev:3001` instead, the compose
+      # service DNS name of this service. The relay rides the same 3001 port
+      # over WSS.
+      LIBREDEV_ACCESS_URL: ${LIBREDEV_ACCESS_URL:-http://localhost:3001}
+      # Spec 35 section 5.3 root key: a durable (database-backed) deployment
+      # refuses to boot without one, so this is a hard parse-time gate like
+      # POSTGRES_PASSWORD. Generate once and keep it: the key seals stored
+      # credentials, and changing it makes existing secrets unreadable.
+      #   openssl rand -hex 32      # or 43-char base64url
+      LIBREDEV_SECRET_KEY: ${LIBREDEV_SECRET_KEY:?set LIBREDEV_SECRET_KEY in .env (e.g. `openssl rand -hex 32`)}
+      # C11 setup token: intentionally NOT referenced here. Compose only
+      # forwards variables this file names, so the default stack boots
+      # tokenless and prints its one-time token to stderr (see the header).
+      # dev/docker-compose.setup-token.yaml adds the passthrough with a
+      # required-value gate; the `${VAR:-}` empty-default form is unsafe for
+      # this key because Some("") fails every bootstrap closed.
+    ports:
+      # Only 3001 is published: API, web UI, agent endpoints, embedded relay.
+      - "3001:3001"
+    volumes:
+      # CLI session/config store (XDG default $HOME/.config/libredev,
+      # specs 22/11). The volume keeps it across container re-creation;
+      # the image pre-creates it owned by uid 1000.
+      - libredev-data:/home/libredev/.config/libredev
+      # Root-equivalent; see the security banner at the top of this file.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Run the (non-root) server process as a member of the host's docker
+    # group so the socket mount above is group-writable. On Linux:
+    #   DOCKER_GID=$(getent group docker | cut -d: -f3)   # often 999
+    # Docker Desktop VMs serve the socket as root:root 0660, so they need
+    # DOCKER_GID=0 (or primary group 0, like the devcontainers and
+    # provisioner overlays set). The default below is the common
+    # Debian/Ubuntu docker GID.
+    group_add:
+      - "${DOCKER_GID:-999}"
+    # Distroless has no shell or wget. Exec the packaged probe directly and
+    # target the dedicated health listener, not the public or metrics ports.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/local/bin/libredev",
+          "--url",
+          "http://127.0.0.1:9120",
+          "server",
+          "healthcheck",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 40s
+    networks:
+      - libredev
+      - workspaces
+
+  # One-shot demo seeders, opt-in via `--profile seed`. Disposable demos
+  # only: they fix a password from the environment into the database. Never
+  # use this profile anywhere others can reach.
+  # The runtime image is distroless (no shell), so each seed step is its own
+  # one-shot whose entrypoint execs the packaged CLI directly with literal
+  # arguments. Refusing is loud: a missing or empty LIBREDEV_DEMO_PASSWORD
+  # stops compose at parse time via seed.gate, and a failed verb exits
+  # non-zero. Nothing here reports success the CLI did not return.
+  seed-admin:
+    profiles: ["seed"]
+    image: ${LIBREDEV_IMAGE:-ghcr.io/willuhmjs/libredev}:${LIBREDEV_VERSION:-latest}
+    restart: "no"
+    depends_on:
+      libredev:
+        condition: service_healthy
+    # Compose reads this file only when the profile is active. Its required
+    # interpolation rejects missing and empty passwords without adding a seed
+    # secret requirement to the default profile.
+    env_file:
+      - path: seed.gate
+        required: true
+    environment:
+      # `server create-admin-user` is HTTP-facing: it POSTs the first-account
+      # form to the configured access URL. Without this it would dial its own
+      # loopback, where no server runs.
+      LIBREDEV_ACCESS_URL: http://libredev:3001
+      # C11: create-admin-user submits the stack's setup token with the
+      # first-account POST (crates/libredev-cli/src/lib.rs reads
+      # `initial_setup.setup_token`), so the seed profile only works against
+      # a stack started WITH dev/docker-compose.setup-token.yaml carrying the
+      # same value; seed.gate rejects a missing or empty token at parse time.
+      # The token is interpolated at parse time and visible in
+      # `docker inspect`, same demo-only posture as the password.
+      LIBREDEV_SETUP_TOKEN: ${LIBREDEV_SETUP_TOKEN}
+    # Compose interpolates ${LIBREDEV_DEMO_PASSWORD} from .env at parse time;
+    # the gate above has already rejected missing/empty values. Demo-only
+    # credentials: the password is visible in `docker inspect`.
+    entrypoint:
+      [
+        "/usr/local/bin/libredev",
+        "server",
+        "create-admin-user",
+        "--username",
+        "admin",
+        "--email",
+        "admin@example.com",
+        "--password",
+        "${LIBREDEV_DEMO_PASSWORD}",
+      ]
+    networks:
+      - libredev
+
+  # Second seed step: push the starter template bundled in the image.
+  # Honest status: `templates push` is not implemented in the CLI yet, so
+  # this exits non-zero with the CLI's own "not implemented" message until
+  # that verb lands; the stack and the admin account work without it. When
+  # push does land it will need session credentials; none are passed here
+  # because create-admin-user deliberately never echoes its token, so the
+  # seed flow must be revisited together with that verb, not faked now.
+  seed-template:
+    profiles: ["seed"]
+    image: ${LIBREDEV_IMAGE:-ghcr.io/willuhmjs/libredev}:${LIBREDEV_VERSION:-latest}
+    restart: "no"
+    depends_on:
+      seed-admin:
+        condition: service_completed_successfully
+    environment:
+      # API-facing URL for the CLI inside the stack network.
+      LIBREDEV_URL: http://libredev:3001
+    entrypoint:
+      [
+        "/usr/local/bin/libredev",
+        "templates",
+        "push",
+        "docker-local",
+        "--directory",
+        "/usr/local/share/libredev/templates/docker-local",
+      ]
+    networks:
+      - libredev
+
+networks:
+  # Stable names (not the `<project>_default` default) so sibling workspace
+  # containers created through the Docker API can rely on them, and so
+  # `docker compose down`/`up` from a differently named checkout directory
+  # reuses the same network identity.
+  libredev:
+    name: libredev
+  workspaces:
+    name: libredev-workspaces
+
+volumes:
+  pgdata:
+  libredev-data:

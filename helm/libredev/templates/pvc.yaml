@@ -1,0 +1,20 @@
+{{- if .Values.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "libredev.fullname" . }}-data
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+    {{- include "libredev.serverLabels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size | quote }}
+  # Empty storageClass (default) omits storageClassName: the cluster default
+  # StorageClass applies. Set "none" to demand a pre-provisioned PV.
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+{{- end }}

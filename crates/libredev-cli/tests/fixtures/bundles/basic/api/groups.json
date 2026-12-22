@@ -1,0 +1,27 @@
+{
+  "groups": [
+    {
+      "id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      "name": "platform",
+      "display_name": "Platform team",
+      "avatar_url": "/avatar/platform.png",
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "quota_allowance": "720h0m0s",
+      "source": "user",
+      "members": [
+        { "user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "username": "alice" },
+        { "user_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "username": "bob" }
+      ]
+    },
+    {
+      "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      "name": "oidc-synced",
+      "display_name": "Synced from IdP",
+      "avatar_url": "",
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "quota_allowance": "",
+      "source": "oidc",
+      "members": []
+    }
+  ]
+}

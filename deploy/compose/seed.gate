@@ -1,0 +1,10 @@
+# Read only for the active seed profile. The required interpolation is the
+# hard gate: both an unset and an empty demo password stop Compose before any
+# container starts. The value is injected into the seed container environment.
+LIBREDEV_DEMO_PASSWORD=${LIBREDEV_DEMO_PASSWORD:?set LIBREDEV_DEMO_PASSWORD in .env when using the seed profile}
+# C11 second gate: `server create-admin-user` authenticates the one-shot
+# first-account POST with the stack's setup token, so seeding without one is
+# a guaranteed 403. Set LIBREDEV_SETUP_TOKEN to the same non-empty value the
+# server container was given (start the stack with
+# dev/docker-compose.setup-token.yaml).
+LIBREDEV_SETUP_TOKEN=${LIBREDEV_SETUP_TOKEN:?set LIBREDEV_SETUP_TOKEN in .env when using the seed profile}

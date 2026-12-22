@@ -1,0 +1,238 @@
+# Default values for the libredev control-plane chart.
+# The control plane publishes ONE port, 3001 (spec 31 F7): API, web UI,
+# agent endpoints, and the embedded relay over WSS. Two operational
+# listeners sit beside it, both bound to loopback inside the container (the
+# server refuses non-loopback ops binds until an ops bearer-token seam
+# exists): the health listener on 9120 and the Prometheus metrics listener
+# on 9121, disabled by default.
+
+# HA coordination is not available yet, so the schema restricts this to 1.
+# The HA path once leader election lands (spec 21 / R5.3): external Postgres
+# (postgresql.enabled=false), persistence.enabled=false (one RWO volume pins
+# pods to a single node), the default RollingUpdate strategy with
+# maxUnavailable=0, and a schema cap raise. Do not lift the cap before the
+# behavior exists.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/willuhmjs/libredev
+  # Empty selects Chart.AppVersion. When digest is set, it selects the image
+  # and tag is informational only.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  # Optional name override; empty derives it from the release fullname.
+  name: ""
+  annotations: {}
+  # Workspace provisioning needs a token to call the Kubernetes API.
+  automountToken: true
+  workspacePerms: true
+  enableDeployments: true
+  extraRules: []
+  # Each entry accepts name, optional workspacePerms/enableDeployments overrides,
+  # and optional extraRules. Roles remain namespaced.
+  workspaceNamespaces: []
+
+rbac:
+  create: true
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# LIBREDEV_HTTP_ADDRESS: F7 fixes the container control-plane endpoint.
+httpAddress: "0.0.0.0:3001"
+
+# LIBREDEV_ACCESS_URL: the browser-facing URL (spec 31 F6/F7). Set this to
+# the HTTPS URL users actually reach; agents and links are generated from it.
+accessUrl: ""
+
+# Optional wildcard domain for workspace apps (LIBREDEV_WILDCARD_DOMAIN).
+wildcardDomain: ""
+
+service:
+  enabled: true
+  type: ClusterIP
+  # F7 fixes the published control-plane port at 3001.
+  port: 3001
+  annotations: {}
+  # Optional NodePort when type is NodePort. Empty lets Kubernetes allocate.
+  nodePort: ""
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  # Adds a second rule for workspace app hostnames, for example
+  # *.apps.example.com. Set wildcardDomain and the wildcard access URL too.
+  wildcardHost: ""
+  annotations: {}
+  tls:
+    enabled: false
+    secretName: ""
+    # Empty reuses secretName for the wildcard host.
+    wildcardSecretName: ""
+
+# External database source. Exactly one of url / existingSecret is required
+# only when postgresql.enabled is false. They must both be empty when the
+# bundled database is enabled. existingSecret contains the full URL under
+# existingSecretKey.
+postgres:
+  url: ""
+  existingSecret: ""
+  existingSecretKey: "postgres-url"
+
+# Bundled PostgreSQL is for evaluation and development, not production.
+# Disable it and configure exactly one external postgres source for production.
+postgresql:
+  enabled: true
+  image:
+    repository: docker.io/library/postgres
+    tag: "17-alpine"
+    digest: ""
+    pullPolicy: IfNotPresent
+  service:
+    port: 5432
+  auth:
+    username: libredev
+    # Empty generates a password once and reuses it from the managed Secret.
+    # Use URL-safe characters, or supply existingSecret with a complete URL.
+    password: ""
+    database: libredev
+    # Optional existing Secret containing both a complete postgres-url and the
+    # password used by the bundled StatefulSet. When set, password must be empty.
+    existingSecret: ""
+    existingSecretUrlKey: "postgres-url"
+    existingSecretPasswordKey: "password"
+  persistence:
+    enabled: true
+    size: 10Gi
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    # No limits by default.
+  podSecurityContext: {}
+  securityContext: {}
+
+metrics:
+  # Sets LIBREDEV_METRICS_ENABLE/ADDRESS and enables the F7 metrics listener.
+  enabled: false
+  # F7 fixes metrics at 9121; health remains on 9120.
+  port: 9121
+  # The only bind the server accepts today: ops listeners refuse non-loopback
+  # addresses until the ops bearer-token config seam lands server-side, so
+  # external scraping is blocked on that. Scrape in the meantime via
+  # `kubectl port-forward` to the pod or a proxying sidecar. The chart
+  # deliberately renders no Service metrics port, containerPort, or
+  # prometheus.io annotations: pod-IP targets against a loopback-only
+  # listener can only fail, and a failing scrape surface is worse than none.
+  address: "127.0.0.1"
+
+# $HOME/.config/libredev (XDG default, specs 22/11): keys, cached blobs, and
+# the template store. One RWO volume; keep replicaCount at 1.
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  mountPath: /home/libredev/.config/libredev
+
+# Hook Job that runs the existing `libredev server migrate` command before
+# install/upgrade. The command implementation is provided by the CLI/server.
+migration:
+  enabled: true
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 120
+  resources: {}
+  annotations: {}
+
+# Liveness is deliberately off: restarting a hung control plane can amplify an
+# outage, and the packaged probe is database-aware (a DB blip would evict every
+# replica at once). Readiness uses the same direct probe so traffic stops on
+# real degradation without requiring debug credentials.
+probes:
+  # Direct container-probe contract (spec 31 F7, spec 17 section 2.2): the
+  # packaged hidden verb execs inside the container and GETs the sectioned
+  # report from the dedicated health listener at 127.0.0.1:9120 WITHOUT a
+  # token (the loopback bind is the boundary), exiting 0 only when the server
+  # truthfully reports ready. It is the same command as the image HEALTHCHECK.
+  # kubelet httpGet always targets the pod IP and can never reach the
+  # loopback-only listener, and a non-loopback ops bind would refuse to boot
+  # until the ops token seam exists, so exec is the only direct probe
+  # mechanics for 9120 today. Override the command only for images that
+  # install the binary elsewhere.
+  command:
+    - /usr/local/bin/libredev
+    - --url
+    - http://127.0.0.1:9120
+    - server
+    - healthcheck
+  liveness:
+    enabled: false
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+  readiness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+# Ingress-only policy (the control plane's egress needs vary by install).
+# An empty http.from list allows all sources. The metrics listener needs no
+# rule: it is loopback-only, so no ingress path can reach it.
+networkPolicy:
+  enabled: true
+  ingress:
+    http:
+      from: []
+
+# Extra environment, appended verbatim: name/value or name/valueFrom pairs.
+# Do not put LIBREDEV_PG_CONNECTION_URL here; use postgres or postgresql above.
+extraEnv: []
+
+# Kubernetes objects rendered verbatim after the built-in resources. Each item
+# must contain apiVersion, kind, and metadata.
+extraObjects: []
+
+# Requests are defaulted without limits so provisioner bursts are not throttled.
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+# SIGTERM and SIGINT start the same bounded drain (spec 17 section 2.6):
+# /readyz flips 503, in-flight HTTP gets a 25 s work window, and the whole
+# drain is hard-capped at 30 s. The grace period must exceed the hard cap so
+# kubelet never SIGKILLs mid-drain; the schema rejects values at or below 30.
+terminationGracePeriodSeconds: 45

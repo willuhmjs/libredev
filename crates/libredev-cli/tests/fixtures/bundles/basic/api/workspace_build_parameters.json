@@ -1,0 +1,14 @@
+{
+  "44444444-4444-4444-8444-444444444444": [
+    {
+      "name": "region",
+      "value": "us-east-1",
+      "sensitive": false
+    },
+    {
+      "name": "token",
+      "value": "",
+      "sensitive": true
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "users": [
+    {
+      "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "username": "alice",
+      "name": "Alice Anderson",
+      "email": "alice@example.com",
+      "avatar_url": "/avatar/alice.png",
+      "created_at": "2024-03-01T08:00:00Z",
+      "last_seen_at": "2026-01-04T17:30:00Z",
+      "status": "active",
+      "quiet_hours_schedule": "weeknights",
+      "organization_ids": [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222"
+      ],
+      "roles": [{ "name": "owner", "built_in": true }]
+    },
+    {
+      "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "username": "bob",
+      "name": "Bob Brown",
+      "email": "bob@example.com",
+      "avatar_url": "",
+      "created_at": "2024-06-15T09:00:00Z",
+      "last_seen_at": "2026-01-02T12:00:00Z",
+      "status": "active",
+      "quiet_hours_schedule": "",
+      "organization_ids": ["22222222-2222-4222-8222-222222222222"],
+      "roles": [{ "name": "member", "built_in": true }]
+    },
+    {
+      "id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "username": "carol",
+      "name": "Carol Clark",
+      "email": "carol@example.com",
+      "avatar_url": "",
+      "created_at": "2025-01-10T09:00:00Z",
+      "last_seen_at": "2025-11-20T12:00:00Z",
+      "status": "suspended",
+      "quiet_hours_schedule": "",
+      "organization_ids": ["22222222-2222-4222-8222-222222222222"],
+      "roles": []
+    }
+  ]
+}

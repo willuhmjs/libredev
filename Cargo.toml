@@ -1,0 +1,105 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+publish = false
+
+# Single version source for the whole workspace (shared conventions section 3).
+# Writers consume these via `foo = { workspace = true }`; additions are fine,
+# removals and new unmaintained crates need review. rustls only, no openssl or
+# native-tls anywhere (airgap guarantee, spec 17 section 2.8).
+[workspace.dependencies]
+# errors
+anyhow = "1"                  # binaries only
+thiserror = "2"
+# async runtime and combinators
+async-trait = "0.1"
+futures = "0.3"
+futures-util = "0.3"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io-util"] }
+tempfile = "3"
+tokio = { version = "1.54", features = ["full"] }
+# http server
+axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["add-extension", "auth", "cors", "normalize-path", "redirect", "request-id", "set-header", "util"] }
+# http client (rustls only)
+reqwest = { version = "0.13", default-features = false, features = [
+  "json",
+  "query",
+  "rustls",
+  "http2",
+  "charset",
+] }
+rustls = "0.23"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+# serialization and wire types
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+url = "2"
+utoipa = { version = "6", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+# database (runtime queries only in R1: no compile-time query! macros)
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "derive", "migrate"] }
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
+# gRPC
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+# crypto (OsRNG access goes through libredev-crypto only)
+aes-gcm = "0.11"
+argon2 = { version = "0.6", features = ["rand_core", "getrandom"] }
+getrandom = "0.4"
+hkdf = "0.13"
+# ring: already vendored via boringtun/rustls; used for ES256 dial grants (spec 37)
+ring = "0.17"
+sha2 = "0.11"
+subtle = "2.6"
+# MFA primitives (server mfa module; TOTP RFC 6238 + WebAuthn RP)
+totp-rs = { version = "6", default-features = false, features = ["gen_secret", "otpauth"] }
+webauthn-rs = { version = "0.6", features = [
+    "conditional-ui",
+    "danger-allow-state-serialisation",
+] }
+# networking: mesh, relay, tunnels
+boringtun = { version = "0.7", features = ["device"] }
+tun = { version = "0.8", features = ["async"] }
+yamux = "0.14"
+# observability
+opentelemetry = { version = "0.33", features = ["trace", "metrics", "logs"] }
+opentelemetry-otlp = { version = "0.33", features = ["trace", "metrics", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace"] }
+tracing = "0.1"
+tracing-opentelemetry = "0.34"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry"] }
+# CLI and templates
+clap = { version = "4.6", features = ["derive", "env"] }
+clap_complete = "4.6"
+dirs = "7"
+hcl-rs = "0.20"
+minijinja = { version = "3", features = ["json", "multi_template"] }
+# misc
+portable-pty = "0.9"
+regex = "1"
+tar = "0.4"
+# test-only (spec 18 item 20 property harness, lane GAP-P): never referenced
+# by any [dependencies] table, only by [dev-dependencies].
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }

@@ -1,0 +1,28 @@
+# PR-SCALE connect_storm configuration (spec 21 section 3, scenario 1).
+#
+# PR-SCALE: reduced workload for per-PR evidence. Results produced with
+# this file carry scale = "pr" and must never be reported as GA-scale
+# evidence. GA parameters live in the crate defaults (1000 workspaces in
+# a 60 s window); change nothing here without re-reading spec 21.
+#
+# Run:
+#   cargo run -p libredev-cli --bin libredev -- loadtest connect_storm \
+#     --config e2e/load/connect_storm.toml
+
+schema_version = 1
+scale = "pr"
+
+[target]
+base_url = "http://127.0.0.1:3001"
+metrics_url = "http://127.0.0.1:9121/metrics"
+# Set to a workspace template that already exists in the target deployment.
+# template_id = "loadtest-template"
+
+[params]
+scenario = "connect_storm"
+workspaces = 40
+parallelism = 8
+connect_window_secs = 10
+hold_secs = 15
+# Thresholds stay at the GA bar; PR-scale shrinks the load, not the spec.
+pubsub_rtt_p99_limit_ms = 150.0

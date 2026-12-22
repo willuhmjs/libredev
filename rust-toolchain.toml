@@ -1,0 +1,6 @@
+# Pinned stable at bootstrap (spec 19 reproducibility); CI and Nix read only
+# this file.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "default"

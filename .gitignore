@@ -1,0 +1,11 @@
+/target
+node_modules
+site/build
+site/out
+dist
+.env
+*.env
+!versions.env
+!deploy/compose/.env.example
+.DS_Store
+*.log

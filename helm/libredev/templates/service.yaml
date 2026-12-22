@@ -1,0 +1,31 @@
+{{- if .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "libredev.fullname" . }}
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+    {{- include "libredev.serverLabels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "libredev.selectorLabels" . | nindent 4 }}
+    {{- include "libredev.serverLabels" . | nindent 4 }}
+  ports:
+    # The one control-plane port (spec 31 F7). Agents dial the in-cluster
+    # DNS name of this service on the same port; the relay rides WSS here.
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+      {{- with .Values.service.nodePort }}
+      nodePort: {{ . }}
+      {{- end }}
+    # No metrics port: the 9121 listener is loopback-only inside the pod
+    # (see the metrics values comment), so a Service route to it could only
+    # fail. The health listener (9120) likewise never leaves the container.
+{{- end }}

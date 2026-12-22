@@ -1,0 +1,29 @@
+# Setup-token overlay: give the control plane a KNOWN initial setup token.
+#
+# The base file deliberately omits LIBREDEV_SETUP_TOKEN so the demo stack
+# boots with the C11 one-time token on stderr. Anything that must script the
+# first-account bootstrap (for example, the seed profile or a local demo
+# script) layers this overlay instead, because the `${VAR:-}` empty-default
+# form is unsafe for this key: an empty configured token suppresses the
+# one-time token AND refuses every bootstrap (authn/service.rs bootstrap_allowed
+# fails closed on an empty expected value), locking the stack out.
+#
+# The required interpolation is therefore a hard parse-time gate: unset or
+# empty fails before any container starts, never producing a stack that
+# cannot be bootstrapped.
+#
+# Run from the repository root and export the token before starting the stack.
+# A local bootstrap script must use the same value.
+#
+#   export LIBREDEV_SETUP_TOKEN="$(openssl rand -hex 32)"
+#   docker compose \
+#     -f deploy/compose/docker-compose.yaml \
+#     -f deploy/compose/dev/docker-compose.setup-token.yaml \
+#     up -d --wait
+
+services:
+  libredev:
+    environment:
+      # Compose interpolates from the shell (or deploy/compose/.env) at
+      # parse time and merges this key into the base service environment.
+      LIBREDEV_SETUP_TOKEN: ${LIBREDEV_SETUP_TOKEN:?set LIBREDEV_SETUP_TOKEN to a non-empty secret before using this overlay}

@@ -1,0 +1,955 @@
+{
+  "provider": {
+    "version": 0,
+    "block": {
+      "description": "Configuration for the bundled libredev provider.",
+      "attributes": [
+        {
+          "name": "url",
+          "type": "string",
+          "description": "libredev server access URL. Defaults to the LIBREDEV_AGENT_URL environment variable.",
+          "required": false,
+          "optional": true,
+          "computed": false,
+          "sensitive": false,
+          "deprecated": false
+        }
+      ],
+      "block_types": []
+    }
+  },
+  "resources": {
+    "libredev_agent": {
+      "version": 0,
+      "block": {
+        "description": "A workspace agent: mints its token locally and never contacts the control plane.",
+        "attributes": [
+          {
+            "name": "url",
+            "type": "string",
+            "description": "Control plane URL the agent dials; defaults to LIBREDEV_AGENT_URL.",
+            "required": false,
+            "optional": true,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "instance_id",
+            "type": "string",
+            "description": "Compute instance identifier this agent belongs to.",
+            "required": false,
+            "optional": true,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "instance_type",
+            "type": "string",
+            "description": "Compute instance type family.",
+            "required": false,
+            "optional": true,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "os",
+            "type": "string",
+            "description": "Agent operating system: linux, windows, macos, freebsd, or openbsd.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "arch",
+            "type": "string",
+            "description": "Agent CPU architecture: amd64, armv7, or arm64.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "env",
+            "type": [
+              "map",
+              "string"
+            ],
+            "description": "Environment variables exported into the agent session.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "startup_script",
+            "type": "string",
+            "description": "Shell command run when the agent starts.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "startup_script_timeout",
+            "type": "string",
+            "description": "Startup script timeout (duration string).",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "shutdown_script",
+            "type": "string",
+            "description": "Shell command run when the workspace stops.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "shutdown_timeout",
+            "type": "string",
+            "description": "Shutdown script timeout (duration string).",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "id",
+            "type": "string",
+            "description": "Agent identifier (UUIDv7, minted at apply).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "token",
+            "type": "string",
+            "description": "Agent authentication token (ldv_ag_..., minted locally at apply).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": true,
+            "deprecated": false
+          },
+          {
+            "name": "init_script",
+            "type": "string",
+            "description": "Bootstrap command that starts the agent in the workspace.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": [
+          {
+            "type_name": "metadata",
+            "nesting": "LIST",
+            "attributes": [
+              {
+                "name": "key",
+                "type": "string",
+                "description": "Metadata key.",
+                "required": true,
+                "optional": false,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "display_name",
+                "type": "string",
+                "description": "Human-readable label.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "script",
+                "type": "string",
+                "description": "Command executed to collect the value.",
+                "required": true,
+                "optional": false,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "timeout",
+                "type": "number",
+                "description": "Collection timeout in seconds.",
+                "required": true,
+                "optional": false,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "interval",
+                "type": "number",
+                "description": "Collection interval in seconds; 0 collects once.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "order",
+                "type": "number",
+                "description": "Display order.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "data_sources": {
+    "libredev_workspace": {
+      "version": 0,
+      "block": {
+        "description": "Metadata for the workspace being built (spec 20 section 3.3).",
+        "attributes": [
+          {
+            "name": "id",
+            "type": "string",
+            "description": "Workspace id (UUID).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "description": "Workspace name.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "transition",
+            "type": "string",
+            "description": "Build transition: start, stop, or destroy.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "start_count",
+            "type": "number",
+            "description": "1 when starting, 0 when stopping; multiply resources by this to gate creation.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "access_url",
+            "type": "string",
+            "description": "Control plane access URL (no trailing slash).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "access_port",
+            "type": "number",
+            "description": "Control plane access port.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "template_id",
+            "type": "string",
+            "description": "Template id.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "template_name",
+            "type": "string",
+            "description": "Template name.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "template_version",
+            "type": "string",
+            "description": "Template version name.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "is_prebuild",
+            "type": "bool",
+            "description": "True while this workspace is an unclaimed prebuild.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "is_prebuild_claim",
+            "type": "bool",
+            "description": "True on the first build after a prebuild claim.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "prebuild_count",
+            "type": "number",
+            "description": "1 while the workspace is an unclaimed prebuild, 0 otherwise.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    },
+    "libredev_workspace_owner": {
+      "version": 0,
+      "block": {
+        "description": "Workspace owner metadata (spec 20 section 3.3).",
+        "attributes": [
+          {
+            "name": "id",
+            "type": "string",
+            "description": "Owner id (UUID).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "description": "Owner username.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "full_name",
+            "type": "string",
+            "description": "Owner friendly name.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "email",
+            "type": "string",
+            "description": "Owner email address.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "login_type",
+            "type": "string",
+            "description": "Owner login type (password, github, oidc, ...).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "ssh_public_key",
+            "type": "string",
+            "description": "Owner SSH public key generated for builds.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "ssh_private_key",
+            "type": "string",
+            "description": "Owner SSH private key generated for builds.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": true,
+            "deprecated": false
+          },
+          {
+            "name": "session_token",
+            "type": "string",
+            "description": "Owner session token injected for this build.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": true,
+            "deprecated": false
+          },
+          {
+            "name": "oidc_access_token",
+            "type": "string",
+            "description": "Owner OIDC access token, when login was OIDC.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": true,
+            "deprecated": false
+          },
+          {
+            "name": "groups",
+            "type": [
+              "list",
+              "string"
+            ],
+            "description": "Names of the owner's groups.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": [
+          {
+            "type_name": "rbac_roles",
+            "nesting": "LIST",
+            "attributes": [
+              {
+                "name": "name",
+                "type": "string",
+                "description": "Role name.",
+                "required": false,
+                "optional": false,
+                "computed": true,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "org_id",
+                "type": "string",
+                "description": "Organization id the role belongs to.",
+                "required": false,
+                "optional": false,
+                "computed": true,
+                "sensitive": false,
+                "deprecated": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "libredev_provisioner": {
+      "version": 0,
+      "block": {
+        "description": "Platform of the host running the provisioner (spec 20 section 3.3).",
+        "attributes": [
+          {
+            "name": "id",
+            "type": "string",
+            "description": "Ephemeral identifier for this read.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "os",
+            "type": "string",
+            "description": "Provisioner host operating system (linux, windows, macos, freebsd, openbsd).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "arch",
+            "type": "string",
+            "description": "Provisioner host CPU architecture (amd64, armv7, arm64).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    },
+    "libredev_parameter": {
+      "version": 0,
+      "block": {
+        "description": "A rich template parameter: schema, resolved value, and validation (spec 20 section 3.3, spec 04 parameter schema).",
+        "attributes": [
+          {
+            "name": "id",
+            "type": "string",
+            "description": "Ephemeral identifier for this read.",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "name",
+            "type": "string",
+            "description": "Parameter name. Changing it re-prompts users for a new value.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "display_name",
+            "type": "string",
+            "description": "Label shown in the UI.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "description",
+            "type": "string",
+            "description": "Help text for the parameter form.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "type",
+            "type": "string",
+            "description": "Value type: string, number, bool, or list(string). Defaults to string.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "form_type",
+            "type": "string",
+            "description": "Form widget: radio, dropdown, input, textarea, slider, checkbox, switch, tagselect, or multiselect.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "styling",
+            "type": "string",
+            "description": "JSON object controlling UI appearance.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "mutable",
+            "type": "bool",
+            "description": "Whether the value may change between builds.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "default",
+            "type": "string",
+            "description": "Default value (string-encoded for every type).",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "icon",
+            "type": "string",
+            "description": "URL of an icon shown with the parameter.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "sensitive",
+            "type": "bool",
+            "description": "Marks the value as secret (encrypted at rest by the control plane).",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "order",
+            "type": "number",
+            "description": "Display order; lowest first.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "ephemeral",
+            "type": "bool",
+            "description": "Value is not preserved between builds.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "optional",
+            "type": "bool",
+            "description": "True when a default is set (the parameter need not be supplied).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "value",
+            "type": "string",
+            "description": "Resolved value (parameter env var beats the default).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": [
+          {
+            "type_name": "option",
+            "nesting": "LIST",
+            "attributes": [
+              {
+                "name": "name",
+                "type": "string",
+                "description": "Option label shown in the UI.",
+                "required": true,
+                "optional": false,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "description",
+                "type": "string",
+                "description": "What selecting this option does.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "value",
+                "type": "string",
+                "description": "Value assigned when selected.",
+                "required": true,
+                "optional": false,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "icon",
+                "type": "string",
+                "description": "Option icon URL.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              }
+            ]
+          },
+          {
+            "type_name": "validation",
+            "nesting": "LIST",
+            "attributes": [
+              {
+                "name": "min",
+                "type": "number",
+                "description": "Minimum for a number parameter.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "min_disabled",
+                "type": "bool",
+                "description": "Helper: true when min is unset.",
+                "required": false,
+                "optional": false,
+                "computed": true,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "max",
+                "type": "number",
+                "description": "Maximum for a number parameter.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "max_disabled",
+                "type": "bool",
+                "description": "Helper: true when max is unset.",
+                "required": false,
+                "optional": false,
+                "computed": true,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "monotonic",
+                "type": "string",
+                "description": "increasing or decreasing (number only).",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "regex",
+                "type": "string",
+                "description": "Regular expression the value must match (string only).",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              },
+              {
+                "name": "error",
+                "type": "string",
+                "description": "Error message when validation fails.",
+                "required": false,
+                "optional": true,
+                "computed": false,
+                "sensitive": false,
+                "deprecated": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "libredev_workspace_tags": {
+      "version": 0,
+      "block": {
+        "description": "Workspace tags for scheduling and prebuild matching (deferred in this build).",
+        "attributes": [
+          {
+            "name": "agent",
+            "type": "string",
+            "description": "Agent whose tags feed workspace filtering.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "tags",
+            "type": [
+              "map",
+              "string"
+            ],
+            "description": "Resolved workspace tags (deferred in this build).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    },
+    "libredev_external_auth": {
+      "version": 0,
+      "block": {
+        "description": "Per-user external authentication (deferred in this build).",
+        "attributes": [
+          {
+            "name": "id",
+            "type": "string",
+            "description": "External auth provider id (for example github, gitlab).",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "access_token",
+            "type": "string",
+            "description": "Access token for the provider (deferred in this build).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": true,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    },
+    "libredev_workspace_preset": {
+      "version": 0,
+      "block": {
+        "description": "Template preset runtime state (deferred in this build; spec 20 section 5.5).",
+        "attributes": [
+          {
+            "name": "name",
+            "type": "string",
+            "description": "Preset name within the template.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "last_run_at",
+            "type": [
+              "map",
+              "string"
+            ],
+            "description": "Times the preset last ran per instance (deferred in this build).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    },
+    "libredev_script_order": {
+      "version": 0,
+      "block": {
+        "description": "Deterministic `libredev_script` execution order (deferred in this build).",
+        "attributes": [
+          {
+            "name": "agent",
+            "type": "string",
+            "description": "Agent the script belongs to.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "script_name",
+            "type": "string",
+            "description": "Script name to order.",
+            "required": true,
+            "optional": false,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
+            "name": "order",
+            "type": "number",
+            "description": "Stable execution order for the script (deferred in this build).",
+            "required": false,
+            "optional": false,
+            "computed": true,
+            "sensitive": false,
+            "deprecated": false
+          }
+        ],
+        "block_types": []
+      }
+    }
+  }
+}

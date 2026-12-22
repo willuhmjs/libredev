@@ -1,0 +1,582 @@
+//! `GET /api/v1/auth/oidc/login` and `GET /api/v1/auth/oidc/callback`
+//! (spec 10 "OIDC RP flow").
+//!
+//! Login mints the one-shot flow state, seals it into the single
+//! `__Host-libredev_oidc_flow` cookie, and answers `302` with the provider
+//! authorization URL. Callback runs the spec-ordered steps: rate limit,
+//! sealed-flow validation, provider-error short-circuit, code exchange,
+//! `id_token` verification (the `openidconnect` crate), optional `UserInfo`
+//! merge, claim mapping with the fail-closed email policy, identity lookup
+//! or provisioning, session issuance, audits. Every exit path (success and
+//! failure) clears the flow cookie; sessions and both endpoints carry
+//! `Cache-Control: no-store`.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Extension, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{Next, from_fn},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tower_http::add_extension::AddExtensionLayer;
+
+use crate::{
+    ApiError, AppState,
+    audit::{AuditAction, AuditEvent, AuditResource, AuditResourceType, AuditUser},
+    authn::{
+        AuthService, cookies,
+        store::{Amr, AuthMethod, Role, UserStatus},
+    },
+    middleware::{ClientIp, request_id::RequestIdExt},
+};
+
+use super::{
+    OidcService, UserinfoMode,
+    claims::{self, ClaimError},
+    flow::{self, FlowState},
+    provider::{AuthorizeRequest, ProviderError, TokenSet},
+    store::{IdpTokens, InMemoryOidcStore, OidcStore, ProvisionError},
+};
+
+/// Callback query shape. Everything is optional because the provider error
+/// case, the missing-`code` case, and route probing all land here and each
+/// must answer its spec-mandated envelope, not a deserialization rejection.
+/// Unknown parameters (`iss`, `session_state`, ...) are accepted and
+/// ignored.
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+impl std::fmt::Debug for CallbackQuery {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CallbackQuery")
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("state", &self.state.as_ref().map(|_| "<redacted>"))
+            .field("error", &self.error)
+            .field("error_description", &self.error_description)
+            .finish()
+    }
+}
+
+/// Login query: optional path-only `redirect` target (sanitized; a host is
+/// never accepted, spec 10).
+#[derive(Debug, Deserialize)]
+pub struct LoginQuery {
+    pub redirect: Option<String>,
+}
+
+/// The OIDC routes (unauthenticated; the 10/min/IP budget is enforced in
+/// the handlers). `auth` supplies the credential store and the first-owner
+/// claim lock shared with `/bootstrap`.
+pub fn oidc_routes(service: Arc<OidcService>, auth: AuthService) -> Router<AppState> {
+    Router::new()
+        .route("/auth/oidc/login", get(login))
+        .route("/auth/oidc/callback", get(callback))
+        .layer(AddExtensionLayer::new(service))
+        .layer(AddExtensionLayer::new(auth))
+        .layer(from_fn(no_store))
+}
+
+/// OIDC routes wired against the application's stores: `user_identities`
+/// through PostgreSQL when a pool is connected (token columns envelope-
+/// encrypted under the deployment keyring; see [`super::store`]), otherwise
+/// an in-memory
+/// identity store linked to the deployment's credential store. Returns
+/// `None` (mount nothing, so the paths answer the 404 envelope) when OIDC
+/// is unconfigured or its effective settings are invalid; configuration
+/// failures are logged, never fatal at boot.
+#[must_use]
+pub fn oidc_routes_for(state: &AppState, auth: &AuthService) -> Option<Router<AppState>> {
+    let oidc = state.config.oidc.as_ref()?;
+    let settings =
+        match super::OidcSettings::from_deployment(oidc, state.config.access_url.as_ref()) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(error = %error, "oidc configuration invalid; routes not mounted");
+                return None;
+            }
+        };
+    let identities: Arc<dyn OidcStore> = match &state.db {
+        Some(pool) => match super::store::envelope_keyring(&state.config) {
+            Some(keyring) => Arc::new(super::store::PgOidcStore::with_keyring(
+                pool.clone(),
+                keyring,
+            )),
+            // No root key (ephemeral development mode): the store warns and
+            // transports tokens as plaintext passthrough.
+            None => Arc::new(super::store::PgOidcStore::new(pool.clone())),
+        },
+        None => Arc::new(InMemoryOidcStore::linked(auth.store().clone())),
+    };
+    let service = match OidcService::new(
+        settings,
+        auth.store().clone(),
+        identities,
+        state.audit.clone(),
+    ) {
+        Ok(service) => Arc::new(service),
+        Err(error) => {
+            tracing::error!(error = %error, "oidc service could not be built; routes not mounted");
+            return None;
+        }
+    };
+    Some(oidc_routes(service, auth.clone()))
+}
+
+async fn login(
+    Extension(service): Extension<Arc<OidcService>>,
+    ClientIp(ip): ClientIp,
+    RequestIdExt(request_id): RequestIdExt,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, ApiError> {
+    service
+        .check_login_rate(&ip.to_string())
+        .map_err(|retry| rate_limited("Too many login attempts.", retry))?;
+    let redirect = flow::sanitize_redirect(query.redirect.as_deref().unwrap_or("/"));
+    let flow = FlowState::new(&redirect, Utc::now()).map_err(|error| {
+        ApiError::from(
+            libredev_common::Error::internal("Could not start the login flow.").with_detail(error),
+        )
+    })?;
+    let location = service
+        .provider()
+        .authorize_url(&AuthorizeRequest { flow: &flow })
+        .await
+        .map_err(provider_error)?;
+    let value =
+        flow::encode_flow_cookie(&service.settings().flow_cookie_key, &flow).map_err(|error| {
+            ApiError::from(
+                libredev_common::Error::internal("Could not start the login flow.")
+                    .with_detail(error),
+            )
+        })?;
+    tracing::info!(%ip, %request_id, "oidc login redirect issued");
+    let mut response = found_redirect(location.as_str());
+    append_cookie(&mut response, &flow::flow_cookie(&value))?;
+    Ok(response)
+}
+
+async fn callback(
+    service: Extension<Arc<OidcService>>,
+    State(state): State<AppState>,
+    auth: AuthService,
+    ClientIp(ip): ClientIp,
+    RequestIdExt(request_id): RequestIdExt,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> Response {
+    let service = Arc::clone(&service.0);
+    let outcome =
+        complete_callback(&service, &state, &auth, &ip.to_string(), &headers, query).await;
+    let mut response = match outcome {
+        Ok(response) => response,
+        Err(error) => {
+            if error.status().is_server_error() {
+                tracing::warn!(%ip, %request_id, code = error.code(), "oidc callback failed");
+            }
+            error.into_response()
+        }
+    };
+    // The flow state is single-use on every outcome (spec 10 "OIDC RP
+    // flow"): clear it whether the login succeeded or was refused.
+    if let Err(error) = append_cookie(&mut response, &flow::clear_flow_cookie()) {
+        return error.into_response();
+    }
+    response
+}
+
+/// The ordered callback steps; the wrapper clears the flow cookie.
+async fn complete_callback(
+    service: &OidcService,
+    state: &AppState,
+    auth: &AuthService,
+    ip: &str,
+    headers: &HeaderMap,
+    query: CallbackQuery,
+) -> Result<Response, ApiError> {
+    service
+        .check_callback_rate(ip)
+        .map_err(|retry| rate_limited("Too many callback attempts.", retry))?;
+
+    // Steps 1/2: sealed, single-use flow state. Missing, tampered, or
+    // expired is an authentication failure, never a redirect to login
+    // (spec 10: the callback is a top-level navigation; a redirect loop
+    // would hide the state).
+    let flow = flow::read_flow_cookie(headers)
+        .and_then(|value| {
+            flow::decode_flow_cookie(&service.settings().flow_cookie_key, &value, Utc::now()).ok()
+        })
+        .ok_or_else(|| {
+            ApiError::from(libredev_common::Error::unauthorized(
+                "Login flow expired or invalid; start the sign-in again.",
+            ))
+        })?;
+    if !flow.state_matches(query.state.as_deref().unwrap_or("")) {
+        return Err(ApiError::from(libredev_common::Error::unauthorized(
+            "Login flow state did not match; start the sign-in again.",
+        )));
+    }
+
+    // Step 3: provider errors short-circuit the exchange with a 400 naming
+    // the error parameter (spec 10 "Provider error responses").
+    if let Some(error) = query.error.as_deref() {
+        let description = query.error_description.as_deref().unwrap_or("none");
+        tracing::warn!(error, description, %ip, "oidc provider reported an authorization error");
+        return Err(ApiError::from(libredev_common::Error::validation(format!(
+            "The identity provider refused the sign-in: {error}"
+        ))));
+    }
+    let code = query.code.as_deref().ok_or_else(|| {
+        ApiError::from(libredev_common::Error::validation(
+            "Callback was missing the authorization code.",
+        ))
+    })?;
+
+    // Step 4/5: exchange and verify the `id_token` (signature, issuer,
+    // audience + azp rule, nonce, expiry, iat skew all run inside the
+    // `openidconnect` provider; see provider.rs).
+    let tokens = service
+        .provider()
+        .exchange(code, &flow.verifier, &flow.nonce)
+        .await
+        .map_err(provider_error)?;
+
+    // Step 6: optional UserInfo merge. The id_token is truth; userinfo only
+    // fills absent fields (spec 10 "Never let userinfo override an
+    // id_token field").
+    let claims = merge_userinfo(service, &tokens).await?;
+
+    // Step 7: claim mapping and the fail-closed email policy.
+    let settings = service.settings();
+    let mapped = claims::extract_claims(
+        &claims,
+        &settings.claims,
+        &settings.allowed_email_domains,
+        settings.ignore_email_verified,
+    )
+    .map_err(claim_error)?;
+
+    // Step 8: identity lookup, provisioning, or refusal.
+    let identities = service.identities();
+    let store = auth.store();
+    let issuer = service.provider().issuer();
+    let existing = identities
+        .find_identity(issuer, &mapped.subject)
+        .await
+        .map_err(ApiError::from)?;
+    let mut provisioned = false;
+    let user = if let Some(identity) = existing {
+        let user = store
+            .find_user_by_id(identity.user_id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::from(libredev_common::Error::forbidden(
+                    "That account cannot sign in with single sign-on.",
+                ))
+            })?;
+        match user.status {
+            UserStatus::Suspended => {
+                return Err(ApiError::from(libredev_common::Error::forbidden(
+                    "That account cannot sign in with single sign-on.",
+                )));
+            }
+            UserStatus::Dormant => store
+                .reactivate_user(user.id)
+                .await
+                .map_err(ApiError::from)?,
+            UserStatus::Active => {}
+        }
+        // Refresh stored claims/tokens on every successful login
+        // (spec 10). Failures are logged, not fatal: the identity and
+        // session are already verified.
+        if let Err(error) = identities
+            .refresh_identity(issuer, &mapped.subject, &idp_tokens(&tokens), &claims)
+            .await
+        {
+            tracing::warn!(%ip, error = %error, "oidc identity refresh write failed");
+        }
+        user
+    } else {
+        // NO email-fallback linking (spec 10): binding by claim email
+        // lets a victim-issued token hijack an existing account. An
+        // unlinked local account with the same email is refused with a
+        // hint at the admin bind path instead.
+        if store
+            .find_user_by_email(&mapped.email)
+            .await
+            .map_err(ApiError::from)?
+            .is_some()
+        {
+            tracing::info!(%ip, "oidc login refused: email matches an unlinked account");
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "That email belongs to an account without a linked identity; \
+                 an administrator must connect them.",
+            )));
+        }
+        provisioned = true;
+        provision(service, auth, &mapped, &claims, &tokens).await?
+    };
+
+    // Step 9: session, audits, redirect. Pending-MFA is not an OIDC login
+    // outcome (spec 10 defers step-up to the admin/MFA modules).
+    let session = auth
+        .issue_session(&user, AuthMethod::Oidc, Amr::empty(), false)
+        .await?;
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    record_login_audit(state, ip, user_agent, &user, &mapped, issuer, provisioned).await;
+
+    let mut response = found_redirect(&flow.redirect);
+    append_cookie(&mut response, &cookies::session_cookie(&session.token))?;
+    if let Some(csrf) = session.csrf_token.as_deref() {
+        append_cookie(&mut response, &cookies::csrf_cookie(csrf))?;
+    }
+    Ok(response)
+}
+
+/// Provision a fresh account for a verified identity (spec 10 order:
+/// first-user-owner, auto-provision flag, collision-suffixed username).
+/// Runs under the same first-owner lock as `/bootstrap`, and
+/// [`OidcStore::provision_user`] keeps the insert itself atomic.
+async fn provision(
+    service: &OidcService,
+    auth: &AuthService,
+    mapped: &claims::MappedClaims,
+    merged_claims: &serde_json::Value,
+    tokens: &TokenSet,
+) -> Result<crate::authn::store::UserRecord, ApiError> {
+    let settings = service.settings();
+    let _guard = auth.inner.bootstrap_lock.lock().await;
+    let is_first = auth.store().count_users().await.map_err(ApiError::from)? == 0;
+    if !is_first && !settings.auto_provision {
+        return Err(ApiError::from(libredev_common::Error::forbidden(
+            "User signups are disabled; an administrator must create the account first.",
+        )));
+    }
+    let role = if is_first { Role::Owner } else { Role::Member };
+    let suffixes = claims::random_suffixes(claims::MAX_USERNAME_ATTEMPTS).map_err(|detail| {
+        ApiError::from(
+            libredev_common::Error::internal("Could not generate a username.").with_detail(detail),
+        )
+    })?;
+    let issuer = service.provider().issuer();
+    for username in claims::candidate_usernames(&mapped.username, suffixes.into_iter()) {
+        match service
+            .identities()
+            .provision_user(
+                &mapped.email,
+                &username,
+                role,
+                issuer,
+                &mapped.subject,
+                &idp_tokens(tokens),
+                merged_claims,
+            )
+            .await
+        {
+            Ok(user) => return Ok(user),
+            Err(ProvisionError::UsernameTaken) => {}
+            Err(ProvisionError::EmailTaken) => {
+                return Err(ApiError::from(libredev_common::Error::forbidden(
+                    "That email belongs to an account without a linked identity; \
+                     an administrator must connect them.",
+                )));
+            }
+            Err(ProvisionError::Failed(error)) => return Err(ApiError::from(error)),
+        }
+    }
+    Err(ApiError::from(libredev_common::Error::conflict(
+        "Could not derive a unique username from the profile; contact an administrator.",
+    )))
+}
+
+/// Merge `UserInfo` claims per `use_userinfo` mode. `Auto` fetches only
+/// when a configured claim field is absent from the (verified) `id_token`
+/// and treats fetch failures as non-fatal; `Always` fails the login if the
+/// fetch fails, because the operator declared the fields required.
+async fn merge_userinfo(
+    service: &OidcService,
+    tokens: &TokenSet,
+) -> Result<serde_json::Value, ApiError> {
+    let settings = service.settings();
+    let wants_userinfo = match settings.use_userinfo {
+        UserinfoMode::Never => false,
+        UserinfoMode::Auto => {
+            let missing_email = claims::claim_path(
+                &tokens.id_token_claims,
+                settings.claims.email_field.as_deref().unwrap_or("email"),
+            )
+            .is_none();
+            let missing_username = settings
+                .claims
+                .username_field
+                .as_deref()
+                .is_some_and(|field| claims::claim_path(&tokens.id_token_claims, field).is_none());
+            missing_email || missing_username
+        }
+        UserinfoMode::Always => true,
+    };
+    if !wants_userinfo {
+        return Ok(tokens.id_token_claims.clone());
+    }
+    let Some(access_token) = tokens.access_token.as_deref() else {
+        if settings.use_userinfo == UserinfoMode::Always {
+            return Err(ApiError::from(libredev_common::Error::unavailable(
+                "The identity provider returned no access token for the userinfo lookup.",
+            )));
+        }
+        return Ok(tokens.id_token_claims.clone());
+    };
+    match service.provider().userinfo(access_token).await {
+        Ok(info) => Ok(claims::merge_claims(&tokens.id_token_claims, Some(&info))),
+        Err(error) if settings.use_userinfo == UserinfoMode::Always => Err(provider_error(error)),
+        Err(error) => {
+            tracing::warn!(error = %error, "oidc userinfo lookup failed; using id_token claims");
+            Ok(tokens.id_token_claims.clone())
+        }
+    }
+}
+
+/// Audit the successful login, plus a `register` event when the login
+/// created the account (spec 10 audit bullets).
+async fn record_login_audit(
+    state: &AppState,
+    ip: &str,
+    user_agent: &str,
+    user: &crate::authn::store::UserRecord,
+    mapped: &claims::MappedClaims,
+    issuer: &str,
+    provisioned: bool,
+) {
+    let actor = AuditUser {
+        id: user.id,
+        username: user.username.clone(),
+        name: user.username.clone(),
+        avatar_url: String::new(),
+        email: user.email.clone(),
+        status: format!("{:?}", user.status).to_lowercase(),
+    };
+    if provisioned {
+        let event = AuditEvent::background(
+            AuditAction::Register,
+            AuditResource::new(AuditResourceType::User, user.id.to_string())
+                .with_target(user.username.clone()),
+        )
+        .with_ip(ip)
+        .with_user_agent(user_agent)
+        .with_actor(actor.clone())
+        .with_additional(json!({"login_type": "oidc", "issuer": issuer}));
+        if let Err(error) = state.audit.record(&event).await {
+            tracing::warn!(error = %error, "oidc register audit record failed");
+        }
+    }
+    let event = AuditEvent::background(
+        AuditAction::Login,
+        AuditResource::new(AuditResourceType::User, user.id.to_string())
+            .with_target(user.username.clone()),
+    )
+    .with_ip(ip)
+    .with_user_agent(user_agent)
+    .with_actor(actor)
+    .with_additional(json!({"login_type": "oidc", "issuer": issuer, "email": mapped.email}));
+    if let Err(error) = state.audit.record(&event).await {
+        tracing::warn!(error = %error, "oidc login audit record failed");
+    }
+}
+
+fn idp_tokens(tokens: &TokenSet) -> IdpTokens {
+    IdpTokens {
+        access_token: tokens.access_token.clone(),
+        refresh_token: tokens.refresh_token.clone(),
+        expiry: tokens.refresh_expires_at,
+    }
+}
+
+fn append_cookie(response: &mut Response, cookie: &str) -> Result<(), ApiError> {
+    let value = HeaderValue::from_str(cookie).map_err(|error| {
+        ApiError::from(
+            libredev_common::Error::internal("Could not set the session cookie.")
+                .with_detail(error),
+        )
+    })?;
+    response.headers_mut().append(header::SET_COOKIE, value);
+    Ok(())
+}
+
+/// A `302 Found` carrying `Location`, as the module contract specifies:
+/// axum 0.8 only ships 303/307/308 helpers, so the OIDC browser handoff
+/// builds the status line directly.
+fn found_redirect(location: &str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+/// `Cache-Control: no-store` on both endpoints: the authorization redirect
+/// embeds one-time state and the callback rides on an authorization code,
+/// so neither may be cached or resumed (spec 10 OIDC hardening).
+async fn no_store(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn rate_limited(message: &str, retry_after: std::time::Duration) -> ApiError {
+    ApiError::from(libredev_common::Error::rate_limited(
+        message,
+        Some(retry_after),
+    ))
+}
+
+/// Provider failures map onto the spec-17 envelope: verification failures
+/// are a bad-login 400, everything else (metadata, transport, exchange) is
+/// a 503 with the technical cause kept in `detail` only.
+fn provider_error(error: ProviderError) -> ApiError {
+    match error {
+        ProviderError::Verification(detail) => ApiError::from(
+            libredev_common::Error::validation(
+                "The identity provider response could not be verified.",
+            )
+            .with_detail(detail),
+        ),
+        other => ApiError::from(
+            libredev_common::Error::unavailable("The identity provider could not be reached.")
+                .with_detail(other),
+        ),
+    }
+}
+
+/// Claim policy refusals are 403 (the token verified; the profile was
+/// refused), with the stable `ClaimError` prose as the message.
+fn claim_error(error: ClaimError) -> ApiError {
+    ApiError::from(libredev_common::Error::forbidden(error.to_string()))
+}
+
+/// Serializable view kept for the future admin "linked identities" panel;
+/// the callback does not return a body (it redirects).
+#[derive(Debug, Serialize)]
+pub struct LinkedIdentityView {
+    pub issuer: String,
+    pub external_id: String,
+    pub linked_at: chrono::DateTime<Utc>,
+}

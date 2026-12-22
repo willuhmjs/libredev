@@ -1,0 +1,352 @@
+---
+# Source: libredev/templates/networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: test-libredev
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: server
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: libredev
+      app.kubernetes.io/instance: test
+      app.kubernetes.io/component: server
+  policyTypes:
+    - Ingress
+  ingress:
+    # The one control-plane port (spec 31 F7).
+    - ports:
+        - port: 3001
+          protocol: TCP
+---
+# Source: libredev/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: test-libredev
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+automountServiceAccountToken: true
+---
+# Source: libredev/templates/secret.yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: test-libredev-config
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: server
+type: Opaque
+stringData:
+  "postgres-url": "postgresql://user:pass@database:5432/libredev"
+---
+# Source: libredev/templates/pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: test-libredev-data
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: server
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: "10Gi"
+  # Empty storageClass (default) omits storageClassName: the cluster default
+  # StorageClass applies. Set "none" to demand a pre-provisioned PV.
+---
+# Source: libredev/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: test-libredev-workspace
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+rules:
+  - apiGroups:
+    - ""
+    resources:
+    - pods
+    - persistentvolumeclaims
+    - secrets
+    - services
+    verbs:
+    - get
+    - list
+    - watch
+    - create
+    - update
+    - patch
+    - delete
+  - apiGroups:
+    - apps
+    resources:
+    - deployments
+    verbs:
+    - get
+    - list
+    - watch
+    - create
+    - update
+    - patch
+    - delete
+---
+# Source: libredev/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: test-libredev-workspace
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+subjects:
+  - kind: ServiceAccount
+    name: test-libredev
+    namespace: test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: test-libredev-workspace
+---
+# Source: libredev/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-libredev
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/component: server
+  ports:
+    # The one control-plane port (spec 31 F7). Agents dial the in-cluster
+    # DNS name of this service on the same port; the relay rides WSS here.
+    - name: http
+      port: 3001
+      targetPort: http
+      protocol: TCP
+    # No metrics port: the 9121 listener is loopback-only inside the pod
+    # (see the metrics values comment), so a Service route to it could only
+    # fail. The health listener (9120) likewise never leaves the container.
+---
+# Source: libredev/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-libredev
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  # The data root is one RWO volume, so rolling updates would wedge the new
+  # pod on an attached-but-held volume; replace the pod instead.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: libredev
+      app.kubernetes.io/instance: test
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: libredev
+        app.kubernetes.io/instance: test
+        app.kubernetes.io/component: server
+      annotations:
+        checksum/postgres-secret: c5dc768557a2cb30b298f32e99320a41d3bda1b525d8ac6f8525bf3a65212bdc
+    spec:
+      serviceAccountName: test-libredev
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        fsGroup: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: "ghcr.io/willuhmjs/libredev:0.1.0"
+          imagePullPolicy: IfNotPresent
+          # The image entrypoint is `libredev`; `server` boots the control
+          # plane on one port (spec 31 F7). Metrics are configured by env.
+          args:
+            - server
+          env:
+            - name: LIBREDEV_HTTP_ADDRESS
+              value: "0.0.0.0:3001"
+            - name: LIBREDEV_PG_CONNECTION_URL
+              valueFrom:
+                secretKeyRef:
+                  name: test-libredev-config
+                  key: "postgres-url"
+          ports:
+            # One published port (spec 31 F7): API, web UI, agents, relay.
+            # The health (9120) and metrics (9121) listeners are loopback-only
+            # inside the container, so they get no containerPort: nothing
+            # outside the pod can reach them and a port claim would be a lie.
+            - name: http
+              containerPort: 3001
+              protocol: TCP
+          # Direct container probe (spec 31 F7): execs the packaged verb
+          # against the loopback health listener, no token, same command as
+          # the image HEALTHCHECK. Exec by necessity: kubelet HTTP probes
+          # target the pod IP and the ops listener is loopback-only by
+          # contract.
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/libredev
+                - --url
+                - http://127.0.0.1:9120
+                - server
+                - healthcheck
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: data
+              mountPath: "/home/libredev/.config/libredev"
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: test-libredev-data
+        - name: tmp
+          emptyDir: {}
+---
+# Source: libredev/templates/migration-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: test-libredev-migrate-1
+  labels:
+    helm.sh/chart: libredev-0.1.0
+    app.kubernetes.io/name: libredev
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: libredev
+    app.kubernetes.io/component: migration
+  annotations:
+    # A bundled database does not exist during a fresh pre-install hook, so
+    # its first migration runs post-install. Upgrades still migrate before
+    # the server changes. The runner serializes overlap with an advisory lock.
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: libredev
+        app.kubernetes.io/instance: test
+        app.kubernetes.io/component: migration
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      serviceAccountName: test-libredev
+      securityContext:
+        fsGroup: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: "ghcr.io/willuhmjs/libredev:0.1.0"
+          imagePullPolicy: IfNotPresent
+          # Packaged migration verb (spec 19); SQL files ship in the image
+          # and LIBREDEV_MIGRATIONS_DIR is baked into its ENV.
+          args:
+            - server
+            - migrate
+          env:
+            - name: LIBREDEV_PG_CONNECTION_URL
+              valueFrom:
+                secretKeyRef:
+                  name: test-libredev-config
+                  key: "postgres-url"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # Keep the CLI's data root writable for the read-only-rootfs
+            # container (XDG default $HOME/.config/libredev, specs 22/11).
+            # The migrate verb itself only needs Postgres, but the CLI may
+            # touch its data root on any code path.
+            - name: home
+              mountPath: /home/libredev/.config/libredev
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}

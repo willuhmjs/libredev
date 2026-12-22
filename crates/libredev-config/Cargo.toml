@@ -1,0 +1,32 @@
+[package]
+name = "libredev-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "TOML, environment, and flag configuration engine with precedence and provenance"
+
+[features]
+default = []
+# clap integration surface for libredev-cli (`--config` arg struct).
+cli = ["dep:clap"]
+
+[dependencies]
+base64 = { workspace = true }
+clap = { workspace = true, optional = true }
+hex = { workspace = true }
+# Not seeded in [workspace.dependencies]; owned here. std::net has no unified
+# IpNet type and trusted_proxies needs one.
+ipnet = "2"
+serde = { workspace = true }
+thiserror = { workspace = true }
+# Not seeded in [workspace.dependencies]; owned here (spec 11 chose TOML).
+toml = "1.1"
+url = { workspace = true }
+# Not seeded in [workspace.dependencies]; owned here, matching the pattern in
+# libredev-crypto: secret key material must zeroize on drop.
+zeroize = "1"
+
+[lints]
+workspace = true

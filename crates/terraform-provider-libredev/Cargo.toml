@@ -1,0 +1,57 @@
+[package]
+name = "terraform-provider-libredev"
+description = "Bundled libredev OpenTofu/Terraform provider (spec 20 section 5.4/5.5): mints libredev_agent tokens locally and serves tfplugin6 over loopback gRPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "terraform_provider_libredev"
+path = "src/lib.rs"
+
+[[bin]]
+name = "terraform-provider-libredev"
+path = "src/main.rs"
+
+[dependencies]
+futures = { workspace = true }
+libredev-agent-token = { path = "../libredev-agent-token" }
+prost = { workspace = true }
+# google/protobuf/timestamp.proto is imported by the vendored tfplugin6.proto.
+prost-types = "0.14"
+# Data-source parameter env names are `LIBREDEV_PARAMETER_<sha256hex(name)>`
+# exactly as `JobContext::parameter_env_name` in the bridge hashes them.
+sha2 = { workspace = true }
+# `libredev_parameter` validation.regex is enforced at read time like the
+# reference; the `regex` crate is RE2-family like the reference's Go regexp.
+regex = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+# TcpListenerStream for serve_with_incoming_shutdown (same as provisionerd).
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { workspace = true, features = ["tls-ring"] }
+base64 = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+tonic-prost = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+# Same codegen stack as crates/libredev-proto: tonic-prost-build with a
+# bundled protoc binary so codegen needs no system protoc (CI reproducibility).
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+# The auto-MTLS tests mimic the go-plugin host's BYTE-EQUALITY leaf pinning
+# (webpki rejects the plugin's CA:true self-signed leaf as an end-entity, so
+# chain verification cannot express what a real launcher does). rustls is the
+# same 0.23 crate tonic's tls-ring feature builds; default-features stays off
+# so no aws-lc provider sneaks into the build graph.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

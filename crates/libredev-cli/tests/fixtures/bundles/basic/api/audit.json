@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {
+      "time": "2026-01-02T10:00:00Z",
+      "resource_type": "template",
+      "resource_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "action": "create",
+      "workspace_name": ""
+    }
+  ]
+}

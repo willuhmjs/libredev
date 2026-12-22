@@ -1,0 +1,29 @@
+# PR-SCALE stream_fanout configuration (spec 21 section 3, scenario 3).
+#
+# PR-SCALE: reduced workload for per-PR evidence. Results produced with
+# this file carry scale = "pr" and must never be reported as GA-scale
+# evidence. GA parameters live in the crate defaults (5000 watchers over
+# 500 workspaces at 100 transitions/s); change nothing here without
+# re-reading spec 21.
+#
+# Run:
+#   cargo run -p libredev-cli --bin libredev -- loadtest stream_fanout \
+#     --config e2e/load/stream_fanout.toml
+
+schema_version = 1
+scale = "pr"
+
+[target]
+base_url = "http://127.0.0.1:3001"
+metrics_url = "http://127.0.0.1:9121/metrics"
+# Set to a workspace template that already exists in the target deployment.
+# template_id = "loadtest-template"
+
+[params]
+scenario = "stream_fanout"
+watchers = 24
+replicas = 2
+workspaces = 8
+transitions_per_s = 10
+duration_secs = 20
+parallelism = 8

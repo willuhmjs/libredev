@@ -1,0 +1,20 @@
+# Stub; dependency groupings and pinning policy refined alongside the deps job
+# in spec 19 section 7. The /site entry activates once the SvelteKit app lands.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns:
+          - "*"
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: "/site"
+    schedule:
+      interval: weekly

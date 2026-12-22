@@ -1,0 +1,30 @@
+apiVersion: v2
+name: libredev
+description: |
+  The libredev control plane: API, web UI, agent endpoints, and the embedded
+  relay, all on one port (spec 31 F7). PostgreSQL 17 can be bundled for
+  evaluation or supplied externally; schema migrations use a hook Job by default.
+type: application
+# Chart version tracks the chart independently; appVersion is the default
+# image tag when image.tag is empty.
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/willuhmjs/libredev
+sources:
+  - https://github.com/willuhmjs/libredev
+keywords:
+  - development-environments
+  - developer-tools
+  - postgresql
+annotations:
+  licenses: AGPL-3.0-only
+  category: DeveloperTools
+  artifacthub.io/license: AGPL-3.0-only
+  artifacthub.io/category: developer-tools
+  artifacthub.io/containsSecurityUpdates: "false"
+  artifacthub.io/links: |
+    - name: Source
+      url: https://github.com/willuhmjs/libredev
+    - name: Issues
+      url: https://github.com/willuhmjs/libredev/issues

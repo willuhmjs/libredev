@@ -1,0 +1,10 @@
+version: 1
+name: docker-devcontainer
+description: >-
+  A local Docker workspace whose parent agent hosts one devcontainer child
+  agent built from the devcontainer.json config shipped with this template.
+icon: /icon/docker.svg
+tags: [linux, docker, devcontainer]
+ignore:
+  - .terraform
+  - "*.tfstate*"

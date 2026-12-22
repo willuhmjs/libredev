@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://libredev.dev/schemas/loadtest-result-1.json",
+  "title": "libredev loadtest result document (schema_version 1)",
+  "description": "One result document produced by libredev-loadtest (spec 21 section 3). Produced by --output; PR-SCALE documents carry environment.scale = \"pr\" and are never GA evidence.",
+  "type": "object",
+  "required": ["schema_version", "environment", "aggregate", "scenarios"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "environment": { "$ref": "#/$defs/environment" },
+    "aggregate": { "$ref": "#/$defs/aggregate" },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/scenario" }
+    }
+  },
+  "$defs": {
+    "check_status": {
+      "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]
+    },
+    "coverage": {
+      "enum": ["complete", "partial", "blocked"]
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "harness_version",
+        "build_digest",
+        "config_hash",
+        "config_path",
+        "scenario",
+        "scale",
+        "base_url",
+        "run_tag",
+        "started_at",
+        "finished_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "harness_version": { "type": "string" },
+        "build_digest": {
+          "type": "string",
+          "description": "Build digest under test (--digest / LIBREDEV_LOADTEST_BUILD_DIGEST); \"unknown\" is never sufficient for GA evidence."
+        },
+        "config_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "config_path": { "type": ["string", "null"] },
+        "scenario": {
+          "enum": [
+            "connect_storm",
+            "reconnect_churn",
+            "stream_fanout",
+            "log_stream",
+            "notify_burst",
+            "rollup_under_load",
+            "replica_failure",
+            "metadata_batch"
+          ]
+        },
+        "scale": {
+          "type": "string",
+          "description": "\"pr\" or \"ga\" (free-form labels allowed for tracked experiments). PR-SCALE results are never GA evidence.",
+          "minLength": 1
+        },
+        "base_url": { "type": ["string", "null"] },
+        "run_tag": {
+          "type": "string",
+          "description": "Unique per-run tag; all resources created by the run embed it and are cleaned up unconditionally."
+        },
+        "started_at": { "type": "string", "format": "date-time" },
+        "finished_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "aggregate": {
+      "type": "object",
+      "required": ["status", "exit_code"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "$ref": "#/$defs/check_status" },
+        "exit_code": {
+          "enum": [0, 1, 2],
+          "description": "0 PASS, 1 FAIL, 2 BLOCKED (including scenario abort and unsupported product dependencies)."
+        }
+      }
+    },
+    "scenario": {
+      "type": "object",
+      "required": ["scenario", "scale", "status", "coverage", "checks", "metrics", "cleanup"],
+      "additionalProperties": false,
+      "properties": {
+        "scenario": {
+          "enum": [
+            "connect_storm",
+            "reconnect_churn",
+            "stream_fanout",
+            "log_stream",
+            "notify_burst",
+            "rollup_under_load",
+            "replica_failure",
+            "metadata_batch"
+          ]
+        },
+        "scale": { "type": "string", "minLength": 1 },
+        "status": { "$ref": "#/$defs/check_status" },
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/check" }
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/metric_summary" }
+        },
+        "cleanup": { "$ref": "#/$defs/cleanup" },
+        "error": {
+          "type": "string",
+          "description": "Present only when the scenario aborted or exceeded its time budget; such runs report status BLOCKED."
+        }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["name", "threshold", "observed", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "threshold": {
+          "type": "string",
+          "description": "Human-readable threshold, e.g. \"<= 30 s\" or the C14 label \"BLOCKED - C14: NOT RUN - unsupported product dependency\"."
+        },
+        "observed": { "type": ["number", "null"] },
+        "status": { "$ref": "#/$defs/check_status" },
+        "detail": { "type": "string" }
+      }
+    },
+    "metric_summary": {
+      "type": "object",
+      "required": ["count", "min", "mean", "p50", "p99", "max"],
+      "additionalProperties": false,
+      "properties": {
+        "count": { "type": "integer", "minimum": 0 },
+        "min": { "type": "number" },
+        "mean": { "type": "number" },
+        "p50": { "type": "number" },
+        "p99": { "type": "number" },
+        "max": { "type": "number" }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "required": ["released", "failed", "failures"],
+      "additionalProperties": false,
+      "properties": {
+        "released": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "failures": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    }
+  }
+}

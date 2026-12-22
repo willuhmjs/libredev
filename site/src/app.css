@@ -1,0 +1,57 @@
+@import 'tailwindcss';
+
+/*
+ * Tailwind 4 utility bindings. Inline reference entries generate utilities without
+ * emitting these color properties. Keys that collide with canonical properties
+ * use shim aliases rather than self-references, so canonical values stay authoritative.
+ */
+@theme inline reference {
+	--color-canvas: var(--ld-bg);
+	--color-surface: var(--ld-surface);
+	--color-surface-raised: var(--ld-surface-raised);
+	--color-content: var(--color-ink);
+	--color-content-muted: var(--color-ink-muted);
+	--color-content-faint: var(--color-ink-muted);
+	--color-line: var(--color-border);
+	--color-accent: var(--color-brand);
+	--color-action: var(--ld-action);
+	--color-action-hover: var(--ld-action-hover);
+	--color-action-contrast: var(--ld-action-contrast);
+	--color-action-subtle: var(--color-surface-sunken);
+	--font-sans: var(--font-ui);
+	--font-code: var(--font-mono);
+}
+
+@layer base {
+	html {
+		font-family: var(--ld-font-sans);
+		-webkit-font-smoothing: antialiased;
+	}
+
+	body {
+		background-color: var(--ld-bg);
+		color: var(--ld-text);
+	}
+
+	code,
+	pre,
+	kbd,
+	samp {
+		font-family: var(--ld-font-mono);
+	}
+}
+
+@keyframes toast-in {
+	from {
+		opacity: 0;
+		transform: translateY(8px) scale(0.98);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+.toast-item {
+	animation: toast-in var(--ld-duration-base) var(--ld-ease-out);
+}

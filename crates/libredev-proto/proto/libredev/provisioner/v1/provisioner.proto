@@ -1,0 +1,121 @@
+syntax = "proto3";
+
+package libredev.provisioner.v1;
+
+import "libredev/provisioner/v1/provisioner_daemon.proto";
+
+// Internal provisioner service: daemon <-> provisioner implementation
+// (Terraform bridge built-in, or an external binary over a unix socket).
+// The daemon always opens with Config, then requests in one of these
+// orders: Init -> Parse, Init -> Plan -> Graph, Init -> Plan -> Apply ->
+// Graph. CancelRequest may be interleaved at any time; the provisioner
+// must respond with the complete message for the in-flight request.
+service Provisioner {
+  rpc Session(stream Request) returns (stream Response);
+}
+
+message Request {
+  oneof request {
+    Config config = 1;
+    InitRequest init = 2;
+    ParseRequest parse = 3;
+    PlanRequest plan = 4;
+    ApplyRequest apply = 5;
+    GraphRequest graph = 6;
+    CancelRequest cancel = 7;
+  }
+}
+
+message Response {
+  oneof response {
+    Log log = 1;
+    ConfigComplete config = 2;
+    InitComplete init = 3;
+    ParseComplete parse = 4;
+    PlanComplete plan = 5;
+    ApplyComplete apply = 6;
+    GraphComplete graph = 7;
+  }
+}
+
+message Config {
+  LogLevel provisioner_log_level = 1;
+  string template_id = 2;
+  string template_version_id = 3;
+}
+
+message ConfigComplete {
+  string error = 1;
+}
+
+message InitRequest {
+  bytes template_source_archive = 1;
+  bool omit_module_files = 2;
+  bytes initial_module_tar_hash = 3;
+}
+
+message InitComplete {
+  string error = 1;
+  repeated Timing timings = 2;
+  repeated Module modules = 3;
+  reserved 4; // was FileRef module_files; refs only exist after daemon upload
+  bytes module_files_hash = 5;      // sha256 of module_archive; empty when omitted
+  bytes module_archive = 6;         // module tar bytes; the daemon transport uploads via UploadFile
+}
+
+message ParseRequest {}
+
+message ParseComplete {
+  string error = 1;
+  repeated TemplateVariable template_variables = 2;
+  bytes readme = 3;
+  map<string, string> workspace_tags = 4;
+}
+
+message PlanRequest {
+  Metadata metadata = 1;
+  repeated VariableValue rich_parameter_values = 2;
+  repeated VariableValue variable_values = 3;
+  repeated VariableValue previous_parameter_values = 4;
+  bytes state = 5;
+}
+
+message PlanComplete {
+  string error = 1;
+  repeated Timing timings = 2;
+  bytes plan = 3;                     // plan artifact stays in the session
+  double daily_cost = 4;
+  repeated ResourceReplacement resource_replacements = 5;
+}
+
+message ApplyRequest {
+  Metadata metadata = 1;
+}
+
+message ApplyComplete {
+  bytes state = 1;
+  string error = 2;
+  repeated Timing timings = 3;
+}
+
+message GraphRequest {
+  Metadata metadata = 1;
+  GraphSource source = 2;
+}
+
+message GraphComplete {
+  string error = 1;
+  repeated Timing timings = 2;
+  repeated Resource resources = 3;
+  repeated RichParameter parameters = 4;
+  repeated Preset presets = 5;
+  bool has_external_agents = 6;
+}
+
+message CancelRequest {}
+
+enum GraphSource {
+  GRAPH_SOURCE_UNSPECIFIED = 0;
+  GRAPH_SOURCE_PLAN = 1;
+  GRAPH_SOURCE_STATE = 2;
+}

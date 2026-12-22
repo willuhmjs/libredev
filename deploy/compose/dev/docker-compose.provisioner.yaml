@@ -1,0 +1,191 @@
+# Provisioner daemon overlay: wire the missing daemon plane so template
+# imports and workspace builds actually execute instead of sitting pending.
+#
+# Why an overlay (not the base file): the base stack is deliberately
+# tokenless and minimal (see the C11 header in ../docker-compose.yaml), and
+# a PSK without a daemon (or a daemon without a PSK) is a silently broken
+# stack. Same discipline as dev/docker-compose.setup-token.yaml: anything
+# that needs a secret is a separate, explicitly layered file whose required
+# interpolation is a hard parse-time gate. Unset OR empty
+# LIBREDEV_PROVISIONER_PSK fails `docker compose config` before any
+# container starts; the `${VAR:-}` empty-default form is banned here because
+# an empty PSK aborts server boot (provisionerd_host::PskHostAuth::new
+# rejects a malformed token, boot.rs BootError::DaemonPlane) and exits the
+# daemon (provisioner_daemon "token is read from stdin only" bail).
+#
+# Token flow (spec 06 "Auth handshake", deployment PSK shape):
+#   - The server starts its daemon plane (tonic gRPC) on
+#     provisioner.daemon_address ONLY when provisioner.psk is configured
+#     (boot.rs assemble). The plane authenticates with constant-time match
+#     against that same PSK (provisionerd_host::PskHostAuth).
+#   - The daemon verb reads its token from LIBREDEV_PROVISIONER_PSK (or
+#     --token-stdin / LIBREDEV_PROVISIONER_PSK_FILE); there is no --token
+#     flag by design (argv is world-readable). One value, both containers.
+#   - The PSK must be a well-formed provisioner token, not a bare secret:
+#     ldv_pr_<id12 alphanumeric>_<secret43 base64url>. Generate one:
+#       ldv_pr_$(openssl rand -hex 6)_$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+#     A malformed value fails LOUD: the server aborts boot with
+#     "provisioner.psk is not a valid provisioner token" and the daemon
+#     exits with "the provisioner token is malformed".
+#
+# Why `network_mode: service:libredev` (not a normal compose network):
+#   - The daemon plane serves PLAINTEXT gRPC on 127.0.0.1:9123 inside the
+#     server container (default provisioner.daemon_address; the plane has no
+#     TLS material server-side yet).
+#   - The daemon client refuses plaintext http:// to any non-loopback host
+#     (provisionerd/src/serve.rs endpoint(): "plaintext daemon transport is
+#     restricted to loopback URLs"), so `http://libredev:9123` is a fatal
+#     config error, not a retryable one.
+#   - Sharing the server's network namespace is therefore the only
+#     compose-side wiring that satisfies both constraints: the daemon dials
+#     http://127.0.0.1:9123 (loopback, allowed). It also inherits the
+#     server's loopback for the LIBREDEV_URL provider callbacks the job
+#     metadata carries (LIBREDEV_ACCESS_URL defaults to a localhost URL the
+#     server itself serves on 0.0.0.0:3001).
+#
+# Packaging contract (compose side is done; blockers 1-2 are closed in the
+# tree):
+#   1. The published ghcr runtime image ships NO OpenTofu binary and NO
+#      terraform-provider-libredev; `provisioner daemon` hard-exits with
+#      "no supported Terraform/OpenTofu CLI to serve with" before it ever
+#      dials. CLOSED: the Dockerfile `provisionerd` target ships both, in
+#      PATH, with LIBREDEV_PROVIDER_BIN set so the CLI hands the bundled
+#      provider to the bridge (tofu filesystem mirror, golden-path shape).
+#      Build it with dev/docker-compose.build.yaml (pins
+#      LIBREDEV_PROVISIONER_IMAGE), or point LIBREDEV_PROVISIONER_IMAGE at
+#      a published provisionerd image. The ghcr control-plane image stays
+#      tofu-free by design.
+#   2. CLOSED: the CLI declares an organization (--organization, or
+#      LIBREDEV_ORGANIZATION, defaulted to "default" by this overlay) and
+#      the server canonicalizes it against its organizations table
+#      (service.rs identity() -> DbStore::resolve_organization_id). An
+#      unknown declaration fails with FailedPrecondition; a deployment
+#      whose initial setup has not run yet keeps the daemon retrying
+#      (loudly) until the first account creates "default".
+#
+# Layering order: place this file BEFORE dev/docker-compose.build.yaml
+# (compose is last-file-wins per key; the build overlay must be able to
+# re-pin the provisionerd image to the locally built tag):
+#   -f docker-compose.yaml \
+#   -f dev/docker-compose.provisioner.yaml \
+#   -f dev/docker-compose.build.yaml \
+#   -f dev/docker-compose.setup-token.yaml
+#
+# Organization: the daemon declares "default" (the organization the first
+# account creates during initial setup, crates/libredev-server bootstrap).
+# Override for other deployments with LIBREDEV_ORGANIZATION in .env; the
+# compose default stays in front so the compose path needs no .env entry.
+
+services:
+  libredev:
+    environment:
+      # Deployment PSK; also the daemon plane's auth secret. Hard gate:
+      # unset or empty stops compose at parse time (see header).
+      LIBREDEV_PROVISIONER_PSK: ${LIBREDEV_PROVISIONER_PSK:?set LIBREDEV_PROVISIONER_PSK to a well-formed ldv_pr_ token before using the provisioner overlay}
+      # Restate the binding default so this file documents the exact port
+      # the daemon dials. Loopback bind is intentional (see header).
+      LIBREDEV_PROVISIONER_DAEMON_ADDRESS: 127.0.0.1:9123
+
+  # The daemon plane half of the stack. Provisioner-capable image (the
+  # Dockerfile `provisionerd` target: runtime + OpenTofu + the provider
+  # bundle), different command (the binary is the CLI too; spec 06
+  # "Deployment shapes"). Override the ref when publishing to a different
+  # registry; keep it in sync with dev/docker-compose.build.yaml.
+  provisionerd:
+    image: ${LIBREDEV_PROVISIONER_IMAGE:-${LIBREDEV_IMAGE:-ghcr.io/willuhmjs/libredev}:${LIBREDEV_VERSION:-latest}}
+    restart: unless-stopped
+    depends_on:
+      libredev:
+        condition: service_healthy
+    # Shares the control plane's network namespace: the daemon plane binds
+    # the server's loopback and the daemon client only permits plaintext
+    # http on loopback URLs (header). Consequently this service declares no
+    # compose networks and publishes nothing; it reaches the host Docker
+    # daemon through the socket mount below instead, which is also how the
+    # workspace containers it plans become siblings on the
+    # `libredev-workspaces` network.
+    network_mode: "service:libredev"
+    # Distroless has no shell: exec the packaged CLI directly. The token is
+    # delivered via the environment (never argv); --server-url is the
+    # in-container daemon plane, loopback and plaintext by design here.
+    entrypoint:
+      [
+        "/usr/local/bin/libredev",
+        "provisioner",
+        "daemon",
+        "--server-url",
+        "http://127.0.0.1:9123",
+        "--name",
+        "libredev-compose-daemon",
+        "--provisioner",
+        "terraform",
+        # The compose bootstrap organization (created by the first account
+        # during initial setup). The server validates it; unknown names fail
+        # the daemon loudly instead of queueing forever.
+        "--organization",
+        "default",
+      ]
+    environment:
+      # Same value as the server's PSK (parse-time interpolated, identical
+      # gate text so a typo names itself).
+      LIBREDEV_PROVISIONER_PSK: ${LIBREDEV_PROVISIONER_PSK:?set LIBREDEV_PROVISIONER_PSK to a well-formed ldv_pr_ token before using the provisioner overlay}
+      # Daemon liveness HTTP listener. 9122 is the spec 17 provisioner
+      # health port; 9120/9121 belong to the server in this shared
+      # namespace.
+      LIBREDEV_PROVISIONER_HEALTHCHECK_ADDRESS: 127.0.0.1:9122
+      # Agent bootstrap scripts (spec 20 section 5.5): the provider renders
+      # libredev_agent.init_script from LIBREDEV_AGENT_SCRIPT_<OS>_<ARCH>
+      # (bridge passthrough, the intended trusted-daemon injection path).
+      # The workspace image (Dockerfile workspace-image stage) ships the
+      # agent binaries, so the bootstrap just execs the agent against the
+      # build's access URL. $$ escapes compose interpolation; the provider
+      # substitutes ${ACCESS_URL}, and the template rewrites localhost to
+      # host.docker.internal so the container reaches the published port.
+      # The http dev server needs the insecure-agent opt-in.
+      LIBREDEV_AGENT_SCRIPT_LINUX_ARM64: |
+        #!/bin/sh
+        export LIBREDEV_AGENT_URL='$${ACCESS_URL}'
+        export LIBREDEV_AGENT_ALLOW_INSECURE=1
+        # Terminal dials ride the mesh (spec 37): join it, and advertise a
+        # direct endpoint on the shared workspace network the server also
+        # sits on (deploy/compose `libredev-workspaces`). The relay data
+        # plane is unwired, so an agent without a direct endpoint is
+        # undialable and terminals fail closed with 503. Non-privileged
+        # container, so the listener binds a high port.
+        export LIBREDEV_AGENT_MESH=1
+        export LIBREDEV_AGENT_MESH_LISTEN=0.0.0.0:9090
+        export LIBREDEV_AGENT_MESH_ENDPOINTS="$(hostname -i):9090"
+        exec libredev_agent
+      LIBREDEV_AGENT_SCRIPT_LINUX_AMD64: |
+        #!/bin/sh
+        export LIBREDEV_AGENT_URL='$${ACCESS_URL}'
+        export LIBREDEV_AGENT_ALLOW_INSECURE=1
+        export LIBREDEV_AGENT_MESH=1
+        export LIBREDEV_AGENT_MESH_LISTEN=0.0.0.0:9090
+        export LIBREDEV_AGENT_MESH_ENDPOINTS="$(hostname -i):9090"
+        exec libredev_agent
+      # The provisionerd image puts tofu and terraform-provider-libredev in
+      # PATH and bakes LIBREDEV_PROVIDER_BIN; only needed when pointing
+      # LIBREDEV_PROVISIONER_IMAGE at a custom build:
+      # LIBREDEV_TOFU_BIN: /path/to/host/tofu
+      # LIBREDEV_PROVIDER_BIN: target/debug/terraform-provider-libredev
+    # The daemon serves no health endpoint; without this it would inherit
+    # the runtime image's server healthcheck (`server healthcheck` verb),
+    # which can never pass in this container and would trip
+    # depends_on: service_healthy.
+    healthcheck:
+      disable: true
+    volumes:
+      # The docker provider in the template talks to this socket to create
+      # the workspace containers. Root-equivalent mount: same trust posture
+      # and same host as the server's mount (security banner in
+      # ../docker-compose.yaml). Trusted hosts only.
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Same socket-group posture as the `libredev` service: the daemon runs
+    # as uid 1000 and needs the host docker group on Linux. Primary group 0
+    # additionally covers Docker Desktop VMs, where /var/run/docker.sock is
+    # root:root 0660; on stock Linux the DOCKER_GID supplementary group
+    # covers the socket instead.
+    user: "1000:0"
+    group_add:
+      - "${DOCKER_GID:-999}"

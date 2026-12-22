@@ -1,0 +1,1447 @@
+//! Full `libredev` clap derive tree (specs 11, 22 §3.5, 13 (c)).
+//!
+//! Layout follows spec 22's `libredev <group> <action>` form: no workspace
+//! verbs at top level, `workspace` aliased `ws`, and no `license` command
+//! ever. Global flags exist on the root parser with `global = true` so
+//! `ProxyCommand` invocations can repeat them after the subcommand.
+
+use std::path::PathBuf;
+
+use clap::{
+    Arg, ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
+use clap_complete::Shell;
+
+use crate::configssh::WaitPolicy;
+
+/// The `libredev` command line.
+#[derive(Debug, Parser)]
+#[command(
+    name = "libredev",
+    version,
+    about = "libredev: self-hosted developer workspaces"
+)]
+pub struct Cli {
+    /// Global flags accepted by every command
+    #[command(flatten)]
+    pub global: GlobalArgs,
+    /// Command to run
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+impl Cli {
+    /// Fresh `clap::Command` for completion generation and help rendering.
+    #[must_use]
+    pub fn command_tree() -> clap::Command {
+        <Self as CommandFactory>::command()
+    }
+}
+
+/// Global flags (spec 11 "Global flags"); precedence is
+/// flag > env > session file > default.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool per global CLI flag"
+)]
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Global Options")]
+pub struct GlobalArgs {
+    /// Control plane URL (falls back to `LIBREDEV_URL`, then the session file)
+    #[arg(long, value_name = "URL", global = true)]
+    pub url: Option<String>,
+    /// Session token (falls back to `LIBREDEV_SESSION_TOKEN`, then the session
+    /// file)
+    #[arg(long, value_name = "TOKEN", global = true)]
+    pub token: Option<String>,
+    /// Session/config directory (default ~/.config/libredev)
+    #[arg(long, value_name = "DIR", global = true)]
+    pub global_config: Option<PathBuf>,
+    /// Extra request header as KEY=VALUE (repeatable)
+    #[arg(long, value_name = "KEY=VALUE", global = true)]
+    pub header: Vec<String>,
+    /// Command that prints extra headers, refreshed on expiry
+    #[arg(long, value_name = "COMMAND", global = true)]
+    pub header_command: Option<String>,
+    /// Do not open a browser automatically
+    #[arg(long, global = true)]
+    pub no_open: bool,
+    /// Suppress client/server version skew warnings
+    #[arg(long, global = true)]
+    pub no_version_warning: bool,
+    /// Force TTY behavior (prompts, colors)
+    #[arg(long, global = true)]
+    pub force_tty: bool,
+    /// Increase verbosity (repeatable)
+    #[arg(short = 'v', long, action = clap::ArgAction::Count, global = true)]
+    pub verbose: u8,
+    /// Do not attempt peer-to-peer workspace connections
+    #[arg(long, global = true)]
+    pub disable_direct_connections: bool,
+    /// Custom CA bundle for control-plane TLS
+    #[arg(long, value_name = "FILE", global = true)]
+    pub client_tls_ca_file: Option<PathBuf>,
+    /// Store session tokens in the OS keyring (reserved; file storage in v1)
+    #[arg(long, global = true)]
+    pub use_keyring: bool,
+}
+
+/// The command tree. Groups mirror spec 22 §3.5.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum Command {
+    /// Run the libredev control plane server
+    Server(Box<ServerArgs>),
+    /// Authenticate against a deployment and store the session
+    Login(LoginArgs),
+    /// Delete the stored session token
+    Logout,
+    /// Show the identity and session behind the current token
+    Whoami,
+    /// Manage workspaces
+    #[command(visible_alias = "ws")]
+    Workspace(Box<WorkspaceArgs>),
+    /// Author, upload, and list templates
+    Templates(Box<TemplatesArgs>),
+    /// List and forward workspace ports
+    Ports(PortsArgs),
+    /// Forward a workspace port to a local port
+    #[command(visible_alias = "pf")]
+    PortForward(PortForwardArgs),
+    /// Write the managed block into the SSH config
+    ConfigSsh(Box<ConfigSshArgs>),
+    /// Connect to a workspace over SSH (used by `ProxyCommand`)
+    #[command(hide = true)]
+    Ssh(Box<SshArgs>),
+    /// Check reachability and latency to a workspace
+    Netcheck,
+    /// Ping a workspace agent over the mesh
+    Ping(PingArgs),
+    /// Measure bandwidth to a workspace agent
+    Speedtest(SpeedtestArgs),
+    /// Manage API tokens
+    Tokens(TokensArgs),
+    /// Manage users
+    Users(UsersArgs),
+    /// Manage groups
+    Groups(GroupsArgs),
+    /// Manage organizations
+    Organizations(OrganizationsArgs),
+    /// Manage RBAC roles
+    Roles(RolesArgs),
+    /// Manage RBAC policies
+    Policies(PoliciesArgs),
+    /// Check RBAC permissions
+    Permissions(PermissionsArgs),
+    /// Manage vault secrets
+    Secrets(SecretsArgs),
+    /// Test notification methods
+    Notifications(NotificationsArgs),
+    /// Query the audit log
+    Audit(AuditArgs),
+    /// Deployment insights
+    Insights(InsightsArgs),
+    /// Check connectivity, session, and server health (spec 17 section 2.2)
+    Doctor(DoctorArgs),
+    /// Print a redacted troubleshooting bundle (spec 17 section 2.5)
+    Support(SupportArgs),
+    /// Run an edge (workspace proxy) process
+    Edge(EdgeArgs),
+    /// Run and inspect provisioner daemons
+    Provisioner(ProvisionerArgs),
+    /// Import data from other deployments
+    #[command(hide = true)]
+    Migrate(MigrateArgs),
+    /// Print the installed CLI version (no self-update channel exists)
+    Update,
+    /// Print the CLI version
+    Version(VersionArgs),
+    /// Generate a shell completion script
+    Completion(CompletionArgs),
+}
+
+/// `libredev server`: flags mirror the `libredev-config` override table
+/// (names from `libredev_config::flag_names()`), so every flag reaches the
+/// config engine's flag > env > file > default precedence.
+#[derive(Debug)]
+pub struct ServerArgs {
+    /// Shared `--config` file argument from the config engine.
+    pub config: libredev_config::cli::ConfigArgs,
+    /// Write the resolved configuration to this file (or `-` for stdout) and
+    /// exit without booting.
+    pub write_config: Option<PathBuf>,
+    /// Print each server option's value source (flag/env/file/default) and
+    /// exit without booting (spec 11 `--debug-options`).
+    pub debug_options: bool,
+    /// Server subcommands.
+    pub command: Option<ServerCommand>,
+    flags: Vec<(String, String)>,
+}
+
+impl ServerArgs {
+    /// Parsed flags as `(long-name, value)` pairs for
+    /// `libredev_config::ConfigLoader::flags`. Unset flags are absent, so the
+    /// engine's env/file/default layers still apply.
+    #[must_use]
+    pub fn to_flags(&self) -> Vec<(String, String)> {
+        self.flags.clone()
+    }
+}
+
+fn server_flag_aliases(flag: &str) -> &'static [&'static str] {
+    match flag {
+        "wildcard-access-url" => &["wildcard-domain"],
+        "metrics-address" => &["prometheus-address"],
+        "pg-connection-url" => &["postgres-url"],
+        "postgres-conn-max-open" => &["postgres-max-open-conns"],
+        "relay-server-enable" => &["relay-embedded"],
+        "relay-server-region-id" => &["relay-region-id"],
+        "oidc-issuer-url" => &["oidc-issuer"],
+        "oidc-email-domain" => &["oidc-allowed-email-domains"],
+        "proxy-trusted-origins" => &["trusted-proxies"],
+        "session-duration" => &["session-token-ttl"],
+        "session-absolute-max" => &["session-absolute-ttl"],
+        _ => &[],
+    }
+}
+
+impl Args for ServerArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        let cmd = <libredev_config::cli::ConfigArgs as Args>::augment_args(cmd);
+        let cmd = cmd.arg(
+            Arg::new("write-config")
+                .long("write-config")
+                .value_name("PATH")
+                .help("Write the resolved configuration and exit"),
+        );
+        let cmd = cmd.arg(
+            Arg::new("debug-options")
+                .long("debug-options")
+                .action(ArgAction::SetTrue)
+                .hide(true)
+                .help("Print each option's value source and exit"),
+        );
+        let cmd = libredev_config::flag_names()
+            .into_iter()
+            .fold(cmd, |cmd, flag| {
+                let arg = Arg::new(flag)
+                    .long(flag)
+                    .value_name("VALUE")
+                    .action(ArgAction::Set);
+                let arg = server_flag_aliases(flag)
+                    .iter()
+                    .fold(arg, |arg, alias| arg.visible_alias(*alias));
+                cmd.arg(arg)
+            });
+        <ServerCommand as Subcommand>::augment_subcommands(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        Self::augment_args(cmd)
+    }
+}
+
+impl FromArgMatches for ServerArgs {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        let config =
+            <libredev_config::cli::ConfigArgs as FromArgMatches>::from_arg_matches_mut(matches)?;
+        let write_config = matches.get_one::<String>("write-config").map(PathBuf::from);
+        let debug_options = matches.get_flag("debug-options");
+        let flags = libredev_config::flag_names()
+            .into_iter()
+            .filter_map(|flag| {
+                matches
+                    .get_one::<String>(flag)
+                    .map(|value| (flag.to_owned(), value.clone()))
+            })
+            .collect();
+        let command = if matches
+            .subcommand_name()
+            .is_some_and(<ServerCommand as Subcommand>::has_subcommand)
+        {
+            Some(<ServerCommand as FromArgMatches>::from_arg_matches_mut(
+                matches,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            config,
+            write_config,
+            debug_options,
+            command,
+            flags,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        self.update_from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn update_from_arg_matches_mut(&mut self, matches: &mut ArgMatches) -> Result<(), clap::Error> {
+        <libredev_config::cli::ConfigArgs as FromArgMatches>::update_from_arg_matches_mut(
+            &mut self.config,
+            matches,
+        )?;
+        if let Some(path) = matches.get_one::<String>("write-config") {
+            self.write_config = Some(PathBuf::from(path));
+        }
+        if matches.get_flag("debug-options") {
+            self.debug_options = true;
+        }
+        for flag in libredev_config::flag_names() {
+            if let Some(value) = matches.get_one::<String>(flag) {
+                if let Some((_, current)) = self.flags.iter_mut().find(|(name, _)| name == flag) {
+                    value.clone_into(current);
+                } else {
+                    self.flags.push((flag.to_owned(), value.clone()));
+                }
+            }
+        }
+        if matches
+            .subcommand_name()
+            .is_some_and(<ServerCommand as Subcommand>::has_subcommand)
+        {
+            self.command = Some(<ServerCommand as FromArgMatches>::from_arg_matches_mut(
+                matches,
+            )?);
+        }
+        Ok(())
+    }
+}
+
+/// `libredev server <subcommand>` (spec 11: `create-admin-user` user-facing;
+/// `healthcheck`/`migrate` hidden packaging verbs).
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum ServerCommand {
+    /// Create the initial administrator account
+    CreateAdminUser {
+        /// New administrator username
+        #[arg(long)]
+        username: String,
+        /// New administrator email
+        #[arg(long)]
+        email: String,
+        /// New administrator password
+        #[arg(long)]
+        password: String,
+    },
+    /// Probe a running server's health endpoint (packaging verb)
+    #[command(hide = true)]
+    Healthcheck {
+        /// Probe this `HOST:PORT` or URL instead of the session deployment.
+        /// Falls back to `LIBREDEV_HEALTHCHECK_ADDRESS`, then the session
+        /// URL, then the ops health listener default `127.0.0.1:9120`.
+        #[arg(long, value_name = "ADDRESS")]
+        health_address: Option<String>,
+    },
+    /// Apply pending database migrations and exit (packaging verb)
+    #[command(hide = true)]
+    Migrate,
+}
+
+/// `libredev login`.
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Deployment URL (falls back to the session file or `--url`)
+    pub url: Option<String>,
+    /// Authenticate with an existing token instead of the browser flow
+    #[arg(long, value_name = "TOKEN")]
+    pub token: Option<String>,
+}
+
+/// `libredev workspace <action>` (spec 22: all workspace verbs live here).
+#[derive(Debug, Args)]
+pub struct WorkspaceArgs {
+    /// Workspace action
+    #[command(subcommand)]
+    pub action: WorkspaceCommand,
+}
+
+/// Workspace verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum WorkspaceCommand {
+    /// List workspaces
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Create a workspace from a template
+    Create {
+        /// Workspace name (defaults to `user`-prefixed prompt in a TTY)
+        name: Option<String>,
+        /// Template to create from
+        #[arg(long, value_name = "TEMPLATE")]
+        template: Option<String>,
+        /// Parameter override KEY=VALUE (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+        /// Return before the first build finishes
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Start a stopped workspace
+    Start {
+        /// Workspace (`owner/name`, name, or ID)
+        workspace: String,
+        /// Return before the build finishes
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Stop a running workspace
+    Stop {
+        /// Workspace to stop
+        workspace: String,
+    },
+    /// Stop and start a workspace
+    Restart {
+        /// Workspace to restart
+        workspace: String,
+    },
+    /// Delete a workspace
+    #[command(visible_alias = "rm")]
+    Delete {
+        /// Workspace to delete
+        workspace: String,
+        /// Keep a failed workspace's resources behind an orphan record
+        #[arg(long)]
+        orphan: bool,
+        /// Skip the confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Recreate the workspace on the newest template version
+    Update {
+        /// Workspace to update
+        workspace: String,
+    },
+    /// Follow the workspace's latest build until it settles
+    Watch {
+        /// Workspace to watch
+        workspace: String,
+        /// Seconds between status polls
+        #[arg(long, value_name = "SECONDS", default_value_t = 3)]
+        interval: u64,
+    },
+    /// Rename a workspace
+    Rename {
+        /// Workspace to rename
+        workspace: String,
+        /// New name
+        new_name: String,
+    },
+    /// Print the URL that opens a workspace (no browser is launched)
+    Open {
+        /// Workspace to open
+        workspace: String,
+        /// App slug or `terminal` (defaults to the workspace console URL)
+        #[arg(long, value_name = "TARGET")]
+        editor: Option<String>,
+    },
+    /// Print build logs
+    Logs {
+        /// Workspace whose latest build to print
+        workspace: String,
+        /// Keep streaming new log lines
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Show workspace details
+    Show {
+        /// Workspace (defaults to your own in a TTY)
+        workspace: Option<String>,
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t)]
+        output: OutputFormat,
+    },
+    /// Read (or push) the workspace's provisioner state
+    State {
+        /// Workspace whose state to read
+        workspace: String,
+        /// Pull or push the state
+        #[arg(value_enum, default_value_t)]
+        action: StateAction,
+    },
+    /// Show or change the workspace autostop schedule
+    Schedule {
+        /// Workspace whose schedule to change
+        workspace: String,
+        /// Extend the autostop deadline by N hours
+        #[arg(long, value_name = "HOURS")]
+        hours: Option<u32>,
+    },
+    /// Mark a workspace as a favorite
+    Favorite {
+        /// Workspace to favorite
+        workspace: String,
+    },
+    /// Remove a workspace from your favorites
+    Unfavorite {
+        /// Workspace to unfavorite
+        workspace: String,
+    },
+    /// Grant or revoke another user or group access to a workspace
+    Share {
+        /// Workspace to share
+        workspace: String,
+        /// Grant this user access
+        #[arg(long, value_name = "USERNAME")]
+        user: Option<String>,
+        /// Grant this group access
+        #[arg(long, value_name = "GROUP")]
+        group: Option<String>,
+        /// Revoke the grant instead of adding it
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
+/// State transfer direction for `ws state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum StateAction {
+    /// Download the state (push is deferred per spec 11)
+    #[default]
+    Pull,
+    /// Upload the state (deferred)
+    Push,
+}
+
+/// `libredev templates <action>`.
+#[derive(Debug, Args)]
+pub struct TemplatesArgs {
+    /// Template action
+    #[command(subcommand)]
+    pub action: TemplatesCommand,
+}
+
+/// Template verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum TemplatesCommand {
+    /// Scaffold a template in a directory
+    Init {
+        /// Target directory
+        directory: Option<PathBuf>,
+    },
+    /// Register a new template with an initial version
+    ///
+    /// Alias of `templates push`: uploads the directory, creates the template when
+    /// the control plane does not know the name, starts a version, waits for the
+    /// import, and makes that version active.
+    Create {
+        /// Template name
+        name: String,
+        /// Directory containing the template source (defaults to the current
+        /// directory)
+        directory: Option<PathBuf>,
+        /// Directory containing the template source (same as the positional argument)
+        #[arg(long = "directory", value_name = "DIR")]
+        directory_flag: Option<PathBuf>,
+    },
+    /// Create or update a template with a new version
+    ///
+    /// Uploads the directory as a deterministic bundle, creates the template when
+    /// the control plane does not know the name, starts a version with the given
+    /// parameter overrides, waits for the import to finish, and makes that version
+    /// active. A `libredev.yaml` manifest in the source root is optional; pushing
+    /// without one warns here. Re-running push after editing the source creates a
+    /// new version.
+    ///
+    /// Sources must stay inside the given directory and are limited to the
+    /// infrastructure source extensions the importer allowlists (.tf, .tfvars,
+    /// .tf.json, .tpl, .md, .sh, .json, .yaml, .yml); VCS metadata and Terraform
+    /// working state are ignored, and symlinks are refused so what is reviewed
+    /// locally is what gets uploaded.
+    Push {
+        /// Template name
+        name: String,
+        /// Directory containing the template source (defaults to the current
+        /// directory)
+        directory: Option<PathBuf>,
+        /// Parameter override KEY=VALUE (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+        /// Directory containing the template source (same as the positional argument)
+        #[arg(long = "directory", value_name = "DIR")]
+        directory_flag: Option<PathBuf>,
+    },
+    /// List templates
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Dry-run a template directory against the provisioner
+    Plan {
+        /// Template directory to plan
+        directory: PathBuf,
+        /// Parameter override KEY=VALUE (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+    },
+    /// Download a template version's source
+    Pull {
+        /// Template to pull
+        name: String,
+        /// Destination directory
+        destination: Option<PathBuf>,
+    },
+    /// Delete a template
+    Delete {
+        /// Template to delete
+        name: String,
+        /// Skip the confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Modify template settings
+    Modify {
+        /// Template to modify
+        name: String,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List template presets
+    Presets,
+    /// Inspect template versions
+    Versions {
+        /// Version action
+        #[command(subcommand)]
+        action: VersionsCommand,
+    },
+}
+
+/// Template version verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum VersionsCommand {
+    /// List versions of a template
+    #[command(visible_alias = "ls")]
+    List {
+        /// Template whose versions to list
+        template: String,
+    },
+    /// Promote a version to current
+    Promote {
+        /// Template name
+        template: String,
+        /// Version to promote
+        version: String,
+    },
+}
+
+/// `libredev ports <action>`.
+#[derive(Debug, Args)]
+pub struct PortsArgs {
+    /// Ports action
+    #[command(subcommand)]
+    pub action: PortsCommand,
+}
+
+/// Ports verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum PortsCommand {
+    /// List forwarded ports for a workspace
+    #[command(visible_alias = "ls")]
+    List {
+        /// Workspace whose ports to list
+        workspace: String,
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t)]
+        output: OutputFormat,
+    },
+    /// Forward a workspace port (same as `libredev port-forward`)
+    Forward(PortForwardArgs),
+}
+
+/// `libredev port-forward` / `ports forward`.
+#[derive(Debug, Args)]
+pub struct PortForwardArgs {
+    /// Workspace whose agent port to forward
+    pub workspace: String,
+    /// Forward TCP LOCAL:REMOTE (repeatable)
+    #[arg(long = "tcp", value_name = "LOCAL:REMOTE")]
+    pub tcp: Vec<String>,
+    /// Forward UDP LOCAL:REMOTE (repeatable)
+    #[arg(long = "udp", value_name = "LOCAL:REMOTE")]
+    pub udp: Vec<String>,
+}
+
+/// `libredev config-ssh` (spec 13 section (c)).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool per config-ssh flag"
+)]
+#[derive(Debug, Args)]
+pub struct ConfigSshArgs {
+    /// SSH config file to manage (default ~/.ssh/config)
+    #[arg(long, value_name = "FILE")]
+    pub ssh_config_file: Option<PathBuf>,
+    /// Absolute binary path used in `ProxyCommand` (defaults to the current
+    /// executable)
+    #[arg(long, value_name = "PATH")]
+    pub libredev_binary_path: Option<PathBuf>,
+    /// Extra `ssh_config` option KEY=VALUE for managed hosts (repeatable)
+    #[arg(short = 'o', long = "ssh-option", value_name = "KEY=VALUE")]
+    pub ssh_option: Vec<String>,
+    /// Print the block instead of writing it
+    #[arg(long, short = 'n')]
+    pub dry_run: bool,
+    /// Reuse the options from the block already on disk
+    #[arg(long)]
+    pub use_previous_options: bool,
+    /// Prefix for name-based hosts (default libredev-)
+    #[arg(long, value_name = "PREFIX")]
+    pub ssh_host_prefix: Option<String>,
+    /// DNS suffix for mesh hosts (default libredev.internal)
+    #[arg(long, value_name = "SUFFIX")]
+    pub hostname_suffix: Option<String>,
+    /// Wait policy embedded in `ProxyCommand`
+    #[arg(long, value_enum)]
+    pub wait: Option<WaitPolicy>,
+    /// `ProxyCommand` must not autostart stopped workspaces
+    #[arg(long)]
+    pub disable_autostart: bool,
+    /// Emit one stanza per workspace instead of wildcard blocks
+    #[arg(long)]
+    pub no_wildcard: bool,
+    /// Unix-only mode for `ProxyCommand` path escaping
+    #[arg(long)]
+    pub force_unix_filepaths: bool,
+    /// Omit `ProxyCommand` lines (testing)
+    #[arg(long, hide = true)]
+    pub skip_proxy_command: bool,
+    /// Manage the block in a separate file included by the SSH config
+    #[arg(long, value_name = "FILE")]
+    pub include: Option<PathBuf>,
+    /// Skip the confirmation prompt
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
+/// Hidden `libredev ssh`, the `ProxyCommand` transport.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool per ssh transport flag"
+)]
+#[derive(Debug, Args)]
+pub struct SshArgs {
+    /// Workspace, or `owner/name[.agent]`
+    pub workspace: Option<String>,
+    /// Remote command to execute
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+    /// Operate as an `OpenSSH` `ProxyCommand` over stdio
+    #[arg(long)]
+    pub stdio: bool,
+    /// Prefix to strip from `%h`
+    #[arg(long, value_name = "PREFIX")]
+    pub ssh_host_prefix: Option<String>,
+    /// Suffix to strip from `%h`
+    #[arg(long, value_name = "SUFFIX")]
+    pub hostname_suffix: Option<String>,
+    /// Wait policy for agent readiness
+    #[arg(long, value_enum, default_value_t)]
+    pub wait: WaitPolicy,
+    /// Do not autostart a stopped workspace
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false)]
+    pub disable_autostart: bool,
+    /// Allocate a PTY
+    #[arg(short = 't', long)]
+    pub tty: bool,
+    /// Forward the local ssh-agent
+    #[arg(short = 'A', long)]
+    pub forward_agent: bool,
+    /// Remote forward `REMOTE:LOCAL_HOST:LOCAL_PORT` (repeatable)
+    #[arg(short = 'R', long, value_name = "REMOTE:HOST:PORT")]
+    pub remote_forward: Vec<String>,
+    /// Set a remote environment variable KEY=VALUE (repeatable)
+    #[arg(short = 'e', long, value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+}
+
+/// `libredev ping`.
+#[derive(Debug, Args)]
+pub struct PingArgs {
+    /// Workspace agent to ping
+    pub workspace: String,
+}
+
+/// `libredev speedtest`.
+#[derive(Debug, Args)]
+pub struct SpeedtestArgs {
+    /// Workspace agent to test
+    pub workspace: String,
+}
+
+/// `libredev tokens <action>`.
+#[derive(Debug, Args)]
+pub struct TokensArgs {
+    /// Token action
+    #[command(subcommand)]
+    pub action: TokensCommand,
+}
+
+/// Token verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum TokensCommand {
+    /// List tokens
+    #[command(visible_alias = "ls")]
+    List {
+        /// List every user's tokens (admin)
+        #[arg(long)]
+        all: bool,
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t)]
+        output: OutputFormat,
+        /// Emit JSON (convenience alias for `--output json`)
+        #[arg(long, conflicts_with = "output")]
+        json: bool,
+        /// Restrict the table to these columns (repeatable)
+        #[arg(long, value_name = "COLUMN")]
+        column: Vec<String>,
+    },
+    /// Create a token
+    Create {
+        /// Token name
+        name: Option<String>,
+        /// Lifetime, e.g. `720h`
+        #[arg(long, value_name = "DURATION")]
+        lifetime: Option<String>,
+        /// Token scope (`all`, `application`, `developer`)
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+    },
+    /// View one token
+    View {
+        /// Token name or ID
+        token: String,
+    },
+    /// Revoke a token
+    #[command(visible_alias = "remove", alias = "rm")]
+    Revoke {
+        /// Token name or ID (not a token value)
+        token: String,
+    },
+}
+
+/// `libredev users <action>`.
+#[derive(Debug, Args)]
+pub struct UsersArgs {
+    /// User action
+    #[command(subcommand)]
+    pub action: UsersCommand,
+}
+
+/// User verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum UsersCommand {
+    /// List users
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Create a user
+    Create {
+        /// Username
+        username: String,
+        /// Email address
+        #[arg(long)]
+        email: Option<String>,
+        /// Initial password (a prompt is used when omitted on a TTY)
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Show a user
+    Show {
+        /// Username, ID, or `me`
+        user: Option<String>,
+    },
+    /// Edit a user's roles
+    #[command(visible_alias = "edit-roles")]
+    Edit {
+        /// User to edit
+        username: String,
+        /// Replacement role assignments, e.g. `auditor` or
+        /// `organization-member:<org>` (repeatable)
+        #[arg(long, value_name = "ROLE")]
+        role: Vec<String>,
+    },
+    /// Reset a user's password
+    Passwd {
+        /// User whose password to reset
+        username: String,
+    },
+    /// Delete a user
+    Delete {
+        /// User to delete
+        username: String,
+    },
+    /// Activate a suspended user
+    Activate {
+        /// User to activate
+        username: String,
+    },
+    /// Suspend a user
+    Suspend {
+        /// User to suspend
+        username: String,
+    },
+}
+
+/// `libredev groups <action>` (libredev core; Coder keeps groups enterprise).
+#[derive(Debug, Args)]
+pub struct GroupsArgs {
+    /// Group action
+    #[command(subcommand)]
+    pub action: GroupsCommand,
+}
+
+/// Group verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum GroupsCommand {
+    /// List groups
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Show a group
+    Show {
+        /// Group name or ID
+        group: String,
+    },
+    /// Create a group
+    Create {
+        /// Group name
+        name: String,
+    },
+    /// Update a group
+    Update {
+        /// Group to update
+        name: String,
+    },
+    /// Delete a group
+    Delete {
+        /// Group to delete
+        name: String,
+    },
+    /// Manage group membership
+    Members {
+        /// Membership action
+        #[command(subcommand)]
+        action: MembersCommand,
+    },
+}
+
+/// Shared `members` sub-verbs for groups and organizations.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum MembersCommand {
+    /// Add a member
+    Add {
+        /// Group or organization
+        target: String,
+        /// Username to add
+        #[arg(long, value_name = "USERNAME")]
+        user: String,
+    },
+    /// Remove a member
+    Remove {
+        /// Group or organization
+        target: String,
+        /// Username to remove
+        #[arg(long, value_name = "USERNAME")]
+        user: String,
+    },
+    /// List members
+    #[command(visible_alias = "ls")]
+    List {
+        /// Group or organization
+        target: String,
+    },
+}
+
+/// `libredev organizations <action>`.
+#[derive(Debug, Args)]
+pub struct OrganizationsArgs {
+    /// Organization action
+    #[command(subcommand)]
+    pub action: OrganizationsCommand,
+}
+
+/// Organization verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum OrganizationsCommand {
+    /// List organizations
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Show an organization
+    Show {
+        /// Organization ID or name (defaults to yours)
+        organization: Option<String>,
+    },
+    /// Create an organization
+    Create {
+        /// Organization name
+        name: String,
+    },
+    /// Update an organization
+    Update {
+        /// Organization to update
+        name: String,
+    },
+    /// Delete an organization
+    Delete {
+        /// Organization to delete
+        name: String,
+    },
+    /// Manage organization membership
+    Members {
+        /// Membership action
+        #[command(subcommand)]
+        action: MembersCommand,
+    },
+}
+
+/// `libredev roles <action>`.
+#[derive(Debug, Args)]
+pub struct RolesArgs {
+    /// Role action
+    #[command(subcommand)]
+    pub action: RolesCommand,
+}
+
+/// Role verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum RolesCommand {
+    /// List roles
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Show a role
+    Show {
+        /// Role name or ID
+        role: String,
+    },
+    /// Create a role
+    Create {
+        /// Role name
+        name: String,
+    },
+    /// Update a role
+    Update {
+        /// Role to update
+        name: String,
+    },
+    /// Delete a role
+    Delete {
+        /// Role to delete
+        name: String,
+    },
+}
+
+/// `libredev policies <action>`.
+#[derive(Debug, Args)]
+pub struct PoliciesArgs {
+    /// Policy action
+    #[command(subcommand)]
+    pub action: PoliciesCommand,
+}
+
+/// Policy verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum PoliciesCommand {
+    /// List policies
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Create a policy
+    Create {
+        /// Policy name
+        name: String,
+        /// Actions the policy grants (repeatable)
+        #[arg(long, value_name = "ACTION")]
+        action: Vec<String>,
+    },
+    /// Update a policy
+    Update {
+        /// Policy to update
+        name: String,
+    },
+    /// Delete a policy
+    Delete {
+        /// Policy to delete
+        name: String,
+    },
+}
+
+/// `libredev permissions <action>` (thin debug aid for
+/// `POST /api/v1/permissions/check`).
+#[derive(Debug, Args)]
+pub struct PermissionsArgs {
+    /// Permission action
+    #[command(subcommand)]
+    pub action: PermissionsCommand,
+}
+
+/// Permission verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum PermissionsCommand {
+    /// Check whether the current token may perform an action on a resource
+    Check {
+        /// RBAC action, e.g. `createWorkspace`
+        action: String,
+        /// RBAC resource type, e.g. `workspace`
+        resource: String,
+    },
+}
+
+/// `libredev secrets <action>`.
+#[derive(Debug, Args)]
+pub struct SecretsArgs {
+    /// Secret action
+    #[command(subcommand)]
+    pub action: SecretsCommand,
+}
+
+/// Secret verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum SecretsCommand {
+    /// List secret names
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+    /// Create a secret
+    Create {
+        /// Secret name
+        name: String,
+        /// Secret value (prompted when omitted on a TTY)
+        #[arg(long, value_name = "VALUE")]
+        value: Option<String>,
+    },
+    /// Update a secret
+    Update {
+        /// Secret name
+        name: String,
+        /// New value
+        #[arg(long, value_name = "VALUE")]
+        value: Option<String>,
+    },
+    /// Delete a secret
+    Delete {
+        /// Secret name
+        name: String,
+    },
+}
+
+/// `libredev notifications <action>` (pause/resume deferred with the
+/// scheduler, spec 11).
+#[derive(Debug, Args)]
+pub struct NotificationsArgs {
+    /// Notification action
+    #[command(subcommand)]
+    pub action: NotificationsCommand,
+}
+
+/// Notification verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum NotificationsCommand {
+    /// Send a test notification to your account
+    Test {
+        /// Only test one method (e.g. `smtp`)
+        #[arg(long, value_name = "METHOD")]
+        method: Option<String>,
+    },
+    /// Send a custom notification to your account
+    Custom {
+        /// Notification title
+        title: String,
+        /// Notification body
+        message: String,
+    },
+}
+
+/// `libredev audit <action>`.
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Audit action
+    #[command(subcommand)]
+    pub action: AuditCommand,
+}
+
+/// Audit verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum AuditCommand {
+    /// Query the audit log
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+}
+
+/// `libredev insights <action>`.
+#[derive(Debug, Args)]
+pub struct InsightsArgs {
+    /// Insights action
+    #[command(subcommand)]
+    pub action: InsightsCommand,
+}
+
+/// Insights verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum InsightsCommand {
+    /// Show deployment insights
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+}
+
+/// `libredev edge <action>`: runs the edge process (delegates to the
+/// edge lib once it lands).
+#[derive(Debug, Args)]
+pub struct EdgeArgs {
+    /// Edge action
+    #[command(subcommand)]
+    pub action: EdgeCommand,
+}
+
+/// Edge verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum EdgeCommand {
+    /// Run an edge process connected to the control plane
+    Run {
+        /// Address the edge listens on
+        #[arg(long, value_name = "IP:PORT")]
+        listen_address: Option<String>,
+    },
+}
+
+/// `libredev provisioner <action>`.
+#[derive(Debug, Args)]
+pub struct ProvisionerArgs {
+    /// Provisioner action
+    #[command(subcommand)]
+    pub action: ProvisionerCommand,
+}
+
+/// Provisioner verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum ProvisionerCommand {
+    /// Run a provisioner daemon (delegates to provisionerd once it lands)
+    Run {
+        /// Provisioner key (`ldv_pr_...`)
+        #[arg(long, value_name = "KEY")]
+        key: Option<String>,
+        /// Daemon name reported to the control plane
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Run a provisioner daemon connected to the control plane
+    ///
+    /// Serves plans and applies with the locally discovered Terraform/OpenTofu CLI
+    /// over the provisionerd session protocol until ctrl-c. The token is read from
+    /// stdin (`--token-stdin`) or `LIBREDEV_PROVISIONER_PSK`; it is never accepted
+    /// on the command line, where other local processes could read it.
+    Daemon {
+        /// Control plane gRPC URL (https:// in production; grpc:// or http:// on
+        /// loopback for development)
+        #[arg(long = "server-url", alias = "server", value_name = "URL")]
+        server_url: Option<String>,
+        /// Read the provisioner token from the first line of stdin
+        #[arg(long)]
+        token_stdin: bool,
+        /// Daemon name reported to the control plane (default: provisioner)
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Provisioner kind to register (repeatable; default: terraform)
+        #[arg(long, value_name = "KIND")]
+        provisioner: Vec<String>,
+        /// Organization this daemon serves, by name or id
+        /// (`LIBREDEV_ORGANIZATION` when unset). A PSK-authenticated daemon
+        /// must declare one; the control plane rejects unknown or missing
+        /// declarations instead of queueing forever.
+        #[arg(long, value_name = "NAME|ID")]
+        organization: Option<String>,
+        /// Scheduler tags as a comma-separated KEY=VALUE list
+        #[arg(long, value_name = "K=V,...")]
+        tags: Option<String>,
+        /// Liveness HTTP address (default: `LIBREDEV_PROVISIONER_HEALTHCHECK_ADDRESS`
+        /// or 127.0.0.1:9122)
+        #[arg(long, value_name = "ADDR")]
+        health_address: Option<String>,
+    },
+    /// List provisioner daemons
+    #[command(visible_alias = "ls")]
+    List(TableArgs),
+}
+
+/// Hidden `libredev migrate` command. The `from-coder` import verb is the
+/// user-facing entry point and is not implemented in this build. The hidden
+/// `up`/`down` verbs drive the `libredev-db` schema runner directly, like
+/// the `server migrate` packaging verb (spec 22 §3.5).
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// Migration action
+    #[command(subcommand)]
+    pub action: MigrateCommand,
+}
+
+/// Schema verbs and the importer entry point.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum MigrateCommand {
+    /// Apply pending database schema migrations and exit (packaging verb)
+    #[command(hide = true)]
+    Up(MigrateDbArgs),
+    /// Revert applied migrations to zero using their explicit down SQL
+    /// (packaging verb; forward-only migrations are a hard error)
+    #[command(hide = true)]
+    Down(MigrateDbArgs),
+    /// Import users, templates, and workspaces from a Coder deployment
+    FromCoder(FromCoderArgs),
+}
+
+/// Shared flags for the hidden schema verbs.
+#[derive(Debug, Args)]
+pub struct MigrateDbArgs {
+    /// Postgres connection URL (falls back to `LIBREDEV_PG_CONNECTION_URL`)
+    #[arg(long, value_name = "URL")]
+    pub pg_connection_url: Option<String>,
+}
+
+/// `libredev migrate from-coder` (spec 24). The importer plans offline
+/// from a captured export bundle and applies through the public API.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // one bool per CLI flag
+pub struct FromCoderArgs {
+    /// Export bundle directory captured from the source deployment
+    #[arg(long, value_name = "BUNDLE")]
+    pub source: Option<String>,
+    /// Carry the legacy PBKDF2 password verifier (spec 31 F8)
+    #[arg(long)]
+    pub legacy_password_verifier: bool,
+    /// Comma-separated organizations to import (default: all captured)
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    pub orgs: Vec<String>,
+    /// Import every organization in the bundle
+    #[arg(long)]
+    pub all_orgs: bool,
+    /// Entity groups to import: orgs, users, members, groups, templates,
+    /// or all (default: all)
+    #[arg(long, value_name = "LIST")]
+    pub entities: Option<String>,
+    /// Write `plan.json` and refuse to send any request
+    #[arg(long)]
+    pub dry_run: bool,
+    /// coder-to-libredev mapping file (default: `<workdir>/coder-to-libredev.json`)
+    #[arg(long, value_name = "PATH")]
+    pub mapping: Option<PathBuf>,
+    /// Directory for `plan.json`, `report.json`, and the mapping file
+    /// (default: the current directory)
+    #[arg(long, value_name = "DIR")]
+    pub workdir: Option<PathBuf>,
+    /// Which template versions to import
+    #[arg(long, value_enum, default_value_t)]
+    pub template_versions: TemplateVersionScope,
+    /// How to handle source password hashes
+    #[arg(long, value_enum, default_value_t)]
+    pub password_policy: PasswordPolicyChoice,
+    /// Keep applying after a failed action
+    #[arg(long, action = ArgAction::Set, default_value_t = true)]
+    pub continue_on_error: bool,
+}
+
+/// `--template-versions`: import only the active version of each
+/// template, or every captured revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum TemplateVersionScope {
+    /// Only each template's active version (default)
+    #[default]
+    Active,
+    /// Every captured version, oldest first
+    All,
+}
+
+/// `--password-policy`: what happens to source password hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum PasswordPolicyChoice {
+    /// Import without a credential; users reset their password
+    #[default]
+    Reset,
+    /// Carry the legacy verifier (refused by this build; see spec 24 §1)
+    LegacyVerify,
+}
+
+/// `libredev version`.
+#[derive(Debug, Args)]
+pub struct VersionArgs {
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+}
+
+/// `libredev completion <shell>`.
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// Shell to generate completions for
+    pub shell: Shell,
+}
+
+/// Shared `--output`/`--column` flags for table-shaped commands.
+#[derive(Debug, Clone, Args)]
+pub struct TableArgs {
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+    /// Restrict the table to these columns (repeatable)
+    #[arg(long, value_name = "COLUMN")]
+    pub column: Vec<String>,
+}
+
+/// `libredev doctor`.
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+}
+
+/// `libredev support`. JSON is the default output: the bundle is meant to
+/// be pasted into a ticket; `-o table` prints a human summary instead.
+#[derive(Debug, Clone, Args)]
+pub struct SupportArgs {
+    /// Include resolved server-config provenance from this TOML file
+    /// (secret fields masked, origins only; run on the server host)
+    #[arg(long, value_name = "PATH")]
+    pub server_config: Option<PathBuf>,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
+    pub output: OutputFormat,
+}
+
+/// Per-command output format. JSON convenience flags are command-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum OutputFormat {
+    /// Human-readable table
+    #[default]
+    Table,
+    /// Machine-readable JSON
+    Json,
+}
+
+impl OutputFormat {
+    /// Canonical name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Json => "json",
+        }
+    }
+}

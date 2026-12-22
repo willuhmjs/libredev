@@ -1,0 +1,2 @@
+# Default rustfmt style; edition must match workspace.package.edition.
+edition = "2024"

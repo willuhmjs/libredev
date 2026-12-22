@@ -1,0 +1,40 @@
+{
+  "template_versions": [
+    {
+      "id": "11111111-0000-4000-8000-000000000001",
+      "template_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "name": "v1",
+      "message": "first revision",
+      "archived": true,
+      "job": {
+        "id": "10101010-0000-4000-8000-000000000101",
+        "file_id": "12121212-0000-4000-8000-0000000000f1",
+        "status": "succeeded"
+      }
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000002",
+      "template_id": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      "name": "v2",
+      "message": "add region",
+      "archived": false,
+      "job": {
+        "id": "10101010-0000-4000-8000-000000000102",
+        "file_id": "12121212-0000-4000-8000-0000000000f2",
+        "status": "succeeded"
+      }
+    },
+    {
+      "id": "11111111-0000-4000-8000-000000000003",
+      "template_id": "0f0f0f0f-0f0f-4f0f-9f0f-0f0f0f0f0f0f",
+      "name": "v1",
+      "message": "shared template source",
+      "archived": false,
+      "job": {
+        "id": "10101010-0000-4000-8000-000000000103",
+        "file_id": "12121212-0000-4000-8000-0000000000f3",
+        "status": "succeeded"
+      }
+    }
+  ]
+}

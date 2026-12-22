@@ -1,0 +1,15 @@
+{
+  "keys": [
+    {
+      "id": "55555555-5555-4555-8555-555555555555",
+      "user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "name": "ci",
+      "scopes": [
+        "user:read",
+        "workspace:read"
+      ],
+      "expires_at": "2026-06-01T00:00:00Z",
+      "last_used": "2026-01-03T00:00:00Z"
+    }
+  ]
+}

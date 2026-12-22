@@ -1,0 +1,61 @@
+{{- if .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "libredev.fullname" . }}-workspace
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+rules:
+  {{- include "libredev.rbacRules" (dict "root" . "extraRules" (list)) | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "libredev.fullname" . }}-workspace
+  labels:
+    {{- include "libredev.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "libredev.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "libredev.fullname" . }}-workspace
+{{- range .Values.serviceAccount.workspaceNamespaces }}
+{{- $workspaceNamespace := . }}
+{{- $params := dict "root" $ "extraRules" $workspaceNamespace.extraRules }}
+{{- if hasKey $workspaceNamespace "workspacePerms" }}
+{{- $_ := set $params "workspacePerms" $workspaceNamespace.workspacePerms }}
+{{- end }}
+{{- if hasKey $workspaceNamespace "enableDeployments" }}
+{{- $_ := set $params "enableDeployments" $workspaceNamespace.enableDeployments }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-workspace" (include "libredev.fullname" $) | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $workspaceNamespace.name }}
+  labels:
+    {{- include "libredev.labels" $ | nindent 4 }}
+rules:
+  {{- include "libredev.rbacRules" $params | nindent 2 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-workspace" (include "libredev.fullname" $) | trunc 63 | trimSuffix "-" }}
+  namespace: {{ $workspaceNamespace.name }}
+  labels:
+    {{- include "libredev.labels" $ | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "libredev.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ printf "%s-workspace" (include "libredev.fullname" $) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+{{- end }}

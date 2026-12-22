@@ -1,0 +1,161 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.8.4",
+  "variable_values": {
+    "image": "ubuntu:24.04"
+  },
+  "planned_values": {
+    "format_version": "1.2",
+    "root_module": {
+      "resources": [
+        {
+          "address": "libredev_agent.dev",
+          "mode": "managed",
+          "type": "libredev_agent",
+          "name": "dev",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "id": "agent-1",
+            "token": "ldv_ag_dev",
+            "env": {
+              "FOO": "bar"
+            },
+            "name": "dev"
+          }
+        },
+        {
+          "address": "docker_container.dev",
+          "mode": "managed",
+          "type": "docker_container",
+          "name": "dev",
+          "provider_name": "registry.opentofu.org/kreuzwerker/docker",
+          "values": {
+            "image": "ubuntu:24.04"
+          }
+        },
+        {
+          "address": "libredev_metadata.cost",
+          "mode": "managed",
+          "type": "libredev_metadata",
+          "name": "cost",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "resource_id": "docker_container.dev",
+            "daily_cost": 0.25,
+            "items": [
+              {
+                "key": "cpu",
+                "value": 2,
+                "sensitive": false,
+                "display_name": "CPUs"
+              }
+            ]
+          }
+        },
+        {
+          "address": "data.libredev_parameter.image",
+          "mode": "data",
+          "type": "libredev_parameter",
+          "name": "image",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "name": "image",
+            "display_name": "Image",
+            "description": "Container image",
+            "type": "string",
+            "value": "ubuntu:24.04",
+            "optional": false,
+            "mutable": true,
+            "ephemeral": false,
+            "sensitive": false,
+            "icon": "/icon/docker.svg",
+            "order": 1,
+            "form_type": "dropdown",
+            "options": [
+              {
+                "name": "Ubuntu",
+                "value": "ubuntu:24.04"
+              },
+              {
+                "name": "Debian",
+                "value": "debian:12"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "docker_container.dev",
+      "mode": "managed",
+      "type": "docker_container",
+      "name": "dev",
+      "provider_name": "registry.opentofu.org/kreuzwerker/docker",
+      "change": {
+        "actions": [
+          "create"
+        ],
+        "before": null,
+        "after": {
+          "image": "ubuntu:24.04"
+        },
+        "after_unknown": {
+          "id": true
+        }
+      }
+    },
+    {
+      "address": "google_compute_instance.vm",
+      "mode": "managed",
+      "type": "google_compute_instance",
+      "name": "vm",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "before": {
+          "machine_type": "e2-small",
+          "password": "hunter1",
+          "zone": "us-central1-a"
+        },
+        "after": {
+          "machine_type": "e2-medium",
+          "password": "hunter2",
+          "zone": "us-central1-a"
+        },
+        "after_unknown": {
+          "id": false
+        }
+      }
+    },
+    {
+      "address": "aws_instance.keep",
+      "mode": "managed",
+      "type": "aws_instance",
+      "name": "keep",
+      "change": {
+        "actions": [
+          "create",
+          "delete"
+        ],
+        "before": {
+          "instance_type": "t3.medium",
+          "ami": "ami-123"
+        },
+        "after": {
+          "instance_type": "t3.large",
+          "ami": "ami-123"
+        },
+        "after_unknown": {
+          "id": true
+        },
+        "replace_paths": [
+          "instance_type"
+        ]
+      }
+    }
+  ],
+  "diagnostics": []
+}

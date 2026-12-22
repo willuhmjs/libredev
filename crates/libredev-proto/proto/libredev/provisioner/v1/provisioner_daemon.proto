@@ -1,0 +1,334 @@
+syntax = "proto3";
+
+package libredev.provisioner.v1;
+
+import "google/protobuf/empty.proto";
+
+// Identity and version arrive as gRPC metadata on every RPC (see the Auth
+// handshake in spec 06); nothing in-band is trusted for identity.
+service ProvisionerDaemon {
+  // Long-lived bidirectional stream. Server pushes jobs; client sends
+  // CancelAcquire for graceful shutdown. One request stream per session;
+  // server may push many jobs over its lifetime (sequential, one acked
+  // job at a time in v1).
+  rpc AcquireJobs(stream AcquireControl) returns (stream AcquiredJob);
+
+  // Client-streaming: log batches + schema/readme/workspace-tag side
+  // channel, debounced ~250ms. Stream stays open for the job's lifetime;
+  // the server sends JobSignal on user cancel, modeled here as
+  // server-streaming for a push-style cancel.
+  rpc UpdateJob(stream JobUpdate) returns (stream JobSignal);
+
+  rpc FailJob(FailedJob) returns (google.protobuf.Empty);
+  rpc CompleteJob(CompletedJob) returns (google.protobuf.Empty);
+
+  rpc UploadFile(stream FileChunk) returns (FileRef);
+  rpc DownloadFile(FileRef) returns (stream FileChunk);
+
+  // reserved 10 to 12; (CommitQuota and adjacent extensions).
+  // Protobuf has no service-level reserved grammar, so the reservation is
+  // recorded here rather than declared in the grammar.
+}
+
+message AcquireControl {
+  oneof control {
+    CancelAcquire cancel = 1; // extensible: e.g. future pause
+  }
+}
+
+message CancelAcquire {}
+
+message AcquiredJob {
+  string job_id = 1;
+  int64 created_at_ms = 2;
+  string provisioner = 3;               // "terraform", "echo", ...
+  string user_name = 4;
+  bytes template_source_archive = 5;    // tar; for template_import/dry_run
+  map<string, string> trace_metadata = 6;
+  oneof type {
+    WorkspaceBuildJob workspace_build = 7;
+    TemplateImportJob template_import = 8;
+    TemplateDryRunJob template_dry_run = 9;
+  }
+}
+
+message WorkspaceBuildJob {
+  string workspace_build_id = 1;
+  string workspace_name = 2;
+  WorkspaceTransition transition = 3;
+  repeated VariableValue rich_parameter_values = 4;
+  repeated VariableValue variable_values = 5;
+  Metadata metadata = 6;
+  bytes state = 7;                      // prior terraform state bytes
+  LogLevel log_level = 8;
+  repeated VariableValue previous_parameter_values = 9;
+}
+
+message TemplateImportJob {
+  Metadata metadata = 1;
+  repeated VariableValue user_variable_values = 2;
+}
+
+message TemplateDryRunJob {
+  repeated VariableValue rich_parameter_values = 1;
+  repeated VariableValue variable_values = 2;
+  Metadata metadata = 3;
+}
+
+// Metadata is provisioner-side context for a job: who, what, and where.
+message Metadata {
+  string instance_id = 1;
+  string access_url = 2;
+  WorkspaceTransition transition = 3;
+  string organization_id = 4;
+  string organization_name = 5;
+  string workspace_id = 6;
+  string workspace_name = 7;
+  string template_id = 8;
+  string template_name = 9;
+  string template_display_name = 10;
+  string template_version_id = 11;
+  string build_id = 12;
+  int32 build_number = 13;
+  string workspace_owner_name = 14;
+  string workspace_owner_email = 15;
+  string workspace_owner_username = 16;
+  string workspace_owner_full_name = 17;
+  repeated string workspace_owner_role_names = 18;
+  map<string, string> workspace_tags = 19;
+}
+
+enum WorkspaceTransition {
+  WORKSPACE_TRANSITION_UNSPECIFIED = 0;
+  WORKSPACE_TRANSITION_START = 1;
+  WORKSPACE_TRANSITION_STOP = 2;
+  WORKSPACE_TRANSITION_DELETE = 3;
+}
+
+message JobUpdate {
+  string job_id = 1;
+  repeated Log logs = 2;
+  // One-shot schema exchange during template import parse:
+  repeated TemplateVariable template_variables = 3;
+  bytes readme = 4;
+  map<string, string> workspace_tags = 5;
+}
+
+message JobSignal {
+  bool canceled = 1;
+  repeated VariableValue variable_values = 2; // resolved values after schema exchange
+}
+
+message Log {
+  LogSource source = 1;   // DAEMON | PROVISIONER
+  LogLevel level = 2;     // TRACE..ERROR
+  int64 created_at_ms = 3;
+  string stage = 4;
+  string output = 5;
+}
+
+enum LogSource {
+  LOG_SOURCE_UNSPECIFIED = 0;
+  LOG_SOURCE_PROVISIONER_DAEMON = 1;
+  LOG_SOURCE_PROVISIONER = 2;
+}
+
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+
+message VariableValue {
+  string name = 1;
+  string value = 2;
+  bool sensitive = 3;
+}
+
+// TemplateVariable is a schema entry published over the JobUpdate side
+// channel during template import parse.
+message TemplateVariable {
+  string name = 1;
+  string description = 2;
+  string type = 3;
+  string default_value = 4;
+  bool required = 5;
+  bool sensitive = 6;
+  Validation validations = 7;
+  repeated TemplateVariableOption options = 8;
+  bool ephemeral = 9;
+  string icon = 10;
+}
+
+message Validation {
+  bool required = 1;
+  optional int64 min = 2;
+  optional int64 max = 3;
+  string value_monotonic = 4;
+  string value_regex = 5;
+  string error = 6;
+  string type = 7;
+}
+
+message TemplateVariableOption {
+  string name = 1;
+  string value = 2;
+  string description = 3;
+  string icon = 4;
+}
+
+message FailedJob {
+  string job_id = 1;
+  string error = 2;
+  string error_code = 3;  // stable, machine-readable (see spec 16 section 3.5)
+  oneof type {
+    FailedWorkspaceBuild workspace_build = 4; // keeps partial state
+  }
+}
+
+message FailedWorkspaceBuild {
+  bytes state = 1;
+  repeated Timing timings = 2;
+}
+
+message CompletedJob {
+  string job_id = 1;
+  oneof type {
+    CompletedWorkspaceBuild workspace_build = 2;  // state, resources, timings, modules
+    CompletedTemplateImport template_import = 3;  // parameters, presets, resources, modules, plan, module archive ref
+    CompletedTemplateDryRun template_dry_run = 4; // resources, modules
+  }
+}
+
+message CompletedWorkspaceBuild {
+  bytes state = 1;
+  repeated Resource resources = 2;
+  repeated Timing timings = 3;
+  repeated Module modules = 4;
+  repeated ResourceReplacement resource_replacements = 5;
+  double daily_cost = 6;
+}
+
+message CompletedTemplateImport {
+  repeated Resource start_resources = 1;
+  repeated Resource stop_resources = 2;
+  repeated RichParameter rich_parameters = 3;
+  repeated Preset presets = 4;
+  bytes plan = 5;
+  repeated Module start_modules = 6;
+  FileRef module_files = 7;             // uploaded via UploadFile; referenced by hash
+  bool has_external_agents = 8;
+}
+
+message CompletedTemplateDryRun {
+  repeated Resource resources = 1;
+  repeated Module modules = 2;
+}
+
+message Resource {
+  string id = 1;
+  string name = 2;
+  string type = 3;
+  repeated Agent agents = 4;
+  string instance_type = 5;
+  string arch = 6;
+  double daily_cost = 7;
+}
+
+message Agent {
+  string id = 1;
+  string instance_id = 2;
+  string resource_id = 3;
+  string arch = 4;
+  string operating_system = 5;
+  repeated App apps = 6;
+  repeated Script scripts = 7;
+}
+
+message App {
+  string id = 1;
+  string display_name = 2;
+  string slug = 3;
+  string icon = 4;
+  string url = 5;
+  string command = 6;
+  bool external = 7;
+  bool subdomain = 8;
+  string share_level = 9;
+}
+
+message Script {
+  string id = 1;
+  string display_name = 2;
+  string icon = 3;
+  string log_file_path = 4;
+  string run_as = 5;
+  int64 timeout_seconds = 6;
+  bool start_on_login = 7;
+}
+
+message Timing {
+  string stage = 1;
+  string action = 2;
+  string section = 3;
+  int64 duration_ms = 4;
+}
+
+message Module {
+  string key = 1;
+  string source = 2;
+  string version = 3;
+  bool direct = 4;
+}
+
+message ResourceReplacement {
+  string resource = 1;
+  string action = 2;
+}
+
+message Preset {
+  string name = 1;
+  repeated VariableValue parameters = 2;
+}
+
+message RichParameter {
+  string name = 1;
+  string description = 2;
+  string type = 3;
+  string default_value = 4;
+  bool required = 5;
+  bool sensitive = 6;
+  bool ephemeral = 7;
+  Validation validations = 8;
+  repeated TemplateVariableOption options = 9;
+  string form_type = 10;
+  string icon = 11;
+}
+
+message FileChunk {
+  oneof chunk {
+    FileHeader header = 1;
+    ChunkPiece piece = 2;
+  }
+}
+
+message FileHeader {
+  FileKind kind = 1;
+  int64 size = 2;
+  int32 chunks = 3;
+}
+
+message ChunkPiece {
+  bytes data = 1;
+  int32 piece_index = 2;
+}
+
+message FileRef { bytes sha256 = 1; FileKind kind = 2; } // dedup key; chunked transfer
+
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_MODULE_ARCHIVE = 1;
+}

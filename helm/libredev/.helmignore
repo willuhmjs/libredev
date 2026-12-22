@@ -1,0 +1,9 @@
+# Patterns excluded from `helm package` (chart-local ignores, not Docker).
+.git/
+.gitignore
+*.tgz
+*.orig
+*.bak
+.idea/
+.vscode/
+*.tmproj

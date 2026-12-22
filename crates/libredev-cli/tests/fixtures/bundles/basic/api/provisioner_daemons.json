@@ -1,0 +1,15 @@
+{
+  "daemons": [
+    {
+      "id": "66666666-6666-4666-8666-666666666666",
+      "name": "tf-cloud",
+      "organization_id": "22222222-2222-4222-8222-222222222222",
+      "provisioners": [
+        "terraform"
+      ],
+      "tags": {
+        "env": "prod"
+      }
+    }
+  ]
+}

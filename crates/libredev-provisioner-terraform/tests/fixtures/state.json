@@ -1,0 +1,163 @@
+{
+  "version": 4,
+  "terraform_version": "1.8.4",
+  "serial": 3,
+  "lineage": "11111111-2222-3333-4444-555555555555",
+  "format_version": "1.2",
+  "values": {
+    "format_version": "1.2",
+    "root_module": {
+      "resources": [
+        {
+          "address": "libredev_agent.dev",
+          "mode": "managed",
+          "type": "libredev_agent",
+          "name": "dev",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "id": "agent-1",
+            "token": "ldv_ag_dev",
+            "env": {
+              "A": "1"
+            },
+            "name": "dev"
+          }
+        },
+        {
+          "address": "libredev_agent.second",
+          "mode": "managed",
+          "type": "libredev_agent",
+          "name": "second",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "id": "agent-2",
+            "token": "ldv_ag_second",
+            "name": "second"
+          }
+        },
+        {
+          "address": "libredev_agent_instance.ai",
+          "mode": "managed",
+          "type": "libredev_agent_instance",
+          "name": "ai",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "agent_id": "agent-1",
+            "instance_id": "container-cid"
+          }
+        },
+        {
+          "address": "libredev_app.code",
+          "mode": "managed",
+          "type": "libredev_app",
+          "name": "code",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "agent_id": "ldv_ag_dev",
+            "slug": "code",
+            "display_name": "code-server",
+            "url": "http://127.0.0.1:19999",
+            "external": false,
+            "share": "owner",
+            "order": 1
+          }
+        },
+        {
+          "address": "libredev_script.welcome",
+          "mode": "managed",
+          "type": "libredev_script",
+          "name": "welcome",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "agent_id": "agent-2",
+            "display_source": "welcome",
+            "script": "echo hello",
+            "run_on_start": true,
+            "run_on_stop": false,
+            "start_blocks_login": true,
+            "timeout": 90
+          }
+        },
+        {
+          "address": "libredev_env.extra",
+          "mode": "managed",
+          "type": "libredev_env",
+          "name": "extra",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "agent_id": "agent-2",
+            "name": "EXTRA",
+            "value": "x"
+          }
+        },
+        {
+          "address": "libredev_metadata.cost",
+          "mode": "managed",
+          "type": "libredev_metadata",
+          "name": "cost",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "resource_id": "docker_container.dev",
+            "daily_cost": 0.25,
+            "item": [
+              {
+                "key": "cpu",
+                "value": 2,
+                "sensitive": false,
+                "display_name": "CPUs"
+              }
+            ]
+          }
+        },
+        {
+          "address": "docker_container.dev",
+          "mode": "managed",
+          "type": "docker_container",
+          "name": "dev",
+          "provider_name": "registry.opentofu.org/kreuzwerker/docker",
+          "values": {
+            "id": "container-cid",
+            "image": "ubuntu:24.04",
+            "name": "dev"
+          }
+        },
+        {
+          "address": "aws_instance.keep",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "keep",
+          "provider_name": "registry.opentofu.org/hashicorp/aws",
+          "values": {
+            "id": "i-123",
+            "instance_type": "t3.large"
+          }
+        },
+        {
+          "address": "kubernetes_pod.pod",
+          "mode": "managed",
+          "type": "kubernetes_pod",
+          "name": "pod",
+          "provider_name": "registry.opentofu.org/hashicorp/kubernetes",
+          "values": {
+            "id": "default/pod",
+            "metadata": {
+              "uid": "uid-9"
+            }
+          }
+        },
+        {
+          "address": "data.libredev_parameter.image",
+          "mode": "data",
+          "type": "libredev_parameter",
+          "name": "image",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "name": "image",
+            "type": "string",
+            "default": "ubuntu:24.04"
+          }
+        }
+      ]
+    }
+  }
+}

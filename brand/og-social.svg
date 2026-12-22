@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="og-title og-description">
+  <title id="og-title">libredev</title>
+  <desc id="og-description">libredev. Self-hosted dev environments in pure Rust. Control plane, workspaces, and terminal.</desc>
+  <rect width="1200" height="630" fill="#0b0f0d"/>
+  <rect x="72" y="72" width="8" height="486" rx="4" fill="#10b981"/>
+  <text x="136" y="250" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="112" font-weight="600" letter-spacing="-2.24" fill="#f8fafc">libre<tspan fill="#10b981">dev</tspan></text>
+  <text x="142" y="340" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="36" font-weight="400" fill="#f8fafc">Self-hosted dev environments in pure Rust.</text>
+  <text x="142" y="488" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="24" fill="#9caaa3">control plane  /  workspaces  /  terminal</text>
+  <rect x="1092" y="500" width="36" height="36" rx="8" fill="#10b981"/>
+</svg>

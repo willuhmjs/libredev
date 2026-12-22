@@ -1,0 +1,26 @@
+# ------------START-LIBREDEV-----------
+# This section is managed by libredev. DO NOT EDIT.
+#
+# You should not hand-edit this section unless you are removing it, all
+# changes will be lost when running "libredev config-ssh".
+#
+# Last config-ssh options:
+# :wait=auto
+# :ssh-option=ForwardAgent=no
+#
+Host libredev-*
+	ConnectTimeout=0
+	StrictHostKeyChecking=no
+	UserKnownHostsFile=/dev/null
+	LogLevel ERROR
+	ProxyCommand "/usr/local/bin/libredev" --global-config "/Users/me/.libredev" ssh --stdio --ssh-host-prefix libredev- %h
+
+Host *.libredev.internal
+	ConnectTimeout=0
+	StrictHostKeyChecking=no
+	UserKnownHostsFile=/dev/null
+	LogLevel ERROR
+
+Match host *.libredev.internal !exec "/usr/local/bin/libredev" mesh exists %h
+	ProxyCommand "/usr/local/bin/libredev" --global-config "/Users/me/.libredev" ssh --stdio --hostname-suffix libredev.internal %h
+# ------------END-LIBREDEV-----------

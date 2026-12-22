@@ -1,0 +1,23 @@
+[package]
+name = "libredev-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = { workspace = true }
+prost-types = "0.14"
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+# Bundled protoc binary; build.rs points PROTOC at it so codegen needs no
+# system protoc (CI reproducibility).
+protoc-bin-vendored = "3"
+
