@@ -24,7 +24,5 @@ Host *.libredev.internal
 	LogLevel ERROR
 	User=coder
 	Port=2222
-
-Match host *.libredev.internal !exec "/usr/local/bin/libredev" mesh exists %h
 	ProxyCommand "/usr/local/bin/libredev" --global-config "/Users/me/.libredev" ssh --stdio --hostname-suffix libredev.internal %h
 # ------------END-LIBREDEV-----------

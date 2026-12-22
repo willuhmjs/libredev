@@ -23,7 +23,7 @@ use url::Url;
 
 use crate::cli::SshArgs;
 use crate::client::{ControlPlane, remote};
-use crate::{Context, EXIT_OK, EXIT_TUNNEL, resolve_workspace_id};
+use crate::{Context, EXIT_OK, EXIT_TUNNEL, resolve_workspace_id, workspace_owner_name};
 use libredev_ssh::{SSH_PORT, SSH_USER};
 
 /// Run either the stdio tunnel or the system OpenSSH wrapper.
@@ -205,16 +205,7 @@ async fn resolve_target(
         None,
     )
     .await?;
-    let owner_name = workspace
-        .get("owner_name")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            workspace
-                .get("owner")
-                .and_then(|owner| owner.get("username"))
-                .and_then(Value::as_str)
-        })
-        .filter(|name| !name.is_empty())
+    let owner_name = workspace_owner_name(&workspace)
         .ok_or_else(|| anyhow!("workspace lookup returned no owner name"))?;
     let workspace_name = workspace
         .get("name")
@@ -471,14 +462,10 @@ fn openssh_invocation(
     }
     rendered.push(OsString::from("--"));
     rendered.push(OsString::from(host));
-    // OpenSSH concatenates remote command arguments and gives the result to
-    // the remote shell. Quote every original argument so spaces and shell
-    // metacharacters survive as data rather than becoming new syntax.
-    rendered.extend(
-        args.command
-            .iter()
-            .map(|arg| OsString::from(shell_quote(arg))),
-    );
+    // Match OpenSSH itself: concatenate the remote command arguments and let
+    // the remote shell interpret the result. Local callers quote arguments
+    // when they want spaces or metacharacters preserved as data.
+    rendered.extend(args.command.iter().map(OsString::from));
     Ok(OpenSshInvocation {
         program: OsString::from("ssh"),
         args: rendered,
@@ -618,7 +605,7 @@ mod tests {
                 "/api/v1/workspaces/workspace-1" => Ok(json!({
                     "id": "workspace-1",
                     "name": "dev",
-                    "owner_name": "alice",
+                    "owner": {"username": "alice", "name": ""},
                     "latest_build": {"id": "build-1"}
                 })),
                 "/api/v1/builds/build-1/resources" => Ok(json!([{
@@ -769,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn openssh_arguments_quote_proxy_and_remote_command_layers() {
+    fn openssh_arguments_quote_proxy_and_preserve_remote_command() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let mut arguments = args("alice/dev");
@@ -810,7 +797,7 @@ mod tests {
         assert!(!proxy.contains("'--token'"));
         assert_eq!(
             &rendered[rendered.len() - 3..],
-            &["'printf'", "'%s'", "'a b;$(touch /tmp/not-run)'",]
+            &["printf", "%s", "a b;$(touch /tmp/not-run)",]
         );
         assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
     }

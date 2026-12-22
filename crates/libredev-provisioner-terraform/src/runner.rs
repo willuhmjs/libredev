@@ -363,7 +363,8 @@ pub fn argv_plan(vars: &BTreeMap<String, String>) -> Vec<String> {
     argv_plan_for(vars, false)
 }
 
-/// Build plan argv, adding `-destroy` for stop and delete transitions.
+/// Build plan argv, adding `-destroy` when the caller selected a destroy plan.
+/// Stop transitions must use a normal apply so templates can retain storage.
 #[must_use]
 pub fn argv_plan_for(vars: &BTreeMap<String, String>, destroy: bool) -> Vec<String> {
     let mut args = vec![

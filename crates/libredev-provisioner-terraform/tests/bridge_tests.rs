@@ -884,6 +884,58 @@ async fn plan_session_redacts_provider_marked_values_and_secrets() {
 }
 
 #[tokio::test]
+async fn stop_preserves_resources_while_delete_plans_a_destroy() {
+    for (transition, expect_destroy) in [
+        (pb::WorkspaceTransition::Stop, false),
+        (pb::WorkspaceTransition::Delete, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let fake = install_fake(dir.path());
+        let bridge = fake_bridge(&fake);
+        let show = json!({
+            "format_version": "1.2",
+            "terraform_version": "1.6.2"
+        })
+        .to_string();
+        let archive = template_archive(&[
+            ("main.tf", read_fixture("vars_basic.tf").as_str()),
+            ("show.json", show.as_str()),
+        ]);
+        let mut session = Provisioner::session(&bridge, config()).await;
+        let (tx, _rx) = log_channel();
+        let cancel = CancelToken::new();
+        session
+            .init(
+                pb::InitRequest {
+                    template_source_archive: archive,
+                    ..Default::default()
+                },
+                tx.clone(),
+                cancel.clone(),
+            )
+            .await
+            .expect("init");
+        let job_dir = session.job_dir().expect("job dir").to_path_buf();
+        std::fs::write(job_dir.join(".fake-argv-on"), "").expect("argv marker");
+
+        let mut req = plan_request();
+        req.metadata.as_mut().expect("metadata").transition = transition as i32;
+        session.plan(req, tx, cancel).await.expect("plan");
+
+        let argv = std::fs::read_to_string(job_dir.join(".argv.log")).expect("argv log");
+        let plan = argv
+            .split("--\n")
+            .find(|section| section.contains("ARG plan\n"))
+            .expect("plan invocation");
+        assert_eq!(
+            plan.contains("ARG -destroy\n"),
+            expect_destroy,
+            "unexpected plan argv for {transition:?}: {plan}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn graph_plan_source_uses_saved_plan_argv() {
     // The recorded fake-CLI argv proves the two graph sources stay distinct:
     // `Plan` must run `graph -plan=terraform.tfplan -type=plan`, while `State`

@@ -2758,6 +2758,7 @@ dependencies = [
  "libredev-ssh",
  "reqwest 0.13.5",
  "rpassword",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",

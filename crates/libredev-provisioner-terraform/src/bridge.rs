@@ -416,7 +416,9 @@ impl TerraformSession {
         self.ctx = ctx;
         self.applied = None;
         let plan_started = Instant::now();
-        let destroy = matches!(self.ctx.transition, Transition::Stop | Transition::Destroy);
+        // Stop is an apply with start_count = 0, not a destroy. Templates use
+        // that distinction to remove compute while retaining persistent data.
+        let destroy = matches!(self.ctx.transition, Transition::Destroy);
         self.run(
             runner::argv_plan_for(&self.ctx.variables, destroy),
             "plan",

@@ -153,6 +153,26 @@ struct StateAgent {
     name: Option<String>,
 }
 
+fn projected_agent_name(
+    resource: &pb::Resource,
+    agent: &pb::Agent,
+    state: Option<&StateAgent>,
+) -> String {
+    state
+        .and_then(|agent| agent.name.as_deref())
+        .filter(|name| !name.is_empty())
+        // Standalone agent resources carry the Terraform resource name (for
+        // example `main`). Compute resources instead fall back to the plan's
+        // instance id, preserving the existing attached-agent behavior.
+        .or_else(|| {
+            (resource.r#type == "libredev_agent" && !resource.name.is_empty())
+                .then_some(resource.name.as_str())
+        })
+        .or_else(|| (!agent.instance_id.is_empty()).then_some(agent.instance_id.as_str()))
+        .unwrap_or("agent")
+        .to_owned()
+}
+
 /// Index `libredev_agent` instances from a terraform state document by their
 /// `attributes.id`. The terraform provider mints the token at apply time and
 /// persists it in state (`terraform-provider-libredev` `agent.rs`), so this
@@ -634,12 +654,7 @@ impl BuildProjector {
                         );
                         self.tokens.mint_hash()?
                     };
-                let name = state_agent
-                    .and_then(|a| a.name.as_deref())
-                    .filter(|name| !name.is_empty())
-                    .or((!agent.instance_id.is_empty()).then_some(agent.instance_id.as_str()))
-                    .unwrap_or("agent")
-                    .to_owned();
+                let name = projected_agent_name(resource, agent, state_agent);
                 sqlx::query(
                     "INSERT INTO workspace_agents
                          (id, resource_id, name, auth_token_hash, architecture,
@@ -1045,6 +1060,39 @@ mod tests {
                 Uuid::parse_str("7c9e6679-7425-40de-944b-e07fc1f90ae7").expect("fixture")
             ),
             Uuid::parse_str("fba3ab11-7b36-5f5b-8d00-9b1a18dfd6c7").expect("fixture"),
+        );
+    }
+
+    #[test]
+    fn standalone_agent_name_comes_from_its_resource_not_the_instance_id() {
+        let agent = pb::Agent {
+            instance_id: "libredev-workspaces/libredev-alice-dev".into(),
+            ..Default::default()
+        };
+        let standalone = pb::Resource {
+            name: "main".into(),
+            r#type: "libredev_agent".into(),
+            ..Default::default()
+        };
+        assert_eq!(projected_agent_name(&standalone, &agent, None), "main");
+
+        let compute = pb::Resource {
+            name: "main".into(),
+            r#type: "libredev_instance".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            projected_agent_name(&compute, &agent, None),
+            "libredev-workspaces/libredev-alice-dev"
+        );
+
+        let state = StateAgent {
+            token: None,
+            name: Some("explicit".into()),
+        };
+        assert_eq!(
+            projected_agent_name(&standalone, &agent, Some(&state)),
+            "explicit"
         );
     }
 

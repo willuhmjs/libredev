@@ -1449,9 +1449,7 @@ async fn open_workspace(
         None,
     )
     .await?;
-    let owner = body
-        .get("owner_name")
-        .and_then(Value::as_str)
+    let owner = workspace_owner_name(&body)
         .ok_or_else(|| anyhow!("workspace lookup returned no owner name"))?;
     let name = body
         .get("name")
@@ -1614,6 +1612,20 @@ async fn resolve_api_id(
     }
 }
 
+/// Return the owner's login from either the flat or nested workspace shape.
+/// Older API projections used `owner_name`; current ones nest the user and may
+/// leave its display-name field empty.
+pub(crate) fn workspace_owner_name(workspace: &Value) -> Option<&str> {
+    fn nonempty<'a>(row: Option<&'a Value>, key: &str) -> Option<&'a str> {
+        row.and_then(|row| row.get(key))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+    }
+    nonempty(Some(workspace), "owner_name")
+        .or_else(|| nonempty(workspace.get("owner"), "username"))
+        .or_else(|| nonempty(workspace.get("owner"), "name"))
+}
+
 pub(crate) async fn resolve_workspace_id(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -1635,12 +1647,7 @@ pub(crate) async fn resolve_workspace_id(
             if name == reference {
                 return true;
             }
-            let owner = row.get("owner_name").and_then(Value::as_str).or_else(|| {
-                row.get("owner")
-                    .and_then(|owner| owner.get("username"))
-                    .and_then(Value::as_str)
-            });
-            owner.is_some_and(|owner| reference == format!("{owner}/{name}"))
+            workspace_owner_name(row).is_some_and(|owner| reference == format!("{owner}/{name}"))
         },
     )
     .await
@@ -3708,6 +3715,31 @@ async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_owner_accepts_flat_and_nested_api_shapes() {
+        assert_eq!(
+            workspace_owner_name(&serde_json::json!({"owner_name": "alice"})),
+            Some("alice")
+        );
+        assert_eq!(
+            workspace_owner_name(&serde_json::json!({
+                "owner_name": "",
+                "owner": {"username": "wfairclo", "name": ""}
+            })),
+            Some("wfairclo")
+        );
+        assert_eq!(
+            workspace_owner_name(&serde_json::json!({
+                "owner": {"username": "", "name": "Alice"}
+            })),
+            Some("Alice")
+        );
+        assert_eq!(
+            workspace_owner_name(&serde_json::json!({"owner": {}})),
+            None
+        );
+    }
 
     #[test]
     fn color_policy_prefers_no_color_then_tty() {

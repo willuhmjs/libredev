@@ -870,11 +870,10 @@ async fn login_token_stores_session_and_whoami_reads_it() {
 
 #[tokio::test]
 async fn login_no_open_prints_cli_auth_url_before_prompt() {
-    let (code, out, err) = run(
-        &["--no-open", "login", "https://x.example.com"],
-        &Env::default(),
-    )
-    .await;
+    // Do not let a developer's real CLI session turn this into a token login.
+    let config = tempfile::tempdir().unwrap();
+    let env = Env::default().with("LIBREDEV_CONFIG_DIR", config.path().to_str().unwrap());
+    let (code, out, err) = run(&["--no-open", "login", "https://x.example.com"], &env).await;
     assert_eq!(code, 1, "a non-TTY prompt cannot complete: {err}");
     assert!(
         out.contains("https://x.example.com/cli-auth"),

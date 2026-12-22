@@ -11,8 +11,8 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use libredev_ssh::{SSH_PORT, SSH_USER};
 
-use crate::Context;
 use crate::client::{ControlPlane, remote};
+use crate::{Context, workspace_owner_name};
 
 /// First line of the managed block.
 pub const START_SENTINEL: &str = "# ------------START-LIBREDEV-----------";
@@ -169,10 +169,7 @@ impl HostSource for ApiHosts<'_> {
         let mut hosts = Vec::new();
         for row in rows {
             let name = row.get("name").and_then(serde_json::Value::as_str);
-            let owner = row
-                .get("owner_name")
-                .or_else(|| row.get("owner").and_then(|o| o.get("username")))
-                .and_then(serde_json::Value::as_str);
+            let owner = workspace_owner_name(&row);
             let Some(name) = name else { continue };
             hosts.push(name.to_owned());
             let agent_count = row
@@ -269,10 +266,9 @@ pub fn render_block(options: &BlockOptions) -> String {
             .map(|o| format!("\t{o}")),
         );
         if !options.skip_proxy_command {
-            lines.push(String::new());
-            lines.push(format!(
-                "Match host *.{suffix} !exec {binary} mesh exists %h"
-            ));
+            // Keep the authorized control-plane tunnel as the portable fallback
+            // on every OpenSSH version. A negated Match !exec stanza is rejected
+            // by some clients and is only an optional direct-mesh optimization.
             let suffix_flags = proxy_flags_suffix(options);
             lines.push(format!(
                 "\tProxyCommand {binary} --global-config {config} {suffix_flags} %h"
@@ -503,7 +499,8 @@ mod tests {
             "block: {block}"
         );
         assert!(block.contains("Host *.libredev.internal\n"));
-        assert!(block.contains("Match host *.libredev.internal !exec \"/usr/local/bin/libredev\" mesh exists %h\n\tProxyCommand \"/usr/local/bin/libredev\" --global-config \"/Users/me/.libredev\" ssh --stdio --hostname-suffix libredev.internal %h\n"));
+        assert!(block.contains("Host *.libredev.internal\n\tConnectTimeout=0\n\tStrictHostKeyChecking=no\n\tUserKnownHostsFile=/dev/null\n\tLogLevel ERROR\n\tUser=coder\n\tPort=2222\n\tProxyCommand \"/usr/local/bin/libredev\" --global-config \"/Users/me/.libredev\" ssh --stdio --hostname-suffix libredev.internal %h\n"));
+        assert!(!block.contains("Match host"));
         assert!(block.contains("# :wait=auto\n# :ssh-option=ForwardAgent=no\n#\n"));
         assert_eq!(block.matches("\tUser=coder\n").count(), 2);
         assert_eq!(block.matches("\tPort=2222\n").count(), 2);
