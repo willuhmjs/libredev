@@ -5,5 +5,4 @@ icon: /icon/code.svg
 tags: [linux, kubernetes, node, npm, vscode]
 ignore:
   - .terraform
-  - .terraform.lock.hcl
   - "*.tfstate*"
