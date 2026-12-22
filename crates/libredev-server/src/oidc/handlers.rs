@@ -268,6 +268,16 @@ async fn complete_callback(
     )
     .map_err(claim_error)?;
 
+    // Group gate (`oidc.allowed_groups`): applies to returning and new
+    // accounts alike, after claim mapping and before any provisioning.
+    // Empty config = allow all.
+    if !settings.group_access_allowed(&mapped.groups) {
+        tracing::info!(%ip, "oidc login refused: no permitted group membership");
+        return Err(ApiError::from(libredev_common::Error::forbidden(
+            "Your account is not a member of a group permitted to sign in.",
+        )));
+    }
+
     // Step 8: identity lookup, provisioning, or refusal.
     let identities = service.identities();
     let store = auth.store();
@@ -368,7 +378,16 @@ async fn provision(
             "User signups are disabled; an administrator must create the account first.",
         )));
     }
-    let role = if is_first { Role::Owner } else { Role::Member };
+    // First-user-owner outranks everything (a misconfigured mapping must
+    // never lock the instance out); a mapped group grants its role at
+    // provisioning; unmapped newcomers stay members.
+    let role = if is_first {
+        Role::Owner
+    } else {
+        settings
+            .role_for_groups(&mapped.groups)
+            .unwrap_or(Role::Member)
+    };
     let suffixes = claims::random_suffixes(claims::MAX_USERNAME_ATTEMPTS).map_err(|detail| {
         ApiError::from(
             libredev_common::Error::internal("Could not generate a username.").with_detail(detail),

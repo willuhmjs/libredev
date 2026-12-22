@@ -60,6 +60,14 @@ pub struct OidcSettings {
     pub claims: ClaimConfig,
     /// Email domain allowlist (`oidc.allowed_email_domains`).
     pub allowed_email_domains: Vec<String>,
+    /// Group allowlist (`oidc.allowed_groups`). Empty = allow all; non-empty
+    /// requires at least one of the user's groups to match (exact path or
+    /// final path segment, e.g. `syskids` matches `/syskids`).
+    pub allowed_groups: Vec<String>,
+    /// Group-to-role bindings (`oidc.group_mapping`), parsed from
+    /// comma/space-separated `GROUP=ROLE` entries. Consulted at
+    /// provisioning; the first-user rule still outranks it.
+    pub group_mapping: Vec<(String, crate::authn::store::Role)>,
     /// Auto-provision unknown identities (`oidc.allow_signups`; spec flag
     /// name `--oidc-auto-provision`).
     pub auto_provision: bool,
@@ -136,6 +144,8 @@ impl OidcSettings {
                 group_field: oidc.group_field.clone(),
             },
             allowed_email_domains: oidc.allowed_email_domains.clone(),
+            allowed_groups: oidc.allowed_groups.clone(),
+            group_mapping: parse_group_mapping(oidc.group_mapping.as_deref())?,
             auto_provision: oidc.allow_signups,
             ignore_email_verified: oidc.ignore_email_verified,
             use_userinfo: match oidc.use_userinfo {
@@ -168,6 +178,78 @@ impl OidcSettings {
             );
         }
     }
+
+    /// Does `groups` satisfy the group gate (`oidc.allowed_groups`)? An
+    /// empty allowlist allows everyone; otherwise at least one membership
+    /// must match an entry exactly or by final path segment.
+    #[must_use]
+    pub fn group_access_allowed(&self, groups: &[String]) -> bool {
+        self.allowed_groups.is_empty()
+            || self
+                .allowed_groups
+                .iter()
+                .any(|want| group_matches(groups, want))
+    }
+
+    /// The role `groups` binds to (`oidc.group_mapping`), if any entry
+    /// matches. First match wins, in configuration order.
+    #[must_use]
+    pub fn role_for_groups(&self, groups: &[String]) -> Option<crate::authn::store::Role> {
+        self.group_mapping
+            .iter()
+            .find(|(want, _)| group_matches(groups, want))
+            .map(|(_, role)| *role)
+    }
+}
+
+/// A configured group name matches a presented group either exactly or as
+/// the final slash-separated path segment (`syskids` matches `/syskids`),
+/// mirroring how Keycloak's Group Membership mapper emits full paths.
+fn group_matches(groups: &[String], want: &str) -> bool {
+    let want = want.trim();
+    groups.iter().any(|group| {
+        let group = group.trim();
+        group == want || group.rsplit('/').next() == Some(want)
+    })
+}
+
+/// Parse `oidc.group_mapping`: comma/space-separated `GROUP=ROLE` pairs,
+/// ROLE one of `owner` (alias `admin`) or `member`. Fails closed at boot
+/// on malformed entries rather than silently dropping a binding.
+fn parse_group_mapping(
+    raw: Option<&str>,
+) -> Result<Vec<(String, crate::authn::store::Role)>, ProviderError> {
+    use crate::authn::store::Role;
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    raw.split([',', ' '])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (group, role) = entry.split_once('=').ok_or_else(|| {
+                ProviderError::Configuration(format!(
+                    "oidc.group_mapping entry '{entry}' is not GROUP=ROLE"
+                ))
+            })?;
+            let role = match role.trim().to_ascii_lowercase().as_str() {
+                "owner" | "admin" => Role::Owner,
+                "member" => Role::Member,
+                other => {
+                    return Err(ProviderError::Configuration(format!(
+                        "oidc.group_mapping entry '{entry}' has unknown role '{other}'"
+                    )));
+                }
+            };
+            let group = group.trim();
+            if group.is_empty() {
+                return Err(ProviderError::Configuration(format!(
+                    "oidc.group_mapping entry '{entry}' has an empty group"
+                )));
+            }
+            Ok((group.to_owned(), role))
+        })
+        .collect()
 }
 
 /// Shared OIDC relying-party service: one per process, cloned cheaply.
@@ -281,3 +363,30 @@ impl OidcService {
 }
 
 pub use handlers::{oidc_routes, oidc_routes_for};
+
+#[cfg(test)]
+mod group_binding_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mapping_and_rejects_malformed() {
+        let parsed = parse_group_mapping(Some("syskids=owner, interns=member , /ops/admin=admin"))
+            .expect("valid mapping");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], ("syskids".to_owned(), crate::authn::store::Role::Owner));
+        assert_eq!(parsed[2].0, "/ops/admin");
+        assert!(parse_group_mapping(Some("syskids")).is_err());
+        assert!(parse_group_mapping(Some("syskids=bogus")).is_err());
+        assert!(parse_group_mapping(Some("=owner")).is_err());
+        assert!(parse_group_mapping(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_matching_handles_keycloak_paths() {
+        let groups = vec!["/syskids".to_owned(), "/students/cs".to_owned()];
+        assert!(group_matches(&groups, "syskids"));
+        assert!(group_matches(&groups, "/syskids"));
+        assert!(group_matches(&groups, "cs"));
+        assert!(!group_matches(&groups, "staff"));
+    }
+}
