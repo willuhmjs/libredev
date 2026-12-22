@@ -1,0 +1,8 @@
+version: 1
+name: kubernetes
+description: An in-cluster workspace pod with a Longhorn home volume, one agent, and code-server.
+icon: /icon/code.svg
+tags: [linux, kubernetes]
+ignore:
+  - .terraform
+  - "*.tfstate*"

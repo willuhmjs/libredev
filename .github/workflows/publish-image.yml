@@ -60,3 +60,29 @@ jobs:
           build-args: |
             VERSION=${{ github.sha }}
             REVISION=${{ github.sha }}
+      - name: Build and push the provisionerd image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: provisionerd
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:provisionerd-latest
+            ghcr.io/${{ github.repository }}:provisionerd-sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            REVISION=${{ github.sha }}
+      - name: Build and push the workspace image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: workspace-image
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:workspace-latest
+            ghcr.io/${{ github.repository }}:workspace-sha-${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            REVISION=${{ github.sha }}
