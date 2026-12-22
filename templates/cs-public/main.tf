@@ -262,6 +262,9 @@ resource "kubernetes_deployment_v1" "workspace" {
 
           # namespace-enforced Pod Security "restricted" posture.
           security_context {
+            run_as_non_root            = true
+            run_as_user                = 1000
+            run_as_group               = 1000
             allow_privilege_escalation = false
             capabilities {
               drop = ["ALL"]
