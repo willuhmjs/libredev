@@ -1,4 +1,4 @@
-import { ApiError } from './api/client';
+import { API_BASE, ApiError } from './api/client';
 import type { User } from './api/types.gen';
 
 export interface GuardInput {
@@ -34,7 +34,15 @@ export function resolveOwner(
 export function loginRedirectTarget(searchParams: URLSearchParams): `/${string}` {
 	const target = searchParams.get('redirect_uri');
 	if (target && target.startsWith('/') && !target.startsWith('//')) {
-		return `/${target.slice(1)}`;
+		const resolved: `/${string}` = `/${target.slice(1)}`;
+		// API endpoints are never a landing page. In particular a failed OIDC
+		// sign-in can bounce back here as redirect_uri=/api/v1/auth/oidc/...,
+		// and feeding that to oidcSignInHref wraps it one layer deeper per
+		// click; refuse it and land on the default instead.
+		if (resolved === API_BASE || resolved.startsWith(`${API_BASE}/`)) {
+			return '/workspaces';
+		}
+		return resolved;
 	}
 	return '/workspaces';
 }

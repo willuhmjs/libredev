@@ -46,4 +46,15 @@ describe('auth guard (spec 12)', () => {
 			'/workspaces'
 		);
 	});
+
+	it('refuses API endpoints as return targets (OIDC wrap-loop)', () => {
+		const nested =
+			'/api/v1/auth/oidc/login?redirect=%2Fapi%2Fv1%2Fauth%2Foidc%2Flogin%3Fredirect%3D%252F';
+		expect(loginRedirectTarget(new URLSearchParams({ redirect_uri: nested }))).toBe(
+			'/workspaces'
+		);
+		expect(loginRedirectTarget(new URLSearchParams({ redirect_uri: '/api/v1' }))).toBe(
+			'/workspaces'
+		);
+	});
 });
