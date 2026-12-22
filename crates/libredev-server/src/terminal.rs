@@ -785,6 +785,31 @@ impl TerminalService {
     pub(crate) fn connection_registry(&self) -> Arc<TerminalConnectionRegistry> {
         self.registry.clone()
     }
+
+    /// Authorize a workspace connection through the same boundary used by
+    /// terminal tickets and `WebSockets`.
+    pub(crate) async fn authorize_connect(
+        &self,
+        user: &UserRecord,
+        agent_id: Uuid,
+    ) -> Result<TerminalGrant, ApiError> {
+        self.authorizer.authorize_connect(user, agent_id).await
+    }
+
+    /// Acquire a slot in the existing terminal connection registry.
+    pub(crate) fn acquire_connection(
+        &self,
+        user_id: Uuid,
+    ) -> Result<TerminalConnectionPermit, Response> {
+        self.registry
+            .try_acquire(user_id)
+            .map_err(|()| connection_limit_response())
+    }
+
+    /// Associate a running connection task with its permit for force-drain.
+    pub(crate) fn arm_connection(&self, permit: &TerminalConnectionPermit, abort: AbortHandle) {
+        self.registry.arm(permit.id, abort);
+    }
 }
 
 /// Fluent constructor for [`TerminalService`]. Every boundary is optional
@@ -1268,12 +1293,15 @@ fn query_value(raw: Option<&str>, name: &str) -> Result<Option<String>, ApiError
     Ok(found)
 }
 
-fn parse_agent_id(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn parse_agent_id(raw: &str) -> Result<Uuid, ApiError> {
     raw.parse()
         .map_err(|_| validation("Agent id must be a UUID."))
 }
 
-fn origin_allowed(headers: &axum::http::HeaderMap, config: &libredev_config::Deployment) -> bool {
+pub(crate) fn origin_allowed(
+    headers: &axum::http::HeaderMap,
+    config: &libredev_config::Deployment,
+) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
@@ -1622,7 +1650,7 @@ impl InputRate {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CloseSignal {
+pub(crate) enum CloseSignal {
     #[default]
     None,
     Graceful,
@@ -1768,11 +1796,17 @@ impl ConnectionRegistry for TerminalConnectionRegistry {
     }
 }
 
-struct TerminalConnectionPermit {
+pub(crate) struct TerminalConnectionPermit {
     id: u64,
     user_id: Uuid,
     registry: Arc<TerminalConnectionRegistry>,
     close: watch::Receiver<CloseSignal>,
+}
+
+impl TerminalConnectionPermit {
+    pub(crate) fn close_signal(&self) -> watch::Receiver<CloseSignal> {
+        self.close.clone()
+    }
 }
 
 impl Drop for TerminalConnectionPermit {

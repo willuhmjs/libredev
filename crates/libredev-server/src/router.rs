@@ -165,6 +165,7 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         // agents lane's /agent/* surface (store seams, DC-AGENT/BOOT).
         .merge(crate::devcontainers::routes())
         .merge(crate::terminal::terminal_routes())
+        .merge(crate::ssh::routes())
         .merge(admin_routes())
         .merge(backfill_routes())
         // R2 notification inbox: unread count and the mark-read verb

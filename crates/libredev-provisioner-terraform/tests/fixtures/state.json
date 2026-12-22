@@ -20,6 +20,7 @@
             "env": {
               "A": "1"
             },
+            "display_apps": ["vscode", "web_terminal"],
             "name": "dev"
           }
         },

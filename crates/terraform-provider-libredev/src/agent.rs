@@ -31,6 +31,14 @@ pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub const OS_VALUES: &[&str] = &["linux", "windows", "macos", "freebsd", "openbsd"];
 /// Accepted `arch` values (spec 20 section 3.2).
 pub const ARCH_VALUES: &[&str] = &["amd64", "armv7", "arm64"];
+/// Accepted built-in display app wire values.
+pub const DISPLAY_APP_VALUES: &[&str] = &[
+    "vscode",
+    "vscode_insiders",
+    "web_terminal",
+    "port_forwarding_helper",
+    "ssh_helper",
+];
 
 /// Read one object attribute; missing keys read as null.
 #[must_use]
@@ -182,6 +190,36 @@ pub fn validate(config: &Value) -> Vec<pb::Diagnostic> {
             "Environment variable names must not be empty.",
             "env",
         ));
+    }
+    match attr(config, "display_apps") {
+        Value::Null | Value::Unknown => {}
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    Value::Str(value) if !DISPLAY_APP_VALUES.contains(&value.as_str()) => {
+                        diagnostics.push(attribute_diagnostic(
+                            "Invalid `display_apps` entry",
+                            format!(
+                                "display_apps entry {index} is {value:?}; expected one of: {}.",
+                                DISPLAY_APP_VALUES.join(", ")
+                            ),
+                            "display_apps",
+                        ));
+                    }
+                    Value::Str(_) | Value::Unknown => {}
+                    other => diagnostics.push(attribute_diagnostic(
+                        "Invalid `display_apps` entry",
+                        format!("display_apps entry {index} must be a string, got {other:?}."),
+                        "display_apps",
+                    )),
+                }
+            }
+        }
+        other => diagnostics.push(attribute_diagnostic(
+            "Invalid `display_apps` type",
+            format!("`display_apps` must be a list of strings, got {other:?}."),
+            "display_apps",
+        )),
     }
     if let Value::Array(items) = attr(config, "metadata") {
         for (index, item) in items.iter().enumerate() {
@@ -373,8 +411,19 @@ pub fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::{EnvLookup, apply, init_script, null_object, plan, resolve_url, validate};
+    use super::{
+        DISPLAY_APP_VALUES, EnvLookup, apply, init_script, null_object, plan, resolve_url, validate,
+    };
     use crate::msgpack::Value;
+
+    fn string_list(values: &[&str]) -> Value {
+        Value::Array(
+            values
+                .iter()
+                .map(|value| Value::Str((*value).to_owned()))
+                .collect(),
+        )
+    }
 
     fn fake_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let owned: Vec<(String, String)> = pairs
@@ -504,6 +553,63 @@ mod tests {
             apply(&Value::Null, &Value::Null, None, &env),
             Ok(Value::Null)
         );
+    }
+
+    #[test]
+    fn display_apps_validate_and_survive_plan_apply() {
+        let display_apps = string_list(DISPLAY_APP_VALUES);
+        let proposed = Value::object([
+            ("os", Value::Str("linux".into())),
+            ("arch", Value::Str("amd64".into())),
+            ("display_apps", display_apps.clone()),
+        ]);
+        assert_eq!(validate(&proposed), [] as [crate::proto::Diagnostic; 0]);
+
+        let env: EnvLookup = &|_name| None;
+        let planned = plan(&Value::Null, &proposed, &proposed, None, &env).planned;
+        assert_eq!(planned.get("display_apps"), Some(&display_apps));
+        let state = apply(&Value::Null, &planned, None, &env).expect("apply");
+        assert_eq!(state.get("display_apps"), Some(&display_apps));
+
+        for empty in [Value::Null, string_list(&[])] {
+            let config = Value::object([
+                ("os", Value::Str("linux".into())),
+                ("arch", Value::Str("amd64".into())),
+                ("display_apps", empty),
+            ]);
+            assert_eq!(validate(&config), [] as [crate::proto::Diagnostic; 0]);
+        }
+
+        let omitted = Value::object([
+            ("os", Value::Str("linux".into())),
+            ("arch", Value::Str("amd64".into())),
+        ]);
+        let planned = plan(&Value::Null, &omitted, &omitted, None, &env).planned;
+        assert_eq!(planned.get("display_apps"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn display_apps_reject_unknown_values_and_non_string_entries() {
+        let config = Value::object([
+            ("os", Value::Str("linux".into())),
+            ("arch", Value::Str("amd64".into())),
+            (
+                "display_apps",
+                Value::Array(vec![
+                    Value::Str("vscode".into()),
+                    Value::Str("cursor".into()),
+                    Value::Int(7),
+                ]),
+            ),
+        ]);
+        let diagnostics = validate(&config);
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics[0].detail.contains("entry 1"));
+        assert!(diagnostics[0].detail.contains("cursor"));
+        assert!(diagnostics[0].detail.contains("vscode_insiders"));
+        assert!(diagnostics[0].detail.contains("ssh_helper"));
+        assert!(diagnostics[1].detail.contains("entry 2"));
+        assert!(diagnostics[1].detail.contains("must be a string"));
     }
 
     #[test]

@@ -23,7 +23,13 @@
 		isActiveBuildConflict,
 		isWorkspaceStatusActive,
 	} from '$lib/status';
-	import { buildHref, parseWorkspaceSegment, terminalHref } from '$lib/urls';
+	import {
+		buildHref,
+		getAppHref,
+		parseWorkspaceSegment,
+		terminalHref,
+		vscodeDesktopHref,
+	} from '$lib/urls';
 
 	const params = $derived($page.params);
 	const owner = $derived(resolveOwner(params.owner, $page.data.me));
@@ -54,6 +60,9 @@
 	// list as rows with parent_id; the summary filters to roots and the
 	// containers panel reaches children through their own list endpoint.
 	const rootAgents = $derived(agents.filter((agent) => !agent.parent_id));
+	const desktopAgents = $derived(
+		rootAgents.filter((agent) => agent.display_apps.includes('vscode'))
+	);
 	const resourcesServed = $derived(latestBuild ? latestBuild.resources !== undefined : false);
 	const ttlLabel = $derived(formatDurationMs(ws?.ttl_ms));
 
@@ -137,6 +146,28 @@
 				</p>
 			</div>
 			<div class="flex flex-wrap items-center gap-2">
+				{#each desktopAgents as agent (agent.id)}
+					<Button
+						variant="outline"
+						onclick={() =>
+							(window.location.href = vscodeDesktopHref({
+								owner: ws.owner.username,
+								workspace: ws.name,
+								agent: rootAgents.length > 1 ? agent.name : undefined,
+							}))}
+					>
+						VS Code Desktop
+					</Button>
+				{/each}
+				{#each rootAgents as agent (agent.id)}
+					{#each agent.apps.filter((app) => !app.hidden) as app (app.id)}
+						{#await getAppHref(app, { name: ws.name, owner_name: ws.owner.username }, agent.name) then href}
+							<Button variant="outline" onclick={() => (window.location.href = href)}>
+								{app.display_name}
+							</Button>
+						{/await}
+					{/each}
+				{/each}
 				<Button
 					variant="outline"
 					onclick={() =>
@@ -163,6 +194,13 @@
 				</Button>
 			</div>
 		</div>
+
+		{#if desktopAgents.length > 0}
+			<p class="text-content-muted -mt-2 mb-4 text-xs">
+				One-time desktop setup after <code>libredev login</code>:
+				<code>libredev config-ssh</code>
+			</p>
+		{/if}
 
 		{#if actionError}
 			<div

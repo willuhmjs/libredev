@@ -4136,6 +4136,60 @@
         ]
       }
     },
+    "/agents/{agent_id}/ssh": {
+      "get": {
+        "operationId": "getAgentsAgentIdSsh",
+        "parameters": [
+          {
+            "description": "Path parameter (id or name as accepted by the route)",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "WebSocket upgrade (message frames are out of schema scope)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "cookie_auth": []
+          },
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Workspace SSH WebSocket (binary frames)",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
     "/agents/{agent_id}/terminal": {
       "get": {
         "operationId": "getAgentsAgentIdTerminal",

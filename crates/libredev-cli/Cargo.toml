@@ -26,18 +26,22 @@ async-trait = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 dirs = { workspace = true }
+futures-util = { workspace = true }
 libredev-common = { path = "../libredev-common" }
 libredev-config = { path = "../libredev-config", features = ["cli"] }
 libredev-db = { path = "../libredev-db" }
 libredev-provisioner-terraform = { path = "../libredev-provisioner-terraform" }
 libredev-provisionerd = { path = "../libredev-provisionerd" }
 libredev-server = { path = "../libredev-server" }
+libredev-ssh = { path = "../libredev-ssh" }
 reqwest = { workspace = true }
+rpassword = "7.5.5"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]

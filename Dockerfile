@@ -25,6 +25,9 @@
 
 ARG NODE_IMAGE=node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 ARG RUST_IMAGE=rust:1-slim@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+# Coder's agentssh helper requires this exact toolchain; newer Go releases
+# break its pinned Tailscale dependency at link time.
+ARG GO_IMAGE=golang:1.26.12-bookworm@sha256:d82c8c8dab5c865232fec0667bc1d1e7796800739ec1cac0c9ba88dd744adeb0
 # Debian slim hosts the OpenTofu packaging stage; pinned like the images
 # above so a build resolves entirely from local content when the registry
 # is slow (tag-only FROM re-resolves over the network on every build).
@@ -295,12 +298,48 @@ ENTRYPOINT ["/usr/local/bin/libredev"]
 CMD ["provisioner", "daemon"]
 
 # -----------------------------------------------------------------------------
-# Stage 5: workspace-image - the workspace runtime the docker-local template
-# boots: code-server plus the packaged agent binaries. The deployment agent
-# bootstrap (LIBREDEV_AGENT_SCRIPT_<OS>_<ARCH>, spec 20 section 5.5) execs
+# Stage 5: workspace-image - code-server, Node/npm, loopback SSH, and the
+# packaged agent binaries. The deployment agent bootstrap
+# (LIBREDEV_AGENT_SCRIPT_<OS>_<ARCH>, spec 20 section 5.5) execs
 # libredev_agent directly from here, so the agent needs no network fetch.
 # -----------------------------------------------------------------------------
+# Build only Coder's agentssh wrapper, not the Coder control plane. The Go
+# module pins Coder v2.40.3 and its required fork replacements.
+FROM ${GO_IMAGE} AS workspace-ssh-build
+WORKDIR /src
+COPY deploy/workspace/coder-ssh/go.mod deploy/workspace/coder-ssh/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    GOTOOLCHAIN=local go mod download
+COPY deploy/workspace/coder-ssh/main.go ./
+ARG TARGETARCH
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    mkdir -p /out; \
+    GOTOOLCHAIN=local CGO_ENABLED=1 GOOS=linux GOARCH="${arch}" \
+        go build -trimpath -ldflags='-s -w' -o /out/libredev-coder-ssh .
+
+FROM ${NODE_IMAGE} AS workspace-node
+
 FROM ${CODE_SERVER_IMAGE} AS workspace-image
+
+# Coder's agentssh server runs unprivileged on loopback. The control plane
+# authorizes every tunnel before bytes reach this listener.
+COPY --from=workspace-ssh-build /out/libredev-coder-ssh /usr/local/bin/libredev-coder-ssh
+COPY deploy/workspace/ssh-start.sh /usr/local/bin/libredev-workspace-ssh
+USER root
+RUN chmod 0755 /usr/local/bin/libredev-coder-ssh /usr/local/bin/libredev-workspace-ssh
+USER 1000
+
+# The code-server base bundles its own Node runtime but does not expose node,
+# npm, or npx to workspace shells. Copy the pinned Node 22 userland beside it
+# so templates can offer a real Node/npm workspace without a startup download.
+COPY --from=workspace-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=workspace-node /usr/local/bin/npm /usr/local/bin/npm
+COPY --from=workspace-node /usr/local/bin/npx /usr/local/bin/npx
+COPY --from=workspace-node /usr/local/bin/corepack /usr/local/bin/corepack
+COPY --from=workspace-node /usr/local/lib/node_modules /usr/local/lib/node_modules
 
 # Static musl binaries from the workspace build; the image's shell, PATH, and
 # non-root default user (uid 1000) carry the runtime expectations.

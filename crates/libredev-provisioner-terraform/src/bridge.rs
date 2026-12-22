@@ -848,6 +848,7 @@ fn proto_agent(agent: &Agent) -> pb::Agent {
             })
             .collect(),
         scripts: agent.scripts.iter().map(proto_script).collect(),
+        display_apps: agent.display_apps.clone(),
     }
 }
 

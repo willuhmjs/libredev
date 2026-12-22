@@ -381,6 +381,73 @@ async fn bind_identity_seals_tokens() {
     assert_eq!(stored.refresh_token.as_deref(), Some("rt-bind"));
 }
 
+#[tokio::test]
+async fn owner_provisioning_seeds_default_org_and_site_role() {
+    let Some((_pg, _db, pool)) = test_pg("oidctok_owner_bootstrap").await else {
+        return;
+    };
+    let store = PgOidcStore::with_keyring(pool.clone(), keyring_v1());
+    let user = store
+        .provision_user(
+            "owner@bootstrap.example",
+            "ownerbootstrap",
+            Role::Owner,
+            ISSUER,
+            "sub-owner-bootstrap",
+            &tokens("at-owner", "rt-owner"),
+            &json!({"sub": "sub-owner-bootstrap"}),
+        )
+        .await
+        .expect("provision owner");
+    assert_eq!(user.role, Role::Owner);
+
+    let organization_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM organizations WHERE name = 'default' AND is_default AND deleted_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("default organization");
+    let role_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE organization_id IS NULL AND name = 'owner' AND deleted_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("owner role");
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM organization_members WHERE organization_id = $1 AND user_id = $2)",
+        )
+        .bind(organization_id)
+        .bind(user.id)
+        .fetch_one(&pool)
+        .await
+        .expect("membership query"),
+        "owner joins the default organization"
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM role_assignments WHERE role_id = $1 AND user_id = $2 AND organization_id = $3)",
+        )
+        .bind(role_id)
+        .bind(user.id)
+        .bind(Uuid::nil())
+        .fetch_one(&pool)
+        .await
+        .expect("assignment query"),
+        "owner receives the site-sentinel assignment"
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM role_grants WHERE role_id = $1 AND level = 'site' AND effect = 'allow' AND resource_type = '*' AND action = '*')",
+        )
+        .bind(role_id)
+        .fetch_one(&pool)
+        .await
+        .expect("grant query"),
+        "owner role carries the site wildcard grant"
+    );
+}
+
 /// The in-memory store implements the same unset-token merge semantics
 /// (no Postgres dependency: runs even when the pg suites above skip).
 #[tokio::test]

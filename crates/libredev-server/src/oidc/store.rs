@@ -815,12 +815,22 @@ impl OidcStore for PgOidcStore {
                 "identity is already linked".to_owned(),
             )));
         }
+        if role == Role::Owner {
+            // OIDC provisioning must have the same RBAC invariants as password
+            // bootstrap: default organization, owner role and grant, membership,
+            // site assignment, and status trail all commit with the identity.
+            crate::users::bootstrap::seed_first_owner_tx(&mut tx, user_id)
+                .await
+                .map_err(|error| ProvisionError::Failed(StoreError::Internal(error.to_string())))?;
+        }
         tx.commit()
             .await
             .map_err(|error| ProvisionError::Failed(StoreError::Internal(error.to_string())))?;
+        if role == Role::Owner {
+            crate::authorization::invalidate_role_cache();
+        }
         // Explicit converter (repo rule): rebuild the record from the row we
         // just wrote rather than trusting implicit deserialization.
-        let _ = role; // role assignment persistence lives with the RBAC module
         Ok(UserRecord {
             id: user_id,
             email: email.to_owned(),

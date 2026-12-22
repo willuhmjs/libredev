@@ -349,7 +349,6 @@ async fn kept_refusals_name_the_missing_capability() {
             vec!["ws", "logs", "dev"],
             "build logs are served only as an SSE stream",
         ),
-        (vec!["ssh", "dev"], "the mesh tunnel transport"),
         (vec!["netcheck"], "mesh connectivity report"),
         (vec!["ping", "dev"], "mesh agent probes"),
         (vec!["speedtest", "dev"], "mesh bandwidth probes"),

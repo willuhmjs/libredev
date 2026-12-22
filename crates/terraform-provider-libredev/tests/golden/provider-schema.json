@@ -88,6 +88,19 @@
             "deprecated": false
           },
           {
+            "name": "display_apps",
+            "type": [
+              "list",
+              "string"
+            ],
+            "description": "Built-in display apps: vscode, vscode_insiders, web_terminal, port_forwarding_helper, or ssh_helper. Empty or omitted means none.",
+            "required": false,
+            "optional": true,
+            "computed": false,
+            "sensitive": false,
+            "deprecated": false
+          },
+          {
             "name": "startup_script",
             "type": "string",
             "description": "Shell command run when the agent starts.",

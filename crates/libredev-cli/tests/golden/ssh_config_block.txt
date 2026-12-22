@@ -13,6 +13,8 @@ Host libredev-*
 	StrictHostKeyChecking=no
 	UserKnownHostsFile=/dev/null
 	LogLevel ERROR
+	User=coder
+	Port=2222
 	ProxyCommand "/usr/local/bin/libredev" --global-config "/Users/me/.libredev" ssh --stdio --ssh-host-prefix libredev- %h
 
 Host *.libredev.internal
@@ -20,6 +22,8 @@ Host *.libredev.internal
 	StrictHostKeyChecking=no
 	UserKnownHostsFile=/dev/null
 	LogLevel ERROR
+	User=coder
+	Port=2222
 
 Match host *.libredev.internal !exec "/usr/local/bin/libredev" mesh exists %h
 	ProxyCommand "/usr/local/bin/libredev" --global-config "/Users/me/.libredev" ssh --stdio --hostname-suffix libredev.internal %h

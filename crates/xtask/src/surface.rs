@@ -1165,6 +1165,16 @@ pub static OPS: &[Op] = &[
         ok: Success::websocket(),
         query: &[],
     },
+    // -- ssh.rs --------------------------------------------------------------------
+    Op {
+        method: "get",
+        path: "/agents/{agent_id}/ssh",
+        summary: "Workspace SSH WebSocket (binary frames)",
+        public: false,
+        req: Req::None,
+        ok: Success::websocket(),
+        query: &[],
+    },
     // -- audit/mod.rs --------------------------------------------------------------
     Op {
         method: "get",

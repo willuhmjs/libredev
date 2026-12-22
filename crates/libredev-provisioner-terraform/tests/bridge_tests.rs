@@ -751,6 +751,7 @@ digraph {
     assert_eq!(docker.agents[0].instance_id, "container-cid");
     assert_eq!(docker.agents[0].apps[0].slug, "code");
     assert_eq!(docker.agents[0].apps[0].share_level, "owner");
+    assert_eq!(docker.agents[0].display_apps, ["vscode", "web_terminal"]);
     let kubernetes = state_graph
         .resources
         .iter()
@@ -2065,8 +2066,13 @@ digraph {
     assert_eq!(dev.instance_id.as_deref(), Some("container-cid"));
     assert_eq!(dev.apps.len(), 1, "token references attach apps");
     assert_eq!(dev.apps[0].slug, "code");
+    assert_eq!(dev.display_apps, ["vscode", "web_terminal"]);
     assert_eq!(dev.instance_type.as_deref(), Some("ubuntu:24.04"));
     let second = agents["second"];
+    assert!(
+        second.display_apps.is_empty(),
+        "omitted means no display apps"
+    );
     assert_eq!(second.scripts.len(), 1, "id references attach scripts");
     assert!(second.scripts[0].run_on_start);
     assert!(second.scripts[0].start_blocks_login);

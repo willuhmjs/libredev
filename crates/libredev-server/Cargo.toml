@@ -58,6 +58,7 @@ libredev-mesh = { path = "../libredev-mesh" }
 libredev-mesh-proto = { path = "../libredev-mesh-proto" }
 libredev-provisionerd = { path = "../libredev-provisionerd" }
 libredev-proto = { path = "../libredev-proto" }
+libredev-ssh = { path = "../libredev-ssh" }
 libredev-types = { path = "../libredev-types" }
 openidconnect = { version = "4.1", features = ["reqwest"] } # keep default rustls-tls: the crate's reqwest (0.12) otherwise links no TLS backend and every https IdP dial dies with "invalid URL, scheme is not http"
 prometheus = { version = "0.14", default-features = false }

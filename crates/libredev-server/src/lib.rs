@@ -57,6 +57,7 @@ pub mod router;
 pub mod scheduler;
 pub mod secrets;
 pub mod shutdown;
+mod ssh;
 pub mod templates;
 pub mod terminal;
 pub mod terminal_auth;

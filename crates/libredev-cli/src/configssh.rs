@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use libredev_ssh::{SSH_PORT, SSH_USER};
 
 use crate::Context;
 use crate::client::{ControlPlane, remote};
@@ -224,10 +225,12 @@ pub fn render_block(options: &BlockOptions) -> String {
     }
     root_options.extend(
         [
-            "ConnectTimeout=0",
-            "StrictHostKeyChecking=no",
-            "UserKnownHostsFile=/dev/null",
-            "LogLevel ERROR",
+            "ConnectTimeout=0".to_owned(),
+            "StrictHostKeyChecking=no".to_owned(),
+            "UserKnownHostsFile=/dev/null".to_owned(),
+            "LogLevel ERROR".to_owned(),
+            format!("User={SSH_USER}"),
+            format!("Port={SSH_PORT}"),
         ]
         .map(|o| format!("\t{o}")),
     );
@@ -256,10 +259,12 @@ pub fn render_block(options: &BlockOptions) -> String {
         lines.push(format!("Host *.{suffix}"));
         lines.extend(
             [
-                "ConnectTimeout=0",
-                "StrictHostKeyChecking=no",
-                "UserKnownHostsFile=/dev/null",
-                "LogLevel ERROR",
+                "ConnectTimeout=0".to_owned(),
+                "StrictHostKeyChecking=no".to_owned(),
+                "UserKnownHostsFile=/dev/null".to_owned(),
+                "LogLevel ERROR".to_owned(),
+                format!("User={SSH_USER}"),
+                format!("Port={SSH_PORT}"),
             ]
             .map(|o| format!("\t{o}")),
         );
@@ -313,13 +318,17 @@ fn build_proxy_flags(
 }
 
 /// Quote one argument for embedding in `ProxyCommand`/`Match exec`: always
-/// double-quoted with inner quotes escaped (spec 13 path escaping).
+/// double-quoted, with every character special to the executing shell escaped
+/// (spec 13 path escaping). Ordinary paths retain their existing golden form.
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
         match ch {
+            '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '`' => out.push_str("\\`"),
             c => out.push(c),
         }
     }
@@ -490,12 +499,16 @@ mod tests {
         assert!(block.ends_with(&format!("{END_SENTINEL}\n")));
         assert!(
             block
-            .contains("Host libredev-*\n\tConnectTimeout=0\n\tStrictHostKeyChecking=no\n\tUserKnownHostsFile=/dev/null\n\tLogLevel ERROR\n\tProxyCommand \"/usr/local/bin/libredev\" --global-config \"/Users/me/.libredev\" ssh --stdio --ssh-host-prefix libredev- %h\n"),
+            .contains("Host libredev-*\n\tConnectTimeout=0\n\tStrictHostKeyChecking=no\n\tUserKnownHostsFile=/dev/null\n\tLogLevel ERROR\n\tUser=coder\n\tPort=2222\n\tProxyCommand \"/usr/local/bin/libredev\" --global-config \"/Users/me/.libredev\" ssh --stdio --ssh-host-prefix libredev- %h\n"),
             "block: {block}"
         );
         assert!(block.contains("Host *.libredev.internal\n"));
         assert!(block.contains("Match host *.libredev.internal !exec \"/usr/local/bin/libredev\" mesh exists %h\n\tProxyCommand \"/usr/local/bin/libredev\" --global-config \"/Users/me/.libredev\" ssh --stdio --hostname-suffix libredev.internal %h\n"));
         assert!(block.contains("# :wait=auto\n# :ssh-option=ForwardAgent=no\n#\n"));
+        assert_eq!(block.matches("\tUser=coder\n").count(), 2);
+        assert_eq!(block.matches("\tPort=2222\n").count(), 2);
+        assert!(!block.contains("IdentityFile"));
+        assert!(!block.contains("IdentitiesOnly"));
     }
 
     #[test]
@@ -593,6 +606,11 @@ mod tests {
             ensure_include(existing, "/Users/me/.ssh/libredev_config"),
             existing
         );
+    }
+
+    #[test]
+    fn proxy_quoting_escapes_shell_substitutions() {
+        assert_eq!(quote(r#"a$b`c\d"e"#), "\"a\\$b\\`c\\\\d\\\"e\"");
     }
 
     #[test]

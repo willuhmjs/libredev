@@ -463,6 +463,7 @@ async fn full_lifecycle_with_projection() {
                     operating_system: "linux".into(),
                     apps: Vec::new(),
                     scripts: Vec::new(),
+                    display_apps: Vec::new(),
                 }],
                 instance_type: "t3.medium".into(),
                 arch: "amd64".into(),

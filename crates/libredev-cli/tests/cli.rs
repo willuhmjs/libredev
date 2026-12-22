@@ -869,10 +869,18 @@ async fn login_token_stores_session_and_whoami_reads_it() {
 }
 
 #[tokio::test]
-async fn login_without_token_explains_token_bootstrap() {
-    let (code, _, err) = run(&["login", "https://x.example.com"], &Env::default()).await;
-    assert_eq!(code, 1);
-    assert!(err.contains("--token"), "stderr: {err}");
+async fn login_no_open_prints_cli_auth_url_before_prompt() {
+    let (code, out, err) = run(
+        &["--no-open", "login", "https://x.example.com"],
+        &Env::default(),
+    )
+    .await;
+    assert_eq!(code, 1, "a non-TTY prompt cannot complete: {err}");
+    assert!(
+        out.contains("https://x.example.com/cli-auth"),
+        "stdout: {out}"
+    );
+    assert!(!err.contains("browser login is not implemented"), "{err}");
 }
 
 #[tokio::test]
@@ -1441,7 +1449,6 @@ async fn unsupported_inputs_are_never_silently_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let env = remote_env(&server, dir.path());
     let cases = [
-        (vec!["--no-open", "whoami"], "--no-open"),
         (
             vec!["--no-version-warning", "whoami"],
             "--no-version-warning",
@@ -2098,6 +2105,45 @@ async fn workspace_open_prints_console_terminal_and_app_urls() {
     assert!(
         err.contains("no app \"figma\"") && err.contains("vscode, status"),
         "stderr: {err}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_open_prints_vscode_desktop_display_app_url() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": WORKSPACE_ID,
+            "name": "dev",
+            "owner_name": "alice",
+            "latest_build": { "id": BUILD_ID }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/builds/{BUILD_ID}/resources")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "name": "dev",
+                "agents": [{
+                    "name": "main",
+                    "parent_id": null,
+                    "display_apps": ["vscode"],
+                    "apps": []
+                }]
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    let (code, out, err) = run(&["ws", "open", WORKSPACE_ID, "--editor", "vscode"], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        out.trim(),
+        "vscode-remote://ssh-remote+libredev-dev/home/coder/workspace"
     );
 }
 

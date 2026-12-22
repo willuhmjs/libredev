@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use libredev_types::agents::{
-    Agent, AgentConnectionStatus, AgentHealth, AgentLifecycle, AgentMetadataEntry, LogSource,
+    Agent, AgentConnectionStatus, AgentHealth, AgentLifecycle, AgentMetadataEntry, DisplayApp,
+    LogSource,
 };
 use libredev_types::builds::{BuildReason, Transition, WorkspaceStatus};
 use libredev_types::jobs::{JobLog, JobStatus, LogLevel, LogSourceKind};
@@ -542,6 +543,7 @@ struct AgentFanoutRow {
     ready_at: Option<DateTime<Utc>>,
     lifecycle_state: String,
     status: String,
+    display_apps: Vec<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -598,9 +600,10 @@ const AGENT_LIVE_SQL: &str = "(a.first_connected_at IS NOT NULL AND a.disconnect
 /// * `instance_id` is empty: `workspace_agent_instances` has no writer yet.
 /// * `expanded_directory` mirrors `directory`; agent startup stamps the
 ///   expanded directory into that column.
-/// * `environment_variables`, `subsystems`, `display_apps`, `scripts`, and
-///   `troubleshooting_url` have no relational home or belong to the agent
-///   detail surface; they read as empty.
+/// * `display_apps` comes from `workspace_agents.display_apps`, projected from
+///   the provisioner payload; unknown future values decode as `DisplayApp::Unknown`.
+/// * `environment_variables`, `subsystems`, `scripts`, and `troubleshooting_url`
+///   have no relational home or belong to the agent detail surface; they read as empty.
 /// * `logs_overflowed` is false; the overflow limit lives in agent-service
 ///   runtime configuration, not in a column.
 /// * Sensitive metadata values are masked (`"[redacted]"`), matching the
@@ -658,7 +661,7 @@ pub(crate) async fn fetch_build_resources(
                 a.operating_system, a.directory, a.version, a.connection_timeout_s,
                 a.first_connected_at, a.last_connected_at, a.disconnected_at,
                 a.started_at, a.ready_at, a.lifecycle_state::text AS lifecycle_state,
-                {AGENT_STATUS_SQL}, a.created_at, a.updated_at
+                {AGENT_STATUS_SQL}, a.display_apps, a.created_at, a.updated_at
            FROM workspace_agents a
           WHERE a.resource_id = ANY($1) AND a.deleted_at IS NULL
           ORDER BY a.display_order, a.name, a.id"
@@ -821,7 +824,11 @@ pub(crate) async fn fetch_build_resources(
                 scripts: Vec::new(),
                 metadata: agent_metadata_by_agent.remove(&row.id).unwrap_or_default(),
                 subsystems: Vec::new(),
-                display_apps: Vec::new(),
+                display_apps: row
+                    .display_apps
+                    .iter()
+                    .map(|raw| wire_value::<DisplayApp>(raw))
+                    .collect(),
                 troubleshooting_url: String::new(),
                 logs_length: i32::try_from(logs_total).unwrap_or(i32::MAX),
                 logs_overflowed: false,

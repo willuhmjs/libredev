@@ -246,6 +246,7 @@ message Agent {
   string operating_system = 5;
   repeated App apps = 6;
   repeated Script scripts = 7;
+  repeated string display_apps = 8;
 }
 
 message App {

@@ -108,6 +108,7 @@ const MANIFEST: &[(&str, &str, Mount)] = &[
         Mount::Api("/api/v1/agent"),
     ),
     ("terminal.rs", "terminal_routes", Mount::Api("/api/v1")),
+    ("ssh.rs", "routes", Mount::Api("/api/v1")),
     ("audit/mod.rs", "audit_router", Mount::Api("/api/v1")),
     ("backfill/mod.rs", "backfill_router", Mount::Api("/api/v1")),
     ("notify/mod.rs", "routes", Mount::Api("/api/v1")),

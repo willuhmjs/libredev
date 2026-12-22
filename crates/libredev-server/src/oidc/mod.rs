@@ -373,12 +373,15 @@ mod group_binding_tests {
         let parsed = parse_group_mapping(Some("syskids=owner, interns=member , /ops/admin=admin"))
             .expect("valid mapping");
         assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0], ("syskids".to_owned(), crate::authn::store::Role::Owner));
+        assert_eq!(
+            parsed[0],
+            ("syskids".to_owned(), crate::authn::store::Role::Owner)
+        );
         assert_eq!(parsed[2].0, "/ops/admin");
         assert!(parse_group_mapping(Some("syskids")).is_err());
         assert!(parse_group_mapping(Some("syskids=bogus")).is_err());
         assert!(parse_group_mapping(Some("=owner")).is_err());
-        assert!(parse_group_mapping(None).unwrap().is_empty());
+        assert_eq!(parse_group_mapping(None).unwrap(), Vec::new());
     }
 
     #[test]

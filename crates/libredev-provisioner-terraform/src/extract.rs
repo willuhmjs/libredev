@@ -95,6 +95,8 @@ pub struct Agent {
     pub operating_system: String,
     /// `libredev_env` entries by name.
     pub env: BTreeMap<String, String>,
+    /// Built-in display apps in declaration order.
+    pub display_apps: Vec<String>,
     /// Start script body.
     pub startup_script: String,
     /// Start script timeout.
@@ -414,6 +416,7 @@ pub fn convert(values: &Values, graph: Option<&DotGraph>) -> Result<Extracted> {
             id,
             name,
             env: get_typed::<BTreeMap<String, String>>(r, "env").unwrap_or_default(),
+            display_apps: get_typed::<Vec<String>>(r, "display_apps").unwrap_or_default(),
             startup_script: get_str(r, "startup_script").unwrap_or_default(),
             startup_script_timeout: get_duration(r, "startup_script_timeout").unwrap_or_default(),
             shutdown_script: get_str(r, "shutdown_script").unwrap_or_default(),

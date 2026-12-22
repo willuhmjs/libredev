@@ -45,6 +45,7 @@ pub const AGENT_ATTRIBUTES: &[&str] = &[
     "os",
     "arch",
     "env",
+    "display_apps",
     "startup_script",
     "startup_script_timeout",
     "shutdown_script",
@@ -391,6 +392,15 @@ pub fn agent_schema() -> pb::Schema {
                 "env",
                 CTY_MAP_STRING,
                 "Environment variables exported into the agent session.",
+                false,
+                true,
+                false,
+                false,
+            ),
+            attribute(
+                "display_apps",
+                CTY_LIST_STRING,
+                "Built-in display apps: vscode, vscode_insiders, web_terminal, port_forwarding_helper, or ssh_helper. Empty or omitted means none.",
                 false,
                 true,
                 false,
@@ -1009,7 +1019,7 @@ pub fn parameter_schema() -> pb::Schema {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGENT_ATTRIBUTES, AGENT_INSTANCE_ATTRIBUTES, APP_ATTRIBUTES, CTY_STRING,
+        AGENT_ATTRIBUTES, AGENT_INSTANCE_ATTRIBUTES, APP_ATTRIBUTES, CTY_LIST_STRING, CTY_STRING,
         DEVCONTAINER_ATTRIBUTES, METADATA_ITEM_ATTRIBUTES, PARAMETER_ATTRIBUTES,
         PROVISIONER_ATTRIBUTES, WORKSPACE_ATTRIBUTES, WORKSPACE_OWNER_ATTRIBUTES,
         agent_instance_schema, agent_schema, app_schema, devcontainer_schema, metadata_schema,
@@ -1040,6 +1050,13 @@ mod tests {
             .expect("token attribute");
         assert!(token.sensitive && token.computed && !token.required && !token.optional);
         assert_eq!(token.r#type, CTY_STRING.as_bytes());
+        let display_apps = block
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == "display_apps")
+            .expect("display_apps attribute");
+        assert!(display_apps.optional && !display_apps.required && !display_apps.computed);
+        assert_eq!(display_apps.r#type, CTY_LIST_STRING.as_bytes());
     }
 
     #[test]

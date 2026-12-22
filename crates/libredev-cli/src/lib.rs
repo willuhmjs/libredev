@@ -11,6 +11,7 @@ pub mod configssh;
 pub mod migrate;
 pub mod operations;
 pub mod session;
+pub mod ssh;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -340,7 +341,7 @@ where
             return parse_error.exit_code();
         }
     };
-    match dispatch(cli, env, out, err).await {
+    match Box::pin(dispatch(cli, env, out, err)).await {
         Ok(code) => code,
         Err(error) => {
             let _ = writeln!(err, "error: {error:#}");
@@ -361,10 +362,10 @@ pub fn main() -> ExitCode {
         .build()
         .expect("failed to start the tokio runtime");
     let env = Env::from_process();
-    let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
-    let mut out = stdout.lock();
-    let mut err = stderr.lock();
+    // Do not hold the standard-stream locks across dispatch: `ssh --stdio`
+    // needs Tokio's asynchronous stdin/stdout for the OpenSSH byte tunnel.
+    let mut out = std::io::stdout();
+    let mut err = std::io::stderr();
     let code = runtime.block_on(execute(std::env::args_os(), &env, &mut out, &mut err));
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
@@ -410,7 +411,6 @@ impl From<TokenListRow> for TokenMetadata {
 
 fn reject_unsupported_global_flags(global: &cli::GlobalArgs) -> Result<()> {
     let unsupported = [
-        (global.no_open, "--no-open"),
         (global.no_version_warning, "--no-version-warning"),
         (global.force_tty, "--force-tty"),
         (global.verbose > 0, "--verbose"),
@@ -474,10 +474,7 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
         },
         Command::PortForward(args) => port_forward(&args),
         Command::ConfigSsh(args) => config_ssh(&args, &cp, &ctx, out).await,
-        Command::Ssh(_) => Err(blocked(
-            "ssh",
-            "the mesh tunnel transport is not wired into this binary",
-        )),
+        Command::Ssh(args) => Box::pin(ssh::run(&args, &cp, &ctx)).await,
         Command::Netcheck => Err(blocked(
             "netcheck",
             "the mesh connectivity report is not built in this binary",
@@ -1507,6 +1504,12 @@ async fn open_workspace(
         writeln!(out, "{url}")?;
         return Ok(EXIT_OK);
     }
+    if editor == "vscode"
+        && let Some(url) = vscode_display_app_url(&agents, owner, name)
+    {
+        writeln!(out, "{url}")?;
+        return Ok(EXIT_OK);
+    }
     bail!(
         "no app {editor:?} in the latest build of {owner}/{name} (available: {})",
         if available.is_empty() {
@@ -1515,6 +1518,28 @@ async fn open_workspace(
             available.join(", ")
         }
     );
+}
+
+/// Resolve Coder's built-in VS Code display app through the libredev SSH
+/// config and VS Code's Remote SSH URI handler.
+fn vscode_display_app_url(agents: &[&Value], owner: &str, name: &str) -> Option<String> {
+    let is_root = |agent: &&Value| agent.get("parent_id").and_then(Value::as_str).is_none();
+    let root_count = agents.iter().filter(|agent| is_root(agent)).count();
+    let agent = agents.iter().find(|agent| {
+        is_root(agent)
+            && agent
+                .get("display_apps")
+                .and_then(Value::as_array)
+                .is_some_and(|apps| apps.iter().any(|app| app.as_str() == Some("vscode")))
+    })?;
+    let target = if root_count > 1 {
+        format!("{}.{}.{}", agent.get("name")?.as_str()?, name, owner)
+    } else {
+        name.to_owned()
+    };
+    Some(format!(
+        "vscode-remote://ssh-remote+libredev-{target}/home/coder/workspace"
+    ))
 }
 
 /// Resolve the URL that opens the app `slug` in an agent of the latest
@@ -1589,7 +1614,7 @@ async fn resolve_api_id(
     }
 }
 
-async fn resolve_workspace_id(
+pub(crate) async fn resolve_workspace_id(
     cp: &dyn ControlPlane,
     ctx: &Context,
     reference: &str,
@@ -3580,9 +3605,56 @@ fn unavailable(feature: &str) -> anyhow::Error {
     anyhow!("`{feature}` is not implemented: the control-plane API does not define this operation")
 }
 
+/// Build the browser handoff page for an interactive CLI login.
+pub(crate) fn cli_auth_url(base: &Url) -> Url {
+    let mut url = base.clone();
+    url.set_path("/cli-auth");
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+fn browser_command(url: &Url) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        command.arg(url.as_str());
+        command
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url.as_str()]);
+        command
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url.as_str());
+        command
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = url;
+        std::process::Command::new("false")
+    }
+}
+
+fn open_browser(url: &Url, no_open: bool, out: &mut dyn Write) -> Result<()> {
+    if !no_open
+        && let Ok(status) = browser_command(url).status()
+        && status.success()
+    {
+        writeln!(out, "Your browser has been opened to visit:\n\n\t{url}\n")?;
+        return Ok(());
+    }
+    writeln!(out, "Open the following in your browser:\n\n\t{url}\n")?;
+    Ok(())
+}
+
 /// `libredev login`: validate the token against the deployment, then persist
-/// `session`, `url`, and `organization` files. The browser/device flow is not
-/// available yet; token login is the documented bootstrap path.
+/// `session`, `url`, and `organization` files. Interactive login hands off to
+/// `/cli-auth` and reads the pasted token without echoing it.
 async fn login(
     args: LoginArgs,
     cp: &dyn ControlPlane,
@@ -3598,11 +3670,19 @@ async fn login(
         bail!("no deployment URL: pass it as an argument or via --url");
     };
     let url = validate_url(&raw)?;
-    let token = args.token.clone().or_else(|| ctx.token.clone()).ok_or_else(|| {
-        anyhow!(
-            "browser login is not implemented in this build: pass --token (the device flow is not available yet)"
-        )
-    })?;
+    let token = if let Some(token) = args.token.clone().or_else(|| ctx.token.clone()) {
+        token
+    } else {
+        let auth_url = cli_auth_url(&url);
+        open_browser(&auth_url, ctx.no_open, out)?;
+        let token = rpassword::prompt_password("Paste your token here: ")
+            .context("could not read the token; pass --token instead")?;
+        let token = token.trim().to_owned();
+        if token.is_empty() {
+            bail!("the pasted token was empty");
+        }
+        token
+    };
     let probe = Context {
         url: Some(url.clone()),
         token: Some(token.clone()),
@@ -3640,6 +3720,15 @@ mod tests {
         let env = Env::default();
         assert!(!color_enabled(&env, false, false));
         assert!(color_enabled(&env, false, true));
+    }
+
+    #[test]
+    fn cli_auth_url_uses_the_deployment_root_without_query_or_fragment() {
+        let base = Url::parse("https://dev.example.com/base?old=query#old").unwrap();
+        assert_eq!(
+            cli_auth_url(&base).as_str(),
+            "https://dev.example.com/cli-auth"
+        );
     }
 
     #[test]

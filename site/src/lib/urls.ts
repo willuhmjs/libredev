@@ -58,6 +58,12 @@ export function appsHref(ref: WorkspaceRef, slug: string): `/${string}` {
 	return `${workspaceHref(ref)}/apps/${slug}/`;
 }
 
+/** Open the workspace through VS Code Remote SSH and the libredev SSH config. */
+export function vscodeDesktopHref(ref: WorkspaceRef): string {
+	const target = ref.agent ? `${ref.agent}.${ref.workspace}.${ref.owner}` : ref.workspace;
+	return `vscode-remote://ssh-remote+libredev-${target}/home/coder/workspace`;
+}
+
 /** All builds of a workspace (history lives on the workspace detail page). */
 export function buildsHref(ref: WorkspaceRef): `/${string}` {
 	return `${workspaceHref({ ...ref, agent: undefined })}/builds`;

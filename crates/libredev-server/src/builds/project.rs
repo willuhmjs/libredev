@@ -643,8 +643,8 @@ impl BuildProjector {
                 sqlx::query(
                     "INSERT INTO workspace_agents
                          (id, resource_id, name, auth_token_hash, architecture,
-                          operating_system)
-                     VALUES ($1, $2, $3, $4, $5, $6)",
+                          operating_system, display_apps)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7::text[])",
                 )
                 .bind(agent_id)
                 .bind(agent_resource_id)
@@ -660,6 +660,7 @@ impl BuildProjector {
                 } else {
                     &agent.operating_system
                 })
+                .bind(&agent.display_apps)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| libredev_common::Error::from_source("insert agent", Box::new(e)))?;

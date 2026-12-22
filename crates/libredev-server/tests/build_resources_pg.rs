@@ -282,6 +282,7 @@ impl Fixture {
                             operating_system: "linux".into(),
                             apps: Vec::new(),
                             scripts: Vec::new(),
+                            display_apps: vec!["vscode".into(), "web_terminal".into()],
                         }],
                         instance_type: "t3.medium".into(),
                         arch: "amd64".into(),
@@ -422,6 +423,14 @@ async fn fanout_embeds_projected_resources_and_live_agent_state() {
         "never connected, no timeout set"
     );
     assert_eq!(agent["apps"], json!([]));
+    assert_eq!(agent["display_apps"], json!(["vscode", "web_terminal"]));
+    let stored_display_apps: Vec<String> =
+        sqlx::query_scalar("SELECT display_apps FROM workspace_agents WHERE id = $1")
+            .bind(agent_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("projected display apps");
+    assert_eq!(stored_display_apps, ["vscode", "web_terminal"]);
     assert_eq!(agent["health"]["healthy"], false);
 
     // Simulate the agent control plane: startup (version + directory),

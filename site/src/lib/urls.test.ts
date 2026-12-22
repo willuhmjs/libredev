@@ -4,6 +4,7 @@ import {
 	getAppHref,
 	parseWorkspaceSegment,
 	terminalHref,
+	vscodeDesktopHref,
 	workspaceHref,
 } from './urls';
 import type { App, Workspace } from './api/types.gen';
@@ -57,6 +58,20 @@ describe('workspace segment grammar (F6)', () => {
 		);
 		expect(terminalHref({ owner: 'alice', workspace: 'dev' }, { app: 'code' })).toBe(
 			'/@alice/dev/terminal?app=code'
+		);
+	});
+});
+
+describe('vscodeDesktopHref', () => {
+	it('uses the workspace SSH host for a single agent', () => {
+		expect(vscodeDesktopHref({ owner: 'alice', workspace: 'dev' })).toBe(
+			'vscode-remote://ssh-remote+libredev-dev/home/coder/workspace'
+		);
+	});
+
+	it('qualifies the SSH host when an agent is selected', () => {
+		expect(vscodeDesktopHref({ owner: 'alice', workspace: 'dev', agent: 'main' })).toBe(
+			'vscode-remote://ssh-remote+libredev-main.dev.alice/home/coder/workspace'
 		);
 	});
 });
