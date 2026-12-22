@@ -25,6 +25,7 @@ libredev-mesh = { path = "../libredev-mesh", features = ["ws"] }
 libredev-mesh-proto = { path = "../libredev-mesh-proto" }
 portable-pty = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = "0.40"

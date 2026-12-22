@@ -14,6 +14,10 @@ use libredev_agent::{AgentConfig, run};
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> ExitCode {
+    // The dependency graph carries both Rustls providers. Select the same
+    // provider used by the mesh WebSocket code before any TLS configuration.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args
         .first()
