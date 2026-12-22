@@ -41,5 +41,3 @@ jobs:
           build-args: |
             VERSION=${{ github.sha }}
             REVISION=${{ github.sha }}
-          cache-from: type=gha;scope=libredev-runtime
-          cache-to: type=gha;mode=max;scope=libredev-runtime
