@@ -28,6 +28,25 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify GHCR write access
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_REPOSITORY: ${{ github.repository }}
+        run: |
+          response="$(curl --fail --silent --show-error \
+            --user "${GHCR_ACTOR}:${GHCR_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${GHCR_REPOSITORY}:pull,push&service=ghcr.io")"
+          token="$(jq --raw-output .token <<<"${response}")"
+          if ! curl --fail --silent --show-error --request POST \
+            --header "Authorization: Bearer ${token}" \
+            --header 'Content-Length: 0' \
+            --output /dev/null \
+            --write-out 'GHCR upload preflight HTTP %{http_code}\n' \
+            "https://ghcr.io/v2/${GHCR_REPOSITORY}/blobs/uploads/"; then
+            echo '::error::Grant this repository Write access under the package settings for Manage Actions access.'
+            exit 1
+          fi
       - name: Build and push the control-plane image
         uses: docker/build-push-action@v7
         with:
