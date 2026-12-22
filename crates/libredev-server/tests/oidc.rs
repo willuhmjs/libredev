@@ -58,7 +58,6 @@ const CLIENT_SECRET: &str = "test-client-secret";
 #[derive(Clone, Default)]
 struct MockProvider {
     exchange: Arc<Mutex<Vec<Result<TokenSet, ProviderError>>>>,
-    #[allow(dead_code)] // scripted userinfo queue; consumed when the userinfo leg lands
     userinfo: Arc<Mutex<Option<Result<Value, ProviderError>>>>,
 }
 
@@ -69,6 +68,10 @@ impl MockProvider {
 
     fn push_exchange(&self, outcome: Result<TokenSet, ProviderError>) {
         self.exchange.lock().expect("lock").push(outcome);
+    }
+
+    fn push_userinfo(&self, outcome: Result<Value, ProviderError>) {
+        *self.userinfo.lock().expect("lock") = Some(outcome);
     }
 }
 
@@ -126,7 +129,11 @@ impl OidcProvider for MockProvider {
     }
 
     async fn userinfo(&self, _access_token: &str) -> Result<Value, ProviderError> {
-        Err(ProviderError::Transport("no userinfo scripted".to_owned()))
+        self.userinfo
+            .lock()
+            .expect("lock")
+            .take()
+            .unwrap_or_else(|| Err(ProviderError::Transport("no userinfo scripted".to_owned())))
     }
 }
 
@@ -162,6 +169,8 @@ fn harness(configure: impl FnOnce(&mut OidcSettings)) -> Harness {
         allowed_email_domains: Vec::new(),
         auto_provision: true,
         ignore_email_verified: false,
+        allowed_groups: Vec::new(),
+        group_mapping: Vec::new(),
         use_userinfo: UserinfoMode::Never,
         flow_cookie_key: derive_flow_key(CLIENT_SECRET.as_bytes()),
     };
@@ -701,6 +710,32 @@ async fn callback_respects_auto_provision_flag() {
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(harness.auth_store.count_users().await.expect("count"), 1);
+}
+
+#[tokio::test]
+async fn callback_auto_userinfo_fills_missing_groups() {
+    let harness = harness(|settings| {
+        settings.claims.group_field = Some("groups".to_owned());
+        settings.allowed_groups = vec!["syskids".to_owned()];
+        settings.use_userinfo = UserinfoMode::Auto;
+    });
+    harness.provider.push_exchange(Ok(token_set(verified_claims(
+        "fixture-sub-1",
+        "alice@example.com",
+    ))));
+    harness.provider.push_userinfo(Ok(json!({
+        "sub": "fixture-sub-1",
+        "groups": ["syskids"]
+    })));
+
+    let (state, cookie) = mint_flow(&harness, "/");
+    let response = send(
+        &harness.app,
+        &callback_uri(&state, &[("code", "c")]),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
 }
 
 #[tokio::test]

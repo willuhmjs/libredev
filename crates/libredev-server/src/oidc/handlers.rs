@@ -452,7 +452,15 @@ async fn merge_userinfo(
                 .username_field
                 .as_deref()
                 .is_some_and(|field| claims::claim_path(&tokens.id_token_claims, field).is_none());
-            missing_email || missing_username
+            let missing_name =
+                settings.claims.name_field.as_deref().is_some_and(|field| {
+                    claims::claim_path(&tokens.id_token_claims, field).is_none()
+                });
+            let missing_groups =
+                settings.claims.group_field.as_deref().is_some_and(|field| {
+                    claims::claim_path(&tokens.id_token_claims, field).is_none()
+                });
+            missing_email || missing_username || missing_name || missing_groups
         }
         UserinfoMode::Always => true,
     };

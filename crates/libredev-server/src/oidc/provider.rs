@@ -13,25 +13,60 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use url::Url;
 
 use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreProviderMetadata, CoreUserInfoClaims,
+    CoreAuthDisplay, CoreAuthPrompt, CoreAuthenticationFlow, CoreErrorResponseType,
+    CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
+    CoreProviderMetadata, CoreRevocableToken, CoreRevocationErrorResponse,
+    CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope, TokenResponse,
+    AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken,
+    EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, Nonce,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    StandardErrorResponse, StandardTokenResponse, TokenResponse, UserInfoClaims,
 };
 
 use crate::oidc::flow::FlowState;
 
-/// The `CoreClient` shape produced by `from_provider_metadata`: the authorize
-/// endpoint is proven set; token and user info are discovery-dependent.
-type DiscoveredClient = CoreClient<
+/// Non-standard claims returned by the provider (Keycloak's `groups`, for
+/// example). `CoreClient` hard-codes `EmptyAdditionalClaims`, whose flattened
+/// serde representation discards these fields before we can map them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct ExtraClaims(HashMap<String, Value>);
+
+impl AdditionalClaims for ExtraClaims {}
+
+type AppIdTokenFields = IdTokenFields<
+    ExtraClaims,
+    EmptyExtraTokenFields,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
+type AppTokenResponse = StandardTokenResponse<AppIdTokenFields, CoreTokenType>;
+
+/// The client shape produced by `from_provider_metadata`: the authorize
+/// endpoint is proven set; token and user info are discovery-dependent. This
+/// mirrors `CoreClient`, but retains additional claims instead of erasing them.
+type DiscoveredClient = Client<
+    ExtraClaims,
+    CoreAuthDisplay,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJsonWebKey,
+    CoreAuthPrompt,
+    StandardErrorResponse<CoreErrorResponseType>,
+    AppTokenResponse,
+    CoreTokenIntrospectionResponse,
+    CoreRevocableToken,
+    CoreRevocationErrorResponse,
     EndpointSet,
     EndpointNotSet,
     EndpointNotSet,
@@ -193,7 +228,7 @@ impl OpenidConnectProvider {
                 }
                 let redirect = RedirectUrl::new(self.settings.redirect_url.clone())
                     .map_err(|error| ProviderError::Configuration(error.to_string()))?;
-                let client = CoreClient::from_provider_metadata(
+                let client = Client::from_provider_metadata(
                     metadata,
                     ClientId::new(self.settings.client_id.clone()),
                     Some(ClientSecret::new(self.settings.client_secret.clone())),
@@ -371,12 +406,43 @@ impl OidcProvider for OpenidConnectProvider {
             .await
             .map_err(ProviderError::Transport)?;
         let token = openidconnect::AccessToken::new(access_token.to_owned());
-        let claims: CoreUserInfoClaims = client
+        let claims: UserInfoClaims<ExtraClaims, CoreGenderClaim> = client
             .user_info(token, None)
             .map_err(|error| ProviderError::Transport(error.to_string()))?
             .request_async(&http)
             .await
             .map_err(|error| ProviderError::Transport(error.to_string()))?;
         serde_json::to_value(claims).map_err(|error| ProviderError::Transport(error.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidconnect::IdTokenClaims;
+    use serde_json::json;
+
+    #[test]
+    fn non_standard_claims_survive_id_token_and_userinfo_mapping() {
+        let id_token =
+            serde_json::from_value::<IdTokenClaims<ExtraClaims, CoreGenderClaim>>(json!({
+                "iss": "https://idp.invalid",
+                "sub": "subject-1",
+                "aud": "libredev",
+                "exp": 4_102_444_800_i64,
+                "iat": 1_768_000_000_i64,
+                "groups": ["syskids", "systems"]
+            }))
+            .expect("id token claims");
+        let id_token = serde_json::to_value(id_token).expect("serialize id token claims");
+        assert_eq!(id_token["groups"], json!(["syskids", "systems"]));
+
+        let userinfo = UserInfoClaims::<ExtraClaims, CoreGenderClaim>::from_json::<std::io::Error>(
+            br#"{"sub":"subject-1","groups":["syskids","systems"]}"#,
+            None,
+        )
+        .expect("userinfo claims");
+        let userinfo = serde_json::to_value(userinfo).expect("serialize userinfo claims");
+        assert_eq!(userinfo["groups"], json!(["syskids", "systems"]));
     }
 }
