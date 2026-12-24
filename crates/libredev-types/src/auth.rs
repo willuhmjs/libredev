@@ -6,8 +6,9 @@ use std::fmt;
 
 wire_enum! {
     /// How a user authenticates. Spec 16: `password`, `oidc`, `token`,
-    /// `oauth2_app`; Coder's `""` is handled by the `unknown` fallback.
-    LoginType { Password, Oidc, Token, Oauth2App }
+    /// `oauth2_app`, and `none` for non-interactive machine principals;
+    /// Coder's `""` is handled by the `unknown` fallback.
+    LoginType { Password, Oidc, Token, Oauth2App, None }
 }
 
 wire_enum! {
@@ -91,8 +92,11 @@ pub struct Permission {
 pub struct SlimRole {
     pub name: String,
     pub display_name: String,
-    /// `None` = site-scoped role.
+    /// `None` = site-scoped role. The mounted response always emits this
+    /// field, including `null`; `default` only keeps older SDK payloads
+    /// decodable.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub organization_id: Option<uuid::Uuid>,
 }
 
@@ -127,12 +131,18 @@ pub struct AuthToken {
     pub name: String,
     pub kind: TokenKind,
     pub scopes: Vec<String>,
+    /// Concrete resource ids the token may reach; empty means unrestricted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_resources: Vec<uuid::Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub expires_at: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Owner name, carried only by fleet (`include_all`) listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
 }
 
 /// Token create request. `name` and `lifetime_ms` use the server default when
@@ -147,6 +157,11 @@ pub struct CreateTokenRequest {
     pub lifetime_ms: Option<i64>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Concrete resource ids the token may reach. Omitted or empty inherits
+    /// the caller credential's list; a non-empty list must be covered by the
+    /// caller's list (inherit-and-intersect).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_resources: Vec<String>,
 }
 
 /// One-time token secret response.
@@ -156,11 +171,34 @@ pub struct CreateTokenResponse {
     pub token: String,
 }
 
-/// Deployment token lifetime policy (`GET/PUT /token-policy`).
+/// Deployment token lifetime policy (`GET /tokens/config`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TokenConfig {
+    /// Lifetime assigned when a token create request omits `lifetime_ms`.
+    pub default_token_lifetime_ms: i64,
+    /// Maximum lifetime accepted for a newly minted token.
     pub max_token_lifetime_ms: i64,
+}
+
+/// One entry of the public mintable-scope catalog (`GET /auth/scopes`).
+/// `name` is a canonical wire scope accepted verbatim by the token mints;
+/// `description` states honestly what authority the name stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ScopeCatalogEntry {
+    pub name: String,
+    pub description: String,
+}
+
+/// Public scope discovery response (`GET /auth/scopes`): exactly the
+/// canonical mintable scope catalog, in catalog order. Mint-time aliases
+/// and `resource:<uuid>` allow-list entries are never listed — only names
+/// the token mints themselves accept in a `scopes` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ScopeCatalog {
+    pub scopes: Vec<ScopeCatalogEntry>,
 }
 
 /// Session login request (`POST /auth/session`).
@@ -206,12 +244,34 @@ pub struct BootstrapResponse {
     pub session_token: String,
 }
 
+/// Public, non-secret state for the first-run account setup surface.
+///
+/// This is a read-side projection, not a second bootstrap authorization
+/// decision. In particular, `setup_token_required` describes the active
+/// first-run gate; `POST /bootstrap` remains the final authority for token
+/// validation and atomic first-owner refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SetupStatus {
+    /// Whether a live, non-system user already exists.
+    pub has_first_user: bool,
+    /// Whether the deployment serves the first-account password form.
+    pub password_enabled: bool,
+    /// Whether the pending first-run bootstrap is gated on a setup token.
+    pub setup_token_required: bool,
+}
+
 /// Enabled login methods (`GET /auth/methods`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AuthMethods {
     pub password: bool,
     pub oidc: bool,
+    /// GitHub relying-party sign-in (`/auth/github/*`). Servers predating
+    /// the GitHub sign-in lane omit the field; `default` keeps them
+    /// decodable and reads as false.
+    #[serde(default)]
+    pub github: bool,
     pub mfa: bool,
     pub device_flow: bool,
 }

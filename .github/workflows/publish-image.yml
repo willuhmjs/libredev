@@ -1,5 +1,22 @@
 name: publish image
 
+# Release pipeline for the three images (control plane, provisionerd,
+# workspace). Design gates (release review):
+#   1. The full CI suite must pass for this exact commit before any image is
+#      built: the reusable CI workflow runs as the `ci` job and `publish`
+#      waits on it via `needs`.
+#   2. A newer push must never cancel a release mid-flight: concurrency uses
+#      cancel-in-progress: false, so a new run queues behind an in-progress
+#      publish instead of cutting it off between image pushes.
+#   3. Only immutable `*-sha-<git sha>` tags are pushed by the builds. The
+#      mutable `-latest` tags are moved afterwards, only once all three SHA
+#      tags exist, so a mid-job failure can never leave some `-latest` tags
+#      on the new commit and some on an older one.
+#   4. The `verify` job re-reads the registry and confirms all three
+#      immutable SHA tags resolve before the workflow reports success.
+# Note: making this gate blocking for merges to main still requires
+# repository branch protection to require the CI jobs (a repository setting,
+# not something workflows can enforce themselves).
 on:
   push:
     branches: [main]
@@ -7,17 +24,25 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: publish-image-${{ github.ref }}
-  cancel-in-progress: true
+  # Queue instead of cancel: cancelling between the three image pushes would
+  # publish a partial, half-old half-new release.
+  cancel-in-progress: false
 
 jobs:
+  ci:
+    name: CI (publish gate)
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   publish:
     name: publish GHCR image
+    needs: ci
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Set up BuildKit
@@ -47,6 +72,8 @@ jobs:
             echo '::error::Grant this repository Write access under the package settings for Manage Actions access.'
             exit 1
           fi
+      # Builds push immutable SHA tags only; the -latest promotion step below
+      # moves the mutable tags only after all three succeed.
       - name: Build and push the control-plane image
         uses: docker/build-push-action@v7
         with:
@@ -55,7 +82,6 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
             ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
           build-args: |
             VERSION=${{ github.sha }}
@@ -68,7 +94,6 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:provisionerd-latest
             ghcr.io/${{ github.repository }}:provisionerd-sha-${{ github.sha }}
           build-args: |
             VERSION=${{ github.sha }}
@@ -81,8 +106,72 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:workspace-latest
             ghcr.io/${{ github.repository }}:workspace-sha-${{ github.sha }}
           build-args: |
             VERSION=${{ github.sha }}
             REVISION=${{ github.sha }}
+      - name: Move latest tags to this release
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          promote() {
+            local mutable_tag="$1" immutable_tag="$2"
+            # The immutable tags were just pushed by this job; re-pull from
+            # the registry so the mutable tag points at the exact manifest
+            # that passed CI, never at a locally rebuilt one.
+            docker pull --platform linux/amd64 "${IMAGE}:${immutable_tag}"
+            docker tag "${IMAGE}:${immutable_tag}" "${IMAGE}:${mutable_tag}"
+            docker push "${IMAGE}:${mutable_tag}"
+          }
+          promote latest "sha-${GITHUB_SHA}"
+          promote provisionerd-latest "provisionerd-sha-${GITHUB_SHA}"
+          promote workspace-latest "workspace-sha-${GITHUB_SHA}"
+  verify:
+    name: verify published tags
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    env:
+      GHCR_ACTOR: ${{ github.actor }}
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GHCR_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Verify all three immutable SHA tags exist
+        env:
+          MANIFEST_ACCEPT: >-
+            application/vnd.oci.image.index.v1+json,
+            application/vnd.oci.image.manifest.v1+json,
+            application/vnd.docker.distribution.manifest.list.v2+json,
+            application/vnd.docker.distribution.manifest.v2+json
+        run: |
+          set -euo pipefail
+          response="$(curl --fail --silent --show-error \
+            --user "${GHCR_ACTOR}:${GHCR_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${GHCR_REPOSITORY}:pull&service=ghcr.io")"
+          token="$(jq --raw-output .token <<<"${response}")"
+          failed=0
+          for tag in \
+            "sha-${GITHUB_SHA}" \
+            "provisionerd-sha-${GITHUB_SHA}" \
+            "workspace-sha-${GITHUB_SHA}"
+          do
+            headers="$(curl --silent --show-error --head \
+              --header "Authorization: Bearer ${token}" \
+              --header "Accept: ${MANIFEST_ACCEPT}" \
+              --write-out '%{http_code}' \
+              "https://ghcr.io/v2/${GHCR_REPOSITORY}/manifests/${tag}" || true)"
+            status="$(tail -n1 <<<"${headers}")"
+            digest="$(grep -i '^docker-content-digest:' <<<"${headers}" \
+              | tr -d '\r' | awk '{print $2}' || true)"
+            if [ "${status}" = "200" ]; then
+              echo "OK ${tag} (${digest:-digest header missing})"
+            else
+              echo "::error::${GHCR_REPOSITORY}:${tag} not found (HTTP ${status})"
+              failed=1
+            fi
+          done
+          exit "${failed}"

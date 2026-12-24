@@ -5,7 +5,9 @@
 //! spec names must be covered through the object that holds them in
 //! production (`Deployment` = `ServerConfig`).
 
-use libredev_config::{Deployment, OidcConfig, SecretKey, SecretString, SmtpConfig};
+use libredev_config::{
+    AuditConfig, AuditWebhookConfig, Deployment, OidcConfig, SecretKey, SecretString, SmtpConfig,
+};
 
 const POSTGRES_URL: &str = "postgres://svc:hunter2-pg@db.internal:5432/libredev";
 const CLIENT_SECRET: &str = "oidc-client-secret-S3CRET";
@@ -13,6 +15,8 @@ const SETUP_TOKEN: &str = "ldv_setup_T0KEN_PLAINTEXT";
 const PSK: &str = "provisioner-psk-S3CRET";
 const SMTP_PASSWORD: &str = "smtp-pass-S3CRET";
 const ROOT_KEY_HEX: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+const AUDIT_WEBHOOK_ENDPOINT: &str = "https://siem.example/hook?token=audit-endpoint-T0KEN";
+const AUDIT_SIGNING_KEY: &str = "audit-webhook-signing-S3CRET";
 
 /// The plaintext values a fully populated deployment must never expose.
 const PLAINTEXT_SECRETS: &[&str] = &[
@@ -22,6 +26,8 @@ const PLAINTEXT_SECRETS: &[&str] = &[
     PSK,
     SMTP_PASSWORD,
     ROOT_KEY_HEX,
+    AUDIT_WEBHOOK_ENDPOINT,
+    AUDIT_SIGNING_KEY,
 ];
 
 /// Populate every secret knob the spec enumerates and return it.
@@ -43,6 +49,14 @@ fn deployment_with_secrets() -> Deployment {
         ..SmtpConfig::default()
     });
     config.secret_key = Some(SecretKey::parse(ROOT_KEY_HEX).expect("root key parses"));
+    config.audit = AuditConfig {
+        disable_stdout: true,
+        webhook: Some(AuditWebhookConfig {
+            endpoint: SecretString::new(AUDIT_WEBHOOK_ENDPOINT),
+            signing_key: SecretString::new(AUDIT_SIGNING_KEY),
+            ..AuditWebhookConfig::default()
+        }),
+    };
     config
 }
 

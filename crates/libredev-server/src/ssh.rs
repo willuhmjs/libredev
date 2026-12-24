@@ -60,9 +60,16 @@ async fn ssh_websocket_inner(
         .into_response());
     }
     let agent_id = terminal::parse_agent_id(raw_agent_id).map_err(api_response)?;
-    state
+    // SSH is a connection-plane action: the bearer token must carry
+    // `connection:use` (session tokens hold `libredev:all` and pass), and
+    // its resource allow-list caps the entry authorization and the dial
+    // mint alike.
+    auth.require_scope("connection:use")
+        .map_err(|error| error.into_response())?;
+    let token_scope = auth.authorization_scope();
+    let grant = state
         .terminal
-        .authorize_connect(&auth.user, agent_id)
+        .authorize_connect(&auth.user, token_scope.clone(), agent_id)
         .await
         .map_err(api_response)?;
     let permit = state.terminal.acquire_connection(auth.user.id)?;
@@ -71,7 +78,13 @@ async fn ssh_websocket_inner(
         .map_err(IntoResponse::into_response)?;
     let upstream = state
         .app_dial
-        .dial_upstream(agent_id, libredev_ssh::SSH_DIAL_SERVICE)
+        .dial_upstream_for_user(
+            &auth.user,
+            token_scope,
+            grant.workspace_id,
+            agent_id,
+            libredev_ssh::SSH_DIAL_SERVICE,
+        )
         .await
         .map_err(|_| {
             ApiError::from(
@@ -80,6 +93,20 @@ async fn ssh_websocket_inner(
             )
             .into_response()
         })?;
+    // Usage accounting: an authorized SSH tunnel is live usage — it extends
+    // the workspace's autostop deadline and dormancy clock. The workspace id
+    // comes from the authorized grant; the bump is best-effort and can never
+    // fail the already-authorized tunnel.
+    crate::workspaces::usage::bump_best_effort(
+        state.db.as_ref(),
+        crate::workspaces::usage::ActivityFacts {
+            workspace_id: grant.workspace_id,
+            agent_id: Some(agent_id),
+            user_id: Some(auth.user.id),
+        },
+        crate::workspaces::usage::ActivitySource::Ssh,
+    )
+    .await;
 
     let terminal_service = state.terminal.clone();
     Ok(upgrade

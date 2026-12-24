@@ -1,6 +1,8 @@
 //! Metadata collectors: per-key intervals, at most one in-flight collection
 //! per key (skip rather than queue), concurrent collection, and batched reports
-//! (spec 07 "Metadata"). `stop` class.
+//! (spec 07 "Metadata"). `stop` class. A failed collection reports the key's
+//! last good value forward alongside the error, so the server's
+//! newest-write-wins storage keeps honest values across collector flaps.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -26,6 +28,12 @@ const DEFAULT_ONCE_TIMEOUT_MS: i64 = 5_000;
 struct CollectorState {
     last_run: Option<tokio::time::Instant>,
     in_flight: Option<JoinHandle<MetadataReport>>,
+    /// Value of the latest successful collection for this key. A failed
+    /// collection reports it forward instead of letting the server store a
+    /// blank (the server keeps the newest write per key, so an empty
+    /// failure payload would erase the last good value). `None` until the
+    /// key has succeeded at least once.
+    last_good: Option<String>,
 }
 
 pub struct MetadataReporter {
@@ -132,6 +140,7 @@ impl MetadataReporter {
                 .or_insert(CollectorState {
                     last_run: None,
                     in_flight: None,
+                    last_good: None,
                 })
                 .in_flight = Some(task);
         }
@@ -169,9 +178,16 @@ impl MetadataReporter {
                     error: Some(format!("collector task failed: {error}")),
                 },
             };
-            if let Some(state) = self.state.get_mut(&key) {
-                state.last_run = Some(tokio::time::Instant::now());
-            }
+            // Record the outcome before the report leaves the reporter: a
+            // failure carries the last good value forward so the server's
+            // newest-write-wins upsert cannot blank the stored value.
+            let report = match self.state.get_mut(&key) {
+                Some(state) => {
+                    state.last_run = Some(tokio::time::Instant::now());
+                    preserve_last_good(state, report)
+                }
+                None => report,
+            };
             self.pending_reports.insert(key, report);
         }
     }
@@ -266,6 +282,22 @@ fn collector_timeout_ms(collector: &MetadataCollector) -> i64 {
     }
 }
 
+/// Keep a key's last good value visible across a failed collection.
+/// Success refreshes the cache (including an honest empty success); failure
+/// reports the cached value forward when the failure produced no output of
+/// its own, so the server's newest-write-wins upsert stores the last good
+/// value plus the error instead of an empty success-looking row.
+fn preserve_last_good(state: &mut CollectorState, mut report: MetadataReport) -> MetadataReport {
+    if report.error.is_none() {
+        state.last_good = report.value.clone();
+        return report;
+    }
+    if report.value.is_none() {
+        report.value = state.last_good.clone();
+    }
+    report
+}
+
 fn metadata_report(
     collector: &MetadataCollector,
     outcome: crate::scripts::ScriptOutcome,
@@ -344,5 +376,79 @@ mod tests {
         let error = report.error.expect("failure must be reported");
         assert!(error.contains("ExitFailure"), "{error}");
         assert!(error.contains("truncated"), "{error}");
+    }
+
+    fn state() -> CollectorState {
+        CollectorState {
+            last_run: None,
+            in_flight: None,
+            last_good: None,
+        }
+    }
+
+    fn report(value: Option<&str>, error: Option<&str>) -> MetadataReport {
+        MetadataReport {
+            key: "disk".to_owned(),
+            collected_at: Utc::now(),
+            age_ms: 0,
+            value: value.map(str::to_owned),
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn success_refreshes_the_last_good_cache() {
+        let mut state = state();
+        let good = preserve_last_good(&mut state, report(Some("42%"), None));
+        assert_eq!(good.value.as_deref(), Some("42%"));
+        assert_eq!(state.last_good.as_deref(), Some("42%"));
+        // An honest empty success is data too: the cache tracks the truth.
+        preserve_last_good(&mut state, report(Some(""), None));
+        assert_eq!(state.last_good.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn failure_reports_the_last_good_value_forward() {
+        let mut state = state();
+        preserve_last_good(&mut state, report(Some("42%"), None));
+
+        let failed = preserve_last_good(&mut state, report(None, Some("collector exited")));
+        assert_eq!(
+            failed.value.as_deref(),
+            Some("42%"),
+            "a failure must not blank the last good value"
+        );
+        assert_eq!(failed.error.as_deref(), Some("collector exited"));
+        assert_eq!(
+            state.last_good.as_deref(),
+            Some("42%"),
+            "a failure must not poison the cache"
+        );
+
+        // A repeated failure keeps reporting the same last good value.
+        let again = preserve_last_good(&mut state, report(None, Some("still broken")));
+        assert_eq!(again.value.as_deref(), Some("42%"));
+    }
+
+    #[test]
+    fn failure_without_any_prior_success_stays_honest_about_no_value() {
+        let mut state = state();
+        let failed = preserve_last_good(&mut state, report(None, Some("collector exited")));
+        assert_eq!(
+            failed.value, None,
+            "never fabricate a value the collector never produced"
+        );
+        assert!(failed.error.is_some());
+        assert_eq!(state.last_good, None);
+    }
+
+    #[test]
+    fn failure_with_partial_output_prefers_the_fresh_output() {
+        // `metadata_report` attaches partial output to failures; the cache
+        // must not overwrite fresher real bytes.
+        let mut state = state();
+        preserve_last_good(&mut state, report(Some("42%"), None));
+        let failed = preserve_last_good(&mut state, report(Some("partial"), Some("truncated")));
+        assert_eq!(failed.value.as_deref(), Some("partial"));
     }
 }

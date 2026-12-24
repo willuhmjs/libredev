@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::Utc;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
@@ -285,6 +286,11 @@ impl AuthService {
         amr: Amr,
         pending_mfa: bool,
     ) -> Result<IssuedSession, ApiError> {
+        if user.login_type == AuthMethod::None {
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "Service accounts cannot create interactive sessions; use a scoped API token.",
+            )));
+        }
         let (id, secret, full) = tokens::mint("at").map_err(token_error)?;
         let hashed_secret = self
             .inner
@@ -326,6 +332,14 @@ impl AuthService {
                 },
             )
             .await?;
+        // Account-activity trail (dormancy lane): a successfully issued
+        // session is real human activity, so it advances
+        // `users.last_seen_at` — the dormancy sweeper's cutoff source —
+        // instead of leaving the account looking idle until the first
+        // hourly credential touch. A pending-MFA issuance already verified
+        // the first factor, so it counts too. A mark failure is a store
+        // failure like any other write on this path.
+        self.inner.store.mark_user_seen(user.id, Utc::now()).await?;
         Ok(IssuedSession {
             token: full,
             csrf_token,

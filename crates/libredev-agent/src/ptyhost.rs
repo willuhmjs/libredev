@@ -218,6 +218,24 @@ struct SessionState {
 
 struct Session {
     id: Uuid,
+    /// Connection id allocated once when the session is created and reused
+    /// by the `connect` report of every attach and by the single
+    /// `disconnect` close, so the audit log holds exactly one row per PTY
+    /// session that always closes.
+    connection_id: Uuid,
+    /// Reported destination (the `app` slug when the session targets a
+    /// trusted app). Audit content only.
+    app: String,
+    /// Bytes written into the PTY (client input) and read out of it (PTY
+    /// output), reported as `rx_bytes`/`tx_bytes` on the close event.
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    /// Set by the first path to report the close (exit, drain, or reap);
+    /// guarantees exactly one `disconnect` per session.
+    close_reported: AtomicBool,
+    /// Shared with the host so a close can reach the hook installed (or
+    /// reinstalled after a redial) at any time.
+    event_hook: Arc<Mutex<Option<ConnectionEventHook>>>,
     ring_bytes: usize,
     state: Mutex<SessionState>,
     commands: mpsc::Sender<Envelope>,
@@ -278,6 +296,10 @@ impl Session {
     }
 
     fn publish_output(&self, bytes: Vec<u8>) {
+        self.tx_bytes.fetch_add(
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let mut state = self.state.lock().expect("pty state lock poisoned");
         if state.closing {
             return;
@@ -294,20 +316,34 @@ impl Session {
     }
 
     fn finish(&self, code: Option<i32>) {
-        let mut state = self.state.lock().expect("pty state lock poisoned");
-        if matches!(state.exit, ExitState::Exited(_)) {
-            return;
-        }
-        state.exit = ExitState::Exited(code);
-        if state.attachment.is_none() {
-            state.detached_at = Some(Instant::now());
-        }
-        if let Some(attachment) = state.attachment.as_ref() {
-            if attachment.events.try_send(PtyEvent::Exit { code }).is_err() {
+        {
+            let mut state = self.state.lock().expect("pty state lock poisoned");
+            if matches!(state.exit, ExitState::Exited(_)) {
+                return;
+            }
+            state.exit = ExitState::Exited(code);
+            if state.attachment.is_none() {
+                state.detached_at = Some(Instant::now());
+            }
+            if let Some(attachment) = state.attachment.as_ref()
+                && attachment.events.try_send(PtyEvent::Exit { code }).is_err()
+            {
                 state.attachment = None;
                 state.detached_at = Some(Instant::now());
             }
         }
+        // The process ending closes the audited connection: reason carries
+        // the exit status, bytes carry the session totals. The swap guard
+        // keeps a later drain/reap `close` from emitting a second close.
+        let reason = match code {
+            Some(0) => "pty exited".to_owned(),
+            Some(code) => format!("pty exited with code {code}"),
+            None => "pty exited".to_owned(),
+        };
+        // Exit codes that do not fit the wire `status_code` (negative
+        // signal-style statuses) close as a 500-style abnormal marker.
+        let status = code.map_or(500, |code| u16::try_from(code).unwrap_or(500));
+        self.report_close(&reason, status);
     }
 
     fn is_current(&self, attachment: u64) -> bool {
@@ -323,7 +359,10 @@ impl Session {
         self.state.lock().expect("pty state lock poisoned").closing
     }
 
-    fn close(&self) {
+    /// Terminate the session and emit its single audit close. `reason`
+    /// distinguishes the path (shutdown, reap); the guard makes repeat
+    /// calls cheap and guarantees at most one `disconnect` event.
+    fn close(&self, reason: &str) {
         {
             let mut state = self.state.lock().expect("pty state lock poisoned");
             if state.closing {
@@ -341,6 +380,37 @@ impl Session {
         if let Ok(mut writer) = self.writer.try_lock() {
             *writer = None;
         }
+        // A session closed while its process was still running (shutdown,
+        // reaper) closes here; one that already exited reported its close
+        // at `finish` and the guard keeps this call silent.
+        self.report_close(reason, 500);
+    }
+
+    /// Emit the single `disconnect` for this session, once. Carries the
+    /// original `connect` connection id plus the session byte totals.
+    fn report_close(&self, reason: &str, status_code: u16) {
+        if self.close_reported.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hook = self
+            .event_hook
+            .lock()
+            .expect("pty event hook lock poisoned")
+            .clone();
+        let Some(hook) = hook else { return };
+        hook(ConnectionEvent {
+            id: self.connection_id.to_string(),
+            action: "disconnect".to_owned(),
+            method: "terminal".to_owned(),
+            app_name: self.app.clone(),
+            ip: String::new(),
+            status_code,
+            reason: Some(reason.to_owned()),
+            client_session_id: self.id.to_string(),
+            rx_bytes: Some(self.rx_bytes.load(Ordering::Relaxed)),
+            tx_bytes: Some(self.tx_bytes.load(Ordering::Relaxed)),
+            timestamp: Utc::now(),
+        });
     }
 
     async fn supervise(
@@ -383,6 +453,10 @@ impl Session {
                     }
                     match envelope.command {
                         Command::Input(bytes) => {
+                            self.rx_bytes.fetch_add(
+                                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
                             let writer = self.writer.clone();
                             let result = tokio::task::spawn_blocking(move || {
                                 let mut guard = writer.lock().expect("pty writer lock poisoned");
@@ -454,7 +528,9 @@ struct HostInner {
     draining: AtomicBool,
     reaper_started: AtomicBool,
     next_attachment: AtomicU64,
-    event_hook: Mutex<Option<ConnectionEventHook>>,
+    /// Shared with live sessions: a hook installed or replaced after a
+    /// redial still receives closes from sessions that predate it.
+    event_hook: Arc<Mutex<Option<ConnectionEventHook>>>,
 }
 
 /// Cloneable terminal session manager.
@@ -495,7 +571,7 @@ impl PtyHost {
                 draining: AtomicBool::new(false),
                 reaper_started: AtomicBool::new(false),
                 next_attachment: AtomicU64::new(1),
-                event_hook: Mutex::new(None),
+                event_hook: Arc::new(Mutex::new(None)),
             }),
         }
     }
@@ -540,7 +616,10 @@ impl PtyHost {
             .cloned()
         {
             let stream = session.attach(self, self.next_attachment())?;
-            self.report_connection(&init, "connect", 101);
+            // A re-attach reports `connect` under the session's original
+            // connection id: the server upserts by id, so reconnects never
+            // duplicate the row.
+            self.report_attach(&session);
             return Ok(stream);
         }
 
@@ -573,6 +652,12 @@ impl PtyHost {
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE);
         let session = Arc::new(Session {
             id: init.session,
+            connection_id: Uuid::now_v7(),
+            app: init.app.clone().unwrap_or_default(),
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            close_reported: AtomicBool::new(false),
+            event_hook: self.inner.event_hook.clone(),
             ring_bytes: self.inner.config.ring_bytes.max(4096),
             state: Mutex::new(SessionState {
                 attachment: None,
@@ -605,7 +690,7 @@ impl PtyHost {
             .supervisor
             .lock()
             .expect("pty supervisor lock poisoned") = Some(handle);
-        self.report_connection(&init, "connect", 101);
+        self.report_attach(&session);
         Ok(stream)
     }
 
@@ -623,7 +708,7 @@ impl PtyHost {
         };
         let mut tasks = tokio::task::JoinSet::new();
         for session in sessions {
-            session.close();
+            session.close("agent shutdown");
             if let Some(handle) = session
                 .supervisor
                 .lock()
@@ -667,7 +752,13 @@ impl PtyHost {
         }
     }
 
-    fn report_connection(&self, init: &TerminalInit, action: &str, status: u16) {
+    /// Report a live attach for one session. The id is the session's
+    /// connection id (stable across re-attaches), the method is the
+    /// agent-side terminal spelling the server normalizes to
+    /// `reconnecting_pty`, and `app_name` carries the reported app-slug
+    /// destination — audit content the server projects but never
+    /// authorizes from.
+    fn report_attach(&self, session: &Session) {
         let hook = self
             .inner
             .event_hook
@@ -676,14 +767,14 @@ impl PtyHost {
             .clone();
         if let Some(hook) = hook {
             hook(ConnectionEvent {
-                id: Uuid::now_v7().to_string(),
-                action: action.to_owned(),
+                id: session.connection_id.to_string(),
+                action: "connect".to_owned(),
                 method: "terminal".to_owned(),
-                app_name: init.app.clone().unwrap_or_default(),
+                app_name: session.app.clone(),
                 ip: String::new(),
-                status_code: status,
-                reason: init.user.clone(),
-                client_session_id: init.session.to_string(),
+                status_code: 101,
+                reason: None,
+                client_session_id: session.id.to_string(),
                 rx_bytes: None,
                 tx_bytes: None,
                 timestamp: Utc::now(),
@@ -728,7 +819,7 @@ impl PtyHost {
                 .collect::<Vec<_>>()
         };
         for (id, session) in expired {
-            session.close();
+            session.close("detached session reaped");
             self.inner
                 .sessions
                 .lock()
@@ -1111,7 +1202,6 @@ fn append_ring(ring: &mut VecDeque<u8>, capacity: usize, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn echo_host() -> PtyHost {
         let mut config = PtyHostConfig {
@@ -1216,11 +1306,10 @@ mod tests {
     #[tokio::test]
     async fn connection_hook_observes_attach() {
         let host = echo_host();
-        let count = Arc::new(AtomicUsize::new(0));
-        let hook_count = count.clone();
+        let events: Arc<Mutex<Vec<ConnectionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_events = events.clone();
         host.set_connection_event_hook(Some(Arc::new(move |event| {
-            assert_eq!(event.method, "terminal");
-            hook_count.fetch_add(1, Ordering::SeqCst);
+            hook_events.lock().expect("hook lock").push(event);
         })));
         let stream = host
             .attach(TerminalInit {
@@ -1229,9 +1318,161 @@ mod tests {
             })
             .await
             .expect("attach echo");
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // The echo app can exit fast enough to already have queued its
+        // close, so pin the connect contract, not the batch size.
+        let events = events.lock().expect("hook lock");
+        let connects: Vec<_> = events
+            .iter()
+            .filter(|event| event.action == "connect")
+            .collect();
+        assert_eq!(connects.len(), 1, "attach reports exactly one connect");
+        let connect = &connects[0];
+        assert_eq!(connect.method, "terminal");
+        assert_eq!(connect.app_name, "echo", "app slug is the destination");
+        assert_eq!(connect.status_code, 101);
+        assert!(connect.reason.is_none(), "connect carries no close reason");
         drop(stream);
         host.drain(Duration::from_secs(5)).await;
+    }
+
+    /// A host whose app stays alive, so lifecycle assertions do not race
+    /// the process exiting on its own.
+    fn sleep_host() -> PtyHost {
+        let mut config = PtyHostConfig {
+            login_shell: "/bin/sh".to_owned(),
+            allowed_shells: vec!["/bin/sh".to_owned()],
+            ..Default::default()
+        };
+        config.apps.insert(
+            "sleep".to_owned(),
+            TrustedCommand::executable("/bin/sleep", vec!["30".to_owned()]),
+        );
+        config.attach_timeout = Duration::from_secs(5);
+        PtyHost::with_config(config)
+    }
+
+    /// Lifecycle contract: one connection id for the whole session — the
+    /// `connect` of every attach and the single `disconnect` share it — and
+    /// exactly one close across the exit path plus a later drain.
+    #[tokio::test]
+    async fn session_reports_one_id_and_exactly_one_close() {
+        let host = sleep_host();
+        let events: Arc<Mutex<Vec<ConnectionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_events = events.clone();
+        host.set_connection_event_hook(Some(Arc::new(move |event| {
+            hook_events.lock().expect("hook lock").push(event);
+        })));
+        let init = TerminalInit {
+            app: Some("sleep".to_owned()),
+            ..TerminalInit::new(Uuid::new_v4(), 80, 24)
+        };
+        let first = host.attach(init.clone()).await.expect("first attach");
+        let connect_id = events.lock().expect("hook lock")[0].id.clone();
+
+        // Re-attach to the same (still running) session: same connection
+        // id, still no close — a re-attach never closes the row.
+        drop(first);
+        let second = host
+            .attach(init.clone())
+            .await
+            .expect("re-attach reuses the session");
+        {
+            let events = events.lock().expect("hook lock");
+            assert!(events.len() >= 2);
+            for event in events.iter() {
+                assert_eq!(event.id, connect_id, "one id names the session");
+                assert_ne!(event.action, "disconnect", "re-attach never closes");
+            }
+        }
+        drop(second);
+
+        // Drain closes the live session: exactly one disconnect, with byte
+        // totals and the original id.
+        host.drain(Duration::from_secs(5)).await;
+        let events = events.lock().expect("hook lock");
+        let closes: Vec<_> = events
+            .iter()
+            .filter(|event| event.action == "disconnect")
+            .collect();
+        assert_eq!(closes.len(), 1, "exactly one close per session");
+        let close = closes[0];
+        assert_eq!(close.id, connect_id, "close reuses the connect id");
+        assert_eq!(close.method, "terminal");
+        assert_eq!(close.app_name, "sleep");
+        assert_eq!(close.client_session_id, init.session.to_string());
+        assert!(close.reason.is_some(), "close carries its reason");
+        assert!(close.rx_bytes.is_some() && close.tx_bytes.is_some());
+    }
+
+    /// Lifecycle contract: a session whose process exits closes itself even
+    /// when nobody ever drains or reaps it — an exited PTY never leaves an
+    /// open audit row behind, and a later drain does not re-close it.
+    #[tokio::test]
+    async fn exited_session_closes_once_without_drain() {
+        let host = echo_host();
+        let events: Arc<Mutex<Vec<ConnectionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_events = events.clone();
+        host.set_connection_event_hook(Some(Arc::new(move |event| {
+            hook_events.lock().expect("hook lock").push(event);
+        })));
+        let mut stream = host
+            .attach(TerminalInit {
+                app: Some("echo".to_owned()),
+                ..TerminalInit::new(Uuid::new_v4(), 80, 24)
+            })
+            .await
+            .expect("attach echo");
+        let connect_id = events.lock().expect("hook lock")[0].id.clone();
+
+        // Wait for the process exit event: the supervisor's `finish` path.
+        let mut exited = false;
+        for _ in 0..20 {
+            match tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                .await
+                .expect("exit timeout")
+            {
+                Some(PtyEvent::Exit { .. }) => {
+                    exited = true;
+                    break;
+                }
+                Some(PtyEvent::Output(_)) => {}
+                None => break,
+            }
+        }
+        assert!(exited);
+        // Give the supervisor a moment to emit the close after the exit.
+        for _ in 0..20 {
+            if events
+                .lock()
+                .expect("hook lock")
+                .iter()
+                .any(|event| event.action == "disconnect")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        {
+            let events = events.lock().expect("hook lock");
+            let closes: Vec<_> = events
+                .iter()
+                .filter(|event| event.action == "disconnect")
+                .collect();
+            assert_eq!(closes.len(), 1, "exit path emits exactly one close");
+            assert_eq!(closes[0].id, connect_id, "close reuses the connect id");
+        }
+        drop(stream);
+        // A later drain must not add a second close.
+        host.drain(Duration::from_secs(5)).await;
+        let events = events.lock().expect("hook lock");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.action == "disconnect")
+                .count(),
+            1,
+            "drain never double-closes an exited session"
+        );
     }
 
     #[test]

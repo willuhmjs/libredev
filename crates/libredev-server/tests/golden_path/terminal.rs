@@ -35,8 +35,8 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use libredev_agent_api::TerminalControl;
 use libredev_mesh::dial::{ByteStream, DialError, MeshStream, TERMINAL_SERVICE};
 use libredev_mesh_proto::dial::{
-    AUDIENCE, DIAL_TTL_MAX, DialExpectations, DialJwtError, DialSigningKey, HelloDial, JtiSet,
-    verify_dial_jwt,
+    AUDIENCE, DIAL_TTL_MAX, DialExpectations, DialJwtError, DialScope, DialSigningKey, HelloDial,
+    JtiSet, verify_dial_jwt,
 };
 use libredev_server::terminal::{PtyDial, TerminalTicketResponse};
 use libredev_server::terminal_mesh::{
@@ -63,6 +63,14 @@ const ISSUER: &str = "https://golden-dial.test";
 const NONCE: &str = "golden-nonce";
 /// Upper bound for each wire round-trip and responder join.
 const WIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn test_subject() -> Uuid {
+    Uuid::parse_str("bf6e8f0c-0000-4000-8000-000000000001").expect("test subject")
+}
+
+fn test_workspace() -> Uuid {
+    Uuid::parse_str("bf6e8f0c-0000-4000-8000-000000000002").expect("test workspace")
+}
 
 /// POSTs a terminal ticket request as the cluster admin and reports the
 /// status without asserting a verdict (the current answer is the default
@@ -264,10 +272,19 @@ impl DialGrantSource for HarnessGrants {
         let now = Utc::now();
         let jwt = self
             .key
-            .sign_dial(ISSUER, agent_id, NONCE, Uuid::new_v4(), now, DIAL_TTL_MAX)
+            .sign_dial(
+                ISSUER,
+                test_subject(),
+                DialScope::terminal(agent_id, test_workspace()),
+                NONCE,
+                Uuid::new_v4(),
+                now,
+                DIAL_TTL_MAX,
+            )
             .map_err(|error| DialMintError::internal(error.to_string()))?;
         Ok(DialTicket {
             jwt,
+            subject: test_subject(),
             expires_at: now + DIAL_TTL_MAX,
         })
     }
@@ -320,6 +337,18 @@ impl TerminalDialBackend for TestBackend {
             TERMINAL_SERVICE,
             1,
         ))
+    }
+
+    async fn dial_terminal_with_grant(
+        &self,
+        agent_id: Uuid,
+        subject: Uuid,
+        grant: &str,
+    ) -> Result<MeshStream, DialError> {
+        assert_eq!(subject, test_subject());
+        assert!(!grant.is_empty(), "test backend receives the outer grant");
+        // The scripted agent independently verifies the same grant in HELLO.
+        self.dial_terminal(agent_id).await
     }
 }
 
@@ -377,19 +406,26 @@ mod wire {
                 let hello: HelloDial = serde_json::from_slice(&payload)
                     .expect("HELLO carries the amended strict {agent_id, jwt} payload");
                 assert_eq!(hello.agent_id, agent_id, "HELLO names the dial target");
+                assert_eq!(hello.subject, test_subject(), "HELLO names the user");
                 let claims = verify_dial_jwt(
                     &hello.jwt,
                     &agent_grants.key.jwks(),
                     &DialExpectations {
                         issuer: Some(ISSUER.to_owned()),
-                        subject: agent_id,
+                        subject: test_subject(),
+                        scope: DialScope::terminal(agent_id, test_workspace()),
                         nonce: Some(NONCE.to_owned()),
                     },
                     Utc::now(),
                 )
                 .expect("the folded grant verifies against the published keys");
                 assert_eq!(claims.aud, AUDIENCE, "audience is the dial audience");
-                assert_eq!(claims.sub, agent_id, "the grant is bound to the agent");
+                assert_eq!(claims.sub, test_subject(), "the grant is bound to the user");
+                assert_eq!(
+                    claims.scope.agent_id, agent_id,
+                    "the grant is bound to the agent"
+                );
+                assert_eq!(claims.scope.workspace_id, test_workspace());
                 assert_eq!(claims.iss, ISSUER, "issuer is the canonical access URL");
                 let ttl = claims.exp - claims.iat;
                 assert!(
@@ -422,8 +458,9 @@ mod wire {
             "the pre-amendment credential hello must not decode"
         );
         let extra = format!(
-            "{{\"agent_id\":\"{}\",\"jwt\":\"a.b.c\",\"token\":\"legacy\"}}",
-            Uuid::new_v4()
+            "{{\"agent_id\":\"{}\",\"subject\":\"{}\",\"jwt\":\"a.b.c\",\"token\":\"legacy\"}}",
+            Uuid::new_v4(),
+            test_subject()
         );
         assert!(
             serde_json::from_str::<HelloDial>(&extra).is_err(),
@@ -431,6 +468,7 @@ mod wire {
         );
         let payload = serde_json::to_vec(&HelloDial {
             agent_id: Uuid::nil(),
+            subject: Uuid::nil(),
             jwt: "a.b.c".to_owned(),
         })
         .expect("the amended shape encodes");
@@ -448,7 +486,7 @@ mod wire {
     /// so the agent-side verifier NACKs with exactly this vocabulary.
     #[test]
     fn nack_reason_vocabulary_is_the_amendment_machine_tokens() {
-        let cases: [(DialJwtError, &str); 10] = [
+        let cases: [(DialJwtError, &str); 14] = [
             (DialJwtError::Malformed("x"), "malformed"),
             (DialJwtError::BadSignature, "bad-signature"),
             (DialJwtError::UnknownKey("kid".to_owned()), "unknown-key"),
@@ -460,6 +498,10 @@ mod wire {
             ),
             (DialJwtError::BadIssuer, "bad-issuer"),
             (DialJwtError::BadSubject, "bad-subject"),
+            (DialJwtError::BadAgent, "bad-agent"),
+            (DialJwtError::BadWorkspace, "bad-workspace"),
+            (DialJwtError::BadService("other".to_owned()), "bad-service"),
+            (DialJwtError::BadPort, "bad-port"),
             (DialJwtError::BadNonce, "bad-nonce"),
             (DialJwtError::Replayed, "replayed"),
         ];
@@ -486,12 +528,21 @@ mod wire {
         let now = Utc::now();
         let expectations = DialExpectations {
             issuer: Some(ISSUER.to_owned()),
-            subject: agent_id,
+            subject: test_subject(),
+            scope: DialScope::terminal(agent_id, test_workspace()),
             nonce: Some(NONCE.to_owned()),
         };
-        let mint = |key: &DialSigningKey, at: chrono::DateTime<Utc>, sub: Uuid| {
-            key.sign_dial(ISSUER, sub, NONCE, Uuid::new_v4(), at, DIAL_TTL_MAX)
-                .expect("grant mints")
+        let mint = |key: &DialSigningKey, at: chrono::DateTime<Utc>, agent: Uuid| {
+            key.sign_dial(
+                ISSUER,
+                test_subject(),
+                DialScope::terminal(agent, test_workspace()),
+                NONCE,
+                Uuid::new_v4(),
+                at,
+                DIAL_TTL_MAX,
+            )
+            .expect("grant mints")
         };
 
         let valid = mint(&key, now, agent_id);

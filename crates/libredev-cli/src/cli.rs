@@ -1,9 +1,11 @@
 //! Full `libredev` clap derive tree (specs 11, 22 §3.5, 13 (c)).
 //!
-//! Layout follows spec 22's `libredev <group> <action>` form: no workspace
-//! verbs at top level, `workspace` aliased `ws`, and no `license` command
-//! ever. Global flags exist on the root parser with `global = true` so
-//! `ProxyCommand` invocations can repeat them after the subcommand.
+//! Layout follows spec 22's `libredev <group> <action>` form: ordinary
+//! workspace verbs live under `workspace` (aliased `ws`), while the Coder-
+//! compatible `sharing` and `state` recovery groups are also available at the
+//! top level. No `license` command exists. Global flags exist on the root
+//! parser with `global = true` so `ProxyCommand` invocations can repeat them
+//! after the subcommand.
 
 use std::path::PathBuf;
 
@@ -101,6 +103,15 @@ pub enum Command {
     /// Manage workspaces
     #[command(visible_alias = "ws")]
     Workspace(Box<WorkspaceArgs>),
+    /// Manage workspace sharing and row-level permissions
+    #[command(visible_alias = "share")]
+    Sharing(SharingArgs),
+    /// Read or replace a workspace's Terraform state
+    State(StateArgs),
+    /// Sample local CPU, memory, and filesystem usage
+    Stat(StatArgs),
+    /// Clone, update, and install a first-party dotfiles repository
+    Dotfiles(DotfilesArgs),
     /// Author, upload, and list templates
     Templates(Box<TemplatesArgs>),
     /// List and forward workspace ports
@@ -113,12 +124,14 @@ pub enum Command {
     /// Connect to a workspace over SSH (used by `ProxyCommand`)
     #[command(hide = true)]
     Ssh(Box<SshArgs>),
-    /// Check reachability and latency to a workspace
-    Netcheck,
+    /// Check relay and, optionally, workspace-mesh reachability
+    Netcheck(NetcheckArgs),
     /// Ping a workspace agent over the mesh
     Ping(PingArgs),
     /// Measure bandwidth to a workspace agent
     Speedtest(SpeedtestArgs),
+    /// Administrative deployment diagnostics (deployment grants required)
+    Debug(DebugArgs),
     /// Manage API tokens
     Tokens(TokensArgs),
     /// Manage users
@@ -149,6 +162,8 @@ pub enum Command {
     Edge(EdgeArgs),
     /// Run and inspect provisioner daemons
     Provisioner(ProvisionerArgs),
+    /// Manage self-hosted workspace proxies (relay edges serving a region)
+    WorkspaceProxies(WorkspaceProxiesArgs),
     /// Import data from other deployments
     #[command(hide = true)]
     Migrate(MigrateArgs),
@@ -363,13 +378,28 @@ pub struct WorkspaceArgs {
     pub action: WorkspaceCommand,
 }
 
+/// Automatic-update policy accepted by `workspace autoupdate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WorkspaceAutoupdatePolicy {
+    /// Install automatic template updates.
+    Always,
+    /// Never install automatic template updates.
+    Never,
+}
+
 /// Workspace verbs.
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum WorkspaceCommand {
     /// List workspaces
     #[command(visible_alias = "ls")]
-    List(TableArgs),
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Only show favorited workspaces
+        #[arg(long)]
+        favorites: bool,
+    },
     /// Create a workspace from a template
     Create {
         /// Workspace name (defaults to `user`-prefixed prompt in a TTY)
@@ -388,6 +418,9 @@ pub enum WorkspaceCommand {
     Start {
         /// Workspace (`owner/name`, name, or ID)
         workspace: String,
+        /// Rich parameter override KEY=VALUE (repeatable); omitted values inherit
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
         /// Return before the build finishes
         #[arg(long)]
         no_wait: bool,
@@ -396,11 +429,20 @@ pub enum WorkspaceCommand {
     Stop {
         /// Workspace to stop
         workspace: String,
+        /// Return before the build finishes
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Stop and start a workspace
     Restart {
         /// Workspace to restart
         workspace: String,
+        /// Rich parameter override KEY=VALUE (repeatable); omitted values inherit
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+        /// Return before the start build finishes (a required stop is still awaited)
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Delete a workspace
     #[command(visible_alias = "rm")]
@@ -418,6 +460,12 @@ pub enum WorkspaceCommand {
     Update {
         /// Workspace to update
         workspace: String,
+        /// Rich parameter override KEY=VALUE (repeatable); omitted values inherit
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+        /// Return before the start build finishes (a required stop is still awaited)
+        #[arg(long)]
+        no_wait: bool,
     },
     /// Follow the workspace's latest build until it settles
     Watch {
@@ -426,6 +474,31 @@ pub enum WorkspaceCommand {
         /// Seconds between status polls
         #[arg(long, value_name = "SECONDS", default_value_t = 3)]
         interval: u64,
+    },
+    /// Cancel the latest or selected workspace build
+    Cancel {
+        /// Workspace whose build to cancel
+        workspace: String,
+        /// Build id or build number (defaults to the latest build)
+        #[arg(long)]
+        build: Option<String>,
+        /// Require the job to be pending or running before canceling
+        #[arg(long, value_name = "STATUS")]
+        expect_status: Option<String>,
+    },
+    /// Configure automatic template updates for a workspace
+    Autoupdate {
+        /// Workspace (`owner/name`, name, or ID)
+        workspace: String,
+        /// Policy: `always` or `never` (alternatively use `--always`/`--never`)
+        #[arg(value_enum, conflicts_with_all = ["always", "never"])]
+        policy: Option<WorkspaceAutoupdatePolicy>,
+        /// Enable automatic updates
+        #[arg(long, conflicts_with = "never")]
+        always: bool,
+        /// Disable automatic updates
+        #[arg(long)]
+        never: bool,
     },
     /// Rename a workspace
     Rename {
@@ -446,9 +519,12 @@ pub enum WorkspaceCommand {
     Logs {
         /// Workspace whose latest build to print
         workspace: String,
-        /// Keep streaming new log lines
+        /// Keep polling new log lines until the job settles
         #[arg(long, short = 'f')]
         follow: bool,
+        /// Resume strictly after this log id
+        #[arg(long, default_value_t = 0)]
+        after: i64,
     },
     /// Show workspace details
     Show {
@@ -460,11 +536,26 @@ pub enum WorkspaceCommand {
     },
     /// Read (or push) the workspace's provisioner state
     State {
-        /// Workspace whose state to read
+        /// Workspace whose state to read or replace
         workspace: String,
-        /// Pull or push the state
-        #[arg(value_enum, default_value_t)]
-        action: StateAction,
+        /// Pull or push; omitted means pull. For compatibility, a file name
+        /// may be supplied here instead of the explicit action.
+        #[arg(value_name = "ACTION|FILE")]
+        action: Option<String>,
+        /// Output file for pull, or input file for push (`-` means stdin)
+        file: Option<PathBuf>,
+        /// Build id or build number to target (defaults to the latest build)
+        #[arg(long, short = 'b', value_name = "BUILD")]
+        build: Option<String>,
+        /// Replace state directly instead of triggering a workspace build
+        #[arg(long, short = 'n')]
+        no_build: bool,
+        /// Echo the workspace name when replacing state directly
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm: Option<String>,
+        /// Audit reason required when replacing state directly
+        #[arg(long, value_name = "REASON")]
+        reason: Option<String>,
     },
     /// Show or change the workspace autostop schedule
     Schedule {
@@ -473,6 +564,10 @@ pub enum WorkspaceCommand {
         /// Extend the autostop deadline by N hours
         #[arg(long, value_name = "HOURS")]
         hours: Option<u32>,
+        /// Extend the autostop deadline by a duration (45m, 4h, 2d; the
+        /// server accepts one minute through thirty days)
+        #[arg(long, value_name = "DURATION")]
+        extend: Option<String>,
     },
     /// Mark a workspace as a favorite
     Favorite {
@@ -484,30 +579,268 @@ pub enum WorkspaceCommand {
         /// Workspace to unfavorite
         workspace: String,
     },
+    /// Manage workspace sharing and row-level permissions
+    Sharing(SharingArgs),
     /// Grant or revoke another user or group access to a workspace
     Share {
         /// Workspace to share
         workspace: String,
-        /// Grant this user access
-        #[arg(long, value_name = "USERNAME")]
-        user: Option<String>,
-        /// Grant this group access
-        #[arg(long, value_name = "GROUP")]
-        group: Option<String>,
+        /// Grant or revoke this user (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "USERNAME", value_delimiter = ',')]
+        user: Vec<String>,
+        /// Grant or revoke this group (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "GROUP", value_delimiter = ',')]
+        group: Vec<String>,
+        /// Actions to grant or selectively revoke (defaults to read,connect)
+        #[arg(long, value_name = "ACTION", value_delimiter = ',')]
+        action: Vec<String>,
         /// Revoke the grant instead of adding it
         #[arg(long)]
         remove: bool,
+        #[command(flatten)]
+        table: TableArgs,
     },
 }
 
-/// State transfer direction for `ws state`.
+/// State transfer direction for the legacy `ws state` positional form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum StateAction {
-    /// Download the state (push is deferred per spec 11)
+    /// Download the state.
     #[default]
     Pull,
-    /// Upload the state (deferred)
+    /// Upload the state.
     Push,
+}
+
+/// `libredev sharing <action>` and `ws sharing <action>`.
+#[derive(Debug, Args)]
+pub struct SharingArgs {
+    /// Sharing action
+    #[command(subcommand)]
+    pub action: SharingCommand,
+}
+
+/// Workspace row-level permission verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum SharingCommand {
+    /// List users and groups the workspace is shared with
+    #[command(visible_alias = "list")]
+    Status {
+        /// Workspace (`owner/name`, name, or ID)
+        workspace: String,
+        #[command(flatten)]
+        table: TableArgs,
+    },
+    /// Grant workspace access to users or groups
+    #[command(visible_alias = "grant")]
+    Add {
+        /// Workspace to share
+        workspace: String,
+        /// Users to grant (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "USERNAME", value_delimiter = ',')]
+        user: Vec<String>,
+        /// Groups to grant (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "GROUP", value_delimiter = ',')]
+        group: Vec<String>,
+        /// Actions to grant (defaults to read,connect)
+        #[arg(long, value_name = "ACTION", value_delimiter = ',')]
+        action: Vec<String>,
+        #[command(flatten)]
+        table: TableArgs,
+    },
+    /// Revoke workspace access from users or groups
+    #[command(visible_alias = "revoke")]
+    Remove {
+        /// Workspace to unshare
+        workspace: String,
+        /// Users to revoke (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "USERNAME", value_delimiter = ',')]
+        user: Vec<String>,
+        /// Groups to revoke (repeatable; comma-separated values accepted)
+        #[arg(long, value_name = "GROUP", value_delimiter = ',')]
+        group: Vec<String>,
+        /// Revoke only these actions instead of the whole principal grant
+        #[arg(long, value_name = "ACTION", value_delimiter = ',')]
+        action: Vec<String>,
+        #[command(flatten)]
+        table: TableArgs,
+    },
+}
+
+/// `libredev state <action>`.
+#[derive(Debug, Args)]
+pub struct StateArgs {
+    /// State action
+    #[command(subcommand)]
+    pub action: StateCommand,
+}
+
+/// Raw Terraform state transfer verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum StateCommand {
+    /// Pull raw state to stdout or a file
+    Pull {
+        /// Workspace (`owner/name`, name, or ID)
+        workspace: String,
+        /// Output file (`-` means stdout)
+        file: Option<PathBuf>,
+        /// Build id or build number to target (defaults to the latest build)
+        #[arg(long, short = 'b', value_name = "BUILD")]
+        build: Option<String>,
+    },
+    /// Push raw state from a file or stdin
+    Push {
+        /// Workspace (`owner/name`, name, or ID)
+        workspace: String,
+        /// Input file (`-` means stdin)
+        file: PathBuf,
+        /// Build id or build number to target (defaults to the latest build)
+        #[arg(long, short = 'b', value_name = "BUILD")]
+        build: Option<String>,
+        /// Replace state directly instead of triggering a workspace build
+        #[arg(long, short = 'n')]
+        no_build: bool,
+        /// Echo the workspace name when replacing state directly
+        #[arg(long, value_name = "WORKSPACE")]
+        confirm: Option<String>,
+        /// Audit reason required when replacing state directly
+        #[arg(long, value_name = "REASON")]
+        reason: Option<String>,
+    },
+}
+
+/// `libredev stat <metric>`.
+#[derive(Debug, Args)]
+pub struct StatArgs {
+    /// Resource metric to sample
+    #[command(subcommand)]
+    pub action: StatCommand,
+}
+
+/// Local resource metrics used by agent metadata collectors.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum StatCommand {
+    /// Show CPU usage in cores
+    Cpu(StatCpuArgs),
+    /// Show memory usage in the selected binary unit
+    Mem(StatMemArgs),
+    /// Show filesystem usage in the selected binary unit
+    Disk(StatDiskArgs),
+}
+
+/// CPU sampling flags.
+#[derive(Debug, Args)]
+pub struct StatCpuArgs {
+    /// Measure the host instead of the current container/cgroup
+    #[arg(long)]
+    pub host: bool,
+    #[command(flatten)]
+    pub output: StatOutputArgs,
+}
+
+/// Memory sampling flags.
+#[derive(Debug, Args)]
+pub struct StatMemArgs {
+    /// Measure the host instead of the current container/cgroup
+    #[arg(long)]
+    pub host: bool,
+    /// Binary unit for the scalar and JSON value
+    #[arg(long, value_enum, default_value_t)]
+    pub prefix: StatPrefix,
+    #[command(flatten)]
+    pub output: StatOutputArgs,
+}
+
+/// Filesystem sampling flags.
+#[derive(Debug, Args)]
+pub struct StatDiskArgs {
+    /// Label the sample as host-scoped (the path still selects the filesystem)
+    #[arg(long)]
+    pub host: bool,
+    /// Path whose containing filesystem should be sampled
+    #[arg(long, value_name = "PATH", default_value = "/")]
+    pub path: PathBuf,
+    /// Binary unit for the scalar and JSON value
+    #[arg(long, value_enum, default_value_t)]
+    pub prefix: StatPrefix,
+    #[command(flatten)]
+    pub output: StatOutputArgs,
+}
+
+/// Binary prefixes accepted by the metadata script contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum StatPrefix {
+    #[value(name = "Ki", alias = "ki")]
+    Ki,
+    #[value(name = "Mi", alias = "mi")]
+    Mi,
+    #[default]
+    #[value(name = "Gi", alias = "gi")]
+    Gi,
+    #[value(name = "Ti", alias = "ti")]
+    Ti,
+}
+
+impl StatPrefix {
+    /// Canonical spelling used in JSON and help output.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ki => "Ki",
+            Self::Mi => "Mi",
+            Self::Gi => "Gi",
+            Self::Ti => "Ti",
+        }
+    }
+}
+
+/// Scalar output is the default for metadata collectors; JSON is optional.
+#[derive(Debug, Clone, Args)]
+pub struct StatOutputArgs {
+    /// Output format (`table` means one stable scalar for `stat`)
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+    /// Convenience alias for `--output json`
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl StatOutputArgs {
+    /// Whether this invocation requested a JSON document.
+    #[must_use]
+    pub fn is_json(&self) -> bool {
+        self.json || self.output == OutputFormat::Json
+    }
+}
+
+/// `libredev dotfiles [REPO_URL]`.
+#[derive(Debug, Args)]
+pub struct DotfilesArgs {
+    /// Git repository URL (or `LIBREDEV_DOTFILES_REPO`)
+    pub repo_url: Option<String>,
+    /// Repository directory, relative to the home directory unless absolute
+    #[arg(long, value_name = "DIR", default_value = ".dotfiles")]
+    pub repo_dir: PathBuf,
+    /// Directory receiving dotfile symlinks (defaults to the home directory)
+    #[arg(long, value_name = "DIR")]
+    pub symlink_dir: Option<PathBuf>,
+    /// Home directory and lifecycle-state location
+    #[arg(long, value_name = "DIR")]
+    pub home: Option<PathBuf>,
+    /// Branch to clone or fast-forward
+    #[arg(long, short = 'b', value_name = "BRANCH")]
+    pub branch: Option<String>,
+    /// Confirm recognized install scripts without an interactive prompt
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+    /// Print the persisted lifecycle state instead of applying a repository
+    #[arg(long)]
+    pub status: bool,
+    #[command(flatten)]
+    pub output: StatOutputArgs,
 }
 
 /// `libredev templates <action>`.
@@ -572,10 +905,14 @@ pub enum TemplatesCommand {
     /// List templates
     #[command(visible_alias = "ls")]
     List(TableArgs),
-    /// Dry-run a template directory against the provisioner
+    /// Create a new version of an existing template from this directory and
+    /// dry-run it without activating the version or creating a workspace
     Plan {
         /// Template directory to plan
         directory: PathBuf,
+        /// Existing template to receive the planning version (defaults to the directory name)
+        #[arg(long, value_name = "TEMPLATE")]
+        template: Option<String>,
         /// Parameter override KEY=VALUE (repeatable)
         #[arg(long, value_name = "KEY=VALUE")]
         var: Vec<String>,
@@ -586,6 +923,15 @@ pub enum TemplatesCommand {
         name: String,
         /// Destination directory
         destination: Option<PathBuf>,
+        /// Version selector: active (default), latest, a version name, or an id
+        #[arg(long, value_name = "VERSION", default_value = "active")]
+        version: String,
+        /// Write the original tar archive to stdout instead of extracting
+        #[arg(long)]
+        tar: bool,
+        /// Overwrite a non-empty destination without prompting
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// Delete a template
     Delete {
@@ -594,6 +940,11 @@ pub enum TemplatesCommand {
         /// Skip the confirmation prompt
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Delete even while live workspaces still pin the template's
+        /// versions. Existing workspaces keep working; only the template
+        /// itself is removed.
+        #[arg(long)]
+        force: bool,
     },
     /// Modify template settings
     Modify {
@@ -602,9 +953,28 @@ pub enum TemplatesCommand {
         /// New description
         #[arg(long)]
         description: Option<String>,
+        /// Rename the template (requires the template to allow renames)
+        #[arg(long, value_name = "NEW_NAME")]
+        rename: Option<String>,
+        /// New display name
+        #[arg(long)]
+        display_name: Option<String>,
+        /// New icon path or URL
+        #[arg(long)]
+        icon: Option<String>,
+        /// Mark deprecated with a message; pass an empty string to clear
+        #[arg(long, value_name = "MESSAGE")]
+        deprecate: Option<String>,
     },
-    /// List template presets
-    Presets,
+    /// List parameter presets of a template version
+    Presets {
+        /// Template name or id
+        template: String,
+        /// List the presets of this version (name or id) instead of the
+        /// template's active version
+        #[arg(long, value_name = "VERSION")]
+        template_version: Option<String>,
+    },
     /// Inspect template versions
     Versions {
         /// Version action
@@ -623,11 +993,61 @@ pub enum VersionsCommand {
         /// Template whose versions to list
         template: String,
     },
+    /// Print or follow a version's import logs
+    Logs {
+        /// Template whose version to inspect
+        template: String,
+        /// Version name or id
+        version: String,
+        /// Keep polling until the import settles
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Resume strictly after this log id
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+    },
+    /// Cancel an in-flight version import
+    Cancel {
+        /// Template whose import to cancel
+        template: String,
+        /// Version name or id
+        version: String,
+    },
+    /// Plan a published version without creating or changing a workspace
+    DryRun {
+        /// Template whose version to plan
+        template: String,
+        /// Version name or id
+        version: String,
+        /// Workspace name used only as plan context
+        #[arg(long, default_value = "dry-run")]
+        workspace_name: String,
+        /// Classic variable override KEY=VALUE (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        var: Vec<String>,
+        /// Follow dry-run logs until the job settles
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
     /// Promote a version to current
     Promote {
         /// Template name
         template: String,
         /// Version to promote
+        version: String,
+    },
+    /// Archive a version so it can no longer be activated
+    Archive {
+        /// Template whose version to archive
+        template: String,
+        /// Version name or id
+        version: String,
+    },
+    /// Restore an archived version to the activatable pool
+    Unarchive {
+        /// Template whose version to unarchive
+        template: String,
+        /// Version name or id
         version: String,
     },
 }
@@ -662,12 +1082,13 @@ pub enum PortsCommand {
 pub struct PortForwardArgs {
     /// Workspace whose agent port to forward
     pub workspace: String,
-    /// Forward TCP LOCAL:REMOTE (repeatable)
-    #[arg(long = "tcp", value_name = "LOCAL:REMOTE")]
+    /// Forward TCP [host:]LOCAL:REMOTE (repeatable; TCP only — UDP is not
+    /// supported by the mesh transport, so there is deliberately no flag)
+    #[arg(long = "tcp", value_name = "[HOST:]LOCAL:REMOTE")]
     pub tcp: Vec<String>,
-    /// Forward UDP LOCAL:REMOTE (repeatable)
-    #[arg(long = "udp", value_name = "LOCAL:REMOTE")]
-    pub udp: Vec<String>,
+    /// Agent name or id when the workspace has multiple root agents
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
 }
 
 /// `libredev config-ssh` (spec 13 section (c)).
@@ -763,18 +1184,126 @@ pub struct SshArgs {
     pub env: Vec<String>,
 }
 
+/// `libredev netcheck`.
+#[derive(Debug, Clone, Args)]
+pub struct NetcheckArgs {
+    /// Optional workspace for an authorized mesh TCP probe
+    #[arg(requires = "port")]
+    pub workspace: Option<String>,
+    /// Agent name or id when the workspace has multiple root agents
+    #[arg(long, requires = "workspace")]
+    pub agent: Option<String>,
+    /// Forwardable agent TCP port for the optional mesh probe
+    #[arg(long, value_name = "PORT", requires = "workspace", value_parser = clap::value_parser!(u16).range(9..=65535))]
+    pub port: Option<u16>,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+    /// Timeout for each network operation
+    #[arg(long, default_value = "5s", value_name = "DURATION")]
+    pub timeout: String,
+}
+
 /// `libredev ping`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct PingArgs {
     /// Workspace agent to ping
     pub workspace: String,
+    /// Agent name or id when the workspace has multiple root agents
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+    /// Forwardable agent TCP port used for the tunnel probe (required)
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(9..=65535))]
+    pub port: Option<u16>,
+    /// Number of bounded probes
+    #[arg(short = 'n', long, default_value_t = 4)]
+    pub count: u32,
+    /// Delay between probes
+    #[arg(long, default_value = "1s", value_name = "DURATION")]
+    pub interval: String,
+    /// Timeout for each probe
+    #[arg(short = 't', long, default_value = "5s", value_name = "DURATION")]
+    pub timeout: String,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
 }
 
 /// `libredev speedtest`.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct SpeedtestArgs {
     /// Workspace agent to test
     pub workspace: String,
+    /// Agent name or id when the workspace has multiple root agents
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+    /// Forwardable TCP port running a byte-echo service (required)
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(9..=65535))]
+    pub port: Option<u16>,
+    /// Measurement direction
+    #[arg(long, value_enum, default_value_t = SpeedDirection::Both)]
+    pub direction: SpeedDirection,
+    /// Maximum duration of the echo measurement
+    #[arg(short = 't', long, default_value = "5s", value_name = "DURATION")]
+    pub time: String,
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+}
+
+/// Speedtest direction. Both directions use the same bounded echo
+/// round trips; no third-party bandwidth service is contacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum SpeedDirection {
+    /// Client-to-agent payload throughput
+    Up,
+    /// Agent-to-client payload throughput
+    Down,
+    /// Report both payload directions
+    #[default]
+    Both,
+}
+
+/// `libredev debug`. Administrative diagnostic verbs; every action runs
+/// against the deployment's authorized `/debug/*` surface (the server
+/// gates each with the deployment-resource grant).
+#[derive(Debug, Args)]
+pub struct DebugArgs {
+    /// Debug action
+    #[command(subcommand)]
+    pub action: DebugCommand,
+}
+
+/// Debug verbs.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum DebugCommand {
+    /// Collect a runtime profile archive from the deployment
+    Profile(DebugProfileArgs),
+}
+
+/// `libredev debug profile`: bounded runtime profile collection through
+/// `GET /api/v1/debug/profile`. The server bounds the window (10 s
+/// default, 60 s maximum) and the archive size; this command only parses
+/// the request shape and writes the raw bytes it gets back.
+#[derive(Debug, Clone, Args)]
+pub struct DebugProfileArgs {
+    /// Profile name (`cpu`, `wall`, `heap`, or `alloc`); omit with `--list`
+    pub profile: Option<String>,
+    /// List the profiles the server allows, with its limits
+    #[arg(long, conflicts_with = "profile")]
+    pub list: bool,
+    /// Sampling window (e.g. `15s`, `500ms`; timed profiles only, server
+    /// default 10 s and maximum 60 s)
+    #[arg(long, value_name = "DURATION", requires = "profile")]
+    pub duration: Option<String>,
+    /// Write the archive to this file (`-` for stdout); defaults to
+    /// `libredev-<profile>-profile.bin` in the current directory
+    #[arg(short, long, value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Emit the catalog as JSON (only with `--list`)
+    #[arg(long, conflicts_with = "profile", requires = "list")]
+    pub json: bool,
 }
 
 /// `libredev tokens <action>`.
@@ -792,9 +1321,18 @@ pub enum TokensCommand {
     /// List tokens
     #[command(visible_alias = "ls")]
     List {
-        /// List every user's tokens (admin)
+        /// List every user's tokens (admin; adds the owner column)
         #[arg(long)]
         all: bool,
+        /// Keep only one credential kind
+        #[arg(long, value_name = "KIND", value_parser = ["pat", "session", "provisioner", "oauth_app"])]
+        kind: Option<String>,
+        /// Drop expired tokens from the page
+        #[arg(long)]
+        hide_expired: bool,
+        /// Drop revoked tokens from the page
+        #[arg(long)]
+        hide_revoked: bool,
         /// Output format
         #[arg(short, long, value_enum, default_value_t)]
         output: OutputFormat,
@@ -805,6 +1343,16 @@ pub enum TokensCommand {
         #[arg(long, value_name = "COLUMN")]
         column: Vec<String>,
     },
+    /// List the mintable token scopes (public server catalog, with
+    /// descriptions; the server's mint validation stays the authority)
+    Scopes {
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t)]
+        output: OutputFormat,
+        /// Emit JSON (convenience alias for `--output json`)
+        #[arg(long, conflicts_with = "output")]
+        json: bool,
+    },
     /// Create a token
     Create {
         /// Token name
@@ -812,9 +1360,16 @@ pub enum TokensCommand {
         /// Lifetime, e.g. `720h`
         #[arg(long, value_name = "DURATION")]
         lifetime: Option<String>,
-        /// Token scope (`all`, `application`, `developer`)
-        #[arg(long, value_name = "SCOPE")]
-        scope: Option<String>,
+        /// Token scope (repeatable; server scope names are accepted)
+        #[arg(long, value_name = "SCOPE", action = ArgAction::Append)]
+        scope: Vec<String>,
+        /// Resource id the token may reach (repeatable; must stay inside the
+        /// calling credential's allow list)
+        #[arg(long, value_name = "ID")]
+        allowed_resource: Vec<String>,
+        /// Create for another user (admin; defaults to the calling user)
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
     },
     /// View one token
     View {
@@ -825,7 +1380,13 @@ pub enum TokensCommand {
     #[command(visible_alias = "remove", alias = "rm")]
     Revoke {
         /// Token name or ID (not a token value)
-        token: String,
+        token: Option<String>,
+        /// Revoke in another user's scope (admin)
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
+        /// Revoke every of the user's tokens (requires `--user`)
+        #[arg(long, requires = "user")]
+        all: bool,
     },
 }
 
@@ -841,19 +1402,28 @@ pub struct UsersArgs {
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum UsersCommand {
-    /// List users
+    /// List users and machine principals
     #[command(visible_alias = "ls")]
-    List(TableArgs),
-    /// Create a user
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Only list non-interactive service accounts
+        #[arg(long, alias = "service-accounts")]
+        service_account: bool,
+    },
+    /// Create a user or non-interactive service account
     Create {
         /// Username
         username: String,
-        /// Email address
-        #[arg(long)]
+        /// Email address (human users only)
+        #[arg(long, conflicts_with = "service_account")]
         email: Option<String>,
-        /// Initial password (a prompt is used when omitted on a TTY)
-        #[arg(long)]
+        /// Initial password (human users only)
+        #[arg(long, conflicts_with = "service_account")]
         password: Option<String>,
+        /// Create a machine principal with no password or interactive login
+        #[arg(long)]
+        service_account: bool,
     },
     /// Show a user
     Show {
@@ -916,11 +1486,41 @@ pub enum GroupsCommand {
     Create {
         /// Group name
         name: String,
+        /// Human-readable group label
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Avatar path or URL
+        #[arg(long)]
+        avatar_url: Option<String>,
+        /// Generic whole credits/day allowed to each member
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        quota_allowance_credits: Option<i64>,
+        /// Deprecated legacy allowance in uptime milliseconds
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        quota_allowance_ms: Option<i64>,
     },
-    /// Update a group
+    /// Update a group's metadata or credit quota
     Update {
-        /// Group to update
+        /// Group to update (name or ID)
         name: String,
+        /// Replace the group name
+        #[arg(long, alias = "name", value_name = "NEW_NAME")]
+        new_name: Option<String>,
+        /// Replace the human-readable label; pass an empty string to clear it
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Replace the avatar; pass an empty string to clear it
+        #[arg(long)]
+        avatar_url: Option<String>,
+        /// Replace the generic whole credits/day allowance
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..), conflicts_with = "clear_quota_allowance_credits")]
+        quota_allowance_credits: Option<i64>,
+        /// Clear the generic credit allowance (the previous `null` state)
+        #[arg(long)]
+        clear_quota_allowance_credits: bool,
+        /// Replace the deprecated legacy allowance in uptime milliseconds
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        quota_allowance_ms: Option<i64>,
     },
     /// Delete a group
     Delete {
@@ -935,7 +1535,7 @@ pub enum GroupsCommand {
     },
 }
 
-/// Shared `members` sub-verbs for groups and organizations.
+/// Shared `members` sub-verbs for groups.
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum MembersCommand {
@@ -960,6 +1560,53 @@ pub enum MembersCommand {
     List {
         /// Group or organization
         target: String,
+    },
+}
+
+/// Organization membership verbs. This is separate from the shared group
+/// command so group membership keeps its existing add/remove/list behavior.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum OrganizationMembersCommand {
+    /// Add a member
+    Add {
+        /// Organization id or name
+        target: String,
+        /// Username or id to add
+        #[arg(long, value_name = "USER")]
+        user: String,
+    },
+    /// Remove a member
+    Remove {
+        /// Organization id or name
+        target: String,
+        /// Username or id to remove
+        #[arg(long, value_name = "USER")]
+        user: String,
+    },
+    /// List members
+    #[command(visible_alias = "ls")]
+    List {
+        /// Organization id or name
+        target: String,
+    },
+    /// Show one member by organization and user id or name
+    #[command(visible_alias = "view")]
+    Show {
+        /// Organization id or name
+        target: String,
+        /// Username or id
+        user: String,
+    },
+    /// Replace a member's organization roles and read the member back
+    UpdateRoles {
+        /// Organization id or name
+        target: String,
+        /// Username or id
+        user: String,
+        /// Organization role; repeat to assign several, omit to clear all
+        #[arg(long = "role", value_name = "ROLE")]
+        roles: Vec<String>,
     },
 }
 
@@ -1002,13 +1649,16 @@ pub enum OrganizationsCommand {
     Members {
         /// Membership action
         #[command(subcommand)]
-        action: MembersCommand,
+        action: OrganizationMembersCommand,
     },
 }
 
 /// `libredev roles <action>`.
 #[derive(Debug, Args)]
 pub struct RolesArgs {
+    /// Organization id or name (defaults to the configured organization)
+    #[arg(long, global = true, value_name = "NAME|ID")]
+    pub organization: Option<String>,
     /// Role action
     #[command(subcommand)]
     pub action: RolesCommand,
@@ -1026,15 +1676,30 @@ pub enum RolesCommand {
         /// Role name or ID
         role: String,
     },
-    /// Create a role
+    /// Create a custom organization role
     Create {
         /// Role name
         name: String,
+        /// Human-readable role label
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Organization grant `EFFECT:RESOURCE:ACTION` (repeatable)
+        #[arg(long = "grant", value_name = "EFFECT:RESOURCE:ACTION")]
+        grant: Vec<String>,
     },
-    /// Update a role
+    /// Replace a custom role's display name and grants
     Update {
-        /// Role to update
+        /// Custom role to update (the name cannot be changed)
         name: String,
+        /// Replace the human-readable label; pass an empty string to clear it
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Replacement organization grant `EFFECT:RESOURCE:ACTION` (repeatable)
+        #[arg(long = "grant", value_name = "EFFECT:RESOURCE:ACTION")]
+        grant: Vec<String>,
+        /// Replace the grant set with an empty list
+        #[arg(long, conflicts_with = "grant")]
+        clear_grants: bool,
     },
     /// Delete a role
     Delete {
@@ -1079,7 +1744,7 @@ pub enum PoliciesCommand {
 }
 
 /// `libredev permissions <action>` (thin debug aid for
-/// `POST /api/v1/permissions/check`).
+/// `POST /api/v1/authorization/check`).
 #[derive(Debug, Args)]
 pub struct PermissionsArgs {
     /// Permission action
@@ -1093,7 +1758,7 @@ pub struct PermissionsArgs {
 pub enum PermissionsCommand {
     /// Check whether the current token may perform an action on a resource
     Check {
-        /// RBAC action, e.g. `createWorkspace`
+        /// RBAC action, e.g. `create` or `update`
         action: String,
         /// RBAC resource type, e.g. `workspace`
         resource: String,
@@ -1108,38 +1773,123 @@ pub struct SecretsArgs {
     pub action: SecretsCommand,
 }
 
-/// Secret verbs.
+/// Serialized format accepted by the atomic secrets import route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SecretsImportFormat {
+    /// Dotenv-style `KEY=VALUE` lines.
+    Env,
+    /// A flat JSON object with string values.
+    Json,
+    /// A flat YAML mapping with string values.
+    Yaml,
+}
+
+impl SecretsImportFormat {
+    /// Wire spelling used by the batch-import request.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Json => "json",
+            Self::Yaml => "yaml",
+        }
+    }
+}
+
+/// Secret verbs. Values are read from stdin or a no-echo terminal prompt;
+/// there is intentionally no `--value` command-line option.
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum SecretsCommand {
-    /// List secret names
+    /// List secret metadata (values are never returned)
     #[command(visible_alias = "ls")]
-    List(TableArgs),
-    /// Create a secret
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Organization id or name (defaults to the configured organization)
+        #[arg(long)]
+        organization: Option<String>,
+    },
+    /// Show one secret's metadata
+    Show {
+        /// Secret name
+        name: String,
+        /// Organization id or name
+        #[arg(long)]
+        organization: Option<String>,
+    },
+    /// Create a secret, reading its value from stdin or a no-echo prompt
     Create {
         /// Secret name
         name: String,
-        /// Secret value (prompted when omitted on a TTY)
-        #[arg(long, value_name = "VALUE")]
-        value: Option<String>,
+        /// Optional description
+        #[arg(long)]
+        description: Option<String>,
+        /// Environment variable target; defaults to NAME when enabled and no file target is set
+        #[arg(long)]
+        env_name: Option<String>,
+        /// Absolute or ~/ file target
+        #[arg(long)]
+        file_path: Option<String>,
+        /// Store without delivering to workspaces
+        #[arg(long)]
+        disabled: bool,
+        /// Read the value from stdin even when attached to a terminal
+        #[arg(long)]
+        value_stdin: bool,
+        /// Organization id or name
+        #[arg(long)]
+        organization: Option<String>,
     },
-    /// Update a secret
+    /// Update metadata, delivery targets, enabled state, and optionally the value
     Update {
         /// Secret name
         name: String,
-        /// New value
-        #[arg(long, value_name = "VALUE")]
-        value: Option<String>,
+        /// Optional new description
+        #[arg(long)]
+        description: Option<String>,
+        /// New environment target; pass an empty string to clear it
+        #[arg(long)]
+        env_name: Option<String>,
+        /// New file target; pass an empty string to clear it
+        #[arg(long)]
+        file_path: Option<String>,
+        /// Enable workspace delivery
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Disable workspace delivery
+        #[arg(long)]
+        disable: bool,
+        /// Replace the value using stdin (never a command-line argument)
+        #[arg(long)]
+        value_stdin: bool,
+        /// Organization id or name
+        #[arg(long)]
+        organization: Option<String>,
     },
     /// Delete a secret
     Delete {
         /// Secret name
         name: String,
+        /// Organization id or name
+        #[arg(long)]
+        organization: Option<String>,
+    },
+    /// Atomically import secrets from an env, JSON, or YAML file
+    Import {
+        /// Input file, or `-` to read the document from stdin
+        #[arg(value_name = "FILE|-")]
+        file: PathBuf,
+        /// Explicit input format; overrides filename extension inference
+        #[arg(long, value_enum, value_name = "FORMAT")]
+        input_format: Option<SecretsImportFormat>,
+        /// Organization id or name
+        #[arg(long)]
+        organization: Option<String>,
     },
 }
 
-/// `libredev notifications <action>` (pause/resume deferred with the
-/// scheduler, spec 11).
+/// `libredev notifications <action>`.
 #[derive(Debug, Args)]
 pub struct NotificationsArgs {
     /// Notification action
@@ -1151,6 +1901,10 @@ pub struct NotificationsArgs {
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum NotificationsCommand {
+    /// Pause deployment notification delivery
+    Pause,
+    /// Resume deployment notification delivery
+    Resume,
     /// Send a test notification to your account
     Test {
         /// Only test one method (e.g. `smtp`)
@@ -1213,11 +1967,43 @@ pub struct EdgeArgs {
 #[derive(Debug, Subcommand)]
 #[command(rename_all = "kebab-case")]
 pub enum EdgeCommand {
-    /// Run an edge process connected to the control plane
+    /// Run a workspace-proxy edge: register with the control plane, keep
+    /// the region live with heartbeats, and serve the relay WebSocket that
+    /// carries workspace mesh traffic (SSH, apps, port-forwards). The
+    /// registration token (`ldv_px_...`) comes from stdin (`--token-stdin`)
+    /// or `LIBREDEV_WORKSPACE_PROXY_TOKEN`, never from argv.
     Run {
-        /// Address the edge listens on
+        /// Address the relay WebSocket listener binds (agents dial it
+        /// through `--advertise-host`; default: 127.0.0.1:3001)
         #[arg(long, value_name = "IP:PORT")]
         listen_address: Option<String>,
+        /// Bare hostname agents dial for this proxy (the control plane
+        /// publishes it in the relay map; no scheme, no port)
+        #[arg(long, value_name = "HOST")]
+        advertise_host: Option<String>,
+        /// Relay WebSocket path to register (default: /api/v1/relay/ws)
+        #[arg(long, value_name = "PATH")]
+        advertise_wss_path: Option<String>,
+        /// STUN port to advertise for agent netcheck (0 = none)
+        #[arg(long, value_name = "PORT")]
+        stun_port: Option<u16>,
+        /// UDP address to serve the advertised STUN port on
+        #[arg(long, value_name = "IP:PORT")]
+        stun_listen: Option<String>,
+        /// Ops listener: liveness, readiness, status, metrics
+        /// (default: 127.0.0.1:9121)
+        #[arg(long, value_name = "IP:PORT")]
+        ops_address: Option<String>,
+        /// JSON file listing the relay token trust set (kid + ed25519 pub)
+        /// whose signed tokens this relay admits
+        #[arg(long, value_name = "FILE")]
+        token_trust_file: Option<PathBuf>,
+        /// Read the registration token from the first line of stdin
+        #[arg(long)]
+        token_stdin: bool,
+        /// Proxy version reported at registration (default: this binary's)
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
     },
 }
 
@@ -1278,7 +2064,176 @@ pub enum ProvisionerCommand {
     },
     /// List provisioner daemons
     #[command(visible_alias = "ls")]
-    List(TableArgs),
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Organization id or name (defaults to the configured organization)
+        #[arg(long, value_name = "NAME|ID")]
+        organization: Option<String>,
+        /// Only daemons with this status: `offline`, `idle`, or `busy`
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Case-insensitive daemon name substring
+        #[arg(long, alias = "query", value_name = "TEXT")]
+        q: Option<String>,
+        /// Maximum number of daemons to return
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
+    /// List provisioner jobs (queue view, newest first)
+    Jobs {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Only jobs of this kind: `template_version_import`,
+        /// `workspace_build`, or `template_version_dry_run`
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Only jobs with this status: `pending`, `running`, `succeeded`,
+        /// `canceling`, `canceled`, or `failed`
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Organization id or name (defaults to the configured organization)
+        #[arg(long, value_name = "NAME|ID")]
+        organization: Option<String>,
+        /// Maximum number of jobs to return
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+        /// Opaque keyset cursor from a previous `next_cursor`
+        #[arg(long, value_name = "CURSOR")]
+        after: Option<String>,
+    },
+    /// Cancel a queued or running provisioner job
+    Cancel {
+        /// Job id
+        job_id: String,
+    },
+    /// Administer scoped provisioner keys
+    Key {
+        #[command(subcommand)]
+        action: ProvisionerKeyCommand,
+    },
+}
+
+/// `libredev provisioner key …` — organization-scoped daemon credentials.
+/// Create prints the complete daemon token exactly once; the server keeps
+/// only its public id and an HMAC, so a lost token means delete + create.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum ProvisionerKeyCommand {
+    /// List provisioner keys
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+        /// Organization id or name (defaults to the configured organization)
+        #[arg(long, value_name = "NAME|ID")]
+        organization: Option<String>,
+        /// Maximum number of keys to return
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+    },
+    /// Create a provisioner key and print its one-time daemon token
+    Create {
+        /// Organization id or name (defaults to the configured organization)
+        #[arg(long, value_name = "NAME|ID")]
+        organization: Option<String>,
+        /// Key name (unique per organization)
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        /// Fixed tag restrictions as a comma-separated KEY=VALUE list;
+        /// daemons must declare tags that contain them
+        #[arg(long, value_name = "K=V,...")]
+        tags: Option<String>,
+    },
+    /// Delete (revoke) a provisioner key; connected daemons drop out of
+    /// service within the heartbeat budget
+    Delete {
+        /// Key id
+        key_id: String,
+    },
+}
+
+/// `libredev workspace-proxies <action>`: self-hosted relay edges that
+/// carry workspace mesh traffic (SSH, apps, port-forwards) close to users
+/// while dashboard and API stay on the control plane.
+#[derive(Debug, Args)]
+pub struct WorkspaceProxiesArgs {
+    /// Proxy action
+    #[command(subcommand)]
+    pub action: WorkspaceProxiesCommand,
+}
+
+/// Workspace-proxy verbs. Create prints the complete registration token
+/// exactly once; the server keeps only its public id and an HMAC, so a
+/// lost token means delete and create again.
+#[derive(Debug, Subcommand)]
+#[command(rename_all = "kebab-case")]
+pub enum WorkspaceProxiesCommand {
+    /// List workspace proxies with live status
+    #[command(visible_alias = "ls")]
+    List {
+        #[command(flatten)]
+        table: TableArgs,
+    },
+    /// Create a workspace proxy and print its one-time registration token
+    Create {
+        /// Proxy name (unique per deployment)
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        /// Display label for region listings
+        #[arg(long, value_name = "TEXT")]
+        display_name: Option<String>,
+        /// Icon as an absolute path or http(s) URL
+        #[arg(long, value_name = "URL")]
+        icon: Option<String>,
+        /// Wildcard hostname this proxy serves workspace apps on
+        #[arg(long, value_name = "HOST")]
+        wildcard_hostname: Option<String>,
+        /// Pin the mesh relay region id (>= 2; auto-assigned when unset)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(i32).range(2..))]
+        region_id: Option<i32>,
+        /// Heartbeat budget in seconds (10-3600; default 120)
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i32).range(10..=3600))]
+        heartbeat_ttl: Option<i32>,
+    },
+    /// Show one proxy by id or name
+    Show {
+        /// Proxy id or name
+        proxy: String,
+    },
+    /// Edit proxy metadata, optionally rotating its credential in one request
+    Update {
+        /// Proxy id or name
+        proxy: String,
+        /// Replacement display label; an empty string clears it
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Replacement icon; an empty string clears it
+        #[arg(long)]
+        icon: Option<String>,
+        /// Replacement wildcard hostname; an empty string clears it
+        #[arg(long)]
+        wildcard_hostname: Option<String>,
+        /// New heartbeat budget in seconds (10-3600)
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i32).range(10..=3600))]
+        heartbeat_ttl: Option<i32>,
+        /// Re-pin the relay region id (>= 2)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(i32).range(2..))]
+        region_id: Option<i32>,
+        /// Revoke the old credential and print its replacement exactly once
+        #[arg(long)]
+        rotate_token: bool,
+    },
+    /// Rotate a proxy's registration credential
+    #[command(visible_alias = "rotate")]
+    RotateToken {
+        /// Proxy id or name
+        proxy: String,
+    },
+    /// Revoke a proxy: its registration credential dies with it
+    Delete {
+        /// Proxy id or name
+        proxy: String,
+    },
 }
 
 /// Hidden `libredev migrate` command. The `from-coder` import verb is the
@@ -1416,11 +2371,24 @@ pub struct DoctorArgs {
 /// be pasted into a ticket; `-o table` prints a human summary instead.
 #[derive(Debug, Clone, Args)]
 pub struct SupportArgs {
+    /// Optional workspace to include in a full ZIP support bundle
+    pub workspace: Option<String>,
+    /// Optional agent name or id within `workspace`
+    #[arg(requires = "workspace")]
+    pub agent: Option<String>,
     /// Include resolved server-config provenance from this TOML file
     /// (secret fields masked, origins only; run on the server host)
     #[arg(long, value_name = "PATH")]
     pub server_config: Option<PathBuf>,
-    /// Output format
+    /// Write a bounded, redacted ZIP bundle to this path
+    #[arg(
+        short = 'O',
+        long = "output-file",
+        visible_alias = "output-path",
+        value_name = "PATH"
+    )]
+    pub output_file: Option<PathBuf>,
+    /// Output format for the basic bundle or full-bundle summary
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
     pub output: OutputFormat,
 }

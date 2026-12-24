@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use libredev_config::TlsClientAuth;
+use libredev_config::{TlsClientAuth, TlsMinVersion};
 use libredev_server::shutdown::{
     TlsAcceptor, TlsSetupError, load_tls_acceptor, load_tls_acceptor_with_client_auth,
 };
@@ -182,6 +182,9 @@ fn acceptor_for(
     let acceptor = load_tls_acceptor_with_client_auth(
         cert.path(),
         key.path(),
+        // This matrix pins client auth, not the version floor; the default
+        // floor keeps every handshake on the pre-lane TLS 1.2+ surface.
+        TlsMinVersion::default(),
         policy,
         ca.as_ref().map(TempFile::path),
     )?;
@@ -380,9 +383,13 @@ async fn verifying_policies_fail_closed_without_a_client_ca() {
         let empty = TempFile::new("empty-ca", "");
         let cert = TempFile::new("cert", &m.server_cert_pem);
         let key = TempFile::new("key", &m.server_key_pem);
-        let Err(error) =
-            load_tls_acceptor_with_client_auth(cert.path(), key.path(), policy, Some(empty.path()))
-        else {
+        let Err(error) = load_tls_acceptor_with_client_auth(
+            cert.path(),
+            key.path(),
+            TlsMinVersion::default(),
+            policy,
+            Some(empty.path()),
+        ) else {
             panic!("empty CA bundle must fail");
         };
         assert!(

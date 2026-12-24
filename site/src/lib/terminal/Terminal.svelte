@@ -1,10 +1,19 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { createQuery } from '@tanstack/svelte-query';
+	import { page } from '$app/stores';
 	import { FitAddon } from '@xterm/addon-fit';
 	import { Unicode11Addon } from '@xterm/addon-unicode11';
 	import { WebLinksAddon } from '@xterm/addon-web-links';
 	import { Terminal } from '@xterm/xterm';
 	import '@xterm/xterm/css/xterm.css';
+	import type { User } from '$lib/api/types.gen';
+	import { appearanceQueryOptions } from '$lib/api/queries/directories';
+	import {
+		terminalFontFamily,
+		terminalFontSize,
+		type AppearanceSettings,
+	} from '$lib/appearance';
 	import { writeClipboard, decodeOsc52 } from './clipboard';
 	import { TerminalConnection } from './connection';
 	import { terminalKeyInput } from './keyboard';
@@ -31,6 +40,9 @@
 	let error = $state<string | null>(null);
 	let clipboardWarning = $state(false);
 	const status = createTerminalStatusStore();
+	const me = $derived(($page.data.me as User | null | undefined) ?? null);
+	const appearance = createQuery(() => appearanceQueryOptions(me?.id));
+	let terminalInstance = $state<Terminal | undefined>();
 
 	function cssValue(name: string): string {
 		return globalThis
@@ -38,6 +50,54 @@
 			.getPropertyValue(name)
 			.trim();
 	}
+
+	function syncAppearance(settings: AppearanceSettings | undefined): void {
+		const current = terminalInstance;
+		if (!current) return;
+		current.options.fontFamily = terminalFontFamily(settings?.terminal_font);
+		// Normalized size: unset (null) stays on the historical 13px path.
+		current.options.fontSize = terminalFontSize(settings?.terminal_font_size);
+		// Read the token-resolved values after the root has applied a saved
+		// theme. This keeps xterm on the same palette as code and UI surfaces,
+		// including the ANSI slots an independent palette re-tints.
+		current.options.theme = {
+			...current.options.theme,
+			background: cssValue('--color-terminal-bg'),
+			foreground: cssValue('--color-terminal-fg'),
+			cursor: cssValue('--color-cursor'),
+			cursorAccent: cssValue('--color-terminal-bg'),
+			selectionBackground: cssValue('--color-terminal-selection'),
+			black: cssValue('--color-terminal-black'),
+			red: cssValue('--color-terminal-red'),
+			green: cssValue('--color-terminal-green'),
+			yellow: cssValue('--color-terminal-yellow'),
+			blue: cssValue('--color-terminal-blue'),
+			magenta: cssValue('--color-terminal-magenta'),
+			cyan: cssValue('--color-terminal-cyan'),
+			white: cssValue('--color-terminal-white'),
+			brightBlack: cssValue('--color-terminal-bright-black'),
+			brightRed: cssValue('--color-terminal-bright-red'),
+			brightGreen: cssValue('--color-terminal-bright-green'),
+			brightYellow: cssValue('--color-terminal-bright-yellow'),
+			brightBlue: cssValue('--color-terminal-bright-blue'),
+			brightMagenta: cssValue('--color-terminal-bright-magenta'),
+			brightCyan: cssValue('--color-terminal-bright-cyan'),
+			brightWhite: cssValue('--color-terminal-bright-white'),
+		};
+	}
+
+	$effect(() => {
+		const settings = appearance.data;
+		const current = terminalInstance;
+		if (!current || !settings) return;
+		syncAppearance(settings);
+		const observer = new globalThis.MutationObserver(() => syncAppearance(settings));
+		observer.observe(globalThis.document.documentElement, {
+			attributes: true,
+			attributeFilter: ['data-theme', 'data-theme-option', 'data-palette', 'style'],
+		});
+		return () => observer.disconnect();
+	});
 
 	function copy(text: string): void {
 		if (!text) return;
@@ -63,7 +123,7 @@
 			allowProposedApi: true,
 			cursorBlink: true,
 			fontFamily: cssValue('--font-mono'),
-			fontSize: 13,
+			fontSize: terminalFontSize(appearance.data?.terminal_font_size),
 			lineHeight: 1.4,
 			scrollback: 10_000,
 			theme: {
@@ -96,6 +156,8 @@
 		term.unicode.activeVersion = '11';
 		term.loadAddon(new WebLinksAddon((_event, uri) => openWebLink(uri)));
 		term.open(host);
+		terminalInstance = term;
+		syncAppearance(appearance.data);
 		renderer = installRenderer(term, (next) => {
 			renderer = next;
 		});
@@ -153,6 +215,7 @@
 		observer.observe(host);
 		connection.start();
 		return () => {
+			terminalInstance = undefined;
 			observer.disconnect();
 			connection?.dispose();
 			term.dispose();
@@ -161,7 +224,7 @@
 </script>
 
 <div
-	class="flex h-full min-h-0 flex-col bg-[var(--color-terminal-bg)] text-[var(--color-terminal-fg)]"
+	class="font-code flex h-full min-h-0 flex-col bg-[var(--color-terminal-bg)] text-[var(--color-terminal-fg)]"
 >
 	<div
 		class="border-line font-code flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1 text-xs"

@@ -1,15 +1,18 @@
 <script lang="ts">
-	import type { WorkspaceAgent } from '$lib/api/types.gen';
+	import type { WorkspaceAgent, WorkspaceStatus } from '$lib/api/types.gen';
 	import AgentDevcontainers from '$lib/components/agent-devcontainers.svelte';
 
 	interface Props {
 		owner: string;
 		workspace: string;
+		/** Workspace id; child port shares are keyed by id, not by name. */
+		workspaceId: string;
 		/** Every agent the latest build reported, children included. */
 		agents: WorkspaceAgent[];
+		workspaceStatus: WorkspaceStatus;
 	}
 
-	let { owner, workspace, agents }: Props = $props();
+	let { owner, workspace, workspaceId, agents, workspaceStatus }: Props = $props();
 
 	// Spec 38 section 18: children are agent rows with `parent_id`, the web
 	// client filters to roots by default, and the child panel reaches them
@@ -24,5 +27,12 @@
 </p>
 
 {#each rootAgents as agent (agent.id)}
-	<AgentDevcontainers {owner} {workspace} {agent} />
+	<AgentDevcontainers
+		{owner}
+		{workspace}
+		{workspaceId}
+		{agent}
+		{agents}
+		{workspaceStatus}
+	/>
 {/each}

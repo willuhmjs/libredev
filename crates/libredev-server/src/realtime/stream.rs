@@ -5,6 +5,8 @@
 //! |-------------------------------------------|-----------|-------------------------------|
 //! | `GET /workspaces/{id}/events`             | SSE       | build/status events           |
 //! | `GET /workspaces/{id}/events-ws`          | WebSocket | same events, WS twin          |
+//! | `GET /workspaces/{id}/agent-events`       | SSE       | agent connection/lifecycle    |
+//! | `GET /workspaces/{id}/agent-events-ws`    | WebSocket | same events, WS twin          |
 //! | `GET /notifications/stream`               | SSE       | inbox notification deliveries |
 //! | `GET /notifications/stream-ws`            | WebSocket | same events, WS twin          |
 //!
@@ -20,6 +22,11 @@
 //!   resume replays strictly newer rows: exact delivery. A first connect
 //!   without a cursor baselines at the newest existing id, so only new
 //!   deliveries stream.
+//! - **Agent connection events**: the agent row has no per-event sequence,
+//!   so the cursor is a server-minted observation id (`UUIDv7`) and any
+//!   resume replays every watched agent's *current* state (cause
+//!   `baseline`): at-least-once under client-side replace-by-agent-id,
+//!   never a connection fact the cache would keep stale.
 //!
 //! Both streams follow the subscribe-before-query rule (spec 21 section
 //! 2.2): the pubsub wake subscription is established before the initial
@@ -46,12 +53,16 @@
 //! client refetches and re-establishes in seconds instead of waiting for
 //! the backup poll.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use libredev_types::agents::{
+    AgentConnectionEvent, AgentConnectionStatus, AgentEventCause, AgentLifecycle,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row as _};
@@ -59,6 +70,10 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::authn::AuthContext;
+// The one source of truth for agent connection status (its
+// `agent.disconnect_grace` slot is bound as `$2::interval` below), shared
+// verbatim with `builds::store` so the watch cannot disagree with the read.
+use crate::builds::AGENT_STATUS_SQL;
 use crate::builds::store::BuildRow;
 use crate::builds::store::fetch_builds_for_workspace;
 use crate::workspaces::require_workspace_access;
@@ -83,7 +98,7 @@ const INBOX_PAGE_LIMIT: i64 = 500;
 /// committing transaction is caught no matter how long the commit takes
 /// under load; the budget (7.75 s) stays under the backup poll, and a
 /// rolled-back mutation costs only the ladder.
-const POST_COMMIT_REPROBES: &[std::time::Duration] = &[
+pub(crate) const POST_COMMIT_REPROBES: &[std::time::Duration] = &[
     std::time::Duration::from_millis(250),
     std::time::Duration::from_millis(1_000),
     std::time::Duration::from_millis(2_000),
@@ -165,7 +180,7 @@ async fn fetch_inbox_head(pool: &PgPool, user_id: Uuid) -> Result<Option<Uuid>, 
 /// The transport-neutral view of one stream, so each pump body is written
 /// once and serves both SSE and its WebSocket twin. A `false` return means
 /// "this stream is over, stop pumping".
-trait Sink: Send + 'static {
+pub(crate) trait Sink: Send + 'static {
     /// Emit one event under `cursor` (exact-resume contract: the client's
     /// resume cursor advances to it). `name` labels the WS envelope; SSE
     /// keeps the default `message` event name.
@@ -190,8 +205,8 @@ trait Sink: Send + 'static {
 }
 
 /// SSE side of [`Sink`].
-struct SseSink {
-    writer: SseWriter,
+pub(crate) struct SseSink {
+    pub(crate) writer: SseWriter,
 }
 
 impl Sink for SseSink {
@@ -222,9 +237,9 @@ impl Sink for SseSink {
 /// WebSocket side of [`Sink`]. Overflow waits (bounded) for the socket
 /// task to drain the terminal `resync` through; the socket task then
 /// notices the full queue and closes the connection itself.
-struct WsSink {
-    outbound: mpsc::Sender<Outbound>,
-    write_timeout: std::time::Duration,
+pub(crate) struct WsSink {
+    pub(crate) outbound: mpsc::Sender<Outbound>,
+    pub(crate) write_timeout: std::time::Duration,
 }
 
 impl Sink for WsSink {
@@ -319,7 +334,7 @@ async fn wait_for_query(
     }
 }
 
-fn new_backup_tick(interval: std::time::Duration) -> tokio::time::Interval {
+pub(crate) fn new_backup_tick(interval: std::time::Duration) -> tokio::time::Interval {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.reset();
@@ -929,6 +944,417 @@ async fn notifications_stream_ws_inner(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Agent connection watch (lane: agent-connection-watch)
+// ---------------------------------------------------------------------------
+
+/// Derived-status spellings shared with the build fan-out's `AGENT_STATUS_SQL`
+/// in `crate::builds::store` (the projection here must not drift from it).
+const AGENT_STATUS_CONNECTED: &str = "connected";
+const AGENT_STATUS_TIMEOUT: &str = "timeout";
+
+/// One watched agent's liveness row on the workspace's newest build: exactly
+/// the lifecycle/connection facts `builds::store` projects into
+/// [`libredev_types::agents::Agent`] (the query interpolates the shared
+/// `AGENT_STATUS_SQL` fragment itself, so the watch cannot drift from the
+/// build read). Doubles as the pump's per-pass watermark: a pass emits only
+/// rows whose stamp moved, so heartbeat wakes cost one coalesced re-query
+/// and unchanged rows stream nothing.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct AgentLivenessRow {
+    id: Uuid,
+    name: String,
+    first_connected_at: Option<DateTime<Utc>>,
+    last_connected_at: Option<DateTime<Utc>>,
+    disconnected_at: Option<DateTime<Utc>>,
+    lifecycle_state: String,
+    status: String,
+}
+
+/// Agents attached to the workspace's newest build (the same build the
+/// workspace status surface projects). `lifecycle_state::text` keeps the DB
+/// enum in its wire spelling; the status CASE is `builds::store`'s
+/// `AGENT_STATUS_SQL` verbatim (including the `$2::interval`
+/// `agent.disconnect_grace` slot) so `timeout` stays derived from
+/// `connection_timeout_s` and the wall clock rather than any write — which
+/// is what lets lease expiry and grace expiry surface on the backup poll
+/// with no producer at all.
+async fn fetch_agent_liveness(
+    pool: &PgPool,
+    workspace_id: Uuid,
+    disconnect_grace: std::time::Duration,
+) -> Result<Vec<AgentLivenessRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT a.id, a.name,
+                a.first_connected_at, a.last_connected_at, a.disconnected_at,
+                a.lifecycle_state::text AS lifecycle_state,
+                {AGENT_STATUS_SQL}
+           FROM workspace_agents a
+           JOIN workspace_resources r ON r.id = a.resource_id
+           JOIN workspace_builds wb ON wb.job_id = r.job_id
+          WHERE wb.workspace_id = $1
+            AND a.deleted_at IS NULL
+            AND wb.build_number =
+                (SELECT max(build_number) FROM workspace_builds WHERE workspace_id = $1)
+          ORDER BY lower(a.name), a.id"
+    );
+    let rows = sqlx::query_as::<_, AgentLivenessRow>(sqlx::AssertSqlSafe(sql))
+        .bind(workspace_id)
+        .bind(
+            chrono::TimeDelta::from_std(disconnect_grace)
+                .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+        )
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
+}
+
+/// Which row fact moved between the watermark (`seen`) and the fresh
+/// observation; `None` when the row is unchanged (the wake was a no-op or a
+/// coalesced duplicate). Pure so the transition vocabulary is testable
+/// without a database; the four watched facts are hello (not-connected →
+/// connected), heartbeat (connected and `last_connected_at` moved), close
+/// (connected → disconnected), and lease expiry (connecting → timeout).
+fn agent_event_cause(
+    seen: Option<&AgentLivenessRow>,
+    fresh: &AgentLivenessRow,
+) -> Option<AgentEventCause> {
+    // First observation of this agent on this stream: replay its current
+    // state (also the resume semantics — module docs on the DTO cursor).
+    let seen = seen?;
+    if seen == fresh {
+        return None;
+    }
+    let was_connected = seen.status == AGENT_STATUS_CONNECTED;
+    let is_connected = fresh.status == AGENT_STATUS_CONNECTED;
+    if !was_connected && is_connected {
+        return Some(AgentEventCause::Hello);
+    }
+    if was_connected && !is_connected {
+        return Some(AgentEventCause::Close);
+    }
+    if fresh.status == AGENT_STATUS_TIMEOUT && seen.status != AGENT_STATUS_TIMEOUT {
+        return Some(AgentEventCause::LeaseExpiry);
+    }
+    if is_connected && fresh.last_connected_at != seen.last_connected_at {
+        return Some(AgentEventCause::Heartbeat);
+    }
+    // Connected stayed connected but something else moved (the only
+    // remaining watched fact is `lifecycle_state`).
+    Some(AgentEventCause::Lifecycle)
+}
+
+/// Project one row onto the wire DTO. DB enum spellings that this client
+/// build does not know decode through the wire enums' `Unknown` fallbacks —
+/// a new server-side lifecycle state must never kill a watcher.
+fn agent_connection_event(
+    workspace_id: Uuid,
+    row: &AgentLivenessRow,
+    cause: AgentEventCause,
+) -> AgentConnectionEvent {
+    let status: AgentConnectionStatus = serde_json::from_value(Value::String(row.status.clone()))
+        .unwrap_or(AgentConnectionStatus::Unknown);
+    let lifecycle_state: AgentLifecycle =
+        serde_json::from_value(Value::String(row.lifecycle_state.clone()))
+            .unwrap_or(AgentLifecycle::Unknown);
+    AgentConnectionEvent {
+        workspace_id,
+        agent_id: row.id,
+        agent_name: row.name.clone(),
+        connected: row.status == AGENT_STATUS_CONNECTED,
+        status,
+        lifecycle_state,
+        cause,
+        first_connected_at: row.first_connected_at,
+        last_connected_at: row.last_connected_at,
+        disconnected_at: row.disconnected_at,
+        observed_at: Utc::now(),
+    }
+}
+
+/// Emit one agent event under a freshly minted observation cursor (module
+/// docs on [`AgentConnectionEvent`]: the agent row has no per-event
+/// sequence, so the cursor is minted here and resume replays current
+/// state). Returns `false` when the sink closed and the pump must stop.
+async fn emit_agent(
+    sink: &mut impl Sink,
+    workspace_id: Uuid,
+    row: &AgentLivenessRow,
+    cause: AgentEventCause,
+) -> bool {
+    let event = agent_connection_event(workspace_id, row, cause);
+    let Ok(payload) = serde_json::to_value(&event) else {
+        tracing::error!("agent connection event did not serialize");
+        return true;
+    };
+    sink.send_event(&Uuid::now_v7().to_string(), "agent", &payload)
+        .await
+}
+
+/// The watch pump's per-pass authorization probe: the connection watch
+/// re-checks read access on every pass, so a workspace move, ownership or
+/// ACL change, or deletion ends the stream with a terminal `resync` the
+/// moment it commits (connect-time RBAC would 404 the next stream, so this
+/// one has no right to keep serving). `Ok(false)` is terminal
+/// (gone/unauthorized); `Err` is a transient storage failure the next wake
+/// or poll retries.
+async fn agent_watch_access(
+    pool: &PgPool,
+    auth: &AuthContext,
+    workspace_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let Some(row) = fetch_workspace(pool, workspace_id).await? else {
+        return Ok(false);
+    };
+    match require_workspace_access(pool, auth, &row).await {
+        Ok(()) => Ok(true),
+        Err(error) => Ok(!matches!(
+            error.code(),
+            libredev_common::code::Code::NotFound | libredev_common::code::Code::Forbidden
+        )),
+    }
+}
+
+/// The agent-events pump: initial replay (every watched agent's current
+/// state, cause `baseline` — which is also the exact resume contract, since
+/// a reconnect always re-derives current state), then wake-driven re-queries
+/// with per-pass re-authorization. Wakes ride the per-owner
+/// `workspace_owner:<owner_id>` channel: the agent handlers publish a local
+/// wake after each hello/heartbeat/close row write (already committed —
+/// autocommit statements, so no post-commit re-probe ladder is needed here),
+/// and the backup poll (spec 21 section 2.6) both covers lost publishes and
+/// time-derived transitions (`connecting` → `timeout` lease expiry moves
+/// with the clock, not with any write).
+#[allow(clippy::too_many_arguments)] // pump wiring: pool, sink, wake plumbing
+async fn agent_event_pump(
+    pool: PgPool,
+    workspace_id: Uuid,
+    auth: AuthContext,
+    mut sink: impl Sink,
+    _subscription: Subscription,
+    mut wake_rx: mpsc::Receiver<()>,
+    mut close: CloseSignal,
+    backup_poll: std::time::Duration,
+    disconnect_grace: std::time::Duration,
+) {
+    let mut seen: HashMap<Uuid, AgentLivenessRow> = HashMap::new();
+    match agent_watch_access(&pool, &auth, workspace_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            sink.resync(sse::resync_reason::WORKSPACE_CHANGED).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, %workspace_id, "agent watch open-time authorization probe failed");
+            sink.resync(sse::resync_reason::BACKEND).await;
+            return;
+        }
+    }
+    // Subscribe-before-query is the handler's job (spec 21 section 2.2); by
+    // here a wake landing mid-read can only re-deliver what the replay (or
+    // the next coalesced pass) already covers.
+    let rows = match fetch_agent_liveness(&pool, workspace_id, disconnect_grace).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, %workspace_id, "agent watch backfill failed");
+            sink.resync(sse::resync_reason::BACKEND).await;
+            return;
+        }
+    };
+    for row in &rows {
+        // Every row is unseen here, so the cause is `baseline` by contract.
+        if !emit_agent(&mut sink, workspace_id, row, AgentEventCause::Baseline).await {
+            return;
+        }
+        seen.insert(row.id, row.clone());
+    }
+    let mut wake_closed = false;
+    let mut backup_tick = new_backup_tick(backup_poll);
+    loop {
+        if !wait_for_query(
+            &mut wake_rx,
+            &mut wake_closed,
+            &mut backup_tick,
+            &mut close,
+            &mut sink,
+        )
+        .await
+        {
+            return;
+        }
+        // Coalesced re-query: keep scanning while wakes pile up behind us.
+        loop {
+            match agent_watch_access(&pool, &auth, workspace_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Access moved between passes: reconnect-time RBAC
+                    // would refuse this stream, so it ends now.
+                    sink.resync(sse::resync_reason::WORKSPACE_CHANGED).await;
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %workspace_id, "agent watch authorization probe failed");
+                    break;
+                }
+            }
+            let rows = match fetch_agent_liveness(&pool, workspace_id, disconnect_grace).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(%error, %workspace_id, "agent watch re-query failed");
+                    break;
+                }
+            };
+            for row in &rows {
+                let Some(cause) = agent_event_cause(seen.get(&row.id), row) else {
+                    continue;
+                };
+                if !emit_agent(&mut sink, workspace_id, row, cause).await {
+                    return;
+                }
+                seen.insert(row.id, row.clone());
+            }
+            if wake_rx.try_recv().is_ok() {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+/// `GET /workspaces/{workspaceId}/agent-events`: agent connection and
+/// lifecycle events for one workspace (hello/heartbeat/close/lease-expiry,
+/// see [`agent_event_pump`]). RBAC mirrors `GET /workspaces/{id}` at connect
+/// time and re-checks on every pump pass. Resume contract: any reconnect
+/// replays every watched agent's current state (`cause: baseline`), so a
+/// client that simply replaces by `agent_id` can never sit on a stale
+/// connection fact.
+pub async fn workspace_agent_events_sse(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(workspace_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    if state.drain.is_draining() {
+        return Ok(ws::draining_response());
+    }
+    let pool = state.db.clone().ok_or_else(no_pool)?;
+    let row = fetch_workspace(&pool, workspace_id)
+        .await?
+        .ok_or_else(libredev_common::Error::not_found)?;
+    require_workspace_access(&pool, &auth, &row).await?;
+    let Ok(permit) = state
+        .realtime
+        .registry()
+        .register(StreamKind::Sse, auth.user.id)
+    else {
+        return Ok(ws::capacity_response("SSE stream"));
+    };
+    let close = state.realtime.registry().close_signal();
+    let options = state.realtime.options().clone();
+    let disconnect_grace = state.config.agent.disconnect_grace;
+    let (wake_tx, wake_rx) = mpsc::channel(options.wake_relay_capacity.max(4));
+    // Agent connection wakes ride the owner's workspace channel (producers:
+    // the hello/heartbeat/close handlers in `crate::agents::handlers`).
+    let subscription = subscribe_wakes(
+        &state.realtime,
+        &Topic::workspace_owner(row.owner_id),
+        wake_tx,
+    )
+    .await?;
+    let SseStream { writer, rx } = SseStream::new(options.sse_writer_capacity);
+    tokio::spawn(async move {
+        // The permit lives exactly as long as the pump task (the stream).
+        let _permit = permit;
+        agent_event_pump(
+            pool,
+            workspace_id,
+            auth,
+            SseSink { writer },
+            subscription,
+            wake_rx,
+            close,
+            options.backup_poll_interval,
+            disconnect_grace,
+        )
+        .await;
+    });
+    Ok(sse::response_from(rx, options.heartbeat_interval))
+}
+
+/// `GET /workspaces/{workspaceId}/agent-events-ws`: the WebSocket twin.
+/// Guards answer with plain HTTP before the 101 (drain, Origin, session,
+/// RBAC, cap); the pump re-authorizes every pass just as the SSE twin does.
+pub async fn workspace_agent_events_ws(
+    State(state): State<AppState>,
+    Path(workspace_id): Path<Uuid>,
+    request: Request,
+) -> Response {
+    match workspace_agent_events_ws_inner(state, workspace_id, request).await {
+        Ok(response) | Err(response) => response,
+    }
+}
+
+async fn workspace_agent_events_ws_inner(
+    state: AppState,
+    workspace_id: Uuid,
+    request: Request,
+) -> Result<Response, Response> {
+    let mut parts = ws::split_request(request);
+    let auth = ws::guard_upgrade(&state, &mut parts).await?;
+    let pool = state.db.clone().ok_or_else(ws::no_pool_response)?;
+    let row = fetch_workspace(&pool, workspace_id)
+        .await
+        .map_err(|error| ApiError::from(error).into_response())?
+        .ok_or_else(|| ApiError::from(libredev_common::Error::not_found()).into_response())?;
+    require_workspace_access(&pool, &auth, &row)
+        .await
+        .map_err(|error| ApiError::from(error).into_response())?;
+    let guarded = ws::admit_upgrade(&state, parts, auth.user.id).await?;
+    let ws::GuardedUpgrade {
+        upgrade,
+        permit,
+        close,
+        outbound,
+        outbound_rx,
+    } = guarded;
+    let options = state.realtime.options().clone();
+    let disconnect_grace = state.config.agent.disconnect_grace;
+    let (wake_tx, wake_rx) = mpsc::channel(options.wake_relay_capacity.max(4));
+    let subscription = subscribe_wakes(
+        &state.realtime,
+        &Topic::workspace_owner(row.owner_id),
+        wake_tx,
+    )
+    .await
+    .map_err(axum::response::IntoResponse::into_response)?;
+    let pump = tokio::spawn(agent_event_pump(
+        pool,
+        workspace_id,
+        auth,
+        WsSink {
+            outbound,
+            write_timeout: options.write_timeout,
+        },
+        subscription,
+        wake_rx,
+        close.clone(),
+        options.backup_poll_interval,
+        disconnect_grace,
+    ));
+    Ok(upgrade.on_upgrade(move |socket| async move {
+        ws::run_socket(
+            socket,
+            outbound_rx,
+            close,
+            permit,
+            options.heartbeat_interval,
+            options.write_timeout,
+            options.ws_writer_capacity,
+        )
+        .await;
+        pump.abort();
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,7 +1386,8 @@ mod tests {
             transition: "start".to_owned(),
             reason: "initiator".to_owned(),
             initiator_id: Uuid::now_v7(),
-            daily_cost_ms: 0,
+            daily_cost_credits: None,
+            daily_cost_ms: None,
             deadline_at: None,
             max_deadline_at: None,
             created_at: updated_at,
@@ -973,6 +1400,7 @@ mod tests {
             job_started_at: None,
             job_completed_at: None,
             job_canceled_at: None,
+            has_external_agent: false,
         }
     }
 
@@ -1025,5 +1453,222 @@ mod tests {
             deleted: true,
         };
         assert!(workspace_changed(Some(&baseline), &deleted));
+    }
+
+    // ---- agent connection watch (lane: agent-connection-watch) ----
+
+    fn agent_row(
+        status: &str,
+        first: Option<DateTime<Utc>>,
+        last: Option<DateTime<Utc>>,
+        disconnected: Option<DateTime<Utc>>,
+        lifecycle: &str,
+    ) -> AgentLivenessRow {
+        AgentLivenessRow {
+            id: Uuid::now_v7(),
+            name: "dev".to_owned(),
+            first_connected_at: first,
+            last_connected_at: last,
+            disconnected_at: disconnected,
+            lifecycle_state: lifecycle.to_owned(),
+            status: status.to_owned(),
+        }
+    }
+
+    #[test]
+    fn agent_event_cause_maps_the_watched_transitions() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::seconds(1);
+        let connecting = agent_row("connecting", None, None, None, "created");
+        let connected = agent_row("connected", Some(now), Some(now), None, "ready");
+        let unseen: Option<&AgentLivenessRow> = None;
+
+        // First observation replays current state.
+        assert_eq!(
+            agent_event_cause(unseen, &connected),
+            Some(AgentEventCause::Baseline)
+        );
+        // Unmoved row: the wake was a no-op or a coalesced duplicate.
+        assert_eq!(agent_event_cause(Some(&connected), &connected), None);
+        // hello: not-connected (either flavor) → connected.
+        assert_eq!(
+            agent_event_cause(
+                Some(&agent_row(
+                    "disconnected",
+                    Some(now),
+                    Some(now),
+                    Some(now),
+                    "ready"
+                )),
+                &connected
+            ),
+            Some(AgentEventCause::Hello)
+        );
+        assert_eq!(
+            agent_event_cause(Some(&connecting), &connected),
+            Some(AgentEventCause::Hello)
+        );
+        // heartbeat: connected and the lease stamp advanced.
+        let beat = agent_row("connected", Some(now), Some(later), None, "ready");
+        assert_eq!(
+            agent_event_cause(Some(&connected), &beat),
+            Some(AgentEventCause::Heartbeat)
+        );
+        // lifecycle: connected stayed connected, only the lifecycle moved.
+        let shutting = agent_row("connected", Some(now), Some(now), None, "shutting_down");
+        assert_eq!(
+            agent_event_cause(Some(&connected), &shutting),
+            Some(AgentEventCause::Lifecycle)
+        );
+        // close: connected → disconnected (explicit close or ghost reap).
+        let closed = agent_row("disconnected", Some(now), Some(now), Some(later), "off");
+        assert_eq!(
+            agent_event_cause(Some(&connected), &closed),
+            Some(AgentEventCause::Close)
+        );
+        // lease expiry: never-connected row's timeout window elapsed.
+        let timed_out = agent_row("timeout", None, None, None, "created");
+        assert_eq!(
+            agent_event_cause(Some(&connecting), &timed_out),
+            Some(AgentEventCause::LeaseExpiry)
+        );
+        assert_eq!(
+            agent_event_cause(Some(&timed_out), &timed_out),
+            None,
+            "timeout is sticky once observed"
+        );
+    }
+
+    /// Transport-neutral recorder for exercising sink-facing pump helpers
+    /// without a transport, a task, or the database.
+    #[derive(Default)]
+    struct RecordingSink {
+        events: Vec<(String, &'static str, Value)>,
+        resyncs: Vec<String>,
+        drains: usize,
+    }
+
+    impl Sink for RecordingSink {
+        async fn send_event(&mut self, cursor: &str, name: &'static str, payload: &Value) -> bool {
+            self.events.push((cursor.to_owned(), name, payload.clone()));
+            true
+        }
+
+        async fn resync(&mut self, reason: &str) {
+            self.resyncs.push(reason.to_owned());
+        }
+
+        async fn drain_close(&mut self) {
+            self.drains += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_agent_projects_the_wire_dto_under_a_minted_cursor() {
+        let workspace_id = Uuid::now_v7();
+        let now = Utc::now();
+        let row = agent_row("connected", Some(now), Some(now), None, "ready");
+        let mut sink = RecordingSink::default();
+        assert!(emit_agent(&mut sink, workspace_id, &row, AgentEventCause::Hello).await);
+        assert_eq!(sink.events.len(), 1);
+        let (cursor, name, payload) = &sink.events[0];
+        assert!(!cursor.is_empty(), "every frame carries a resume cursor");
+        assert_eq!(*name, "agent");
+        assert_eq!(payload["cause"], serde_json::json!("hello"));
+        assert_eq!(payload["status"], serde_json::json!("connected"));
+        assert_eq!(payload["connected"], serde_json::json!(true));
+        assert_eq!(payload["agent_id"], row.id.to_string());
+        assert_eq!(payload["workspace_id"], workspace_id.to_string());
+        assert_eq!(payload["lifecycle_state"], serde_json::json!("ready"));
+        // The cursor is an observation id, parseable for transport but not
+        // tied to any row column (the DTO has no id field of its own).
+        assert!(cursor.parse::<Uuid>().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_query_wakes_polls_and_drains() {
+        // Wake leg: a single wake triggers one re-query pass.
+        let registry = StreamRegistry::new(&super::super::RealtimeOptions::default());
+        let (wake_tx, mut wake_rx) = mpsc::channel(4);
+        let mut close = registry.close_signal();
+        let mut wake_closed = false;
+        let mut backup_tick = new_backup_tick(std::time::Duration::from_millis(50));
+        let mut sink = RecordingSink::default();
+        wake_tx.try_send(()).expect("wake queued");
+        assert!(
+            wait_for_query(
+                &mut wake_rx,
+                &mut wake_closed,
+                &mut backup_tick,
+                &mut close,
+                &mut sink,
+            )
+            .await,
+            "a wake drives a re-query"
+        );
+
+        // Backup-poll leg: with no wakes at all, the tick still drives a
+        // pass (spec 21 section 2.6: a lost publish delays, never drops).
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                wait_for_query(
+                    &mut wake_rx,
+                    &mut wake_closed,
+                    &mut backup_tick,
+                    &mut close,
+                    &mut sink,
+                )
+            )
+            .await
+            .expect("the backup poll fires without any wake"),
+            "the poll returns a query pass"
+        );
+
+        // Drain leg: the close flag ends the stream after the drain close.
+        registry.close_all();
+        assert!(
+            !wait_for_query(
+                &mut wake_rx,
+                &mut wake_closed,
+                &mut backup_tick,
+                &mut close,
+                &mut sink,
+            )
+            .await,
+            "the drain signal stops the pump"
+        );
+        assert_eq!(sink.drains, 1, "the sink saw exactly one drain close");
+        assert!(sink.resyncs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropped_wake_subscription_leaves_the_backup_poll_driving_passes() {
+        // Once every wake subscription is gone (hub shutdown) the wake leg
+        // closes and only the backup poll queries; the pump keeps serving.
+        let registry = StreamRegistry::new(&super::super::RealtimeOptions::default());
+        let (wake_tx, mut wake_rx) = mpsc::channel(4);
+        drop(wake_tx);
+        let mut close = registry.close_signal();
+        let mut wake_closed = false;
+        let mut backup_tick = new_backup_tick(std::time::Duration::from_millis(20));
+        let mut sink = RecordingSink::default();
+        let pass = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_query(
+                &mut wake_rx,
+                &mut wake_closed,
+                &mut backup_tick,
+                &mut close,
+                &mut sink,
+            ),
+        )
+        .await
+        .expect("the poll carries the stream without any wake");
+        assert!(pass);
+        assert!(
+            wake_closed,
+            "the dead wake leg is marked closed, not retried"
+        );
     }
 }

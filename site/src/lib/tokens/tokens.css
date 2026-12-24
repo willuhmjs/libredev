@@ -138,6 +138,349 @@
 	}
 }
 
+/* Explicit saved choices reuse the validated light/dark token values. The
+ * original blocks above remain the system-preference and validator contract. */
+:root[data-theme='light'] {
+	color-scheme: light;
+	--color-canvas: #f4f7f5;
+	--color-surface: #ffffff;
+	--color-surface-raised: #ffffff;
+	--color-surface-sunken: #e9efeb;
+	--color-ink: #0b0f0d;
+	--color-ink-muted: #55635c;
+	--color-border: #d8e0db;
+	--color-border-strong: #64748b;
+	--color-action: #047857;
+	--color-action-hover: #065f46;
+	--color-action-contrast: #ffffff;
+	--color-success: #047857;
+	--color-success-subtle: #e1efeb;
+	--color-warning: #92400e;
+	--color-danger: #b91c1c;
+	--color-info: #1d4ed8;
+	--color-focus-ring: #047857;
+	--shadow-sm: 0 1px 2px rgb(3 7 5 / 0.06);
+	--shadow-md: 0 2px 8px rgb(3 7 5 / 0.08), 0 1px 2px rgb(3 7 5 / 0.06);
+	--shadow-lg: 0 8px 24px rgb(3 7 5 / 0.12);
+}
+
+:root[data-theme='dark'] {
+	color-scheme: dark;
+	--color-canvas: #0b0f0d;
+	--color-surface: #111815;
+	--color-surface-raised: #1a231e;
+	--color-surface-sunken: #080b09;
+	--color-ink: #f8fafc;
+	--color-ink-muted: #9caaa3;
+	--color-border: #2a352f;
+	--color-border-strong: #94a3b8;
+	--color-action: #10b981;
+	--color-action-hover: #34d399;
+	--color-action-contrast: #022c22;
+	--color-success: #34d399;
+	--color-success-subtle: #152e25;
+	--color-warning: #fbbf24;
+	--color-danger: #f87171;
+	--color-info: #60a5fa;
+	--color-focus-ring: #34d399;
+	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-md: 0 2px 8px rgb(0 0 0 / 0.55), 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-lg: 0 8px 24px rgb(0 0 0 / 0.6);
+}
+
+/*
+ * Independent appearance palettes (appearance-accessibility lane,
+ * `reports/appearance-accessibility-lane.md`). Every block is one complete,
+ * LibreDev-owned light-or-dark appearance selected by `data-palette` from
+ * `site/src/lib/appearance.ts`; nothing here copies Coder theme sources or
+ * branding. The ids match the server's `APPEARANCE_PALETTES`. Because these
+ * rules come after the media and `data-theme` blocks with at least equal
+ * specificity, the selected palette always wins, and a sync-mode user can
+ * mix any light palette into the light slot with any dark palette into the
+ * dark slot (the active palette's own scheme drives `color-scheme`).
+ * The brand ramp (`--color-brand-*`) is fixed branding and is never
+ * re-tinted by a palette.
+ */
+
+/* LibreDev Light: pins the validated light values so backfilled accounts
+ * (slot 'light') render pixel-identically to the pre-extension default. */
+:root[data-palette='light'] {
+	color-scheme: light;
+	--color-canvas: #f4f7f5;
+	--color-surface: #ffffff;
+	--color-surface-raised: #ffffff;
+	--color-surface-sunken: #e9efeb;
+	--color-ink: #0b0f0d;
+	--color-ink-muted: #55635c;
+	--color-border: #d8e0db;
+	--color-border-strong: #64748b;
+	--color-action: #047857;
+	--color-action-hover: #065f46;
+	--color-action-contrast: #ffffff;
+	--color-success: #047857;
+	--color-success-subtle: #e1efeb;
+	--color-warning: #92400e;
+	--color-danger: #b91c1c;
+	--color-info: #1d4ed8;
+	--color-focus-ring: #047857;
+	--color-cursor: #10b981;
+	--shadow-sm: 0 1px 2px rgb(3 7 5 / 0.06);
+	--shadow-md: 0 2px 8px rgb(3 7 5 / 0.08), 0 1px 2px rgb(3 7 5 / 0.06);
+	--shadow-lg: 0 8px 24px rgb(3 7 5 / 0.12);
+	--color-terminal-bg: #0c0c0c;
+	--color-terminal-fg: #cccccc;
+	--color-terminal-selection: rgb(16 185 129 / 0.3);
+	--color-terminal-black: #808080;
+	--color-terminal-red: #f14c4c;
+	--color-terminal-green: #10b981;
+	--color-terminal-yellow: #e5e510;
+	--color-terminal-blue: #3b78ff;
+	--color-terminal-magenta: #d670d6;
+	--color-terminal-cyan: #3a96dd;
+	--color-terminal-white: #cccccc;
+	--color-terminal-bright-black: #949494;
+	--color-terminal-bright-red: #f14c4c;
+	--color-terminal-bright-green: #34d399;
+	--color-terminal-bright-yellow: #e7e510;
+	--color-terminal-bright-blue: #3b78ff;
+	--color-terminal-bright-magenta: #e879f9;
+	--color-terminal-bright-cyan: #61d6d6;
+	--color-terminal-bright-white: #f2f2f2;
+}
+
+/* LibreDev Dark: pins the validated dark values for the same reason. */
+:root[data-palette='dark'] {
+	color-scheme: dark;
+	--color-canvas: #0b0f0d;
+	--color-surface: #111815;
+	--color-surface-raised: #1a231e;
+	--color-surface-sunken: #080b09;
+	--color-ink: #f8fafc;
+	--color-ink-muted: #9caaa3;
+	--color-border: #2a352f;
+	--color-border-strong: #94a3b8;
+	--color-action: #10b981;
+	--color-action-hover: #34d399;
+	--color-action-contrast: #022c22;
+	--color-success: #34d399;
+	--color-success-subtle: #152e25;
+	--color-warning: #fbbf24;
+	--color-danger: #f87171;
+	--color-info: #60a5fa;
+	--color-focus-ring: #34d399;
+	--color-cursor: #10b981;
+	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-md: 0 2px 8px rgb(0 0 0 / 0.55), 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-lg: 0 8px 24px rgb(0 0 0 / 0.6);
+	--color-terminal-bg: #0c0c0c;
+	--color-terminal-fg: #cccccc;
+	--color-terminal-selection: rgb(16 185 129 / 0.3);
+	--color-terminal-black: #808080;
+	--color-terminal-red: #f14c4c;
+	--color-terminal-green: #10b981;
+	--color-terminal-yellow: #e5e510;
+	--color-terminal-blue: #3b78ff;
+	--color-terminal-magenta: #d670d6;
+	--color-terminal-cyan: #3a96dd;
+	--color-terminal-white: #cccccc;
+	--color-terminal-bright-black: #949494;
+	--color-terminal-bright-red: #f14c4c;
+	--color-terminal-bright-green: #34d399;
+	--color-terminal-bright-yellow: #e7e510;
+	--color-terminal-bright-blue: #3b78ff;
+	--color-terminal-bright-magenta: #e879f9;
+	--color-terminal-bright-cyan: #61d6d6;
+	--color-terminal-bright-white: #f2f2f2;
+}
+
+/*
+ * Solarized pair: LibreDev implementation of the public, documented
+ * Solarized color system (luminance-ordered hues chosen to stay readable
+ * for red-green colorblind viewers). Text hues are darkened/lightened from
+ * the canonical accents where UI text needs WCAG-AA contrast.
+ */
+:root[data-palette='solarized-light'] {
+	color-scheme: light;
+	--color-canvas: #eee8d5;
+	--color-surface: #fdf6e3;
+	--color-surface-raised: #fffdf3;
+	--color-surface-sunken: #e4dcc6;
+	--color-ink: #073642;
+	--color-ink-muted: #586e75;
+	--color-border: #d6ccb4;
+	--color-border-strong: #586e75;
+	--color-action: #1a6cab;
+	--color-action-hover: #155a90;
+	--color-action-contrast: #ffffff;
+	--color-success: #5c6b00;
+	--color-success-subtle: #e8eccf;
+	--color-warning: #946000;
+	--color-danger: #b2231a;
+	--color-info: #1a6cab;
+	--color-focus-ring: #1a6cab;
+	--color-cursor: #586e75;
+	--shadow-sm: 0 1px 2px rgb(7 54 66 / 0.1);
+	--shadow-md: 0 2px 8px rgb(7 54 66 / 0.12), 0 1px 2px rgb(7 54 66 / 0.08);
+	--shadow-lg: 0 8px 24px rgb(7 54 66 / 0.18);
+	--color-terminal-bg: #fdf6e3;
+	--color-terminal-fg: #586e75;
+	--color-terminal-selection: rgb(88 110 117 / 0.35);
+	--color-terminal-black: #073642;
+	--color-terminal-red: #dc322f;
+	--color-terminal-green: #859900;
+	--color-terminal-yellow: #b58900;
+	--color-terminal-blue: #268bd2;
+	--color-terminal-magenta: #d33682;
+	--color-terminal-cyan: #2aa198;
+	--color-terminal-white: #eee8d5;
+	--color-terminal-bright-black: #002b36;
+	--color-terminal-bright-red: #cb4b16;
+	--color-terminal-bright-green: #617200;
+	--color-terminal-bright-yellow: #657b83;
+	--color-terminal-bright-blue: #1a6cab;
+	--color-terminal-bright-magenta: #6c71c4;
+	--color-terminal-bright-cyan: #93a1a1;
+	--color-terminal-bright-white: #fdf6e3;
+}
+
+:root[data-palette='solarized-dark'] {
+	color-scheme: dark;
+	--color-canvas: #00212b;
+	--color-surface: #002b36;
+	--color-surface-raised: #073642;
+	--color-surface-sunken: #001a21;
+	--color-ink: #eee8d5;
+	--color-ink-muted: #93a1a1;
+	--color-border: #073642;
+	--color-border-strong: #586e75;
+	--color-action: #2aa198;
+	--color-action-hover: #4fb3d9;
+	--color-action-contrast: #002b36;
+	--color-success: #859900;
+	--color-success-subtle: #0c352f;
+	--color-warning: #b58900;
+	--color-danger: #e0533f;
+	--color-info: #268bd2;
+	--color-focus-ring: #2aa198;
+	--color-cursor: #93a1a1;
+	--shadow-sm: 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-md: 0 2px 8px rgb(0 0 0 / 0.55), 0 1px 2px rgb(0 0 0 / 0.5);
+	--shadow-lg: 0 8px 24px rgb(0 0 0 / 0.6);
+	--color-terminal-bg: #002b36;
+	--color-terminal-fg: #93a1a1;
+	--color-terminal-selection: rgb(88 110 117 / 0.5);
+	--color-terminal-black: #073642;
+	--color-terminal-red: #dc322f;
+	--color-terminal-green: #859900;
+	--color-terminal-yellow: #b58900;
+	--color-terminal-blue: #268bd2;
+	--color-terminal-magenta: #d33682;
+	--color-terminal-cyan: #2aa198;
+	--color-terminal-white: #eee8d5;
+	--color-terminal-bright-black: #586e75;
+	--color-terminal-bright-red: #f05b4d;
+	--color-terminal-bright-green: #a4b71a;
+	--color-terminal-bright-yellow: #d0a013;
+	--color-terminal-bright-blue: #3fa7e5;
+	--color-terminal-bright-magenta: #e657a2;
+	--color-terminal-bright-cyan: #3fc0b3;
+	--color-terminal-bright-white: #fdf6e3;
+}
+
+/*
+ * High-contrast pair: WCAG-oriented (AAA-class text), heavy borders, and
+ * ANSI/semantic hues separated by luminance as well as hue so red/green and
+ * blue/cyan pairs stay distinguishable under protanopia, deuteranopia, and
+ * tritanopia.
+ */
+:root[data-palette='high-contrast-light'] {
+	color-scheme: light;
+	--color-canvas: #ffffff;
+	--color-surface: #ffffff;
+	--color-surface-raised: #ffffff;
+	--color-surface-sunken: #ececec;
+	--color-ink: #000000;
+	--color-ink-muted: #2e2e2e;
+	--color-border: #000000;
+	--color-border-strong: #000000;
+	--color-action: #003a8c;
+	--color-action-hover: #002766;
+	--color-action-contrast: #ffffff;
+	--color-success: #005100;
+	--color-success-subtle: #d9f0d9;
+	--color-warning: #7a4500;
+	--color-danger: #9b0000;
+	--color-info: #003a8c;
+	--color-focus-ring: #005fcc;
+	--color-cursor: #000000;
+	--shadow-sm: 0 0 0 1px #000000;
+	--shadow-md: 0 1px 3px rgb(0 0 0 / 0.45);
+	--shadow-lg: 0 2px 8px rgb(0 0 0 / 0.5);
+	--color-terminal-bg: #ffffff;
+	--color-terminal-fg: #000000;
+	--color-terminal-selection: rgb(0 95 204 / 0.3);
+	--color-terminal-black: #000000;
+	--color-terminal-red: #a00000;
+	--color-terminal-green: #006100;
+	--color-terminal-yellow: #7a5900;
+	--color-terminal-blue: #0000a0;
+	--color-terminal-magenta: #7a007a;
+	--color-terminal-cyan: #006161;
+	--color-terminal-white: #4a4a4a;
+	--color-terminal-bright-black: #6e6e6e;
+	--color-terminal-bright-red: #d40000;
+	--color-terminal-bright-green: #008f00;
+	--color-terminal-bright-yellow: #a07800;
+	--color-terminal-bright-blue: #3838d4;
+	--color-terminal-bright-magenta: #b000b0;
+	--color-terminal-bright-cyan: #008f8f;
+	--color-terminal-bright-white: #333333;
+}
+
+:root[data-palette='high-contrast-dark'] {
+	color-scheme: dark;
+	--color-canvas: #000000;
+	--color-surface: #0a0a0a;
+	--color-surface-raised: #1a1a1a;
+	--color-surface-sunken: #000000;
+	--color-ink: #ffffff;
+	--color-ink-muted: #d0d0d0;
+	--color-border: #ffffff;
+	--color-border-strong: #ffffff;
+	--color-action: #53b1ff;
+	--color-action-hover: #8ccaff;
+	--color-action-contrast: #000000;
+	--color-success: #35d435;
+	--color-success-subtle: #0c2f0c;
+	--color-warning: #ffd23f;
+	--color-danger: #ff6b6b;
+	--color-info: #53b1ff;
+	--color-focus-ring: #ffd23f;
+	--color-cursor: #ffffff;
+	--shadow-sm: 0 0 0 1px #ffffff;
+	--shadow-md: 0 1px 3px rgb(255 255 255 / 0.3);
+	--shadow-lg: 0 2px 8px rgb(255 255 255 / 0.35);
+	--color-terminal-bg: #000000;
+	--color-terminal-fg: #ffffff;
+	--color-terminal-selection: rgb(255 255 255 / 0.35);
+	--color-terminal-black: #a8a8a8;
+	--color-terminal-red: #ff6f6f;
+	--color-terminal-green: #52e352;
+	--color-terminal-yellow: #ffe04d;
+	--color-terminal-blue: #62a0ff;
+	--color-terminal-magenta: #f07af0;
+	--color-terminal-cyan: #4fe3e3;
+	--color-terminal-white: #f2f2f2;
+	--color-terminal-bright-black: #d0d0d0;
+	--color-terminal-bright-red: #ff9c9c;
+	--color-terminal-bright-green: #9cff9c;
+	--color-terminal-bright-yellow: #fff08a;
+	--color-terminal-bright-blue: #9cc6ff;
+	--color-terminal-bright-magenta: #ffa8fa;
+	--color-terminal-bright-cyan: #98f5f5;
+	--color-terminal-bright-white: #ffffff;
+}
+
 @media (prefers-reduced-motion: reduce) {
 	:root {
 		--duration-fast: 1ms;

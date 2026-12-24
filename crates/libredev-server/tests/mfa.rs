@@ -300,6 +300,12 @@ async fn bootstrap_owner(harness: &Harness, email: &str) -> (String, String) {
 /// Mint a PAT directly (mirrors `POST /users/me/tokens`); returns the full
 /// secret for `Authorization: Bearer` use.
 async fn seed_pat(harness: &Harness, email: &str) -> String {
+    seed_pat_with_scopes(harness, email, &["libredev:all"]).await
+}
+
+/// Mint a PAT with an explicit scope list (plain names plus optional
+/// `resource:<uuid>` allow-list entries); returns the bearer secret.
+async fn seed_pat_with_scopes(harness: &Harness, email: &str, scopes: &[&str]) -> String {
     let user = harness
         .auth
         .store()
@@ -322,7 +328,7 @@ async fn seed_pat(harness: &Harness, email: &str) -> String {
                 user_id: user.id,
                 kind: TokenKind::Pat,
                 hashed_secret,
-                scopes: vec!["libredev:all".to_owned()],
+                scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
                 name: "ci".to_owned(),
                 lifetime_secs: 3_600,
                 absolute_lifetime_secs: Some(3_600),
@@ -335,6 +341,35 @@ async fn seed_pat(harness: &Harness, email: &str) -> String {
         .await
         .expect("create pat");
     full
+}
+
+/// Bootstrap a fresh member; returns the session cookie pair and CSRF token.
+async fn bootstrap_member(harness: &Harness, email: &str) -> (String, String) {
+    let hashed = harness
+        .auth
+        .passwords()
+        .hash(PASSWORD)
+        .expect("hash password");
+    let user = harness
+        .auth
+        .store()
+        .create_user(email, "member", &hashed, Role::Member)
+        .await
+        .expect("member");
+    let session = harness
+        .auth
+        .issue_session(&user, AuthMethod::Password, Amr::PWD, false)
+        .await
+        .expect("issue session");
+    (
+        format!("__Host-libredev_session_token={}", session.token),
+        session.csrf_token.expect("csrf token"),
+    )
+}
+
+/// Bearer header pair for a PAT secret.
+fn bearer_headers(pat: &str) -> Vec<(String, String)> {
+    vec![("authorization".to_owned(), format!("Bearer {pat}"))]
 }
 
 fn owned_headers(session_pair: &str, csrf: &str) -> Vec<(String, String)> {
@@ -1343,11 +1378,26 @@ async fn deployment_policy_branches() {
             .unwrap(),
         PrimaryOutcome::Complete
     );
+    assert_eq!(
+        oidc_policy
+            .primary_outcome(&member(AuthMethod::Password), AuthMethod::Oidc)
+            .await
+            .unwrap(),
+        PrimaryOutcome::Complete,
+        "the verified primary method, not a stale profile field, decides the policy"
+    );
     assert!(
         oidc_policy
             .primary_outcome(&member(AuthMethod::Password), AuthMethod::Password)
             .await
             .is_err()
+    );
+    assert!(
+        oidc_policy
+            .primary_outcome(&member(AuthMethod::Oidc), AuthMethod::Password)
+            .await
+            .is_err(),
+        "an OIDC profile field must not make a password primary satisfy the policy"
     );
 
     // --require-mfa=totp: password primaries land in the pending gate;
@@ -1367,6 +1417,14 @@ async fn deployment_policy_branches() {
             .await
             .unwrap(),
         PrimaryOutcome::Pending
+    );
+    assert_eq!(
+        totp_policy
+            .primary_outcome(&member(AuthMethod::Oidc), AuthMethod::Oidc)
+            .await
+            .unwrap(),
+        PrimaryOutcome::Pending,
+        "OIDC is only the primary factor under a TOTP policy"
     );
     assert_eq!(
         totp_policy
@@ -1447,5 +1505,440 @@ async fn stepup_window_matrix_is_pure_and_closed() {
             Duration::seconds(600)
         ),
         Err(StepUpMissing::TooOld)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Passkey personal gates and the factor-removal step-up
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn passkey_surface_gates_on_the_personal_credential_tiers() {
+    let harness = build_harness(|_| {});
+    bootstrap_owner(&harness, "ada@example.com").await;
+    let ada = harness
+        .auth
+        .store()
+        .find_user_by_email("ada@example.com")
+        .await
+        .unwrap()
+        .expect("user");
+    seed_passkey(&harness.mfa_store, ada.id, "pk-ada", 0).await;
+
+    let read_personal = seed_pat_with_scopes(&harness, "ada@example.com", &["read_personal"]).await;
+    let update_personal =
+        seed_pat_with_scopes(&harness, "ada@example.com", &["update_personal"]).await;
+    let read = seed_pat_with_scopes(&harness, "ada@example.com", &["read"]).await;
+    let empty = seed_pat_with_scopes(&harness, "ada@example.com", &[]).await;
+    let full = seed_pat(&harness, "ada@example.com").await;
+
+    // Listing: `read_personal` and full-scope credentials pass; the generic
+    // `read`, the personal-write-only, and the empty credential all fail
+    // closed at the credential gate (before any passkey row is read).
+    for (name, pat, expected) in [
+        ("read_personal", &read_personal, StatusCode::OK),
+        ("full scope", &full, StatusCode::OK),
+        ("read", &read, StatusCode::FORBIDDEN),
+        ("update_personal", &update_personal, StatusCode::FORBIDDEN),
+        ("empty", &empty, StatusCode::FORBIDDEN),
+    ] {
+        let response = send(
+            &harness.app,
+            Method::GET,
+            "/api/v1/auth/webauthn/passkeys",
+            json!({}),
+            &as_refs(&bearer_headers(pat)),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "list arm: {name}");
+    }
+    let listed = send(
+        &harness.app,
+        Method::GET,
+        "/api/v1/auth/webauthn/passkeys",
+        json!({}),
+        &as_refs(&bearer_headers(&read_personal)),
+    )
+    .await;
+    assert_eq!(body_json(listed).await.as_array().expect("rows").len(), 1);
+
+    // Status answers the same read tiers as the listing.
+    for (name, pat, expected) in [
+        ("read_personal", &read_personal, StatusCode::OK),
+        ("read", &read, StatusCode::FORBIDDEN),
+        ("empty", &empty, StatusCode::FORBIDDEN),
+    ] {
+        let status = send(
+            &harness.app,
+            Method::GET,
+            "/api/v1/auth/mfa/status",
+            json!({}),
+            &as_refs(&bearer_headers(pat)),
+        )
+        .await;
+        assert_eq!(status.status(), expected, "status arm: {name}");
+    }
+
+    // Self-deletion needs the personal-write tier: a `read_personal`
+    // credential is refused before the step-up and the row stays put.
+    let row = harness
+        .mfa_store
+        .list_passkeys(ada.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("seeded passkey");
+    let refused = send(
+        &harness.app,
+        Method::DELETE,
+        &format!("/api/v1/auth/webauthn/passkeys/{}", row.id),
+        json!({}),
+        &as_refs(&bearer_headers(&read_personal)),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(
+        harness
+            .mfa_store
+            .find_passkey(row.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a scope-refused delete must not touch the row"
+    );
+
+    // A resource-allow-listed personal read pinned to a foreign id fails
+    // closed through the engine even though the literal itself passes.
+    let pinned = seed_pat_with_scopes(
+        &harness,
+        "ada@example.com",
+        &["read_personal", &format!("resource:{}", Uuid::now_v7())],
+    )
+    .await;
+    let pinned = send(
+        &harness.app,
+        Method::GET,
+        "/api/v1/auth/webauthn/passkeys",
+        json!({}),
+        &as_refs(&bearer_headers(&pinned)),
+    )
+    .await;
+    assert_eq!(
+        pinned.status(),
+        StatusCode::FORBIDDEN,
+        "an allow-listed personal read must address its own user row"
+    );
+}
+
+#[tokio::test]
+async fn self_passkey_deletion_demands_a_fresh_primary_proof() {
+    let harness = build_harness(|_| {});
+    let (session, csrf) = bootstrap_member(&harness, "cara@example.com").await;
+    let cara = harness
+        .auth
+        .store()
+        .find_user_by_email("cara@example.com")
+        .await
+        .unwrap()
+        .expect("user");
+    seed_passkey(&harness.mfa_store, cara.id, "pk-cara", 0).await;
+    let row = harness
+        .mfa_store
+        .list_passkeys(cara.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("seeded passkey");
+    let delete_path = format!("/api/v1/auth/webauthn/passkeys/{}", row.id);
+
+    // A stale session (module clock past the 600s window; the session token
+    // itself is well inside its hour lifetime) answers the 428 challenge and
+    // the factor survives.
+    harness.clock_offset.store(601, Ordering::SeqCst);
+    let challenged = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&owned_headers(&session, &csrf)),
+    )
+    .await;
+    assert_eq!(challenged.status(), StatusCode::PRECONDITION_REQUIRED);
+    let body = body_json(challenged).await;
+    assert_eq!(body["code"], "PRECONDITION_REQUIRED");
+    assert_eq!(body["challenge"]["reason"], "factor_removal");
+    assert!(
+        body["challenge"]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("password"))
+    );
+    harness.clock_offset.store(0, Ordering::SeqCst);
+    assert!(
+        harness
+            .mfa_store
+            .find_passkey(row.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "a refused proof leaves the passkey unchanged"
+    );
+
+    // A `update_personal` PAT passes the credential tiers but has no primary
+    // `amr` element: it gets the same 428 challenge, never a bypass.
+    let update_personal =
+        seed_pat_with_scopes(&harness, "cara@example.com", &["update_personal"]).await;
+    let pat_challenged = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&bearer_headers(&update_personal)),
+    )
+    .await;
+    assert_eq!(
+        pat_challenged.status(),
+        StatusCode::PRECONDITION_REQUIRED,
+        "PATs must receive the step-up challenge rather than bypass it"
+    );
+    assert_eq!(
+        body_json(pat_challenged).await["challenge"]["reason"],
+        "factor_removal"
+    );
+    assert!(
+        harness
+            .mfa_store
+            .find_passkey(row.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A fresh first factor completes the removal.
+    let deleted = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&owned_headers(&session, &csrf)),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(harness
+        .mfa_store
+        .find_passkey(row.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn cross_user_passkey_deletion_requires_admin_rbac_and_a_fresh_proof() {
+    let harness = build_harness(|_| {});
+    let (ada_session, ada_csrf) = bootstrap_owner(&harness, "ada@example.com").await;
+    let ada = harness
+        .auth
+        .store()
+        .find_user_by_email("ada@example.com")
+        .await
+        .unwrap()
+        .expect("ada");
+    let _ = (ada_session, ada_csrf);
+    seed_passkey(&harness.mfa_store, ada.id, "pk-ada", 0).await;
+    let row = harness
+        .mfa_store
+        .list_passkeys(ada.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("seeded passkey");
+    let delete_path = format!("/api/v1/auth/webauthn/passkeys/{}", row.id);
+
+    // A member without cross-user authority sees the foreign row exactly
+    // like an unknown id: same status, same envelope.
+    let (cara_session, cara_csrf) = bootstrap_member(&harness, "cara@example.com").await;
+    let foreign = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&owned_headers(&cara_session, &cara_csrf)),
+    )
+    .await;
+    let unknown = send(
+        &harness.app,
+        Method::DELETE,
+        &format!("/api/v1/auth/webauthn/passkeys/{}", Uuid::now_v7()),
+        json!({}),
+        &as_refs(&owned_headers(&cara_session, &cara_csrf)),
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(foreign).await["message"],
+        body_json(unknown).await["message"],
+        "foreign and unknown rows must be indistinguishable"
+    );
+
+    // Owner B can recover owner A's stuck key, but only through the same
+    // fresh-primary gate as `admin_reset_factors`: first a stale session,
+    // then two PAT classes, all refused and all leaving the row in place.
+    let (bob_session, bob_csrf) = bootstrap_owner(&harness, "bob@example.com").await;
+    harness.clock_offset.store(601, Ordering::SeqCst);
+    let stale = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&owned_headers(&bob_session, &bob_csrf)),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(
+        body_json(stale).await["challenge"]["reason"],
+        "factor_removal"
+    );
+    harness.clock_offset.store(0, Ordering::SeqCst);
+
+    for (name, pat) in [
+        (
+            "full scope",
+            seed_pat(&harness, "bob@example.com").await,
+        ),
+        (
+            "user:manage",
+            seed_pat_with_scopes(&harness, "bob@example.com", &["user:manage"]).await,
+        ),
+        (
+            "user:manage allow-listed",
+            seed_pat_with_scopes(
+                &harness,
+                "bob@example.com",
+                &["user:manage", &format!("resource:{}", Uuid::now_v7())],
+            )
+            .await,
+        ),
+    ] {
+        let response = send(
+            &harness.app,
+            Method::DELETE,
+            &delete_path,
+            json!({}),
+            &as_refs(&bearer_headers(&pat)),
+        )
+        .await;
+        match name {
+            // The allow-list cannot address owner A's row: fail closed with
+            // the uniform unknown/foreign 404.
+            "user:manage allow-listed" => assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "PAT arm: {name}"
+            ),
+            _ => assert_eq!(
+                response.status(),
+                StatusCode::PRECONDITION_REQUIRED,
+                "PAT arm: {name}"
+            ),
+        }
+        assert!(
+            harness
+                .mfa_store
+                .find_passkey(row.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "refused PAT arm {name} must leave the row unchanged"
+        );
+    }
+
+    // Fresh proof on the owner's own session completes the recovery delete.
+    let deleted = send(
+        &harness.app,
+        Method::DELETE,
+        &delete_path,
+        json!({}),
+        &as_refs(&owned_headers(&bob_session, &bob_csrf)),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(harness
+        .mfa_store
+        .find_passkey(row.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn pending_sessions_keep_their_mfa_only_reach_on_the_passkey_surface() {
+    let harness = build_harness(|_| {});
+    let (session, csrf) = bootstrap_owner(&harness, "ada@example.com").await;
+    let (_secret, _codes) = enroll_and_confirm(&harness.app, &session, &csrf).await;
+    let ada = harness
+        .auth
+        .store()
+        .find_user_by_email("ada@example.com")
+        .await
+        .unwrap()
+        .expect("user");
+    seed_passkey(&harness.mfa_store, ada.id, "pk-ada", 0).await;
+    let row = harness
+        .mfa_store
+        .list_passkeys(ada.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("seeded passkey");
+
+    let pending = harness
+        .auth
+        .issue_session(&ada, AuthMethod::Password, Amr::PWD, true)
+        .await
+        .expect("pending session");
+    let headers = owned_headers(
+        &pending_cookie(&pending.token),
+        pending.csrf_token.as_deref().expect("pending CSRF proof"),
+    );
+    let refs = as_refs(&headers);
+
+    // Status stays reachable: the signup gate polls its own factor state.
+    let status = send(&harness.app, Method::GET, "/api/v1/auth/mfa/status", json!({}), &refs).await;
+    assert_eq!(status.status(), StatusCode::OK);
+
+    // The passkey listing and deletion stay full-session routes: a pending
+    // session cannot enumerate or remove factors (401 from `require_session`,
+    // not a widened personal gate).
+    let list = send(
+        &harness.app,
+        Method::GET,
+        "/api/v1/auth/webauthn/passkeys",
+        json!({}),
+        &refs,
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::UNAUTHORIZED);
+    let deleted = send(
+        &harness.app,
+        Method::DELETE,
+        &format!("/api/v1/auth/webauthn/passkeys/{}", row.id),
+        json!({}),
+        &refs,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        harness
+            .mfa_store
+            .find_passkey(row.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the pending refusal never reaches the store"
     );
 }

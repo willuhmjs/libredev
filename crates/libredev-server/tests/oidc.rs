@@ -27,19 +27,21 @@ use libredev_server::{
     authn::{
         AuthService, InMemoryAuthStore,
         passwords::{Argon2Params, PasswordHasher},
-        store::{AuthStore, Role, StoreHandle},
+        store::{Amr, AuthMethod, AuthStore, NewToken, Role, StoreHandle, TokenKind, UserRecord},
         tokens::TokenHasher,
     },
+    mfa::{MfaService, MfaSettings, RequiredFactor, store::InMemoryMfaStore, webauthn::WebauthnRs},
     oidc::{
         OidcService, OidcSettings, UserinfoMode,
         claims::{
             self, ClaimConfig, claim_path, claim_string, coerce_email_verified, extract_claims,
             merge_claims,
         },
+        conversion as conversion_flow,
         flow::{self, FlowState, derive_flow_key},
         handlers::{oidc_routes, oidc_routes_for},
         provider::{AuthorizeRequest, OidcProvider, ProviderError, ProviderSettings, TokenSet},
-        store::{InMemoryOidcStore, OidcStore},
+        store::{IdpTokens, InMemoryOidcStore, OidcStore},
     },
 };
 use serde_json::{Value, json};
@@ -141,11 +143,20 @@ struct Harness {
     app: Router,
     settings: OidcSettings,
     provider: MockProvider,
+    auth: AuthService,
     auth_store: Arc<InMemoryAuthStore>,
     identities: Arc<InMemoryOidcStore>,
+    audit: Arc<InMemoryStore>,
 }
 
 fn harness(configure: impl FnOnce(&mut OidcSettings)) -> Harness {
+    harness_with_mfa(configure, None)
+}
+
+fn harness_with_mfa(
+    configure: impl FnOnce(&mut OidcSettings),
+    require_mfa: Option<RequiredFactor>,
+) -> Harness {
     let mut settings = OidcSettings {
         provider: ProviderSettings {
             issuer: ISSUER.to_owned(),
@@ -173,6 +184,7 @@ fn harness(configure: impl FnOnce(&mut OidcSettings)) -> Harness {
         group_mapping: Vec::new(),
         use_userinfo: UserinfoMode::Never,
         flow_cookie_key: derive_flow_key(CLIENT_SECRET.as_bytes()),
+        group_sync: Default::default(),
     };
     configure(&mut settings);
 
@@ -180,12 +192,13 @@ fn harness(configure: impl FnOnce(&mut OidcSettings)) -> Harness {
     let store: StoreHandle = memory.clone();
     let identities = Arc::new(InMemoryOidcStore::linked(memory.clone()));
     let provider = MockProvider::new();
+    let audit = Arc::new(InMemoryStore::new());
     let service = Arc::new(OidcService::with_provider(
         settings.clone(),
         provider.clone(),
         store,
         Arc::clone(&identities) as Arc<dyn OidcStore>,
-        Arc::new(AuditRecorder::new(Arc::new(InMemoryStore::new()))),
+        Arc::new(AuditRecorder::new(audit.clone())),
     ));
     let config = Deployment::default();
     let auth = AuthService::with_hashers(
@@ -194,16 +207,32 @@ fn harness(configure: impl FnOnce(&mut OidcSettings)) -> Harness {
         PasswordHasher::new(Argon2Params::test_default()),
         TokenHasher::test_default(),
     );
-    let state = AppState::new(config);
+    let mut state = AppState::new(config);
+    state.audit = Arc::new(AuditRecorder::new(audit.clone()));
+    if let Some(factor) = require_mfa {
+        let mfa_settings = MfaSettings {
+            require_mfa: Some(factor),
+            ..MfaSettings::default()
+        };
+        let backend = WebauthnRs::new(&mfa_settings).expect("test WebAuthn backend");
+        state.mfa = Some(MfaService::new(
+            auth.clone(),
+            Arc::new(InMemoryMfaStore::new()),
+            Arc::new(backend),
+            mfa_settings,
+        ));
+    }
     let app = Router::new()
-        .nest("/api/v1", oidc_routes(Arc::clone(&service), auth))
+        .nest("/api/v1", oidc_routes(Arc::clone(&service), auth.clone()))
         .with_state(state);
     Harness {
         app,
         settings,
         provider,
+        auth,
         auth_store: memory,
         identities,
+        audit,
     }
 }
 
@@ -213,6 +242,148 @@ fn mint_flow(harness: &Harness, redirect: &str) -> (FlowState, String) {
     let value =
         flow::encode_flow_cookie(&harness.settings.flow_cookie_key, &state).expect("encode");
     (state, value)
+}
+
+fn mint_flow_with_state(
+    harness: &Harness,
+    redirect: &str,
+    state_value: &str,
+) -> (FlowState, String) {
+    let mut state = FlowState::new(redirect, Utc::now()).expect("flow state");
+    state.state = state_value.to_owned();
+    let value =
+        flow::encode_flow_cookie(&harness.settings.flow_cookie_key, &state).expect("encode");
+    (state, value)
+}
+
+async fn send_json(app: &Router, uri: &str, body: Value, bearer: Option<&str>) -> Response {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let request = builder.body(Body::from(body.to_string())).expect("request");
+    app.clone().oneshot(request).await.expect("response")
+}
+
+async fn send_with_cookies(app: &Router, uri: &str, cookies: &[String]) -> Response {
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(header::COOKIE, cookies.join("; "))
+        .body(Body::empty())
+        .expect("request");
+    app.clone().oneshot(request).await.expect("response")
+}
+
+async fn json_body(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    serde_json::from_slice(&bytes).expect("json")
+}
+
+fn cookie_pair(cookies: &[String], name: &str) -> String {
+    cookies
+        .iter()
+        .find(|cookie| cookie.starts_with(&format!("{name}=")))
+        .and_then(|cookie| cookie.split(';').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn seed_password_user(
+    harness: &Harness,
+    email: &str,
+    username: &str,
+    role: Role,
+    password: &str,
+) -> UserRecord {
+    let hashed = harness
+        .auth
+        .passwords()
+        .hash(password)
+        .expect("hash password");
+    harness
+        .auth_store
+        .create_user(email, username, &hashed, role)
+        .await
+        .expect("create user")
+}
+
+async fn issue_password_session(harness: &Harness, user: &UserRecord) -> (String, String) {
+    let issued = harness
+        .auth
+        .issue_session(user, AuthMethod::Password, Amr::PWD, false)
+        .await
+        .expect("issue session");
+    (issued.token, issued.record.id)
+}
+
+async fn issue_pat(harness: &Harness, user: &UserRecord, scopes: &[&str]) -> String {
+    let (id, secret, token) = libredev_server::authn::tokens::mint("pat").expect("mint PAT");
+    let hashed_secret = harness
+        .auth
+        .tokens()
+        .hash_secret(&secret)
+        .expect("hash PAT secret");
+    harness
+        .auth_store
+        .create_token(
+            &id,
+            NewToken {
+                user_id: user.id,
+                kind: TokenKind::Pat,
+                hashed_secret,
+                scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+                name: format!("oidc-claims-{id}"),
+                lifetime_secs: 3600,
+                absolute_lifetime_secs: None,
+                auth_method: AuthMethod::Token,
+                amr: Amr::empty(),
+                pending_mfa: false,
+                csrf_token: None,
+            },
+        )
+        .await
+        .expect("store PAT");
+    token
+}
+
+async fn send_get(app: &Router, uri: &str, bearer: Option<&str>) -> Response {
+    let mut builder = Request::builder().method(Method::GET).uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(builder.body(Body::empty()).expect("request"))
+        .await
+        .expect("response")
+}
+
+async fn start_conversion(
+    harness: &Harness,
+    bearer: &str,
+    target: Option<&str>,
+    password: Option<&str>,
+) -> (Value, Vec<String>) {
+    let uri = target.map_or_else(
+        || "/api/v1/users/me/oidc/convert".to_owned(),
+        |target| format!("/api/v1/users/{target}/oidc/convert"),
+    );
+    let response = send_json(
+        &harness.app,
+        &uri,
+        json!({"password": password, "redirect": "/security"}),
+        Some(bearer),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let cookies = set_cookie_values(&response);
+    let body = json_body(response).await;
+    (body, cookies)
 }
 
 async fn send(app: &Router, uri: &str, flow_cookie: Option<&str>) -> Response {
@@ -693,6 +864,46 @@ async fn callback_refuses_email_fallback_linking() {
 }
 
 #[tokio::test]
+async fn callback_refuses_service_account_even_with_linked_identity() {
+    let harness = harness(|_| {});
+    let machine = harness
+        .auth_store
+        .create_service_account(
+            uuid::Uuid::now_v7(),
+            "machine",
+            Role::Member,
+            libredev_server::authn::store::UserStatus::Active,
+        )
+        .await
+        .expect("create machine principal");
+    harness
+        .identities
+        .bind_identity(
+            machine.id,
+            ISSUER,
+            "fixture-sub-1",
+            &IdpTokens::default(),
+            &json!({}),
+        )
+        .await
+        .expect("link machine identity");
+    let (state, cookie) = mint_flow(&harness, "/");
+    let response = send(
+        &harness.app,
+        &callback_uri(&state, &[("code", "c")]),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !set_cookie_values(&response)
+            .iter()
+            .any(|cookie| cookie.starts_with("__Host-libredev_session_token=")),
+        "a machine principal must not receive an interactive session"
+    );
+}
+
+#[tokio::test]
 async fn callback_respects_auto_provision_flag() {
     let harness = harness(|settings| settings.auto_provision = false);
     // An unrelated existing account removes the first-owner escape hatch.
@@ -820,6 +1031,60 @@ async fn first_oidc_login_claims_owner_and_provisions() {
             .user_id,
         user.id
     );
+}
+
+#[tokio::test]
+async fn oidc_totp_policy_sets_only_a_pending_session_and_preserves_redirect() {
+    let harness = harness_with_mfa(|_| {}, Some(RequiredFactor::Totp));
+    let (state, cookie) = mint_flow(&harness, "/workspaces");
+    let response = send(
+        &harness.app,
+        &callback_uri(&state, &[("code", "c")]),
+        Some(&cookie),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(location(&response), "/auth/mfa?redirect_uri=%2Fworkspaces");
+    let cookies = set_cookie_values(&response);
+    assert!(
+        cookies.iter().any(|cookie| {
+            cookie.starts_with("__Host-libredev_mfa=") && cookie.contains("Max-Age=300")
+        }),
+        "pending cookie is bounded to five minutes: {cookies:?}"
+    );
+    assert!(
+        cookies.iter().any(|cookie| {
+            cookie.starts_with("__Host-libredev_session_token=") && cookie.contains("Max-Age=0")
+        }),
+        "any older full session is cleared: {cookies:?}"
+    );
+    assert!(
+        !cookies.iter().any(|cookie| {
+            cookie.starts_with("__Host-libredev_session_token=") && !cookie.contains("Max-Age=0")
+        }),
+        "a gated OIDC login must never set a full session: {cookies:?}"
+    );
+    assert!(
+        cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("libredev_csrf=") && cookie.contains("Max-Age=300"))
+    );
+
+    let user = harness
+        .auth_store
+        .find_user_by_email("alice@example.com")
+        .await
+        .expect("lookup")
+        .expect("provisioned user");
+    let tokens = harness
+        .auth_store
+        .list_tokens_for_user(user.id)
+        .await
+        .expect("session tokens");
+    assert_eq!(tokens.len(), 1, "only the pending session was issued");
+    assert!(tokens[0].pending_mfa);
+    assert_eq!(tokens[0].auth_method, AuthMethod::Oidc);
 }
 
 #[tokio::test]
@@ -953,6 +1218,696 @@ async fn unconfigured_deployment_mounts_no_oidc_routes() {
         oidc_routes_for(&state, &auth).is_none(),
         "no oidc, no routes"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Password-proved OIDC account conversion
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conversion_route_requires_password_and_owner_rbac() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let owner = seed_password_user(
+        &harness,
+        "owner@example.com",
+        "owner",
+        Role::Owner,
+        "owner-password",
+    )
+    .await;
+    let member = seed_password_user(
+        &harness,
+        "member@example.com",
+        "member",
+        Role::Member,
+        "member-password",
+    )
+    .await;
+    let (alice_token, _) = issue_password_session(&harness, &alice).await;
+    let (owner_token, _) = issue_password_session(&harness, &owner).await;
+    let (member_token, _) = issue_password_session(&harness, &member).await;
+
+    let wrong = send_json(
+        &harness.app,
+        "/api/v1/users/me/oidc/convert",
+        json!({"password": "wrong-password"}),
+        Some(&alice_token),
+    )
+    .await;
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert!(
+        !set_cookie_values(&wrong)
+            .iter()
+            .any(|cookie| cookie.starts_with(conversion_flow::CONVERSION_COOKIE))
+    );
+
+    let unauthenticated = send_json(
+        &harness.app,
+        "/api/v1/users/me/oidc/convert",
+        json!({"password": "correct-password"}),
+        None,
+    )
+    .await;
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+    let (self_body, self_cookies) =
+        start_conversion(&harness, &alice_token, None, Some("correct-password")).await;
+    assert_eq!(self_body["admin_initiated"], json!(false));
+    assert!(
+        self_body["state"]
+            .as_str()
+            .is_some_and(conversion_flow::is_conversion_state)
+    );
+    assert!(
+        self_body["login_url"]
+            .as_str()
+            .is_some_and(|url| url.contains("convert="))
+    );
+    let conversion_cookie = cookie_pair(&self_cookies, conversion_flow::CONVERSION_COOKIE);
+    assert!(conversion_cookie.contains(&format!("{}=", conversion_flow::CONVERSION_COOKIE)));
+
+    let target = alice.id.to_string();
+    let denied = send_json(
+        &harness.app,
+        &format!("/api/v1/users/{target}/oidc/convert"),
+        json!({"password": "correct-password"}),
+        Some(&member_token),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // The recovery path is available only to a site owner, and is explicitly
+    // marked in the signed-state response rather than masquerading as self-
+    // service password proof.
+    let (admin_body, _) = start_conversion(&harness, &owner_token, Some(&target), None).await;
+    assert_eq!(admin_body["admin_initiated"], json!(true));
+    assert_eq!(admin_body["user_id"], json!(alice.id));
+}
+
+#[tokio::test]
+async fn conversion_login_rejects_invalid_state_and_callback_requires_signed_cookie() {
+    let harness = harness(|_| {});
+    let invalid = send(
+        &harness.app,
+        "/api/v1/auth/oidc/login?convert=not-a-conversion-state",
+        None,
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (token, _) = issue_password_session(&harness, &alice).await;
+    let (body, _) = start_conversion(&harness, &token, None, Some("correct-password")).await;
+    let state_value = body["state"].as_str().expect("state");
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/", state_value);
+    let response = send(
+        &harness.app,
+        &callback_uri(&flow_state, &[("code", "missing-cookie")]),
+        Some(&flow_cookie),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        harness
+            .identities
+            .find_identity(ISSUER, "fixture-sub-1")
+            .await
+            .expect("identity lookup")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn conversion_callback_links_audits_and_rejects_replay() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (token, old_session_id) = issue_password_session(&harness, &alice).await;
+    let (body, cookies) = start_conversion(&harness, &token, None, Some("correct-password")).await;
+    let conversion_state = body["state"].as_str().expect("state").to_owned();
+    let conversion_cookie = cookie_pair(&cookies, conversion_flow::CONVERSION_COOKIE);
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/security", &conversion_state);
+    let uri = callback_uri(&flow_state, &[("code", "conversion-code")]);
+    let request_cookies = vec![
+        format!("{}={flow_cookie}", flow::FLOW_COOKIE),
+        conversion_cookie,
+    ];
+
+    let response = send_with_cookies(&harness.app, &uri, &request_cookies).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(location(&response), "/security");
+    let identity = harness
+        .identities
+        .find_identity(ISSUER, "fixture-sub-1")
+        .await
+        .expect("identity lookup")
+        .expect("linked identity");
+    assert_eq!(identity.user_id, alice.id);
+
+    let events = harness.audit.events();
+    assert!(
+        events.iter().any(|event| {
+            event.additional_fields["oidc_conversion"] == json!("started")
+                && event.resource_id == alice.id.to_string()
+        }),
+        "initiation must be audited"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.additional_fields["oidc_conversion"] == json!("completed")
+                && event.additional_fields["external_id"] == json!("fixture-sub-1")
+        }),
+        "the verified callback link must be audited"
+    );
+    let old_session = harness
+        .auth_store
+        .find_token_by_id(&old_session_id)
+        .await
+        .expect("old session lookup")
+        .expect("old session");
+    assert!(
+        old_session.revoked_at.is_some(),
+        "old password session revoked"
+    );
+    let sessions = harness
+        .auth_store
+        .list_tokens_for_user(alice.id)
+        .await
+        .expect("sessions");
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|session| session.revoked_at.is_none())
+            .count(),
+        1,
+        "only the new OIDC session remains active"
+    );
+
+    // Replaying the exact callback with the same cookies cannot mint another
+    // session: the identity now exists, so the conversion is no longer valid.
+    let replay = send_with_cookies(&harness.app, &uri, &request_cookies).await;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let sessions_after_replay = harness
+        .auth_store
+        .list_tokens_for_user(alice.id)
+        .await
+        .expect("sessions after replay");
+    assert_eq!(
+        sessions_after_replay
+            .iter()
+            .filter(|session| session.revoked_at.is_none())
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn owner_conversion_callback_links_target_and_records_admin_initiation() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "alice-password",
+    )
+    .await;
+    let owner = seed_password_user(
+        &harness,
+        "owner@example.com",
+        "owner",
+        Role::Owner,
+        "owner-password",
+    )
+    .await;
+    let (owner_token, _) = issue_password_session(&harness, &owner).await;
+    let target = alice.id.to_string();
+    let (body, cookies) = start_conversion(&harness, &owner_token, Some(&target), None).await;
+    let conversion_state = body["state"].as_str().expect("state");
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/", conversion_state);
+    let response = send_with_cookies(
+        &harness.app,
+        &callback_uri(&flow_state, &[("code", "owner-code")]),
+        &[
+            format!("{}={flow_cookie}", flow::FLOW_COOKIE),
+            cookie_pair(&cookies, conversion_flow::CONVERSION_COOKIE),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        harness
+            .identities
+            .find_identity(ISSUER, "fixture-sub-1")
+            .await
+            .expect("identity lookup")
+            .expect("linked identity")
+            .user_id,
+        alice.id
+    );
+    assert!(
+        harness.audit.events().iter().any(|event| {
+            event.additional_fields["oidc_conversion"] == json!("completed")
+                && event.additional_fields["admin_initiated"] == json!(true)
+                && event.additional_fields["initiator_id"] == json!(owner.id)
+                && event.user_id == Some(owner.id)
+        }),
+        "the owner initiation must be attributed in the completion audit"
+    );
+}
+
+#[tokio::test]
+async fn conversion_callback_rejects_expired_state() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (token, _) = issue_password_session(&harness, &alice).await;
+    let (body, _) = start_conversion(&harness, &token, None, Some("correct-password")).await;
+    let state_value = body["state"].as_str().expect("state").to_owned();
+    let now = Utc::now();
+    let expired = conversion_flow::ConversionState {
+        state: state_value.clone(),
+        user_id: alice.id,
+        email: alice.email.clone(),
+        issuer: ISSUER.to_owned(),
+        deployment: harness.settings.provider.redirect_url.clone(),
+        initiator_id: alice.id,
+        admin_initiated: false,
+        iat: now.timestamp() - 301,
+        exp: now.timestamp() - 1,
+    };
+    let expired_cookie = conversion_flow::encode_state(
+        &conversion_flow::conversion_key(&harness.settings.flow_cookie_key),
+        &expired,
+    )
+    .expect("encode expired state");
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/", &state_value);
+    let response = send_with_cookies(
+        &harness.app,
+        &callback_uri(&flow_state, &[("code", "expired-code")]),
+        &[
+            format!("{}={flow_cookie}", flow::FLOW_COOKIE),
+            format!("{}={expired_cookie}", conversion_flow::CONVERSION_COOKIE),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        harness
+            .identities
+            .find_identity(ISSUER, "fixture-sub-1")
+            .await
+            .expect("identity lookup")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn conversion_callback_rejects_email_collision_and_cross_user() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let bob = seed_password_user(
+        &harness,
+        "bob@example.com",
+        "bob",
+        Role::Member,
+        "bob-password",
+    )
+    .await;
+    let (token, _) = issue_password_session(&harness, &alice).await;
+    let (body, cookies) = start_conversion(&harness, &token, None, Some("correct-password")).await;
+    harness.provider.push_exchange(Ok(token_set(verified_claims(
+        "bob-subject",
+        "bob@example.com",
+    ))));
+    let conversion_state = body["state"].as_str().expect("state");
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/", conversion_state);
+    let response = send_with_cookies(
+        &harness.app,
+        &callback_uri(&flow_state, &[("code", "cross-user-code")]),
+        &[
+            format!("{}={flow_cookie}", flow::FLOW_COOKIE),
+            cookie_pair(&cookies, conversion_flow::CONVERSION_COOKIE),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(
+        harness
+            .identities
+            .find_identity(ISSUER, "bob-subject")
+            .await
+            .expect("identity lookup")
+            .is_none(),
+        "another user's email must not be linked"
+    );
+    assert!(
+        harness
+            .identities
+            .find_identity_by_user(bob.id)
+            .await
+            .expect("user identity lookup")
+            .is_none()
+    );
+    assert_eq!(harness.auth_store.count_users().await.expect("count"), 2);
+}
+
+#[tokio::test]
+async fn conversion_callback_rejects_unknown_email_without_provisioning() {
+    let harness = harness(|_| {});
+    let alice = seed_password_user(
+        &harness,
+        "alice@example.com",
+        "alice",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (token, _) = issue_password_session(&harness, &alice).await;
+    let (body, cookies) = start_conversion(&harness, &token, None, Some("correct-password")).await;
+    harness.provider.push_exchange(Ok(token_set(verified_claims(
+        "unknown-subject",
+        "unknown@example.com",
+    ))));
+    let conversion_state = body["state"].as_str().expect("state");
+    let (flow_state, flow_cookie) = mint_flow_with_state(&harness, "/", conversion_state);
+    let response = send_with_cookies(
+        &harness.app,
+        &callback_uri(&flow_state, &[("code", "unknown-email")]),
+        &[
+            format!("{}={flow_cookie}", flow::FLOW_COOKIE),
+            cookie_pair(&cookies, conversion_flow::CONVERSION_COOKIE),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(harness.auth_store.count_users().await.expect("count"), 1);
+    assert!(
+        harness
+            .identities
+            .find_identity(ISSUER, "unknown-subject")
+            .await
+            .expect("identity lookup")
+            .is_none()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Owner-scoped claims read
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn personal_oidc_claims_are_owner_only_and_cross_user_isolated() {
+    let harness = harness(|_| {});
+    let alice = harness
+        .identities
+        .provision_user(
+            "claims-alice@example.com",
+            "claims-alice",
+            Role::Member,
+            ISSUER,
+            "claims-alice-sub",
+            &IdpTokens::default(),
+            &json!({"sub": "claims-alice-sub", "marker": "alice"}),
+        )
+        .await
+        .expect("provision alice");
+    let bob = harness
+        .identities
+        .provision_user(
+            "claims-bob@example.com",
+            "claims-bob",
+            Role::Member,
+            ISSUER,
+            "claims-bob-sub",
+            &IdpTokens::default(),
+            &json!({"sub": "claims-bob-sub", "marker": "bob"}),
+        )
+        .await
+        .expect("provision bob");
+    let (alice_token, _) = issue_password_session(&harness, &alice).await;
+    let (bob_token, _) = issue_password_session(&harness, &bob).await;
+
+    let alice_response = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&alice_token),
+    )
+    .await;
+    assert_eq!(alice_response.status(), StatusCode::OK);
+    let alice_claims = json_body(alice_response).await;
+    assert_eq!(
+        alice_claims,
+        json!({"sub": "claims-alice-sub", "marker": "alice"})
+    );
+
+    let bob_response = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&bob_token),
+    )
+    .await;
+    assert_eq!(bob_response.status(), StatusCode::OK);
+    let bob_claims = json_body(bob_response).await;
+    assert_eq!(
+        bob_claims,
+        json!({"sub": "claims-bob-sub", "marker": "bob"})
+    );
+    assert_ne!(alice_claims, bob_claims);
+
+    // There is no foreign-user claims route to bypass the `/me` owner binding.
+    let foreign_response = send_get(
+        &harness.app,
+        &format!("/api/v1/users/{}/oidc-claims", alice.id),
+        Some(&bob_token),
+    )
+    .await;
+    assert_eq!(foreign_response.status(), StatusCode::NOT_FOUND);
+    let anonymous_response = send_get(&harness.app, "/api/v1/users/me/oidc-claims", None).await;
+    assert_eq!(anonymous_response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn personal_oidc_claims_reject_non_oidc_and_return_empty_object() {
+    let harness = harness(|_| {});
+    let password_user = seed_password_user(
+        &harness,
+        "claims-password@example.com",
+        "claims-password",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (password_token, _) = issue_password_session(&harness, &password_user).await;
+    let non_oidc = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&password_token),
+    )
+    .await;
+    assert_eq!(non_oidc.status(), StatusCode::BAD_REQUEST);
+
+    let empty_user = harness
+        .identities
+        .provision_user(
+            "claims-empty@example.com",
+            "claims-empty",
+            Role::Member,
+            ISSUER,
+            "claims-empty-sub",
+            &IdpTokens::default(),
+            &Value::Null,
+        )
+        .await
+        .expect("provision empty claims identity");
+    let (empty_token, _) = issue_password_session(&harness, &empty_user).await;
+    let empty = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&empty_token),
+    )
+    .await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(json_body(empty).await, json!({}));
+}
+
+#[tokio::test]
+async fn personal_oidc_claims_keep_merged_fidelity_and_redact_only_the_response() {
+    let harness = harness(|_| {});
+    let id_token = json!({
+        "sub": "claims-merged-sub",
+        "email": "claims-merged@example.com",
+        "email_verified": true,
+        "name": "ID token name",
+        "access_token": "claim-access-canary",
+        "nested": {"from_id": true}
+    });
+    let userinfo = json!({
+        "name": "UserInfo must not override",
+        "nickname": "merged-ada",
+        "refresh_token": "claim-refresh-canary",
+        "client_secret": "claim-client-canary",
+        "profile": {"roles": ["engineering", "ops"]}
+    });
+    let merged = merge_claims(&id_token, Some(&userinfo));
+    let user = harness
+        .identities
+        .provision_user(
+            "claims-merged@example.com",
+            "claims-merged",
+            Role::Member,
+            ISSUER,
+            "claims-merged-sub",
+            &IdpTokens {
+                access_token: Some("column-access-canary".to_owned()),
+                refresh_token: Some("column-refresh-canary".to_owned()),
+                expiry: None,
+            },
+            &merged,
+        )
+        .await
+        .expect("provision merged claims");
+    let (token, _) = issue_password_session(&harness, &user).await;
+
+    let response = send_get(&harness.app, "/api/v1/users/me/oidc-claims", Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("response body");
+    let raw = String::from_utf8(bytes.to_vec()).expect("UTF-8 response");
+    let body: Value = serde_json::from_str(&raw).expect("claims JSON");
+    assert_eq!(
+        body,
+        json!({
+            "sub": "claims-merged-sub",
+            "email": "claims-merged@example.com",
+            "email_verified": true,
+            "name": "ID token name",
+            "access_token": "[redacted]",
+            "nested": {"from_id": true},
+            "nickname": "merged-ada",
+            "refresh_token": "[redacted]",
+            "client_secret": "[redacted]",
+            "profile": {"roles": ["engineering", "ops"]}
+        })
+    );
+    for canary in [
+        "claim-access-canary",
+        "claim-refresh-canary",
+        "claim-client-canary",
+        "column-access-canary",
+        "column-refresh-canary",
+        CLIENT_SECRET,
+    ] {
+        assert!(!raw.contains(canary), "response leaked {canary}");
+    }
+
+    // Redaction is a read projection only: reconciliation still sees the
+    // original merged document, including its sensitive fields.
+    let stored = harness
+        .identities
+        .identity_claims_by_user(user.id)
+        .await
+        .expect("read stored claims")
+        .expect("linked identity");
+    assert_eq!(stored, merged);
+
+    let refreshed = json!({"sub": "claims-merged-sub", "refreshed": true});
+    harness
+        .identities
+        .refresh_identity(
+            ISSUER,
+            "claims-merged-sub",
+            &IdpTokens::default(),
+            &refreshed,
+        )
+        .await
+        .expect("refresh in-memory claims");
+    assert_eq!(
+        harness
+            .identities
+            .identity_claims_by_user(user.id)
+            .await
+            .expect("read refreshed claims"),
+        Some(refreshed)
+    );
+}
+
+#[tokio::test]
+async fn personal_oidc_claims_require_read_personal_not_generic_or_empty_pats() {
+    let harness = harness(|_| {});
+    let user = harness
+        .identities
+        .provision_user(
+            "claims-scope@example.com",
+            "claims-scope",
+            Role::Member,
+            ISSUER,
+            "claims-scope-sub",
+            &IdpTokens::default(),
+            &json!({"sub": "claims-scope-sub", "scope_test": true}),
+        )
+        .await
+        .expect("provision scope user");
+
+    let personal = issue_pat(&harness, &user, &["read_personal"]).await;
+    let allowed = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&personal),
+    )
+    .await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(json_body(allowed).await["scope_test"], json!(true));
+
+    for scopes in [
+        vec!["read"],
+        vec!["update"],
+        vec!["update_personal"],
+        vec![],
+    ] {
+        let token = issue_pat(&harness, &user, &scopes).await;
+        let response = send_get(&harness.app, "/api/v1/users/me/oidc-claims", Some(&token)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "scope {scopes:?} must not read personal claims"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

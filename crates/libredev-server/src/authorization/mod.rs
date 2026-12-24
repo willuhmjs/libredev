@@ -46,7 +46,10 @@ pub use engine::{Decision, DenialKind, DenialReason, evaluate};
 pub use guard::Authorizer;
 pub use model::{Acl, Action, Actor, ActorKind, Effect, Grant, Level, Resource, Scope, resources};
 pub use probe::{NoResourceProbe, ProbeError, ResourceFacts, ResourceProbe, SqlResourceProbe};
-pub use resolve::{Authz, ROLE_CACHE_TTL, ResolveError, ResolvedActor, invalidate_role_cache};
+pub use resolve::{
+    Authz, ROLE_CACHE_TTL, ResolveError, ResolvedActor, adopt_shared_role_epoch,
+    invalidate_role_cache,
+};
 pub use system::{
     DbActor, SystemRestricted, as_system_restricted, authorize_system, system_grants,
 };

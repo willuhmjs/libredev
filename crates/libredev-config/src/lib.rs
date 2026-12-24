@@ -135,6 +135,145 @@ impl From<String> for SecretString {
     }
 }
 
+/// A validated, credential-free list of external token-handler URLs.
+///
+/// Entries are normalized to `scheme://host[:port][/path]`. Only custom
+/// protocols are accepted: HTTP(S), userinfo, query strings, fragments,
+/// encoded paths, and ambiguous hosts are rejected. The inner list is private
+/// so an invalid value cannot be constructed and later rendered accidentally.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct TokenHandlerAllowlist(Vec<String>);
+
+impl TokenHandlerAllowlist {
+    /// Validate and normalize entries, removing duplicates while preserving
+    /// their first-seen order. Errors identify only the entry index, never the
+    /// supplied value (which may contain credentials).
+    ///
+    /// # Errors
+    /// Returns an index-only error when an entry is not a valid custom handler URL.
+    pub fn new<I, S>(entries: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let canonical = normalize_token_handler(entry.as_ref())
+                .map_err(|()| format!("token handler allowlist entry {index} is invalid"))?;
+            if !normalized.contains(&canonical) {
+                normalized.push(canonical);
+            }
+        }
+        Ok(Self(normalized))
+    }
+
+    /// The normalized entries, safe to project to an authenticated client.
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Whether no external handler is allowed to receive a token.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Re-check the invariant at the configuration validation boundary.
+    ///
+    /// # Errors
+    /// Returns an index-only error when an entry is invalid or not normalized.
+    pub fn validate(&self) -> Result<(), String> {
+        for (index, entry) in self.0.iter().enumerate() {
+            let canonical = normalize_token_handler(entry)
+                .map_err(|()| format!("token handler allowlist entry {index} is invalid"))?;
+            if canonical != *entry {
+                return Err(format!(
+                    "token handler allowlist entry {index} is not normalized"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for TokenHandlerAllowlist {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("TokenHandlerAllowlist")
+            .field(&self.0)
+            .finish()
+    }
+}
+
+impl Serialize for TokenHandlerAllowlist {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenHandlerAllowlist {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let entries = Vec::<String>::deserialize(deserializer)?;
+        Self::new(entries).map_err(|_| serde::de::Error::custom("invalid token handler allowlist"))
+    }
+}
+
+fn normalize_token_handler(raw: &str) -> Result<String, ()> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(());
+    }
+    let authority = raw.split_once("://").map_or("", |(_, rest)| {
+        rest.split(['/', '?', '#']).next().unwrap_or(rest)
+    });
+    if authority.contains('@') || authority.contains('%') {
+        return Err(());
+    }
+    let url = Url::parse(raw).map_err(|_| ())?;
+    if matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(());
+    }
+    let host = url.host_str().ok_or(())?;
+    if host.is_empty() || !host.is_ascii() || url.path().contains('%') {
+        return Err(());
+    }
+    if url
+        .path()
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(());
+    }
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let authority = url
+        .port()
+        .map_or(host.clone(), |port| format!("{host}:{port}"));
+    let path = if url.path() == "/" { "" } else { url.path() };
+    Ok(format!("{scheme}://{authority}{path}"))
+}
+
 /// Log output encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -301,8 +440,25 @@ pub struct ServerConfig {
     pub edge: EdgeConfig,
     /// OIDC single sign-on. Absent means password login only.
     pub oidc: Option<OidcConfig>,
+    /// SCIM 2.0 user provisioning. Absent (or without an `api_key`)
+    /// disables the `/scim/v2` surface, which then answers a
+    /// SCIM-shaped 404.
+    pub scim: Option<ScimConfig>,
+    /// GitHub relying-party sign-in (`/api/v1/auth/github/*`). Absent (or
+    /// misconfigured) means no GitHub sign-in; distinct from the
+    /// `external_auth` repository-linking providers below.
+    pub github_signin: Option<GithubSigninConfig>,
+    /// External Git OAuth providers used for per-user repository access.
+    /// Client secrets are redacted whenever this configuration is rendered.
+    pub external_auth: Vec<ExternalAuthConfig>,
     /// Outbound email settings.
     pub smtp: Option<SmtpConfig>,
+    /// Outbound webhook settings. The endpoint is secret-aware because URLs
+    /// can contain userinfo credentials.
+    pub webhook: Option<WebhookConfig>,
+    /// Web Push VAPID identity. When absent, the server can generate and
+    /// encrypt a durable keypair in the database during boot.
+    pub webpush: Option<WebpushConfig>,
     /// Operator-owned OTLP tracing settings.
     #[serde(rename = "trace", alias = "tracing")]
     pub tracing: TracingConfig,
@@ -321,6 +477,16 @@ pub struct ServerConfig {
     pub token: TokenConfig,
     /// Workspace connection and token lifetime knobs.
     pub agent: AgentConfig,
+    /// Database log-retention windows. Zero keeps the corresponding log type
+    /// indefinitely.
+    pub retention: RetentionConfig,
+    /// Account-activity (dormancy) sweeper knobs. Inactive-account marking
+    /// is off until an operator sets a non-zero `inactive_after` threshold.
+    pub activity: ActivityConfig,
+    /// Audit export sinks. Events are always written to the database trail;
+    /// stdout JSON lines are on unless disabled, and `[audit.webhook]` adds
+    /// a second signed-HTTP sink delivered through the durable outbox.
+    pub audit: AuditConfig,
     /// Deployment-wide MFA policy. Defaults enforce no policy.
     pub mfa: MfaConfig,
     /// First-run behavior.
@@ -359,6 +525,20 @@ pub struct ServerConfig {
     /// Unset means child creation fails with `LDC02` wording; the runtime
     /// image ships the agent at `/usr/local/bin/libredev_agent`.
     pub devcontainers_agent_binary: Option<String>,
+    /// Server-filesystem directory holding agent binaries this deployment
+    /// serves to external (physical-machine / VM) agents. The
+    /// `/init-script/{os}/{arch}` surface renders an install script that
+    /// downloads `<dir>/libredev-agent-<os>-<arch>[.exe]`, and
+    /// `/init-script/{os}/{arch}/binary` streams that file. Unset (or a file
+    /// that does not exist) makes both routes answer an honest 404 pointing
+    /// the operator at this key; the credentials endpoint still issues the
+    /// token either way.
+    pub external_agent_binary_dir: Option<String>,
+    /// Template builder master switch. Off by default: while it is off the
+    /// `/templates/builder/*` catalog and compose routes answer the
+    /// existence-hiding 404 and the web wizard reports the builder as
+    /// unavailable.
+    pub template_builder_enabled: bool,
     /// Deployment root key the token-hash ring derives from (spec 35
     /// section 2). Supplied only by `--secret-key-file`,
     /// `LIBREDEV_SECRET_KEY`, or `LIBREDEV_SECRET_KEY_FILE`; a flag beats any
@@ -383,6 +563,25 @@ pub struct ServerConfig {
     /// `/@{owner}/{workspace}[.{agent}]/apps/{slug}` (spec 09: off by
     /// default; enabling forces path opens to the workspace owner).
     pub path_apps: bool,
+    /// Deployment-wide password sign-in kill switch (the Coder
+    /// `DisablePasswordAuth` counterpart). Off by default. The flag carries
+    /// intent only; the authentication lane refuses password sign-ins at
+    /// runtime. It is fully independent of every other switch and never
+    /// changes first-run bootstrap policy: `initial_setup.password_enabled`
+    /// keeps its own binding and the setup flow is unaffected by this flag.
+    pub disable_password_auth: bool,
+    /// Deployment-wide user-secret file-path delivery kill switch (the Coder
+    /// `DisableUserSecretFilePath` counterpart). Off by default, which keeps
+    /// file-path delivery allowed. Blocking suppresses `file_path` targets
+    /// at delivery time only: env targets still deliver, stored file paths
+    /// are never rewritten, and returning the flag to its default re-enables
+    /// delivery for the same stored paths. Boot maps this onto the secrets
+    /// service's file-path policy.
+    pub disable_user_secret_file_path: bool,
+    /// Custom-protocol external app handlers allowed to receive a click-time
+    /// session token. Empty by default; entries must be absolute non-HTTP(S)
+    /// URLs without credentials, query strings, or fragments.
+    pub token_handler_allowlist: TokenHandlerAllowlist,
 }
 
 /// Backwards-compatible name for [`ServerConfig`].
@@ -585,6 +784,25 @@ pub struct ProvisionerConfig {
     pub daemon_address: SocketAddr,
     /// Bootstrap or CI pre-shared key.
     pub psk: Option<SecretString>,
+    /// Hung-job timeout threshold (the provisioner-job timeout reaper). A
+    /// started job fails once this much time has passed since its last
+    /// daemon progress (lease renewal / `UpdateJob`); daemon liveness is
+    /// not progress. The default (30 minutes) is conservative relative to
+    /// the 90 s lease TTL plus reconnect backoff, so a transport blip can
+    /// never terminalize a live apply; shorter values are operator-chosen.
+    /// Zero disables this arm only.
+    #[serde(with = "serde_str::duration_secs")]
+    pub hung_after: Duration,
+    /// Daemonless-pending timeout threshold. A queued job fails once it is
+    /// at least this old *and* no online daemon able to claim it has been
+    /// seen within this window (default 10 minutes). A busy-but-online
+    /// fleet never loses queued work this way. Zero disables this arm only.
+    #[serde(with = "serde_str::duration_secs")]
+    pub pending_after: Duration,
+    /// Upper bound on jobs the timeout detector terminalizes per pass
+    /// (shared by both arms; default 64). Zero disables the whole detector;
+    /// negatives are rejected as typos (validation).
+    pub batch_limit: i64,
 }
 
 impl Default for ProvisionerConfig {
@@ -593,6 +811,12 @@ impl Default for ProvisionerConfig {
             healthcheck_address: SocketAddr::from(([127, 0, 0, 1], 9122)),
             daemon_address: SocketAddr::from(([127, 0, 0, 1], 9123)),
             psk: None,
+            // Byte-identical to the detector's built-in conservative
+            // defaults (reports/provisioner-job-timeout-reaper.md): an
+            // unconfigured deployment boots exactly the built-in behavior.
+            hung_after: Duration::from_secs(30 * 60),
+            pending_after: Duration::from_secs(10 * 60),
+            batch_limit: 64,
         }
     }
 }
@@ -630,6 +854,64 @@ pub enum OidcUserinfoMode {
     Auto,
     /// Always call `userinfo` after a successful code exchange.
     Always,
+}
+
+/// Claim-to-identity reconciliation for returning OIDC users (spec 10 group
+/// sync, modeled on the Coder Enterprise IdP-sync behavior but implemented
+/// independently). Login applies the plan to `organization_members`,
+/// `groups`/`group_members`, and `role_assignments` rows tagged
+/// `source = 'oidc'` (migration 0043); manually granted rows are never
+/// touched by revocation.
+///
+/// Mapping strings are parsed by the server lane (`oidc::reconcile`) and
+/// fail closed at boot on malformed entries, mirroring
+/// `oidc.group_mapping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OidcGroupSyncConfig {
+    /// Master toggle. Disabled by default so existing deployments keep the
+    /// gate-only (`oidc.allowed_groups`) and provisioning-only
+    /// (`oidc.group_mapping`) behavior until an operator opts in.
+    pub enabled: bool,
+    /// Comma/space-separated `CLAIM_GROUP=ORG:GROUP` bindings: a presented
+    /// claim group grants membership in the named organization group.
+    pub group_mapping: Option<String>,
+    /// Comma/space-separated `CLAIM_GROUP=ORG:ROLE[+ROLE]` bindings: a
+    /// presented claim group grants the named organization-scope roles
+    /// (builtin or custom, resolved by name at login).
+    pub role_mapping: Option<String>,
+    /// Claim field carrying organization keys for direct membership (dot
+    /// path, array or scalar).
+    pub organization_field: Option<String>,
+    /// Comma/space-separated `CLAIM_ORG=ORGANIZATION` bindings for
+    /// `organization_field` values. Unset passes values through as
+    /// organization names. Values naming no live organization are ignored.
+    pub organization_mapping: Option<String>,
+    /// Organization new OIDC-provisioned accounts join by default. Unset
+    /// uses the deployment default organization.
+    pub default_organization: Option<String>,
+    /// Create missing destination groups (tagged `source = 'oidc'`) instead
+    /// of logging and skipping the binding.
+    pub auto_create_groups: bool,
+    /// Suspend (deprovision) a returning user whose claims no longer match
+    /// any binding while previously synced grants exist. Never suspends a
+    /// site owner.
+    pub suspend_unassigned: bool,
+}
+
+impl Default for OidcGroupSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            group_mapping: None,
+            role_mapping: None,
+            organization_field: None,
+            organization_mapping: None,
+            default_organization: None,
+            auto_create_groups: true,
+            suspend_unassigned: false,
+        }
+    }
 }
 
 /// OIDC single sign-on settings.
@@ -682,6 +964,9 @@ pub struct OidcConfig {
     /// the client secret, which invalidates in-flight flows whenever the
     /// secret rotates.
     pub flow_cookie_key: Option<SecretString>,
+    /// Returning-user claim reconciliation (groups, organization
+    /// memberships, roles, suspension). Disabled by default.
+    pub group_sync: OidcGroupSyncConfig,
 }
 
 impl Default for OidcConfig {
@@ -711,6 +996,261 @@ impl Default for OidcConfig {
             prompt: None,
             offline_access: false,
             flow_cookie_key: None,
+            group_sync: OidcGroupSyncConfig::default(),
+        }
+    }
+}
+
+fn default_pkce_methods() -> Vec<String> {
+    vec!["S256".to_owned()]
+}
+
+/// SCIM 2.0 user-provisioning settings (RFC 7644 surface at
+/// `/api/v1/scim/v2`). The surface is header-authenticated: it activates
+/// only when `api_key` carries a token, mirroring the rule that an
+/// unconfigured deployment answers a helpful SCIM-shaped 404 instead of
+/// mounting a keyless directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ScimConfig {
+    /// Shared token the identity provider presents in `auth_header`.
+    /// Secret material: masked in debug output and rendered config.
+    pub api_key: SecretString,
+    /// Header carrying the shared token. The default `Authorization`
+    /// accepts the `Bearer <api-key>` scheme (and the bare token); any
+    /// other header name must carry the bare token exactly.
+    pub auth_header: String,
+    /// Organization the SCIM directory scopes to, by name or id. Unset
+    /// uses the deployment's default organization.
+    pub organization: Option<String>,
+    /// SCIM attribute path the username is derived from on create
+    /// (default `userName`). Supported: `userName`, `externalId`,
+    /// `name.formatted`, `name.givenName`, `name.familyName`,
+    /// `emails.value`.
+    pub username_attribute: Option<String>,
+}
+
+impl Default for ScimConfig {
+    fn default() -> Self {
+        Self {
+            api_key: SecretString::default(),
+            auth_header: "Authorization".to_owned(),
+            organization: None,
+            username_attribute: None,
+        }
+    }
+}
+
+/// Header rule for `scim.auth_header`: a non-empty HTTP field name of
+/// RFC 9110 token characters, bounded to keep the matcher table sane.
+#[must_use]
+pub fn is_valid_scim_auth_header(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Attribute-path rule for `scim.username_attribute`: the closed set of
+/// supported SCIM attribute paths. A typo fails at boot, not at the
+/// first create request.
+#[must_use]
+pub fn is_supported_scim_username_attribute(path: &str) -> bool {
+    matches!(
+        path,
+        "userName"
+            | "externalId"
+            | "name.formatted"
+            | "name.givenName"
+            | "name.familyName"
+            | "emails.value"
+    )
+}
+
+/// GitHub relying-party sign-in (`/api/v1/auth/github/*`). Distinct from
+/// `[external_auth]` repository linking: this section lets users *sign in*
+/// with a GitHub OAuth app. Absent means no GitHub sign-in.
+///
+/// Access control mirrors Coder's GitHub provider: sign-in is refused
+/// unless exactly one posture is declared — `allow_everyone = true`, a
+/// non-empty `allowed_organizations`, or a non-empty `allowed_teams` —
+/// and the server lane refuses to mount the routes otherwise (fail
+/// closed). The server must be able to dial the API base (github.com or
+/// the `enterprise_base_url` host); the base URL is operator-configured,
+/// never derived from request input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GithubSigninConfig {
+    /// OAuth app client id.
+    pub client_id: String,
+    /// OAuth app client secret. Secret material: masked everywhere.
+    pub client_secret: SecretString,
+    /// GitHub Enterprise Server base URL (e.g. `https://ghe.example.com`).
+    /// Unset targets github.com.
+    pub enterprise_base_url: Option<String>,
+    /// Registered callback URL. Unset derives `access_url` +
+    /// `/api/v1/auth/github/callback`.
+    pub redirect_url: Option<String>,
+    /// Allow unknown identities to create accounts on first login.
+    pub allow_signups: bool,
+    /// Admit every GitHub account that passes the email policy. Must be
+    /// explicitly set; combined with the allowlists it is the fallback.
+    pub allow_everyone: bool,
+    /// Organization logins whose active members may sign in.
+    pub allowed_organizations: Vec<String>,
+    /// Teams allowed to sign in, as `org/team-slug` entries. Consulted
+    /// only when the user already passed the organization gate.
+    pub allowed_teams: Vec<String>,
+    /// Offer GitHub's RFC 8628 device authorization for headless
+    /// clients (`/auth/github/device`). Off by default: it enlarges the
+    /// unauthenticated surface for deployments whose users only sign in
+    /// from a browser.
+    pub device_authorization: bool,
+    /// Cookie/MAC key for the sign-in flow state. Unset derives a key
+    /// from the client secret, which invalidates in-flight flows when
+    /// the secret rotates.
+    pub flow_cookie_key: Option<SecretString>,
+}
+
+impl Default for GithubSigninConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: SecretString::default(),
+            enterprise_base_url: None,
+            redirect_url: None,
+            allow_signups: true,
+            allow_everyone: false,
+            allowed_organizations: Vec::new(),
+            allowed_teams: Vec::new(),
+            device_authorization: false,
+            flow_cookie_key: None,
+        }
+    }
+}
+
+/// One administrator-configured external Git OAuth provider.
+///
+/// The JSON shape is modeled on Coder's `external-auth-providers` setting,
+/// but reuse is deliberately **not** drop-in: LibreDev names the REST base
+/// `api_base_url` (Coder: `api_url`) and the callback override
+/// `redirect_url` (Coder: `oauth_callback`), and adds its own optional
+/// keys (`app_install_url`, `app_installations_url`) and `type` values
+/// (`bitbucket-cloud`, `bitbucket-server`, `azure-devops`,
+/// `azure-devops-entra`). `deny_unknown_fields` is kept on purpose, so a
+/// Coder document containing only its own aliases fails at boot naming the
+/// key instead of being half-imported; migrating automation renames those
+/// keys once. `client_secret` uses [`SecretString`] and is always masked in
+/// debug and rendered config. Prefer
+/// `LIBREDEV_EXTERNAL_AUTH_PROVIDERS_FILE` with mode 0600 for secrets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExternalAuthConfig {
+    /// Stable provider identifier used by templates and CLI commands.
+    pub id: String,
+    /// Provider implementation: `github`, `gitlab`, `gitea`, `bitbucket-cloud`,
+    /// `bitbucket-server`, `azure-devops`, or `azure-devops-entra`.
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    /// OAuth client identifier.
+    pub client_id: String,
+    /// OAuth client secret. Public PKCE-only clients may leave this empty.
+    pub client_secret: SecretString,
+    /// OAuth authorization endpoint. Provider-specific defaults apply when empty.
+    pub auth_url: String,
+    /// OAuth token endpoint. Provider-specific defaults apply when empty.
+    pub token_url: String,
+    /// Authenticated-user/token validation endpoint.
+    pub validate_url: String,
+    /// Optional token revocation endpoint.
+    pub revoke_url: String,
+    /// Provider REST API base URL. App-installable provider types derive
+    /// their installation-discovery endpoint from this base when
+    /// `app_installations_url` is unset.
+    pub api_base_url: String,
+    /// Optional callback origin override. It must be same-origin with `access_url`.
+    pub redirect_url: Option<String>,
+    /// Optional additional restriction matched against normalized Git URLs.
+    pub regex: String,
+    /// Requested OAuth scopes. Provider-specific defaults apply when empty.
+    pub scopes: Vec<String>,
+    /// Human-readable provider name.
+    pub display_name: String,
+    /// Optional icon URL/path.
+    pub display_icon: String,
+    /// Disable refresh-token use and require interactive reauthentication at expiry.
+    pub no_refresh: bool,
+    /// Accepted PKCE methods. `S256` is preferred; an empty list disables PKCE.
+    pub code_challenge_methods_supported: Vec<String>,
+    /// Allow linking this provider through RFC 8628 device authorization
+    /// (useful on headless or browser-restricted setups). Requires
+    /// `device_code_url`, because the endpoint is provider-specific.
+    pub device_flow: bool,
+    /// Provider device-authorization endpoint, e.g.
+    /// `https://github.com/login/device/code`. Only used when `device_flow`
+    /// is enabled, where it is required.
+    pub device_code_url: String,
+    /// Installation-landing page for app-style provider installs (GitHub
+    /// Apps), e.g. `https://github.com/settings/installations`. Empty uses
+    /// the provider type's safe host default. Only app-installable provider
+    /// types (`github`) accept this key; setting it on any other type is a
+    /// startup configuration error, never a silent ignore. Validated through
+    /// the same HTTPS/userinfo/fragment host policy as the OAuth endpoints.
+    pub app_install_url: String,
+    /// Provider REST endpoint that lists the app installations reachable
+    /// with a linked user token, e.g.
+    /// `https://api.github.com/user/installations`. Empty derives
+    /// `<api_base_url>/user/installations` for app-installable provider
+    /// types. Like `app_install_url`, only app-installable types accept
+    /// this key and it follows the same endpoint host policy.
+    pub app_installations_url: String,
+    /// Allow loopback/RFC1918 provider endpoints and plain HTTP for self-managed
+    /// installations. Always-blocked addresses remain prohibited. Default false.
+    pub allow_private_networks: bool,
+}
+
+impl Default for ExternalAuthConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            provider_type: String::new(),
+            client_id: String::new(),
+            client_secret: SecretString::default(),
+            auth_url: String::new(),
+            token_url: String::new(),
+            validate_url: String::new(),
+            revoke_url: String::new(),
+            api_base_url: String::new(),
+            redirect_url: None,
+            regex: String::new(),
+            scopes: Vec::new(),
+            display_name: String::new(),
+            display_icon: String::new(),
+            no_refresh: false,
+            code_challenge_methods_supported: default_pkce_methods(),
+            device_flow: false,
+            device_code_url: String::new(),
+            app_install_url: String::new(),
+            app_installations_url: String::new(),
+            allow_private_networks: false,
         }
     }
 }
@@ -729,6 +1269,14 @@ pub struct SmtpConfig {
     pub password: Option<SecretString>,
     /// From address.
     pub from: Option<String>,
+    /// Require STARTTLS before authentication or message transmission.
+    /// When true, a server without STARTTLS is an error, never a plaintext
+    /// fallback.
+    pub start_tls: bool,
+    /// Optional TLS hostname override. Defaults to `host`.
+    pub tls_server_name: Option<String>,
+    /// Optional additional CA bundle for STARTTLS certificate verification.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl Default for SmtpConfig {
@@ -739,8 +1287,36 @@ impl Default for SmtpConfig {
             username: None,
             password: None,
             from: None,
+            start_tls: false,
+            tls_server_name: None,
+            ca_file: None,
         }
     }
+}
+
+/// Outbound notification webhook. `SecretString` keeps endpoint userinfo out
+/// of debug and serialized configuration output.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebhookConfig {
+    /// HTTP(S) endpoint receiving notification JSON POSTs.
+    pub endpoint: SecretString,
+}
+
+/// Web Push voluntary application server identification (VAPID).
+///
+/// The private key is secret and is masked by [`SecretString`]. Operators can
+/// supply a stable keypair here; otherwise the server generates one and stores
+/// only its encrypted private half in the database.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WebpushConfig {
+    /// Base64url-encoded uncompressed P-256 public key.
+    pub vapid_public_key: String,
+    /// Base64url-encoded 32-byte P-256 private scalar.
+    pub vapid_private_key: SecretString,
+    /// Optional contact URI (`mailto:` or `https:`) for the VAPID `sub` claim.
+    pub vapid_subject: Option<String>,
 }
 
 /// Operator-owned tracing settings. Exporter endpoint, TLS, authentication,
@@ -874,6 +1450,232 @@ impl Default for AgentConfig {
     }
 }
 
+/// Default audit-log retention window, in days.
+pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: u64 = 90;
+
+/// Default inactive-account sweeper cadence, in hours. Only used once an
+/// operator enables dormancy marking with a non-zero `activity.inactive_after`.
+pub const DEFAULT_INACTIVITY_SWEEP_INTERVAL_HOURS: u64 = 6;
+
+/// Smallest safe inactivity threshold. Sub-day thresholds would mark
+/// legitimate daily users dormant after a single missed day, so values
+/// below one full day are refused at validation (the zero value stays
+/// legal and means "disabled").
+pub const MIN_INACTIVITY_THRESHOLD_SECS: u64 = 24 * 60 * 60;
+
+/// Smallest safe sweeper cadence. A tick faster than one minute would turn
+/// the deployment-wide dormancy sweep into a scan loop.
+pub const MIN_INACTIVITY_SWEEP_INTERVAL_SECS: u64 = 60;
+
+/// Smallest safe grace window after an API key's expiry before the purge
+/// sweep may hard-delete it. The expired-credential window is operationally
+/// useful (owners recognize and clean up their own stale tokens), so a
+/// purge that deletes the moment `expires_at` passes is refused; the zero
+/// value stays legal and means "disabled".
+pub const MIN_EXPIRED_API_KEY_GRACE_SECS: u64 = 60 * 60;
+
+/// Smallest safe `workspace_usage_pings` retention window. The rollup folds
+/// at most one catch-up window (3600 s) per tick, so a purge bound behind a
+/// shorter window could outrun an outage-delayed fold's forensic trail; one
+/// hour keeps at least a full catch-up step of raw pings on disk alongside
+/// the durable watermark clamp. Zero stays legal and means "disabled".
+pub const MIN_USAGE_PING_RETENTION_SECS: u64 = 60 * 60;
+
+/// Smallest safe historical agent-log retention window. Superseded-build
+/// agent logs are troubleshooting material, so even opted-in fleet cleanup
+/// keeps at least a full day of them; zero stays legal and means "disabled".
+pub const MIN_AGENT_LOG_RETENTION_SECS: u64 = 24 * 60 * 60;
+
+/// Database log-retention windows. A zero duration disables purging for that
+/// log type and keeps its rows indefinitely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RetentionConfig {
+    /// Maximum age of rows in `audit_logs`.
+    #[serde(with = "serde_str::duration_secs")]
+    pub audit_logs: Duration,
+    /// Maximum age of rows in `connection_logs`. Disabled by default so
+    /// enabling audit retention does not introduce connection-log deletion.
+    #[serde(with = "serde_str::duration_secs")]
+    pub connection_logs: Duration,
+    /// Grace kept on an API key after its `expires_at` before the bounded
+    /// purge sweep hard-deletes the row. Zero (the default) disables expired
+    /// key purging entirely and keeps expired rows indefinitely; revoked
+    /// rows are never in this sweep's scope (they are the revoke audit
+    /// trail and stay unusable in place).
+    #[serde(with = "serde_str::duration_secs")]
+    pub expired_api_keys_grace: Duration,
+    /// Maximum age of rolled-up rows in `workspace_usage_pings`. Zero (the
+    /// default) keeps pings forever; when set, the bounded HA sweep deletes
+    /// only rows both older than this window *and* durably covered by the
+    /// usage-rollup watermark (unrolled rows can never be deleted, and one
+    /// attribution predecessor per workspace survives at the deletion
+    /// boundary). Never implied by audit-log retention.
+    #[serde(with = "serde_str::duration_secs")]
+    pub usage_pings: Duration,
+    /// Maximum age of historical rows in `workspace_agent_logs` belonging to
+    /// disconnected agents on superseded builds. Zero (the default) keeps
+    /// agent logs forever; when set, the bounded HA sweep deletes only rows
+    /// past this window from agents whose workspace already has a newer
+    /// build — the latest build's logs and every live agent's logs always
+    /// stay. Never implied by any other retention window, and never coupled
+    /// to the per-agent `logs_overflowed` byte cap.
+    #[serde(with = "serde_str::duration_secs")]
+    pub agent_logs: Duration,
+}
+
+impl Default for RetentionConfig {
+    #[allow(clippy::duration_suboptimal_units)]
+    fn default() -> Self {
+        Self {
+            audit_logs: Duration::from_secs(DEFAULT_AUDIT_LOG_RETENTION_DAYS * 24 * 60 * 60),
+            connection_logs: Duration::ZERO,
+            expired_api_keys_grace: Duration::ZERO,
+            usage_pings: Duration::ZERO,
+            agent_logs: Duration::ZERO,
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// Whether at least one audit/connection log type has an enabled
+    /// retention window. The usage-ping and agent-log windows are tracked
+    /// apart from this because each deletion surface is its own explicit
+    /// opt-in (the sweeps never bundle).
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.audit_logs.is_zero() || !self.connection_logs.is_zero()
+    }
+
+    /// Whether the expired-API-key purge sweep is enabled. Tracked apart
+    /// from [`Self::enabled`] because credential retention is an explicit
+    /// opt-in beside (never bundled with) log retention.
+    #[must_use]
+    pub fn expired_api_keys_enabled(&self) -> bool {
+        !self.expired_api_keys_grace.is_zero()
+    }
+
+    /// Whether the bounded usage-ping purge sweep is enabled. Its own
+    /// opt-in: no other retention window implies ping deletion.
+    #[must_use]
+    pub const fn usage_pings_enabled(&self) -> bool {
+        !self.usage_pings.is_zero()
+    }
+
+    /// Whether the bounded historical agent-log retention sweep is enabled.
+    /// Its own opt-in: neither log retention nor the per-agent overflow cap
+    /// implies agent-log deletion.
+    #[must_use]
+    pub const fn agent_logs_enabled(&self) -> bool {
+        !self.agent_logs.is_zero()
+    }
+}
+
+/// Account-activity (dormancy) sweep knobs. The inactive-account sweeper
+/// marks an active human account `dormant` once its real activity timestamp
+/// (`users.last_seen_at`, advanced by session issuance and the hourly
+/// authenticated credential touch) falls older than `inactive_after`.
+/// System actors, service accounts, and suspended accounts are never
+/// touched, and a dormancy transition never revokes sessions; a later
+/// sign-in reactivates the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ActivityConfig {
+    /// How long without observed activity marks an active human account
+    /// dormant. Zero (the default) disables the sweeper; when set it must
+    /// be at least [`MIN_INACTIVITY_THRESHOLD_SECS`].
+    #[serde(with = "serde_str::duration_secs")]
+    pub inactive_after: Duration,
+    /// Sweep cadence of the HA-coordinated dormancy worker. Only read when
+    /// the sweeper is enabled; validated against
+    /// [`MIN_INACTIVITY_SWEEP_INTERVAL_SECS`].
+    #[serde(with = "serde_str::duration_secs")]
+    pub sweep_interval: Duration,
+}
+
+impl Default for ActivityConfig {
+    #[allow(clippy::duration_suboptimal_units)]
+    fn default() -> Self {
+        Self {
+            inactive_after: Duration::ZERO,
+            sweep_interval: Duration::from_secs(DEFAULT_INACTIVITY_SWEEP_INTERVAL_HOURS * 60 * 60),
+        }
+    }
+}
+
+impl ActivityConfig {
+    /// Whether inactive-account dormancy marking is enabled.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.inactive_after.is_zero()
+    }
+}
+
+/// Audit export sink configuration.
+///
+/// Stdout behavior: every recorder assembly registers a JSON-lines stdout
+/// exporter by default, so an unconfigured deployment appends each audit
+/// event to the process stdout (one JSON object per line) in addition to
+/// persisting it in `audit_logs`. Setting `disable_stdout = true` removes
+/// that sink; the database trail is never affected. Use it when a log
+/// collector would otherwise double-record the stream.
+///
+/// Webhook behavior: `[audit.webhook]` adds a second sink, it never
+/// replaces stdout. Events are `POST`ed as `{"events":[...]}` JSON signed
+/// with `x-libredev-signature: sha256=<HMAC-SHA256>` over
+/// `"<timestamp>.<body>"`. In durable assemblies the export rides the
+/// transactional outbox: the dispatcher retries failed deliveries with
+/// exponential backoff (at-least-once, in order), so a webhook outage
+/// delays delivery without losing events; stdout failures never block the
+/// audit trail either way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditConfig {
+    /// Suppress the JSON-lines stdout exporter. The database trail and any
+    /// webhook export keep working.
+    pub disable_stdout: bool,
+    /// Configured signed webhook delivery. Absent means no HTTP delivery.
+    pub webhook: Option<AuditWebhookConfig>,
+}
+
+/// Signed webhook delivery of audit events, mirroring the server-side
+/// `WebhookAuditor` defaults: batched JSON POSTs, HMAC-SHA256 signatures,
+/// and exponential-backoff retries per batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditWebhookConfig {
+    /// HTTP(S) endpoint receiving signed event batches. Secret because
+    /// endpoints commonly embed access tokens.
+    pub endpoint: SecretString,
+    /// HMAC-SHA256 signing key; required whenever `[audit.webhook]` is set.
+    pub signing_key: SecretString,
+    /// Maximum events per HTTP request.
+    pub batch_size: usize,
+    /// Maximum attempts per batch, including the first request; subsequent
+    /// delays double.
+    pub max_attempts: u32,
+    /// Delay before the first retry, in milliseconds.
+    #[serde(with = "serde_str::duration_millis")]
+    pub initial_backoff: Duration,
+    /// Allow loopback, private, and carrier-grade NAT destinations. Link-local
+    /// and metadata addresses remain blocked, and plain HTTP is accepted only
+    /// in this explicit mode.
+    pub allow_private_networks: bool,
+}
+
+impl Default for AuditWebhookConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: SecretString::default(),
+            signing_key: SecretString::default(),
+            batch_size: 100,
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(100),
+            allow_private_networks: false,
+        }
+    }
+}
+
 /// First-run behavior before any administrator exists.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -928,7 +1730,12 @@ impl Default for ServerConfig {
             provisioner: ProvisionerConfig::default(),
             edge: EdgeConfig::default(),
             oidc: None,
+            scim: None,
+            github_signin: None,
+            external_auth: Vec::new(),
             smtp: None,
+            webhook: None,
+            webpush: None,
             tracing: TracingConfig::default(),
             log: LogConfig::default(),
             tls: None,
@@ -937,6 +1744,9 @@ impl Default for ServerConfig {
             session: SessionConfig::default(),
             token: TokenConfig::default(),
             agent: AgentConfig::default(),
+            retention: RetentionConfig::default(),
+            activity: ActivityConfig::default(),
+            audit: AuditConfig::default(),
             mfa: MfaConfig::default(),
             initial_setup: InitialSetupConfig::default(),
             devcontainers_enabled: false,
@@ -954,12 +1764,17 @@ impl Default for ServerConfig {
             devcontainers_child_memory_default_mb: 0,
             devcontainers_child_memory_max_mb: 0,
             devcontainers_agent_binary: None,
+            external_agent_binary_dir: None,
+            template_builder_enabled: false,
             secret_key: None,
             ephemeral: false,
             dangerous_disable_rate_limits: false,
             dangerous_ephemeral_auth: false,
             migrate_never: false,
             path_apps: false,
+            disable_password_auth: false,
+            disable_user_secret_file_path: false,
+            token_handler_allowlist: TokenHandlerAllowlist::default(),
         }
     }
 }
@@ -1173,6 +1988,47 @@ const fn secret_binding(
     }
 }
 
+/// A structured option whose contents can include credentials. Parse failures
+/// redact the complete input rather than risking a reflected client secret.
+const fn secret_config_binding(
+    flag: &'static str,
+    env: &'static str,
+    toml: &'static str,
+    set: fn(&mut ServerConfig, &str) -> Result<(), String>,
+) -> Override {
+    Override {
+        flag,
+        env,
+        toml,
+        flag_aliases: &[],
+        env_aliases: &[],
+        read_file: false,
+        flag_file: false,
+        secret: true,
+        set,
+    }
+}
+
+/// An environment-only structured-secret file. Direct environment values win
+/// over the file, and the file must not be group/other accessible.
+const fn secret_file_binding(
+    flag: &'static str,
+    env: &'static str,
+    set: fn(&mut ServerConfig, &str) -> Result<(), String>,
+) -> Override {
+    Override {
+        flag,
+        env,
+        toml: "",
+        flag_aliases: &[],
+        env_aliases: &[],
+        read_file: true,
+        flag_file: false,
+        secret: true,
+        set,
+    }
+}
+
 /// A flag/env whose value is a path; the engine enforces secret-file
 /// permissions, reads, and trims before calling `set`.
 const fn flag_file_binding(
@@ -1197,12 +2053,43 @@ fn oidc_mut(config: &mut ServerConfig) -> &mut OidcConfig {
     config.oidc.get_or_insert_with(OidcConfig::default)
 }
 
+fn scim_mut(config: &mut ServerConfig) -> &mut ScimConfig {
+    config.scim.get_or_insert_with(ScimConfig::default)
+}
+
 fn tls_mut(config: &mut ServerConfig) -> &mut TlsConfig {
     config.tls.get_or_insert_with(TlsConfig::default)
 }
 
 fn smtp_mut(config: &mut ServerConfig) -> &mut SmtpConfig {
     config.smtp.get_or_insert_with(SmtpConfig::default)
+}
+
+fn webhook_mut(config: &mut ServerConfig) -> &mut WebhookConfig {
+    config.webhook.get_or_insert_with(WebhookConfig::default)
+}
+
+fn webpush_mut(config: &mut ServerConfig) -> &mut WebpushConfig {
+    config.webpush.get_or_insert_with(WebpushConfig::default)
+}
+
+fn audit_webhook_mut(config: &mut ServerConfig) -> &mut AuditWebhookConfig {
+    config
+        .audit
+        .webhook
+        .get_or_insert_with(AuditWebhookConfig::default)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn set_audit_webhook_endpoint(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    audit_webhook_mut(config).endpoint = SecretString::new(value);
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn set_audit_webhook_signing_key(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    audit_webhook_mut(config).signing_key = SecretString::new(value);
+    Ok(())
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -1214,6 +2101,30 @@ fn set_pg_url(config: &mut ServerConfig, value: &str) -> Result<(), String> {
 #[allow(clippy::unnecessary_wraps)]
 fn set_oidc_secret(config: &mut ServerConfig, value: &str) -> Result<(), String> {
     oidc_mut(config).client_secret = SecretString::new(value);
+    Ok(())
+}
+
+fn github_signin_mut(config: &mut ServerConfig) -> &mut GithubSigninConfig {
+    config
+        .github_signin
+        .get_or_insert_with(GithubSigninConfig::default)
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn set_github_signin_secret(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    github_signin_mut(config).client_secret = SecretString::new(value);
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn set_github_signin_flow_key(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    github_signin_mut(config).flow_cookie_key = Some(SecretString::new(value));
+    Ok(())
+}
+
+fn set_external_auth_providers(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    config.external_auth = serde_json::from_str(value)
+        .map_err(|_| "expected a JSON array of external auth provider objects".to_owned())?;
     Ok(())
 }
 
@@ -1233,6 +2144,15 @@ fn set_provisioner_psk(config: &mut ServerConfig, value: &str) -> Result<(), Str
 /// and `apply_binding` additionally masks the value for secret bindings.
 fn set_secret_key(config: &mut ServerConfig, value: &str) -> Result<(), String> {
     config.secret_key = Some(SecretKey::parse(value).map_err(|error| error.to_string())?);
+    Ok(())
+}
+
+fn set_token_handler_allowlist(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    config.token_handler_allowlist =
+        TokenHandlerAllowlist::new(parse_strings(value)).map_err(|_| {
+            "token handler allowlist must contain absolute custom-protocol URLs without credentials"
+                .to_owned()
+        })?;
     Ok(())
 }
 
@@ -1408,6 +2328,12 @@ const OVERRIDES: &[Override] = &[
         c.access_url = Some(parse_value(v)?);
         Ok(())
     }),
+    secret_config_binding(
+        "token-handler-allowlist",
+        "LIBREDEV_TOKEN_HANDLER_ALLOWLIST",
+        "token_handler_allowlist",
+        set_token_handler_allowlist,
+    ),
     aliased(
         "wildcard-access-url",
         "LIBREDEV_WILDCARD_ACCESS_URL",
@@ -1693,6 +2619,27 @@ const OVERRIDES: &[Override] = &[
         set_provisioner_psk,
     ),
     binding(
+        "provisioner-hung-after",
+        "LIBREDEV_PROVISIONER_HUNG_AFTER",
+        "provisioner.hung_after",
+        |c, v| set_duration_secs(&mut c.provisioner.hung_after, v),
+    ),
+    binding(
+        "provisioner-pending-after",
+        "LIBREDEV_PROVISIONER_PENDING_AFTER",
+        "provisioner.pending_after",
+        |c, v| set_duration_secs(&mut c.provisioner.pending_after, v),
+    ),
+    binding(
+        "provisioner-timeout-batch-limit",
+        "LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT",
+        "provisioner.batch_limit",
+        |c, v| {
+            c.provisioner.batch_limit = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
         "edge-healthcheck-address",
         "LIBREDEV_EDGE_HEALTHCHECK_ADDRESS",
         "edge.healthcheck_address",
@@ -1733,6 +2680,139 @@ const OVERRIDES: &[Override] = &[
         &[],
         &[],
         set_oidc_secret,
+    ),
+    secret_config_binding(
+        "scim-api-key",
+        "LIBREDEV_SCIM_API_KEY",
+        "scim.api_key",
+        |c, v| {
+            scim_mut(c).api_key = SecretString::new(v);
+            Ok(())
+        },
+    ),
+    secret_file_binding("scim-api-key-file", "LIBREDEV_SCIM_API_KEY_FILE", |c, v| {
+        scim_mut(c).api_key = SecretString::new(v);
+        Ok(())
+    }),
+    binding(
+        "scim-auth-header",
+        "LIBREDEV_SCIM_AUTH_HEADER",
+        "scim.auth_header",
+        |c, v| {
+            v.clone_into(&mut scim_mut(c).auth_header);
+            Ok(())
+        },
+    ),
+    binding(
+        "scim-organization",
+        "LIBREDEV_SCIM_ORGANIZATION",
+        "scim.organization",
+        |c, v| {
+            scim_mut(c).organization = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "scim-username-attribute",
+        "LIBREDEV_SCIM_USERNAME_ATTRIBUTE",
+        "scim.username_attribute",
+        |c, v| {
+            scim_mut(c).username_attribute = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-client-id",
+        "LIBREDEV_GITHUB_SIGNIN_CLIENT_ID",
+        "github_signin.client_id",
+        |c, v| {
+            v.clone_into(&mut github_signin_mut(c).client_id);
+            Ok(())
+        },
+    ),
+    secret_binding(
+        "github-signin-client-secret",
+        "LIBREDEV_GITHUB_SIGNIN_CLIENT_SECRET",
+        set_github_signin_secret,
+    ),
+    secret_file_binding(
+        "github-signin-client-secret-file",
+        "LIBREDEV_GITHUB_SIGNIN_CLIENT_SECRET_FILE",
+        set_github_signin_secret,
+    ),
+    binding(
+        "github-signin-enterprise-base-url",
+        "LIBREDEV_GITHUB_SIGNIN_ENTERPRISE_BASE_URL",
+        "github_signin.enterprise_base_url",
+        |c, v| {
+            github_signin_mut(c).enterprise_base_url = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-redirect-url",
+        "LIBREDEV_GITHUB_SIGNIN_REDIRECT_URL",
+        "github_signin.redirect_url",
+        |c, v| {
+            github_signin_mut(c).redirect_url = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-allow-signups",
+        "LIBREDEV_GITHUB_SIGNIN_ALLOW_SIGNUPS",
+        "github_signin.allow_signups",
+        |c, v| {
+            github_signin_mut(c).allow_signups = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-allow-everyone",
+        "LIBREDEV_GITHUB_SIGNIN_ALLOW_EVERYONE",
+        "github_signin.allow_everyone",
+        |c, v| {
+            github_signin_mut(c).allow_everyone = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-allowed-organizations",
+        "LIBREDEV_GITHUB_SIGNIN_ALLOWED_ORGANIZATIONS",
+        "github_signin.allowed_organizations",
+        |c, v| {
+            github_signin_mut(c).allowed_organizations = parse_strings(v);
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-allowed-teams",
+        "LIBREDEV_GITHUB_SIGNIN_ALLOWED_TEAMS",
+        "github_signin.allowed_teams",
+        |c, v| {
+            github_signin_mut(c).allowed_teams = parse_strings(v);
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-device-authorization",
+        "LIBREDEV_GITHUB_SIGNIN_DEVICE_AUTHORIZATION",
+        "github_signin.device_authorization",
+        |c, v| {
+            github_signin_mut(c).device_authorization = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "github-signin-flow-cookie-key",
+        "LIBREDEV_GITHUB_SIGNIN_FLOW_COOKIE_KEY",
+        "github_signin.flow_cookie_key",
+        set_github_signin_flow_key,
+    ),
+    flag_file_binding(
+        "github-signin-flow-cookie-key-file",
+        "LIBREDEV_GITHUB_SIGNIN_FLOW_COOKIE_KEY_FILE",
+        set_github_signin_flow_key,
     ),
     binding(
         "oidc-redirect-url",
@@ -1888,6 +2968,89 @@ const OVERRIDES: &[Override] = &[
         "LIBREDEV_OIDC_FLOW_COOKIE_KEY_FILE",
         set_oidc_flow_cookie_key,
     ),
+    binding(
+        "oidc-group-sync",
+        "LIBREDEV_OIDC_GROUP_SYNC",
+        "oidc.group_sync.enabled",
+        |c, v| {
+            oidc_mut(c).group_sync.enabled = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-group-sync-group-mapping",
+        "LIBREDEV_OIDC_GROUP_SYNC_GROUP_MAPPING",
+        "oidc.group_sync.group_mapping",
+        |c, v| {
+            oidc_mut(c).group_sync.group_mapping = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-group-sync-role-mapping",
+        "LIBREDEV_OIDC_GROUP_SYNC_ROLE_MAPPING",
+        "oidc.group_sync.role_mapping",
+        |c, v| {
+            oidc_mut(c).group_sync.role_mapping = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-organization-field",
+        "LIBREDEV_OIDC_ORGANIZATION_FIELD",
+        "oidc.group_sync.organization_field",
+        |c, v| {
+            oidc_mut(c).group_sync.organization_field = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-organization-mapping",
+        "LIBREDEV_OIDC_ORGANIZATION_MAPPING",
+        "oidc.group_sync.organization_mapping",
+        |c, v| {
+            oidc_mut(c).group_sync.organization_mapping = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-default-organization",
+        "LIBREDEV_OIDC_DEFAULT_ORGANIZATION",
+        "oidc.group_sync.default_organization",
+        |c, v| {
+            oidc_mut(c).group_sync.default_organization = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-group-sync-auto-create-groups",
+        "LIBREDEV_OIDC_GROUP_SYNC_AUTO_CREATE_GROUPS",
+        "oidc.group_sync.auto_create_groups",
+        |c, v| {
+            oidc_mut(c).group_sync.auto_create_groups = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-group-sync-suspend-unassigned",
+        "LIBREDEV_OIDC_GROUP_SYNC_SUSPEND_UNASSIGNED",
+        "oidc.group_sync.suspend_unassigned",
+        |c, v| {
+            oidc_mut(c).group_sync.suspend_unassigned = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    secret_config_binding(
+        "external-auth-providers",
+        "LIBREDEV_EXTERNAL_AUTH_PROVIDERS",
+        "external_auth",
+        set_external_auth_providers,
+    ),
+    secret_file_binding(
+        "external-auth-providers-file",
+        "LIBREDEV_EXTERNAL_AUTH_PROVIDERS_FILE",
+        set_external_auth_providers,
+    ),
     binding("smtp-host", "LIBREDEV_SMTP_HOST", "smtp.host", |c, v| {
         v.clone_into(&mut smtp_mut(c).host);
         Ok(())
@@ -1928,6 +3091,77 @@ const OVERRIDES: &[Override] = &[
         smtp_mut(c).from = Some(v.to_owned());
         Ok(())
     }),
+    binding(
+        "smtp-start-tls",
+        "LIBREDEV_SMTP_START_TLS",
+        "smtp.start_tls",
+        |c, v| {
+            smtp_mut(c).start_tls = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "smtp-tls-server-name",
+        "LIBREDEV_SMTP_TLS_SERVER_NAME",
+        "smtp.tls_server_name",
+        |c, v| {
+            smtp_mut(c).tls_server_name = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "smtp-ca-file",
+        "LIBREDEV_SMTP_CA_FILE",
+        "smtp.ca_file",
+        |c, v| {
+            smtp_mut(c).ca_file = Some(PathBuf::from(v));
+            Ok(())
+        },
+    ),
+    secret_config_binding(
+        "webhook-endpoint",
+        "LIBREDEV_WEBHOOK_ENDPOINT",
+        "webhook.endpoint",
+        |c, v| {
+            webhook_mut(c).endpoint = SecretString::new(v);
+            Ok(())
+        },
+    ),
+    binding(
+        "webpush-vapid-public-key",
+        "LIBREDEV_WEBPUSH_VAPID_PUBLIC_KEY",
+        "webpush.vapid_public_key",
+        |c, v| {
+            v.clone_into(&mut webpush_mut(c).vapid_public_key);
+            Ok(())
+        },
+    ),
+    secret_config_binding(
+        "webpush-vapid-private-key",
+        "LIBREDEV_WEBPUSH_VAPID_PRIVATE_KEY",
+        "webpush.vapid_private_key",
+        |c, v| {
+            webpush_mut(c).vapid_private_key = SecretString::new(v);
+            Ok(())
+        },
+    ),
+    secret_file_binding(
+        "webpush-vapid-private-key-file",
+        "LIBREDEV_WEBPUSH_VAPID_PRIVATE_KEY_FILE",
+        |c, v| {
+            webpush_mut(c).vapid_private_key = SecretString::new(v);
+            Ok(())
+        },
+    ),
+    binding(
+        "webpush-vapid-subject",
+        "LIBREDEV_WEBPUSH_VAPID_SUBJECT",
+        "webpush.vapid_subject",
+        |c, v| {
+            webpush_mut(c).vapid_subject = Some(v.to_owned());
+            Ok(())
+        },
+    ),
     binding(
         "trace-enable",
         "LIBREDEV_TRACE_ENABLE",
@@ -2088,6 +3322,112 @@ const OVERRIDES: &[Override] = &[
         |c, v| set_duration_secs(&mut c.agent.token_ttl, v),
     ),
     binding(
+        "audit-logs-retention",
+        "LIBREDEV_AUDIT_LOGS_RETENTION",
+        "retention.audit_logs",
+        |c, v| set_duration_secs(&mut c.retention.audit_logs, v),
+    ),
+    binding(
+        "audit-disable-stdout",
+        "LIBREDEV_AUDIT_DISABLE_STDOUT",
+        "audit.disable_stdout",
+        |c, v| {
+            c.audit.disable_stdout = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    secret_config_binding(
+        "audit-webhook-endpoint",
+        "LIBREDEV_AUDIT_WEBHOOK_ENDPOINT",
+        "audit.webhook.endpoint",
+        set_audit_webhook_endpoint,
+    ),
+    secret_file_binding(
+        "audit-webhook-endpoint-file",
+        "LIBREDEV_AUDIT_WEBHOOK_ENDPOINT_FILE",
+        set_audit_webhook_endpoint,
+    ),
+    secret_config_binding(
+        "audit-webhook-signing-key",
+        "LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY",
+        "audit.webhook.signing_key",
+        set_audit_webhook_signing_key,
+    ),
+    secret_file_binding(
+        "audit-webhook-signing-key-file",
+        "LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY_FILE",
+        set_audit_webhook_signing_key,
+    ),
+    binding(
+        "audit-webhook-batch-size",
+        "LIBREDEV_AUDIT_WEBHOOK_BATCH_SIZE",
+        "audit.webhook.batch_size",
+        |c, v| {
+            audit_webhook_mut(c).batch_size = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "audit-webhook-max-attempts",
+        "LIBREDEV_AUDIT_WEBHOOK_MAX_ATTEMPTS",
+        "audit.webhook.max_attempts",
+        |c, v| {
+            audit_webhook_mut(c).max_attempts = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "audit-webhook-initial-backoff",
+        "LIBREDEV_AUDIT_WEBHOOK_INITIAL_BACKOFF",
+        "audit.webhook.initial_backoff",
+        |c, v| set_duration(&mut audit_webhook_mut(c).initial_backoff, v),
+    ),
+    binding(
+        "audit-webhook-allow-private-networks",
+        "LIBREDEV_AUDIT_WEBHOOK_ALLOW_PRIVATE_NETWORKS",
+        "audit.webhook.allow_private_networks",
+        |c, v| {
+            audit_webhook_mut(c).allow_private_networks = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "connection-logs-retention",
+        "LIBREDEV_CONNECTION_LOGS_RETENTION",
+        "retention.connection_logs",
+        |c, v| set_duration_secs(&mut c.retention.connection_logs, v),
+    ),
+    binding(
+        "expired-api-keys-grace",
+        "LIBREDEV_EXPIRED_API_KEYS_GRACE",
+        "retention.expired_api_keys_grace",
+        |c, v| set_duration_secs(&mut c.retention.expired_api_keys_grace, v),
+    ),
+    binding(
+        "usage-pings-retention",
+        "LIBREDEV_USAGE_PINGS_RETENTION",
+        "retention.usage_pings",
+        |c, v| set_duration_secs(&mut c.retention.usage_pings, v),
+    ),
+    binding(
+        "agent-logs-retention",
+        "LIBREDEV_AGENT_LOGS_RETENTION",
+        "retention.agent_logs",
+        |c, v| set_duration_secs(&mut c.retention.agent_logs, v),
+    ),
+    binding(
+        "user-inactivity-threshold",
+        "LIBREDEV_USER_INACTIVITY_THRESHOLD",
+        "activity.inactive_after",
+        |c, v| set_duration_secs(&mut c.activity.inactive_after, v),
+    ),
+    binding(
+        "user-inactivity-sweep-interval",
+        "LIBREDEV_USER_INACTIVITY_SWEEP_INTERVAL",
+        "activity.sweep_interval",
+        |c, v| set_duration_secs(&mut c.activity.sweep_interval, v),
+    ),
+    binding(
         "devcontainers-enabled",
         "LIBREDEV_DEVCONTAINERS_ENABLED",
         "devcontainers_enabled",
@@ -2187,6 +3527,24 @@ const OVERRIDES: &[Override] = &[
         },
     ),
     binding(
+        "external-agent-binary-dir",
+        "LIBREDEV_EXTERNAL_AGENT_BINARY_DIR",
+        "external_agent_binary_dir",
+        |c, v| {
+            c.external_agent_binary_dir = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "template-builder-enabled",
+        "LIBREDEV_TEMPLATE_BUILDER_ENABLED",
+        "template_builder_enabled",
+        |c, v| {
+            c.template_builder_enabled = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
         "require-mfa",
         "LIBREDEV_REQUIRE_MFA",
         "mfa.require_mfa",
@@ -2264,6 +3622,24 @@ const OVERRIDES: &[Override] = &[
         c.path_apps = parse_value(v)?;
         Ok(())
     }),
+    binding(
+        "disable-password-auth",
+        "LIBREDEV_DISABLE_PASSWORD_AUTH",
+        "disable_password_auth",
+        |c, v| {
+            c.disable_password_auth = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "disable-user-secret-file-path",
+        "LIBREDEV_DISABLE_USER_SECRET_FILE_PATH",
+        "disable_user_secret_file_path",
+        |c, v| {
+            c.disable_user_secret_file_path = parse_value(v)?;
+            Ok(())
+        },
+    ),
 ];
 
 const CONFIG_ENV: &str = "LIBREDEV_CONFIG";
@@ -2867,6 +4243,9 @@ fn apply_binding(
     let file_value;
     let raw = if binding.read_file {
         let path = PathBuf::from(value);
+        if binding.secret {
+            check_secret_file_mode(&path, key)?;
+        }
         file_value = std::fs::read_to_string(&path)
             .map_err(|source| ConfigError::Io { path, source })?
             .trim()
@@ -3060,6 +4439,14 @@ impl ServerConfig {
 
     /// Validate the assembled configuration, reporting all problems together.
     ///
+    /// The deployment policy switches `disable_password_auth` and
+    /// `disable_user_secret_file_path` are validated at parse time in every
+    /// layer (strict bool parsing for flags and env vars, the TOML schema
+    /// for files) and deliberately have no cross-field rules here: each
+    /// stands alone, neither implies the other, and neither may change the
+    /// `initial_setup` bootstrap policy, so every combination validates.
+    /// Enforcement lanes own runtime behavior behind each flag.
+    ///
     /// # Errors
     ///
     /// Returns [`ConfigError::Validation`] when values are inconsistent.
@@ -3075,6 +4462,9 @@ impl ServerConfig {
             "wildcard_access_url",
             &mut problems,
         );
+        if self.token_handler_allowlist.validate().is_err() {
+            problems.push("token_handler_allowlist contains an invalid entry".to_owned());
+        }
         if let Some(url) = &self.wildcard_access_url
             && url.host_str().is_none()
         {
@@ -3101,8 +4491,76 @@ impl ServerConfig {
         if self.mesh.enable && self.mesh.wireguard_port == 0 {
             problems.push("mesh.wireguard_port must not be 0 while mesh.enable is true".to_owned());
         }
+        // Job timeout reaper knobs (reports/provisioner-job-timeout-reaper.md):
+        // zero is the documented disable for each arm, so 0 always
+        // validates; a negative batch limit is a typo, not an intent to
+        // disable (0 does that). The duration arms cannot go negative —
+        // every layer parses unsigned whole seconds.
+        if self.provisioner.batch_limit < 0 {
+            problems.push(
+                "provisioner.batch_limit must not be negative (0 disables the job timeout detector)"
+                    .to_owned(),
+            );
+        }
         if self.health.check_threshold_database.is_zero() {
             problems.push("health.check_threshold_database must not be zero".to_owned());
+        }
+
+        // Identity-lifecycle sweeps: the zero value on each window means
+        // "disabled" and always validates; an enabled window must clear its
+        // safety floor so a typo cannot sweep accounts dormant or delete
+        // freshly expired credentials on the next tick.
+        if self.activity.enabled() {
+            let floor = std::time::Duration::from_secs(MIN_INACTIVITY_THRESHOLD_SECS);
+            if self.activity.inactive_after < floor {
+                problems.push(format!(
+                    "activity.inactive_after must be zero (disabled) or at least {floor:?} \
+                     (MIN_INACTIVITY_THRESHOLD_SECS) so sub-day thresholds cannot mark daily \
+                     users dormant"
+                ));
+            }
+            let cadence_floor = std::time::Duration::from_secs(MIN_INACTIVITY_SWEEP_INTERVAL_SECS);
+            if self.activity.sweep_interval < cadence_floor {
+                problems.push(format!(
+                    "activity.sweep_interval must be at least {cadence_floor:?} \
+                     (MIN_INACTIVITY_SWEEP_INTERVAL_SECS) while dormancy marking is enabled"
+                ));
+            }
+        }
+        if self.retention.expired_api_keys_enabled() {
+            let grace_floor = std::time::Duration::from_secs(MIN_EXPIRED_API_KEY_GRACE_SECS);
+            if self.retention.expired_api_keys_grace < grace_floor {
+                problems.push(format!(
+                    "retention.expired_api_keys_grace must be zero (disabled) or at least \
+                     {grace_floor:?} (MIN_EXPIRED_API_KEY_GRACE_SECS) so the helpful \
+                     expired-credential window is preserved before any purge"
+                ));
+            }
+        }
+        // Usage/agent-log retention sweeps (usage-agent-log retention lane):
+        // each window is its own explicit opt-in — zero always validates and
+        // disables — and an enabled window must clear its safety floor so a
+        // typo cannot purge freshly rolled pings or same-day agent
+        // troubleshooting history on the first tick.
+        if self.retention.usage_pings_enabled() {
+            let floor = std::time::Duration::from_secs(MIN_USAGE_PING_RETENTION_SECS);
+            if self.retention.usage_pings < floor {
+                problems.push(format!(
+                    "retention.usage_pings must be zero (disabled) or at least {floor:?} \
+                     (MIN_USAGE_PING_RETENTION_SECS) so a full rollup catch-up step of raw \
+                     pings always stays on disk"
+                ));
+            }
+        }
+        if self.retention.agent_logs_enabled() {
+            let floor = std::time::Duration::from_secs(MIN_AGENT_LOG_RETENTION_SECS);
+            if self.retention.agent_logs < floor {
+                problems.push(format!(
+                    "retention.agent_logs must be zero (disabled) or at least {floor:?} \
+                     (MIN_AGENT_LOG_RETENTION_SECS) so a day of agent troubleshooting \
+                     logs is preserved before any fleet cleanup"
+                ));
+            }
         }
 
         if !self.devcontainers_docker_host.is_empty()
@@ -3193,12 +4651,115 @@ impl ServerConfig {
             );
         }
 
+        if let Some(scim) = &self.scim {
+            if scim.api_key.is_empty() {
+                problems.push(
+                    "scim.api_key is required when the [scim] section is set: the SCIM surface stays disabled without a shared token"
+                        .to_owned(),
+                );
+            }
+            if !is_valid_scim_auth_header(&scim.auth_header) {
+                problems.push(
+                    "scim.auth_header must be a non-empty HTTP header name (token characters only)"
+                        .to_owned(),
+                );
+            }
+            if scim
+                .organization
+                .as_deref()
+                .is_some_and(|org| org.trim().is_empty())
+            {
+                problems.push("scim.organization must not be empty when set".to_owned());
+            }
+            if scim
+                .username_attribute
+                .as_deref()
+                .is_some_and(|path| !is_supported_scim_username_attribute(path))
+            {
+                problems.push(
+                    "scim.username_attribute must name a supported attribute path (userName, externalId, name.formatted, name.givenName, name.familyName, or emails.value)"
+                        .to_owned(),
+                );
+            }
+        }
+
         if let Some(smtp) = &self.smtp {
             if smtp.host.trim().is_empty() {
                 problems.push("smtp.host is required when the [smtp] section is set".to_owned());
             }
             if smtp.port == 0 {
                 problems.push("smtp.port must not be 0".to_owned());
+            }
+            if smtp
+                .tls_server_name
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+            {
+                problems.push("smtp.tls_server_name must not be empty".to_owned());
+            }
+            if smtp
+                .ca_file
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                problems.push("smtp.ca_file must not be empty".to_owned());
+            }
+        }
+        if let Some(webhook) = &self.webhook {
+            match Url::parse(webhook.endpoint.reveal()) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                    if !url.username().is_empty() || url.password().is_some() {
+                        problems.push(
+                            "webhook.endpoint must not contain userinfo credentials".to_owned(),
+                        );
+                    }
+                }
+                _ => problems.push("webhook.endpoint must be a valid HTTP(S) URL".to_owned()),
+            }
+        }
+        if let Some(webpush) = &self.webpush {
+            if webpush.vapid_public_key.trim().is_empty() {
+                problems
+                    .push("webpush.vapid_public_key is required when [webpush] is set".to_owned());
+            }
+            if webpush.vapid_private_key.is_empty() {
+                problems
+                    .push("webpush.vapid_private_key is required when [webpush] is set".to_owned());
+            }
+            if let Some(subject) = &webpush.vapid_subject {
+                let valid = subject.strip_prefix("mailto:").is_some_and(|address| {
+                    address.contains('@') && !address.contains(char::is_whitespace)
+                }) || Url::parse(subject)
+                    .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some());
+                if !valid {
+                    problems.push(
+                        "webpush.vapid_subject must be a mailto: or https: contact URI".to_owned(),
+                    );
+                }
+            }
+        }
+        if let Some(webhook) = &self.audit.webhook {
+            match Url::parse(webhook.endpoint.reveal()) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                    if !url.username().is_empty() || url.password().is_some() {
+                        problems.push(
+                            "audit.webhook.endpoint must not contain userinfo credentials"
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => problems.push("audit.webhook.endpoint must be a valid HTTP(S) URL".to_owned()),
+            }
+            if webhook.signing_key.reveal().trim().is_empty() {
+                problems.push(
+                    "audit.webhook.signing_key is required when [audit.webhook] is set".to_owned(),
+                );
+            }
+            if webhook.batch_size == 0 {
+                problems.push("audit.webhook.batch_size must be greater than 0".to_owned());
+            }
+            if webhook.max_attempts == 0 {
+                problems.push("audit.webhook.max_attempts must be greater than 0".to_owned());
             }
         }
         if let Some(tls) = &self.tls {

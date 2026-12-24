@@ -65,17 +65,19 @@
 //!    and `libredev_parameter` (spec 20 section 3.3) resolve entirely from the
 //!    `LIBREDEV_*` variables `libredev_provisioner_terraform::env::JobContext`
 //!    injects into this process, matching the reference provider's semantics
-//!    including its placeholder defaults (see `datasources`). The four
-//!    deferred data sources of spec 20 section 5.5 and the three deferred
-//!    managed resources (`libredev_script`, `libredev_env`,
-//!    `libredev_external_agent`) stay in `unsupported`;
-//!    `libredev_devcontainer` is implemented in `devcontainer` per spec 38.
+//!    including its placeholder defaults (see `datasources`). Workspace tags
+//!    and script-order rules are also offline declaration reads. Script and env
+//!    resources have offline lifecycles in `lifecycle`; external auth remains
+//!    deliberately deferred in `unsupported`, and `libredev_devcontainer` is
+//!    implemented in `devcontainer` per spec 38.
 
 pub mod agent;
 pub mod attachments;
 pub mod datasources;
 pub mod devcontainer;
+pub mod external_agent;
 pub mod handshake;
+pub mod lifecycle;
 pub mod msgpack;
 pub mod schemas;
 pub mod service;

@@ -1,6 +1,6 @@
 //! Request-scoped identity and authorization inputs for audit recording and search.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use uuid::Uuid;
 
@@ -11,16 +11,25 @@ pub struct AuditOrganization(pub Uuid);
 
 /// Resolved permission to read audit entries.
 ///
-/// Authentication middleware can insert this as an axum extension. The query
-/// handler also resolves roles from Postgres when no extension is present.
+/// The search handler builds this from the request-scoped
+/// [`crate::authorization::Authorizer`] (see `api::resolve_access`): the
+/// bare `audit_log` resource decision decides site-wide access, and the
+/// per-organization decisions build `organization_ids`. Because the engine
+/// has already intersected role authority with the credential's plain
+/// scopes and resource allow-list (a pinned credential never answers the
+/// bare type-set question, so an owner PAT allow-listed to one organization
+/// is never site-wide) and explicit denies decide before allows at the
+/// voting level, this value is always an output of the shared engine —
+/// never a hand-rolled role query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditAccess {
     /// Authenticated actor used by the `me` search filter.
     pub actor_id: Uuid,
-    /// True for site auditors and owners. False restricts reads to
-    /// `organization_ids`.
+    /// True for site-wide auditors (site wildcard owners on an unrestricted
+    /// credential and holders of site-level `audit_log/read`). False
+    /// restricts reads to `organization_ids`.
     pub site_wide: bool,
-    /// Organizations in which the actor has `audit_log:read`.
+    /// Organizations in which the actor's `audit_log/read` decision allows.
     pub organization_ids: BTreeSet<Uuid>,
 }
 
@@ -45,26 +54,6 @@ impl AuditAccess {
         }
     }
 
-    /// Resolve the built-in auditor roles and explicit `audit_log:read`
-    /// grants. Deny evaluation is performed by the role resolver before an
-    /// access value is constructed.
-    #[must_use]
-    pub fn from_role_names(
-        actor_id: Uuid,
-        site_roles: &[&str],
-        organization_roles: &BTreeMap<Uuid, Vec<String>>,
-    ) -> Option<Self> {
-        if site_roles.iter().any(|role| site_role_allows(role)) {
-            return Some(Self::site_wide(actor_id));
-        }
-        let organization_ids = organization_roles
-            .iter()
-            .filter(|(_, roles)| roles.iter().any(|role| organization_role_allows(role)))
-            .map(|(organization_id, _)| *organization_id)
-            .collect::<BTreeSet<_>>();
-        (!organization_ids.is_empty()).then(|| Self::for_organizations(actor_id, organization_ids))
-    }
-
     /// Organization restriction to apply in the store query. `None` means
     /// site-wide access; an empty set intentionally matches no rows.
     #[must_use]
@@ -79,30 +68,25 @@ impl AuditAccess {
     }
 }
 
-fn site_role_allows(role: &str) -> bool {
-    matches!(role, "owner" | "auditor" | "audit_log:read" | "*")
-}
-
-fn organization_role_allows(role: &str) -> bool {
-    matches!(role, "organization-auditor" | "audit_log:read" | "*")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn organization_auditor_is_limited_to_assigned_organizations() {
+    fn organization_scope_separates_site_wide_from_narrowed_access() {
         let actor = Uuid::new_v4();
         let allowed = Uuid::new_v4();
         let other = Uuid::new_v4();
-        let roles = BTreeMap::from([
-            (allowed, vec!["organization-auditor".to_owned()]),
-            (other, vec!["organization-member".to_owned()]),
-        ]);
-        let access = AuditAccess::from_role_names(actor, &[], &roles).expect("auditor access");
+        let access = AuditAccess::for_organizations(actor, BTreeSet::from([allowed]));
         assert!(access.allows_organization(allowed));
         assert!(!access.allows_organization(other));
-        assert!(!access.site_wide);
+        assert_eq!(
+            access.organization_scope(),
+            Some(&BTreeSet::from([allowed]))
+        );
+        let site = AuditAccess::site_wide(actor);
+        assert!(site.allows_organization(allowed));
+        assert!(site.allows_organization(other));
+        assert_eq!(site.organization_scope(), None);
     }
 }

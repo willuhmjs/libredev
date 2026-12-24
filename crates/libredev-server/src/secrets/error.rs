@@ -13,6 +13,8 @@ pub enum BudgetKind {
     VaultCount,
     /// The per-owner vault stored-byte total, counted after encryption.
     VaultTotalBytes,
+    /// The per-owner env-targeted vault stored-byte total, counted after encryption.
+    VaultEnvBytes,
     /// The plaintext size of a single value.
     SingleValue,
     /// The env-targeted stored-byte total for one build.
@@ -34,6 +36,11 @@ impl BudgetKind {
                 "Secrets value-bytes limit reached. Stored bytes of your secret values exceed \
                  the per-owner budget (counted after encryption). Reduce the size or number of \
                  your secrets."
+            }
+            Self::VaultEnvBytes => {
+                "Environment-injected secrets bytes limit reached. Stored bytes of env-injected \
+                 secret values exceed the per-owner budget (counted after encryption). Reduce the \
+                 size or number of env-injected secrets."
             }
             Self::SingleValue => {
                 "Secret value too large. Each secret value must stay under the per-value byte \

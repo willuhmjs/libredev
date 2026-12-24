@@ -16,7 +16,10 @@ use http::{
     HeaderValue,
     header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
 };
-use libredev_mesh::{Coordinator, Node, RelayTokenClaims, framing, protocol as pb};
+use libredev_mesh::{
+    Coordinator, InMemoryStore, Node, RelayTokenClaims, coordinator::AllowAllPolicy, framing,
+    protocol as pb,
+};
 use libredev_server::{
     AppState,
     authn::{
@@ -55,6 +58,8 @@ fn config(mesh_enabled: bool, relay_enabled: bool) -> libredev_config::Deploymen
 struct Fixture {
     addr: SocketAddr,
     session_token: String,
+    user_id: Uuid,
+    coordinator: Option<Coordinator>,
     server: JoinHandle<()>,
 }
 
@@ -71,6 +76,7 @@ impl Fixture {
             .issue_session(&user, AuthMethod::Password, Amr::PWD, false)
             .await
             .expect("issue session");
+        let coordinator = service.coordinator();
         let state = AppState::new(config).with_mesh_service(Arc::new(service));
         let app = Router::new()
             .nest("/api/v1", api_router_with_auth(&state, auth))
@@ -85,6 +91,8 @@ impl Fixture {
         Self {
             addr,
             session_token: issued.token,
+            user_id: user.id,
+            coordinator,
             server,
         }
     }
@@ -649,7 +657,7 @@ async fn coordinate_hello_completes_with_init_and_refresh() {
         ),
     )
     .await;
-    let node_id = Uuid::new_v4();
+    let node_id = fixture.user_id;
     let node = Node::generate_for(node_id).expect("generate mesh node");
 
     let (mut socket, response) = connect(
@@ -697,63 +705,101 @@ async fn coordinate_hello_completes_with_init_and_refresh() {
 }
 
 #[tokio::test]
-async fn coordinate_subscribes_see_a_snapshot_of_the_peer() {
+async fn coordinate_session_cannot_claim_another_users_node_id() {
     let fixture = Fixture::start(
         true,
-        true,
+        false,
         MeshService::wired(
             Coordinator::default(),
             Arc::new(UnconfiguredRelayTokenMinter),
         ),
     )
     .await;
-    let node_a = Node::generate_for(Uuid::new_v4()).expect("generate node a");
-    let node_b = Node::generate_for(Uuid::new_v4()).expect("generate node b");
-
-    let mut socket_a = dial_hello(&fixture, &node_a).await;
-    let want_a = node_a.node_id().to_string();
-    read_until(&mut socket_a, "Init for A", |frame| {
-        frame_is_init_of(frame, &want_a)
+    let foreign = Node::generate().expect("foreign node identity");
+    let (mut socket, _) = connect(
+        &fixture.coordinate_url(Some(&hex::encode(SESSION_NONCE))),
+        Some(framing::SUBPROTOCOL),
+    )
+    .await
+    .expect("coordinate upgrade");
+    send_request(
+        &mut socket,
+        pb::CoordRequest {
+            msg: Some(pb::coord_request::Msg::Hello(foreign.hello(
+                &SESSION_NONCE,
+                None,
+                0,
+                false,
+            ))),
+        },
+    )
+    .await;
+    let frame = read_until(&mut socket, "principal mismatch refusal", |frame| {
+        matches!(
+            frame.msg.as_ref(),
+            Some(pb::coord_response::Msg::Error(message))
+                if message.contains("does not match authenticated principal")
+        )
     })
     .await;
+    assert!(matches!(frame.msg, Some(pb::coord_response::Msg::Error(_))));
+}
 
-    let mut socket_b = dial_hello(&fixture, &node_b).await;
-    let want_b = node_b.node_id().to_string();
-    read_until(&mut socket_b, "Init for B", |frame| {
-        frame_is_init_of(frame, &want_b)
+#[tokio::test]
+async fn coordinate_subscribes_see_a_snapshot_with_an_explicit_allow_policy() {
+    let fixture = Fixture::start(
+        true,
+        true,
+        MeshService::wired(
+            Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy),
+            Arc::new(UnconfiguredRelayTokenMinter),
+        ),
+    )
+    .await;
+    let destination_node = Node::generate().expect("generate destination");
+    let destination = fixture
+        .coordinator
+        .as_ref()
+        .expect("wired coordinator")
+        .try_connect_for(destination_node.node_id())
+        .expect("destination connection");
+    destination
+        .hello(&destination_node, None, 0, true)
+        .await
+        .expect("destination hello");
+
+    // The HTTP session may only use its own authenticated user UUID.
+    let source_node = Node::generate_for(fixture.user_id).expect("generate source");
+    let mut socket = dial_hello(&fixture, &source_node).await;
+    let want_source = source_node.node_id().to_string();
+    read_until(&mut socket, "Init for source", |frame| {
+        frame_is_init_of(frame, &want_source)
     })
     .await;
 
     send_request(
-        &mut socket_b,
+        &mut socket,
         pb::CoordRequest {
             msg: Some(pb::coord_request::Msg::Subscribe(pb::Subscribe {
-                node_id: node_a.node_id().to_string(),
+                node_id: destination_node.node_id().to_string(),
             })),
         },
     )
     .await;
 
-    let update = read_until(&mut socket_b, "PeerUpdate for A", |frame| {
+    let update = read_until(&mut socket, "PeerUpdate for destination", |frame| {
         matches!(
             frame.msg.as_ref(),
             Some(pb::coord_response::Msg::PeerUpdate(update))
-                if update.node_id == node_a.node_id().to_string()
+                if update.node_id == destination_node.node_id().to_string()
         )
     })
     .await;
     let pb::coord_response::Msg::PeerUpdate(update) = update.msg.expect("peer update") else {
         unreachable!("read_until returned a non-PeerUpdate frame");
     };
-    assert_eq!(
-        update.kind,
-        i32::from(pb::peer_update::Kind::Upsert),
-        "the subscribe snapshot reports the live peer"
-    );
-    assert!(
-        update.node.is_some(),
-        "the snapshot carries the peer record"
-    );
+    assert_eq!(update.kind, i32::from(pb::peer_update::Kind::Upsert));
+    assert!(update.node.is_some());
 }
 
 #[tokio::test]
@@ -767,7 +813,7 @@ async fn coordinate_rejects_malformed_frames_then_closes() {
         ),
     )
     .await;
-    let node = Node::generate_for(Uuid::new_v4()).expect("generate mesh node");
+    let node = Node::generate_for(fixture.user_id).expect("generate mesh node");
     let mut socket = dial_hello(&fixture, &node).await;
     let want = node.node_id().to_string();
     read_until(&mut socket, "Init", |frame| frame_is_init_of(frame, &want)).await;

@@ -38,6 +38,19 @@ pub struct HealthSectionReport {
     pub detail: serde_json::Value,
 }
 
+/// Deployment health settings (`GET`/`PUT /debug/health/settings`). The
+/// sections listed in `dismissed_sections` are muted: every report marks
+/// them `dismissed` at serve time while still computing and carrying their
+/// checks, so unmuting restores the warnings with no rebuild semantics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct HealthSettings {
+    /// Sections an operator has muted. Writes reject `unknown` wire values
+    /// and duplicates; reads always answer a valid list (empty when unset).
+    #[serde(default)]
+    pub dismissed_sections: Vec<HealthSection>,
+}
+
 /// Full authenticated health report. Coder's version field name carried the
 /// brand; renamed to `server_version` per the naming contract (spec 22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +193,33 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
             .expect("fixed instant")
             .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn health_settings_roundtrip_and_defaults() {
+        let settings = HealthSettings {
+            dismissed_sections: vec![HealthSection::Database, HealthSection::Realtime],
+        };
+        let encoded = serde_json::to_value(&settings).expect("serialize settings");
+        assert_eq!(
+            encoded,
+            serde_json::json!({ "dismissed_sections": ["database", "realtime"] })
+        );
+        let decoded: HealthSettings =
+            serde_json::from_value(encoded).expect("deserialize settings");
+        assert_eq!(decoded, settings);
+
+        // An absent list reads as "nothing muted", and an `unknown` wire
+        // value decodes to the enum fallback for the handler to reject.
+        let empty: HealthSettings =
+            serde_json::from_value(serde_json::json!({})).expect("default settings");
+        assert_eq!(empty, HealthSettings::default());
+        assert!(empty.dismissed_sections.is_empty());
+        let newer: HealthSettings = serde_json::from_value(serde_json::json!(
+            { "dismissed_sections": ["somewhere_new"] }
+        ))
+        .expect("unknown wire values decode");
+        assert_eq!(newer.dismissed_sections, vec![HealthSection::Unknown]);
     }
 
     #[test]

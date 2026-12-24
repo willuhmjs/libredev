@@ -200,6 +200,27 @@ impl ResumeTokens {
         ))
     }
 
+    /// Deterministic signer from 32 bytes of deployment-root-derived seed
+    /// (HA lane): every replica that derives the same seed holds the same
+    /// resume/relay trust set under the same `kid`, so tokens minted by (or
+    /// before) one replica verify on every other one across a failover. The
+    /// `kid` is derived from the verifying key, so it too is stable across
+    /// replicas and restarts; the trust files operators distribute name that
+    /// kid. This is key *derivation* from secret root material (the posture
+    /// of `ha::dial_keys::derive_dial_key`), never RNG seeding: single-use
+    /// randomness still comes from `Uuid::new_v4` per minted token, and the
+    /// per-process constructor above draws the signing key from `getrandom`.
+    #[must_use]
+    pub fn from_deployment_seed(seed: &[u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(seed);
+        let kid = format!(
+            "resume-{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(signing.verifying_key().as_bytes())
+        );
+        Self::new(signing, kid)
+    }
+
     #[must_use]
     pub fn kid(&self) -> &str {
         &self.inner.kid
@@ -260,6 +281,31 @@ impl ResumeTokens {
             Ok(token_message(token.to_string(), &claims, now_unix))
         }
     }
+
+    /// Mint a relay-admission token (spec 08 decision F3) with the same
+    /// Ed25519 key and `kid` as resume tokens: the control plane holds one
+    /// mesh-admission signing key, and relays verify offline against the
+    /// matching [`crate::token::RelayTokenTrust`] entry. The claims keep
+    /// their own `iss`/`aud`/`jti` contract ([`crate::token`]); this method
+    /// only signs and packages, so server crates without an Ed25519
+    /// dependency can mint through the coordinator's token set (a seed-built
+    /// [`Self::from_deployment_seed`] instance makes minted tokens verify on
+    /// every replica and relay, which is the shared-transport prerequisite).
+    ///
+    /// # Errors
+    ///
+    /// Propagates claim or signing failures from
+    /// [`crate::token::RelayTokenClaims::encode`].
+    pub fn mint_relay_token(
+        &self,
+        claims: &crate::token::RelayTokenClaims,
+    ) -> Result<pb::RelayToken> {
+        let token = claims.encode(&self.inner.signing_key, &self.inner.kid)?;
+        Ok(pb::RelayToken {
+            token,
+            expires_at: claims.exp,
+        })
+    }
 }
 
 fn token_message(token: String, claims: &ResumeTokenClaims, now_unix: i64) -> pb::ResumeToken {
@@ -267,5 +313,69 @@ fn token_message(token: String, claims: &ResumeTokenClaims, now_unix: i64) -> pb
         token,
         expires_at: claims.exp,
         refresh_in: claims.refresh_at().saturating_sub(now_unix).max(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::{AUDIENCE, CLOCK_SKEW, ISSUER, MAX_TTL, RelayTokenClaims, RelayTokenTrust};
+
+    fn seed() -> [u8; 32] {
+        [7u8; 32]
+    }
+
+    #[test]
+    fn deployment_seed_is_deterministic_across_replicas() {
+        let left = ResumeTokens::from_deployment_seed(&seed());
+        let right = ResumeTokens::from_deployment_seed(&seed());
+        assert_eq!(left.kid(), right.kid(), "same seed, same kid");
+        assert_eq!(
+            left.verifying_key(),
+            right.verifying_key(),
+            "same seed, same trust"
+        );
+        // A token minted on one "replica" verifies on the other, including
+        // the node pinning the coordinate resume path uses.
+        let node = Uuid::new_v4();
+        let token = left.mint(node, 1_000_000).expect("mint");
+        let claims = right
+            .verify_for(&token.token, node, 1_000_010)
+            .expect("cross-replica resume verify");
+        assert_eq!(claims.node_id().expect("sub uuid"), node);
+        // A foreign seed is a different trust set.
+        let foreign = ResumeTokens::from_deployment_seed(&[9u8; 32]);
+        assert!(foreign.verify(&token.token, 1_000_010).is_err());
+    }
+
+    #[test]
+    fn seed_minted_relay_tokens_verify_against_the_derived_trust_entry() {
+        let tokens = ResumeTokens::from_deployment_seed(&seed());
+        let now = 1_700_000_000_i64;
+        let claims = RelayTokenClaims {
+            iss: ISSUER.to_owned(),
+            aud: AUDIENCE.to_owned(),
+            sub: Uuid::new_v4().to_string(),
+            wg: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([3u8; 32]),
+            iat: now,
+            exp: now + MAX_TTL,
+            jti: Uuid::new_v4().to_string(),
+        };
+        let minted = tokens.mint_relay_token(&claims).expect("relay mint");
+        assert_eq!(minted.expires_at, claims.exp);
+        let mut trust = RelayTokenTrust::new();
+        trust.insert(tokens.kid().to_owned(), tokens.verifying_key());
+        let verified = RelayTokenClaims::verify(&minted.token, &trust, now + 5)
+            .expect("offline relay-side verify");
+        assert_eq!(verified.jti, claims.jti);
+        assert_eq!(verified.sub, claims.sub);
+        // The same mint verifies against every replica's identically derived
+        // trust (the shared-transport property) and a foreign kid does not.
+        let other = ResumeTokens::from_deployment_seed(&seed());
+        assert_eq!(other.kid(), tokens.kid());
+        // The skew bound still applies.
+        assert!(
+            RelayTokenClaims::verify(&minted.token, &trust, now + MAX_TTL + CLOCK_SKEW).is_err()
+        );
     }
 }

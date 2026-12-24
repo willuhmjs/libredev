@@ -37,14 +37,19 @@ otel = ["libredev-common/otel"]
 argon2 = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
+aes-gcm = { workspace = true, default-features = false, features = ["aes", "alloc"] }
 base64 = { workspace = true }
 bytes = "1"
+ed25519-dalek = "3"
 chrono = { workspace = true }
+chrono-tz = "0.10"
 flate2 = "1"
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
+hcl-rs = { workspace = true }
 hmac = "0.13"
+hkdf = { workspace = true }
 http = { workspace = true }
 libredev-agent-api = { path = "../libredev-agent-api" }
 libredev-agent-token = { path = "../libredev-agent-token" }
@@ -54,8 +59,9 @@ libredev-config = { path = "../libredev-config" }
 # the crypto crate's key ring instead of duplicating the MAC construction.
 libredev-crypto = { path = "../libredev-crypto" }
 libredev-db = { path = "../libredev-db" }
-libredev-mesh = { path = "../libredev-mesh" }
+libredev-mesh = { path = "../libredev-mesh", features = ["ws"] }
 libredev-mesh-proto = { path = "../libredev-mesh-proto" }
+libredev-notify = { path = "../libredev-notify" }
 libredev-provisionerd = { path = "../libredev-provisionerd" }
 libredev-proto = { path = "../libredev-proto" }
 libredev-ssh = { path = "../libredev-ssh" }
@@ -63,12 +69,17 @@ libredev-types = { path = "../libredev-types" }
 openidconnect = { version = "4.1", features = ["reqwest"] } # keep default rustls-tls: the crate's reqwest (0.12) otherwise links no TLS backend and every https IdP dial dies with "invalid URL, scheme is not http"
 prometheus = { version = "0.14", default-features = false }
 prost = { workspace = true }
+prost-types = "0.14"
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "getrandom"] }
+regex = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 rustls = { workspace = true }
 rustls-pemfile = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
 sha2 = { workspace = true }
 sqlx = { workspace = true }
 subtle = { workspace = true }
@@ -78,6 +89,7 @@ tokio = { workspace = true }
 tokio-rustls = "0.26"
 tokio-stream = { workspace = true }
 tokio-tungstenite = { workspace = true }
+webpki-roots = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 totp-rs = { workspace = true }
@@ -85,8 +97,9 @@ tower = { workspace = true, features = ["limit"] }
 tower-http = { workspace = true, features = ["add-extension", "trace", "fs"] }
 tracing = { workspace = true }
 url = { workspace = true }
-webauthn-rs = { workspace = true }
 uuid = { workspace = true }
+webauthn-rs = { workspace = true }
+x509-parser = "0.18"
 
 [dev-dependencies]
 tempfile = { workspace = true }

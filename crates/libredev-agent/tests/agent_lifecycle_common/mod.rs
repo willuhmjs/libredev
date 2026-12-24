@@ -23,6 +23,7 @@ pub fn config(state_dir: &Path) -> AgentConfig {
     AgentConfig {
         url: "https://control.example".to_owned(),
         token: VALID_TOKEN.to_owned(),
+        identity: None,
         state_dir: state_dir.to_path_buf(),
         log_dir: state_dir.join("logs"),
         spool_bytes: 1 << 20,

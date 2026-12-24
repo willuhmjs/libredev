@@ -112,9 +112,9 @@ pub(super) async fn lifecycle(
             &json!({ "lifecycle": state_name(current) }),
             &json!({ "lifecycle": state_name(req.state) }),
         );
-        state
+        let audit_in_tx = state
             .audit
-            .record_tx(&mut tx, &write_event)
+            .record_tx_or_record(&mut tx, &write_event)
             .await
             .map_err(|error| {
                 ApiError::from(libredev_common::Error::internal_detail(
@@ -122,12 +122,16 @@ pub(super) async fn lifecycle(
                     error,
                 ))
             })?;
-        event = Some(write_event);
+        // The fallback path already recorded and exported the event; only the
+        // transaction-joined path needs the post-commit delivery step.
+        event = audit_in_tx.then_some(write_event);
     }
 
     tx.commit().await.map_err(internal)?;
     if let Some(event) = event {
-        state.audit.export(&event).await;
+        // Durable assemblies own delivery through the export outbox; this is
+        // the fallback export for assemblies without one.
+        state.audit.export_after_commit(&event).await;
     }
     if changed && req.state == AgentLifecycle::Ready {
         // Spec 38 section 3 start-on-ready ordering: the parent's first

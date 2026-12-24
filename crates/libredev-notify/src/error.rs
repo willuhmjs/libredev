@@ -25,6 +25,14 @@ pub enum NotifyError {
     /// `title_template`/`body_template` rendering failed.
     #[error("failed to render notification template: {0}")]
     Render(String),
+
+    /// The deployment paused notification delivery.
+    #[error("notification delivery is paused by the deployment")]
+    Paused,
+
+    /// The recipient opted out of this notification template.
+    #[error("the recipient disabled this notification template")]
+    Disabled,
 }
 
 impl NotifyError {

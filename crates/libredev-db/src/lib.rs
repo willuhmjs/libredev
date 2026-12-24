@@ -24,11 +24,13 @@
 //! set; standalone fixture directories use `load_migrations_from_dir`.
 //! Unapplied files are applied one per
 //! transaction while a session-scoped advisory lock serializes the entire run
-//! across concurrent replicas. A file that was applied with a different
-//! checksum is a hard error (drift). Migration files must not contain
-//! transaction control statements (`BEGIN`/`COMMIT`/`ROLLBACK`). Up migrations
-//! wrap each file in its own transaction; down-to-zero uses explicit down SQL
-//! in one atomic transaction.
+//! across concurrent replicas. A checksum-pinned legacy-stem alias table handles
+//! the one-time migration renumbering: up/down alias changes are transactional,
+//! while status and dry-run resolve them virtually. Only the exact known old and
+//! new content is accepted for an alias; any other checksum mismatch remains a
+//! hard drift error. Migration files must not contain transaction control
+//! statements (`BEGIN`/`COMMIT`/`ROLLBACK`). Up migrations wrap each file in its
+//! own transaction; down-to-zero uses explicit down SQL in one atomic transaction.
 //!
 //! The [`coord`] module carries the runtime coordination primitive on top of
 //! the same Postgres: transaction-scoped advisory locks elected from a fixed
@@ -41,6 +43,7 @@
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 pub mod coord;
+pub mod idle_reaper;
 pub mod migrate;
 pub mod pool;
 pub mod testutil;

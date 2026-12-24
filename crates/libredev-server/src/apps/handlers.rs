@@ -9,12 +9,9 @@
 //! on the workspace (administrators), while `public` apps skip RBAC
 //! entirely, matching spec 09's visibility model.
 //!
-//! The ephemeral app-token signer is process-lifetime state held in module
-//! statics (first use initializes, mirroring how [`crate::terminal_auth`]
-//! generates its dial key once per boot). The `OnceLock` issuer is taken
-//! from the first request's `access_url`, which is fixed for the process.
-
-use std::sync::OnceLock;
+//! The app-token ring is installed on `AppState` by boot. API minting,
+//! JWKS publication, and proxy verification therefore share the same
+//! root-derived ring and rotation state within each replica.
 
 use axum::Json;
 use axum::extract::Request;
@@ -37,13 +34,7 @@ use crate::{ApiError, ApiResult, AppState};
 use super::proxy::app_url_port;
 use super::store::{self, AppPatch, PortShareView, Registration};
 use super::subdomain::{AppTarget, parse_app_host};
-use super::tokens::{self, AppJtiSet, AppTokenSigner};
-
-/// Process-lifetime app-token signer (ephemeral key, spec 18 §1.18).
-static SIGNER: OnceLock<AppTokenSigner> = OnceLock::new();
-
-/// Consumed sign-in `jti`s (bounded; see [`AppJtiSet`]).
-static USED_SIGNINS: OnceLock<AppJtiSet> = OnceLock::new();
+use super::tokens;
 
 /// The app JWT issuer: the canonical `access_url` without its trailing
 /// slash, or a fixed fallback when the deployment has none (verification
@@ -53,18 +44,6 @@ pub(crate) fn issuer(state: &AppState) -> String {
         || "libredev:apps".to_owned(),
         |url| url.as_str().trim_end_matches('/').to_owned(),
     )
-}
-
-/// Process-lifetime accessor for the signer (shared with the proxy pump,
-/// which re-mints the grant cookie on every approved request).
-pub(crate) fn signer() -> &'static AppTokenSigner {
-    SIGNER.get_or_init(AppTokenSigner::generate)
-}
-
-/// Process-lifetime accessor for the single-use sign-in set (shared with
-/// the proxy pump's query-mode exchange).
-pub(crate) fn used_signins() -> &'static AppJtiSet {
-    USED_SIGNINS.get_or_init(|| AppJtiSet::new(4096))
 }
 
 fn not_found() -> ApiError {
@@ -95,7 +74,10 @@ fn internal(message: impl Into<String>) -> ApiError {
 
 /// The authorization funnel for workspace-scoped app operations: token
 /// scope check first (cookie and `libredev:all` tokens pass), then the
-/// engine decision on the workspace resource.
+/// engine decision on the workspace resource. The request credential's
+/// resource allow-list is attached to the actor so the engine intersects
+/// the role decision with it (spec 03: roles ∩ scope) — an allow-listed
+/// token reaches nothing outside its list, owner floors included.
 async fn authorize(
     state: &AppState,
     auth: &AuthContext,
@@ -111,10 +93,13 @@ async fn authorize(
         .with_owner(owner_id)
         .in_org(organization_id);
     let deployment_owner = auth.user.role == Role::Owner;
-    let decision = Authz::from_state(state)
-        .check_user(auth.user.id, deployment_owner, action, &resource)
+    let mut resolved = Authz::from_state(state)
+        .resolve_user(auth.user.id, deployment_owner)
         .await
         .map_err(|error| internal(error.to_string()))?;
+    resolved.actor.scope = auth.authorization_scope();
+    let decision =
+        crate::authorization::evaluate(&resolved.actor, &resolved.grants, action, &resource);
     if decision.is_allow() {
         Ok(())
     } else {
@@ -420,6 +405,17 @@ pub(crate) async fn update_app(
     if store::get_app(&db, agent_id, &slug).await?.is_none() {
         return Err(not_found());
     }
+    if let Some(level) = sharing
+        && !facts.cap_allows(level)
+    {
+        return Err(validation(
+            &format!(
+                "share_level {level} exceeds the template maximum port sharing level {}.",
+                facts.max_port_share_level
+            ),
+            "share_level",
+        ));
+    }
     let patch = AppPatch {
         display_name: body.display_name,
         icon: body.icon,
@@ -538,6 +534,15 @@ pub(crate) async fn upsert_port_share(
         facts.organization_id,
     )
     .await?;
+    if !facts.cap_allows(level) {
+        return Err(validation(
+            &format!(
+                "share_level {level} exceeds the template maximum port sharing level {}.",
+                facts.max_port_share_level
+            ),
+            "share_level",
+        ));
+    }
     if !store::agent_in_workspace(&db, workspace_id, &body.agent_name).await? {
         return Err(validation(
             "agent_name does not belong to this workspace.",
@@ -606,7 +611,11 @@ pub(crate) async fn host_token(
     auth: AuthContext,
     Json(body): Json<HostTokenBody>,
 ) -> ApiResult<Json<AppHostToken>> {
-    auth.require_scope("read")?;
+    // A proxy grant unlocks mesh dials, so this is a connection-plane
+    // mint: the token must carry `connection:use` (session tokens hold
+    // `libredev:all`), and its resource allow-list caps the connect
+    // decision below through the shared `authorize` funnel.
+    auth.require_scope("connection:use")?;
     let db = store::pool(&state)?;
     let parsed = parse_app_host(&body.host)
         .ok_or_else(|| validation("host is not a well-formed wildcard app host.", "host"))?;
@@ -614,16 +623,24 @@ pub(crate) async fn host_token(
     // A sign-in token presented with the request must belong to this user
     // and be fresh and single-use; it never widens access.
     if let Some(token) = &body.signin_token {
-        tokens::verify_app_signin(
+        tokens::verify_app_signin_shared(
             token,
-            &signer().jwks(),
+            &state.app_tokens.jwks(),
             Some(&issuer(&state)),
             Some(auth.user.id),
             Some(&host),
-            used_signins(),
+            &db,
             chrono::Utc::now(),
         )
-        .map_err(|_| forbidden())?;
+        .await
+        .map_err(|error| match error {
+            tokens::AppTokenError::LedgerUnavailable => {
+                ApiError::from(libredev_common::Error::unavailable(
+                    "The app sign-in replay ledger is unavailable.",
+                ))
+            }
+            _ => forbidden(),
+        })?;
     }
     let (workspace_id, owner_id, organization_id, sharing_level) = match &parsed.target {
         AppTarget::SubdomainApp { slug } => {
@@ -642,6 +659,9 @@ pub(crate) async fn host_token(
             // connect/share checks below can answer 403 honestly.
             if resolved.app.sharing_level == "owner" && !resolved.can_read {
                 return Err(not_found());
+            }
+            if !resolved.app.cap_allows() {
+                return Err(forbidden());
             }
             if app_url_port(&resolved.app.url).is_none() {
                 return Err(internal("the resolved app exposes no dialable URL"));
@@ -663,10 +683,14 @@ pub(crate) async fn host_token(
             )
             .await?
             .ok_or_else(not_found)?;
+            if !share.cap_allows() {
+                return Err(forbidden());
+            }
             // `owner`-level port shares behave like owner-level apps (the
             // engine's owner fast-path plus `connect` grants); the wider
-            // levels are the workspace owner's explicit delegation and
-            // skip RBAC by design (spec 09 "Port sharing").
+            // levels stay visible so the connect gate below can answer 403
+            // honestly: a share row alone never authorizes a mesh dial
+            // (deliberate sharing restriction, spec 37 scoped grants).
             (
                 share.workspace_id,
                 share.owner_id,
@@ -675,25 +699,29 @@ pub(crate) async fn host_token(
             )
         }
     };
-    if sharing_level == "owner" {
-        authorize(
-            &state,
-            &auth,
-            "read",
-            Action::Connect,
-            workspace_id,
-            owner_id,
-            organization_id,
-        )
-        .await?;
-    }
     if sharing_level == "organization"
         && owner_id != auth.user.id
         && !store::is_org_member(&db, organization_id, auth.user.id).await?
     {
         return Err(forbidden());
     }
-    let grant = signer()
+    // Uniform dial gate (deliberate sharing restriction, mirroring
+    // `serve::authorize_open`): every mesh dial presents a scoped grant
+    // minted only after workspace `connect` (spec 37), so a proxy grant is
+    // minted exactly for viewers who could actually dial. Minting a cookie
+    // for a share-only viewer without `connect` would be dishonest.
+    authorize(
+        &state,
+        &auth,
+        "connection:use",
+        Action::Connect,
+        workspace_id,
+        owner_id,
+        organization_id,
+    )
+    .await?;
+    let grant = state
+        .app_tokens
         .mint_grant(
             &issuer(&state),
             auth.user.id,
@@ -725,6 +753,90 @@ pub(crate) struct AuthRedirectQuery {
     pub mode: Option<String>,
 }
 
+/// Resolve an app host (wildcard subdomain, wildcard port share, or
+/// dashboard path form) to its workspace facts for the ceiling-gated
+/// handoff check in [`auth_redirect`]. Unknown targets hide as 404, the
+/// same shape the proxy shows for unresolvable hosts.
+async fn resolve_handoff_target(
+    state: &AppState,
+    db: &sqlx::PgPool,
+    viewer: Uuid,
+    host: &str,
+) -> ApiResult<(Uuid, Uuid, Uuid)> {
+    if let Some((_, path)) = host.split_once("/@") {
+        if !state.options.path_apps_enable {
+            return Err(validation(
+                "host is not a well-formed wildcard app host.",
+                "host",
+            ));
+        }
+        let path = format!("/@{path}");
+        let (route, _) = crate::apps::listener::classify_path(&path)
+            .ok_or_else(|| validation("host is not a well-formed path app identity.", "host"))?
+            .map_err(|reason| validation(&reason, "host"))?;
+        let crate::apps::listener::AppRoute::Path {
+            owner,
+            workspace,
+            agent,
+            slug,
+        } = route
+        else {
+            return Err(validation(
+                "host is not a well-formed path app identity.",
+                "host",
+            ));
+        };
+        let resolved = store::resolve_by_slug(
+            db,
+            &owner,
+            &workspace,
+            agent.as_deref(),
+            &slug,
+            Some(viewer),
+        )
+        .await?
+        .ok_or_else(not_found)?;
+        return Ok((
+            resolved.app.workspace_id,
+            resolved.app.owner_id,
+            resolved.app.organization_id,
+        ));
+    }
+    let parsed = parse_app_host(host)
+        .ok_or_else(|| validation("host is not a well-formed wildcard app host.", "host"))?;
+    match &parsed.target {
+        AppTarget::SubdomainApp { slug } => {
+            let resolved = store::resolve_by_slug(
+                db,
+                &parsed.owner,
+                &parsed.workspace,
+                None,
+                slug,
+                Some(viewer),
+            )
+            .await?
+            .ok_or_else(not_found)?;
+            Ok((
+                resolved.app.workspace_id,
+                resolved.app.owner_id,
+                resolved.app.organization_id,
+            ))
+        }
+        AppTarget::Port { port, agent_name } => {
+            let share = store::resolve_port_share(
+                db,
+                &parsed.owner,
+                &parsed.workspace,
+                agent_name,
+                i32::from(*port),
+            )
+            .await?
+            .ok_or_else(not_found)?;
+            Ok((share.workspace_id, share.owner_id, share.organization_id))
+        }
+    }
+}
+
 /// `GET|POST /api/v1/apps/auth-redirect`: hand the authenticated viewer a
 /// single-use sign-in token for `host` and bounce them to `redirect_uri`
 /// (spec 09 "Reaching apps": the token travels in the URL *fragment*,
@@ -740,10 +852,39 @@ pub(crate) async fn auth_redirect(
     auth: AuthContext,
     Query(query): Query<AuthRedirectQuery>,
 ) -> ApiResult<Response> {
-    auth.require_scope("read")?;
+    // The sign-in token hands the viewer into an app's mesh-dial flow, so
+    // this is a connection-plane mint: every bearer must carry
+    // `connection:use` (session tokens hold `libredev:all` and pass).
+    auth.require_scope("connection:use")?;
     let mode = query.mode.as_deref().unwrap_or("fragment");
     if mode != "fragment" && mode != "query" {
         return Err(validation("mode must be fragment or query.", "mode"));
+    }
+    // A credential carrying a resource allow-list (a scoped PAT) must not
+    // open a handoff into an app on a workspace outside its list: the
+    // stateless sign-in/grant cookies do not carry the bearer's ceiling,
+    // so mint time is the only place that ceiling can be enforced.
+    // Ceiling-free credentials (session cookies, `libredev:all` tokens)
+    // keep the established sharing contract — hop visibility follows the
+    // share level and the honest 403 for a missing `connect` comes from
+    // the dial re-check in `serve::authorize_open`.
+    if auth.authorization_scope().is_some() {
+        let db = store::pool(&state)?;
+        let (workspace_id, owner_id, organization_id) =
+            resolve_handoff_target(&state, &db, auth.user.id, &query.host).await?;
+        // Uniform dial gate (mirrors `host_token` and the dial-side
+        // `serve::authorize_open`), with the allow-list ceiling attached
+        // to the actor by the shared funnel.
+        authorize(
+            &state,
+            &auth,
+            "connection:use",
+            Action::Connect,
+            workspace_id,
+            owner_id,
+            organization_id,
+        )
+        .await?;
     }
     // Validate the app identity: a wildcard host label grammar match, or
     // (path apps enabled) a dashboard-hosted path identity. `request_id`
@@ -816,7 +957,8 @@ pub(crate) async fn auth_redirect(
             "redirect_uri",
         ));
     }
-    let token = signer()
+    let token = state
+        .app_tokens
         .mint_signin(
             &issuer(&state),
             auth.user.id,
@@ -851,8 +993,8 @@ pub(crate) async fn auth_redirect(
 /// `GET /api/v1/apps/jwks.json`: the app-token public key set (mounted at
 /// the router root, spec 09: enforced at `*.{wildcard_domain}`, not under
 /// `/api/v1`).
-pub(crate) async fn app_jwks() -> Json<tokens::AppJwks> {
-    Json(signer().jwks())
+pub(crate) async fn app_jwks(State(state): State<AppState>) -> Json<tokens::AppJwks> {
+    Json(state.app_tokens.jwks())
 }
 
 /// Agent-reported app status (spec 16 `AppStatus`; mirrors coder's
@@ -894,14 +1036,18 @@ pub(crate) async fn report_app_status(
     if !store::app_owned_by_agent(&db, agent.agent_id(), app_id).await? {
         return Err(not_found());
     }
+    // Message and URI validation are independent: a bad URI must not reject
+    // the state transition or its sanitized message.
+    let (state_name, message, uri) =
+        store::sanitize_app_status_transition(state_name, &body.message, body.uri.as_deref());
     store::insert_app_status(
         &db,
         facts.workspace_id,
         agent.agent_id(),
         app_id,
         state_name,
-        &body.message,
-        body.uri.as_deref(),
+        &message,
+        uri.as_deref(),
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)

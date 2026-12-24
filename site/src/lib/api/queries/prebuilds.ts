@@ -1,10 +1,17 @@
 import { queryOptions, type CreateMutationOptions } from '@tanstack/svelte-query';
 import {
 	deletePrebuildPool,
+	getReconciliationState,
+	invalidateActiveVersionPresets,
+	invalidateTemplatePreset,
 	listPrebuildPoolStatuses,
 	listPrebuildPools,
 	putPrebuildPool,
+	setReconciliationPaused,
+	type BulkPresetInvalidation,
 	type PrebuildPool,
+	type PrebuildReconciliationState,
+	type PresetInvalidation,
 	type UpsertPrebuildPool,
 } from '../prebuilds';
 
@@ -12,6 +19,7 @@ export const prebuildKeys = {
 	all: ['prebuilds'] as const,
 	pools: (templateId: string) => [...prebuildKeys.all, 'pools', templateId] as const,
 	statuses: (templateId: string) => [...prebuildKeys.all, 'statuses', templateId] as const,
+	reconciliation: ['prebuilds', 'reconciliation'] as const,
 };
 
 /**
@@ -69,4 +77,64 @@ export const deletePrebuildPoolMutationOptions = (
 		if (!templateId) throw new Error('Missing template id');
 		return deletePrebuildPool(templateId, poolId);
 	},
+});
+
+/**
+ * `POST /templates/{id}/presets/{presetId}/invalidate`: stamp the preset's
+ * durable invalidation; the next sweep drains affected warm members and
+ * refills fresh. Errors worth surfacing inline: 403 (insufficient template
+ * rights) and 404 (foreign template or preset).
+ */
+export const invalidateTemplatePresetMutationOptions = (
+	getTemplateId: () => string | undefined
+): CreateMutationOptions<PresetInvalidation, Error, string> => ({
+	mutationKey: [...prebuildKeys.all, 'invalidate'] as const,
+	mutationFn: (presetId) => {
+		const templateId = getTemplateId();
+		if (!templateId) throw new Error('Missing template id');
+		return invalidateTemplatePreset(templateId, presetId);
+	},
+});
+
+/**
+ * `POST /templates/{id}/prebuilds/invalidate`: atomically stamp every preset
+ * of the template's active version and return the stamped ids. The sweep is
+ * level-triggered on the server, so one call is the whole operation — no
+ * per-preset client-side loop. Errors worth surfacing inline: 403
+ * (insufficient template rights), 404 (foreign template — existence hidden,
+ * PAT ceilings included), and 409 (no active version to invalidate).
+ */
+export const invalidateActiveVersionPresetsMutationOptions = (
+	getTemplateId: () => string | undefined
+): CreateMutationOptions<BulkPresetInvalidation, Error, void> => ({
+	mutationKey: [...prebuildKeys.all, 'invalidate-active'] as const,
+	mutationFn: () => {
+		const templateId = getTemplateId();
+		if (!templateId) throw new Error('Missing template id');
+		return invalidateActiveVersionPresets(templateId);
+	},
+});
+
+/**
+ * `GET /prebuilds/reconciliation`: the durable global pause state. Gated on
+ * deployment-read RBAC; a 403 is a normal outcome for pool admins who are
+ * not deployment admins, so the consumer hides the control on error rather
+ * than alerting.
+ */
+export const reconciliationQueryOptions = () =>
+	queryOptions({
+		queryKey: prebuildKeys.reconciliation,
+		queryFn: () => getReconciliationState(),
+		staleTime: 15_000,
+		retry: 0,
+	});
+
+/** `PUT /prebuilds/reconciliation`: freeze or resume the sweep deployment-wide. */
+export const setReconciliationPausedMutationOptions = (): CreateMutationOptions<
+	PrebuildReconciliationState,
+	Error,
+	boolean
+> => ({
+	mutationKey: [...prebuildKeys.all, 'reconciliation'] as const,
+	mutationFn: (paused) => setReconciliationPaused(paused),
 });

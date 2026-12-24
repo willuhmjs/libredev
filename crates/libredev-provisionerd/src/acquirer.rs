@@ -74,6 +74,7 @@ pub struct Acquirer<S: DbStore> {
     domains: Mutex<HashMap<DomainKey, Arc<Domain>>>,
     backup_poll: Duration,
     lease_ttl: chrono::TimeDelta,
+    external_auth: Mutex<Option<Arc<dyn ExternalAuthResolver>>>,
 }
 
 impl<S: DbStore> Acquirer<S> {
@@ -84,7 +85,18 @@ impl<S: DbStore> Acquirer<S> {
             domains: Mutex::new(HashMap::new()),
             backup_poll: DEFAULT_BACKUP_POLL,
             lease_ttl: DEFAULT_LEASE_TTL,
+            external_auth: Mutex::new(None),
         }
+    }
+
+    /// Install the control-plane credential resolver used immediately before
+    /// each acquired job is delivered. The hook is intentionally set through
+    /// interior mutability so existing service construction remains compatible.
+    pub fn set_external_auth_resolver(&self, resolver: Arc<dyn ExternalAuthResolver>) {
+        *self
+            .external_auth
+            .lock()
+            .expect("external auth resolver lock") = Some(resolver);
     }
 
     #[must_use]
@@ -203,12 +215,34 @@ impl<S: DbStore> Acquirer<S> {
                 organization_id: key.organization_id.clone(),
                 provisioners: key.provisioners.iter().cloned().collect(),
                 tags: key.tags.clone(),
-                daemon_id,
+                daemon_id: daemon_id.clone(),
                 lease_ttl: self.lease_ttl,
             };
             match self.store.claim_job(&claim).await {
                 Ok(Some(claimed)) => {
                     let job_id = claimed.job_id.clone();
+                    let resolver = self
+                        .external_auth
+                        .lock()
+                        .expect("external auth resolver lock")
+                        .clone();
+                    let external_auth_providers = match resolver {
+                        Some(resolver) => match resolver.resolve(&job_id, &claimed.payload).await {
+                            Ok(providers) => providers,
+                            Err(_) => {
+                                warn!(job_id, "external auth resolution failed; failing job");
+                                let failed = pb::FailedJob {
+                                    job_id: job_id.clone(),
+                                    error: "Required Git authentication could not be resolved. Reconnect the provider and retry the build.".to_owned(),
+                                    error_code: "EXTERNAL_AUTH_REQUIRED".to_owned(),
+                                    r#type: None,
+                                };
+                                let _ = self.store.fail_job(&failed, &daemon_id).await;
+                                continue;
+                            }
+                        },
+                        None => Vec::new(),
+                    };
                     let job = pb::AcquiredJob {
                         job_id: claimed.job_id,
                         created_at_ms: claimed.created_at_ms,
@@ -216,6 +250,7 @@ impl<S: DbStore> Acquirer<S> {
                         user_name: claimed.user_name,
                         template_source_archive: claimed.template_source_archive,
                         trace_metadata: Default::default(),
+                        external_auth_providers,
                         r#type: decode_payload(claimed.kind, &claimed.payload, &job_id),
                     };
                     if let Some(observer) = observer {
@@ -269,6 +304,19 @@ impl<S: DbStore> Acquirer<S> {
             }
         })
     }
+}
+
+/// Control-plane hook that resolves short-lived external credentials after a
+/// job is claimed and immediately before it is sent to the authenticated
+/// daemon. Implementations must return only credentials authorized for the
+/// job's workspace owner and immutable template requirements.
+#[async_trait::async_trait]
+pub trait ExternalAuthResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        job_id: &str,
+        payload: &[u8],
+    ) -> Result<Vec<pb::ExternalAuthProvider>, crate::store::StoreError>;
 }
 
 /// Decode the stored `AcquiredJob` oneof payload; an unknown payload is a

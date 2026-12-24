@@ -93,7 +93,23 @@ data "libredev_parameter" "disk" {
 }
 
 locals {
-  name = "libredev-${lower(data.libredev_workspace_owner.me.name)}-${lower(data.libredev_workspace.me.name)}"
+  # Workspace IDs are UUIDs, so this name is stable across renames and
+  # prebuild claims, DNS-1123 safe, and bounded to 45 characters.
+  workspace_id = lower(data.libredev_workspace.me.id)
+  name         = "libredev-${local.workspace_id}"
+
+  # Label values are static or UUIDs: unlike owner/workspace names, they
+  # satisfy Kubernetes' 63-character label-value limit without truncation.
+  labels = {
+    "app.kubernetes.io/managed-by" = "libredev"
+    "libredev.workspace-id"        = local.workspace_id
+  }
+
+  # Human-readable names are mutable metadata, never names or selectors.
+  annotations = {
+    "libredev.owner"     = data.libredev_workspace_owner.me.name
+    "libredev.workspace" = data.libredev_workspace.me.name
+  }
 }
 
 resource "libredev_agent" "main" {
@@ -137,12 +153,10 @@ resource "kubernetes_persistent_volume_claim_v1" "workspace" {
   # the coder-kubernetes template contract (the PVC is permanent infra).
 
   metadata {
-    name      = local.name
-    namespace = data.libredev_parameter.namespace.value
-    labels = {
-      "libredev.owner"     = data.libredev_workspace_owner.me.name
-      "libredev.workspace" = data.libredev_workspace.me.name
-    }
+    name        = local.name
+    namespace   = data.libredev_parameter.namespace.value
+    labels      = local.labels
+    annotations = local.annotations
   }
 
   spec {
@@ -164,13 +178,10 @@ resource "kubernetes_deployment_v1" "workspace" {
   count = data.libredev_workspace.me.start_count
 
   metadata {
-    name      = local.name
-    namespace = data.libredev_parameter.namespace.value
-    labels = {
-      "app.kubernetes.io/managed-by" = "libredev"
-      "libredev.owner"               = data.libredev_workspace_owner.me.name
-      "libredev.workspace"           = data.libredev_workspace.me.name
-    }
+    name        = local.name
+    namespace   = data.libredev_parameter.namespace.value
+    labels      = local.labels
+    annotations = local.annotations
   }
 
   spec {
@@ -178,18 +189,13 @@ resource "kubernetes_deployment_v1" "workspace" {
 
     selector {
       match_labels = {
-        "libredev.workspace" = data.libredev_workspace.me.name
-        "libredev.owner"     = data.libredev_workspace_owner.me.name
+        "libredev.workspace-id" = local.workspace_id
       }
     }
 
     template {
       metadata {
-        labels = {
-          "app.kubernetes.io/managed-by" = "libredev"
-          "libredev.owner"               = data.libredev_workspace_owner.me.name
-          "libredev.workspace"           = data.libredev_workspace.me.name
-        }
+        labels = local.labels
       }
 
       spec {
@@ -312,18 +318,15 @@ resource "kubernetes_service_v1" "workspace" {
   count = data.libredev_workspace.me.start_count
 
   metadata {
-    name      = local.name
-    namespace = data.libredev_parameter.namespace.value
-    labels = {
-      "libredev.owner"     = data.libredev_workspace_owner.me.name
-      "libredev.workspace" = data.libredev_workspace.me.name
-    }
+    name        = local.name
+    namespace   = data.libredev_parameter.namespace.value
+    labels      = local.labels
+    annotations = local.annotations
   }
 
   spec {
     selector = {
-      "libredev.owner"     = data.libredev_workspace_owner.me.name
-      "libredev.workspace" = data.libredev_workspace.me.name
+      "libredev.workspace-id" = local.workspace_id
     }
     port {
       name        = "http"

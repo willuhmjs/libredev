@@ -10,10 +10,18 @@
 //!   (`last_connected_at`, walked back to the owning workspace),
 //!   `connection_logs`, or `users.last_seen_at`.
 //!
-//! Cards the frontend does not show yet (daily-active series, latency
-//! histograms, per-template usage) belong to `/insights/{daus,latency,
-//! templates}`, which are not implemented here; `usage_rollups` has no
-//! writer yet, so it is deliberately not consulted.
+//! The Core DAU, user-activity, latency, template, and user-status reports
+//! live in [`reports`]. They use the recorded activity, agent, app, build, and
+//! status tables directly; no synthetic metrics are introduced.
+
+pub mod deployment;
+mod reports;
+#[allow(unused_imports)]
+pub use reports::{
+    DauQuery, DausResponse, ReportQuery, TemplateInsightsResponse, TemplateQuery,
+    UserActivityResponse, UserLatencyResponse, UserStatusCountsResponse, UserStatusQuery, daus,
+    templates, user_activity, user_latency, user_status_counts,
+};
 
 use axum::{
     Json,
@@ -24,7 +32,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use crate::{ApiError, ApiResult, AppState, authn::AuthContext};
+use crate::{
+    ApiError, ApiResult, AppState,
+    authn::AuthContext,
+    authorization::{Action, Authorizer, Resource, resources},
+};
+
+/// Deployment-wide usage is administrative telemetry, not a general `read`
+/// grant. Keep the resource spelling aligned with Coder's deployment-config
+/// permission while leaving the shared resource catalog unchanged.
+const DEPLOYMENT_CONFIG_RESOURCE: &str = "deployment_config";
 
 /// Period length when the caller sends no `offset`/`width_days`: the last
 /// 30 days, matching the Coder insights default window the UI copy
@@ -64,14 +81,17 @@ pub struct InsightsSummary {
 ///
 /// # Errors
 ///
-/// Returns `VALIDATION_FAILED` for bad parameters, `FORBIDDEN` for a
-/// token without the `read` scope, and `UNAVAILABLE` without a database.
+/// Returns `VALIDATION_FAILED` for bad parameters, `FORBIDDEN` for a token
+/// without `read`, without `deployment_config:read`, or without access to an
+/// explicitly requested organization, and `UNAVAILABLE` without a database.
 pub async fn usage(
     State(state): State<AppState>,
     auth: AuthContext,
+    authz: Authorizer,
     Query(query): Query<InsightsQuery>,
 ) -> ApiResult<Json<InsightsSummary>> {
     auth.require_scope("read")?;
+    authz.require(Action::Read, &Resource::new(DEPLOYMENT_CONFIG_RESOURCE))?;
     let pool = super::pool(&state)?;
 
     let width_days = match query.width_days.as_deref() {
@@ -105,7 +125,7 @@ pub async fn usage(
         (start, start + ChronoDuration::days(width_days))
     } else {
         let end = Utc::now();
-        (end - ChronoDuration::days(DEFAULT_PERIOD_DAYS), end)
+        (end - ChronoDuration::days(width_days), end)
     };
     let organization_id = query
         .organization_id
@@ -116,6 +136,14 @@ pub async fn usage(
                 .map_err(|_| super::validation("organization_id", "expected a UUID"))
         })
         .transpose()?;
+    if let Some(organization_id) = organization_id {
+        authz.require(
+            Action::Read,
+            &Resource::new(resources::ORGANIZATION)
+                .with_id(organization_id)
+                .in_org(organization_id),
+        )?;
+    }
 
     let workspace_count = workspace_count(pool, organization_id).await?;
     let active_user_count =

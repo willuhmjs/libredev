@@ -48,6 +48,15 @@ pub fn generate_session_nonce() -> Result<[u8; 32]> {
     Ok(nonce)
 }
 
+/// Canonical lowercase-hex encoding of a coordination session nonce. The
+/// same encoding travels in the coordinate URL query, in dial grant `nonce`
+/// claims (server mint from `Coordinator::node_session_nonce`), and in the
+/// agent verifier's bound expectation, so all three agree by construction.
+#[must_use]
+pub fn encode_session_nonce(nonce: &[u8; 32]) -> String {
+    hex::encode(nonce)
+}
+
 /// Split `http(s)://host[:port][/path]` into its parts. Minimal parser for
 /// the control-plane base URL; the agent config already validated it.
 fn split_base_url(base: &str) -> Option<(&'static str, &str, Option<u16>, &str)> {
@@ -88,7 +97,7 @@ pub fn coordinate_url(base: &str, session_nonce: &[u8; 32]) -> Result<String> {
     // A path-prefixed deployment (`https://host/libredev`) keeps its prefix.
     Ok(format!(
         "{scheme}://{host}{port}{path}/api/v1/mesh/coordinate?{SESSION_NONCE_QUERY}={}",
-        hex::encode(session_nonce)
+        encode_session_nonce(session_nonce)
     ))
 }
 

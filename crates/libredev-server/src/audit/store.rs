@@ -3,13 +3,16 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row as _};
 use uuid::Uuid;
 
-use super::event::{
-    AuditAction, AuditEvent, AuditOrganizationRef, AuditResourceType, AuditStatus, AuditUser,
+use super::{
+    AuditRetentionConfig,
+    event::{
+        AuditAction, AuditEvent, AuditOrganizationRef, AuditResourceType, AuditStatus, AuditUser,
+    },
 };
 
 /// Default maximum number of entries counted for one search.
@@ -115,6 +118,27 @@ pub struct AuditPage {
     pub audits: Vec<AuditEvent>,
     pub next_cursor: Option<AuditCursor>,
     pub total: usize,
+}
+
+/// Number of rows removed by one bounded retention pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditPurgeReport {
+    pub audit_logs: u64,
+    pub connection_logs: u64,
+}
+
+/// Every live organization id, for the auditor-scope enumeration in the
+/// search handler (the per-organization `audit_log/read` decisions run in
+/// memory over this list). Organization counts are tiny; no pagination.
+///
+/// # Errors
+///
+/// Returns the database failure.
+pub async fn organization_ids(db: &PgPool) -> Result<Vec<Uuid>, AuditError> {
+    let rows = sqlx::query("SELECT id FROM organizations WHERE deleted_at IS NULL")
+        .fetch_all(db)
+        .await?;
+    Ok(rows.iter().map(|row| row.get("id")).collect())
 }
 
 /// Audit persistence port.
@@ -311,6 +335,29 @@ impl AuditStore for InMemoryStore {
         Ok(())
     }
 
+    /// Accept transaction-scoped writes by appending immediately.
+    ///
+    /// The in-memory store cannot observe the caller's Postgres transaction,
+    /// so a rollback after this call leaves the event appended — the accepted
+    /// trade-off for test and embedded assemblies that attach this store to
+    /// a database-backed router (crash-window guarantees are a property of
+    /// [`SqlAuditStore`], which writes on the caller's connection). Recording
+    /// through the transaction instead of rejecting it keeps mutating
+    /// endpoints available in those assemblies; stores that genuinely cannot
+    /// accept transactional writes keep the trait's deliberate
+    /// [`AuditError::NotTransactional`] default.
+    async fn record_tx(
+        &self,
+        _conn: &mut PgConnection,
+        event: &AuditEvent,
+    ) -> Result<(), AuditError> {
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event.clone());
+        Ok(())
+    }
+
     async fn search(&self, filters: &AuditFilters) -> Result<AuditPage, AuditError> {
         let all = self.events();
         let count_cap = filters.count_cap.clamp(1, AUDIT_COUNT_CAP);
@@ -382,6 +429,34 @@ FROM audit_logs a
 LEFT JOIN users u ON u.id = a.user_id
 LEFT JOIN organizations o ON o.id = a.organization_id";
 
+// Every delete selects a bounded, deterministic set of ids first. In
+// particular, never replace these with an unbounded `DELETE ... WHERE
+// created_at < ...`: a retention sweep must not stall the database on a large
+// backlog.
+const DELETE_OLD_AUDIT_LOGS_SQL: &str = "
+    WITH old_logs AS (
+        SELECT id
+        FROM audit_logs
+        WHERE created_at < $1
+        ORDER BY created_at ASC, id ASC
+        LIMIT $2
+    )
+    DELETE FROM audit_logs AS target
+    USING old_logs
+    WHERE target.id = old_logs.id";
+
+const DELETE_OLD_CONNECTION_LOGS_SQL: &str = "
+    WITH old_logs AS (
+        SELECT id
+        FROM connection_logs
+        WHERE connect_time < $1
+        ORDER BY connect_time ASC, id ASC
+        LIMIT $2
+    )
+    DELETE FROM connection_logs AS target
+    USING old_logs
+    WHERE target.id = old_logs.id";
+
 fn storage_metadata(event: &AuditEvent) -> Value {
     json!({
         "version": 1,
@@ -435,10 +510,82 @@ impl SqlAuditStore {
         Ok(())
     }
 
+    /// Purge one bounded batch for each enabled retention window.
+    ///
+    /// `now` is supplied explicitly so callers and tests can use the same
+    /// cutoff for both log types. A zero duration is disabled and performs no
+    /// statement for that log type. The batch limit applies independently to
+    /// `audit_logs` and `connection_logs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-positive batch limit, a retention duration
+    /// outside chrono's range, or a database failure.
+    pub async fn purge_expired(
+        &self,
+        now: DateTime<Utc>,
+        retention: AuditRetentionConfig,
+        batch_limit: i64,
+    ) -> Result<AuditPurgeReport, AuditError> {
+        let mut connection = self.pool.acquire().await?;
+        Self::purge_expired_tx(&mut connection, now, retention, batch_limit).await
+    }
+
+    /// Purge on the caller's transaction, allowing the singleton election and
+    /// both bounded deletes to commit or roll back together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-positive batch limit, a retention duration
+    /// outside chrono's range, or a database failure.
+    pub async fn purge_expired_tx(
+        conn: &mut PgConnection,
+        now: DateTime<Utc>,
+        retention: AuditRetentionConfig,
+        batch_limit: i64,
+    ) -> Result<AuditPurgeReport, AuditError> {
+        if batch_limit <= 0 {
+            return Err(AuditError::Store(
+                "audit retention batch limit must be positive".to_owned(),
+            ));
+        }
+        let mut report = AuditPurgeReport::default();
+        if !retention.audit_logs.is_zero() {
+            let cutoff = retention_cutoff(now, retention.audit_logs)?;
+            report.audit_logs = sqlx::query(DELETE_OLD_AUDIT_LOGS_SQL)
+                .bind(cutoff)
+                .bind(batch_limit)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+        }
+        if !retention.connection_logs.is_zero() {
+            let cutoff = retention_cutoff(now, retention.connection_logs)?;
+            report.connection_logs = sqlx::query(DELETE_OLD_CONNECTION_LOGS_SQL)
+                .bind(cutoff)
+                .bind(batch_limit)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+        }
+        Ok(report)
+    }
+
     #[must_use]
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
+}
+
+fn retention_cutoff(
+    now: DateTime<Utc>,
+    retention: std::time::Duration,
+) -> Result<DateTime<Utc>, AuditError> {
+    let retention = ChronoDuration::from_std(retention)
+        .map_err(|error| AuditError::Store(format!("retention duration is too large: {error}")))?;
+    now.checked_sub_signed(retention).ok_or_else(|| {
+        AuditError::Store("retention cutoff is outside the supported timestamp range".to_owned())
+    })
 }
 
 #[async_trait]

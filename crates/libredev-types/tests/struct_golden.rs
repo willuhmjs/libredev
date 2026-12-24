@@ -1,5 +1,5 @@
-//! Golden roundtrips: struct wire shape (`snake_case`, RFC 3339, `_ms`,
-//! empty collections as `[]`).
+//! Golden roundtrips: struct wire shape (`snake_case`, RFC 3339, versioned
+//! credit/legacy fields, empty collections as `[]`).
 
 use chrono::{TimeZone, Utc};
 use libredev_types::auth::{
@@ -11,13 +11,17 @@ use libredev_types::jobs::JobInput;
 use libredev_types::quotas::{QuotaPolicy, UpdateQuotaPolicy, WorkspaceQuota};
 use libredev_types::resources::Resource;
 use libredev_types::templates::{BuildParameter, TemplateVersionParameter};
-use libredev_types::users::{UserRole, UserStatus};
+use libredev_types::users::{User, UserRole, UserStatus};
 use serde_json::{Value, json};
 
 #[test]
-fn quota_policy_roundtrips() {
-    let json = r#"{"owner_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","organization_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","allowance_ms":7200000,"consumed_ms":3600000,"fence_version":3,"updated_at":"2026-12-18T09:30:00Z"}"#;
+fn quota_policy_roundtrips_without_converting_legacy_units() {
+    let json = r#"{"owner_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","organization_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","allowance_credits":2,"consumed_credits":1,"allowance_ms":7200000,"consumed_ms":3600000,"fence_version":3,"updated_at":"2026-12-18T09:30:00Z"}"#;
     let parsed: QuotaPolicy = serde_json::from_str(json).expect("parse");
+    assert_eq!(parsed.allowance_credits, 2);
+    assert_eq!(parsed.consumed_credits, 1);
+    assert_eq!(parsed.allowance_ms, 7_200_000);
+    assert_eq!(parsed.consumed_ms, 3_600_000);
     assert_eq!(
         parsed.updated_at,
         Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap()
@@ -26,95 +30,77 @@ fn quota_policy_roundtrips() {
 }
 
 #[test]
-fn workspace_quota_roundtrips_in_milliseconds() {
-    let json = r#"{"workspace_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","allowance_ms":7200000,"consumed_ms":3600000}"#;
+fn workspace_quota_distinguishes_unknown_cost_from_zero() {
+    let json = r#"{"workspace_id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","allowance_credits":2,"consumed_credits":0,"cost_known":false,"allowance_ms":7200000,"consumed_ms":3600000}"#;
     let parsed: WorkspaceQuota = serde_json::from_str(json).expect("parse");
+    assert_eq!(parsed.allowance_credits, 2);
+    assert_eq!(parsed.consumed_credits, 0);
+    assert!(!parsed.cost_known);
     assert_eq!(parsed.allowance_ms, 7_200_000);
-    assert_eq!(parsed.consumed_ms, 3_600_000);
+    assert_eq!(parsed.consumed_ms, Some(3_600_000));
     assert_eq!(serde_json::to_string(&parsed).expect("serialize"), json);
 }
 
-/// C04 sweep: every quota-bearing catalog shape serializes only `*_ms`
-/// duration keys. No key may carry the retired credits flavor, and a
-/// re-serialized payload decodes back to the same values (identity).
+/// Quota schema v2 carries generic credits alongside explicitly deprecated
+/// millisecond fields. Similar numbers in the two families remain unrelated.
 #[test]
-fn quota_wire_fields_carry_only_ms_suffixes() {
-    fn keys(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Object(entries) => {
-                for (key, child) in entries {
-                    out.push(key.clone());
-                    keys(child, out);
-                }
-            }
-            Value::Array(items) => {
-                for child in items {
-                    keys(child, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
+fn quota_wire_fields_carry_versioned_credit_and_legacy_units() {
     let owner: uuid::Uuid = ID.parse().expect("uuid");
-    let payloads = vec![
-        serde_json::to_value(WorkspaceQuota {
-            workspace_id: owner,
-            allowance_ms: 7_200_000,
-            consumed_ms: 3_600_000,
-        })
-        .expect("workspace quota"),
-        serde_json::to_value(UpdateQuotaPolicy {
-            owner_id: owner,
-            allowance_ms: 7_200_000,
-        })
-        .expect("update policy"),
-        serde_json::to_value(Group {
-            id: owner,
-            organization_id: owner,
-            name: "devs".into(),
-            display_name: "Devs".into(),
-            avatar_url: String::new(),
-            source: GroupSource::User,
-            members: vec![],
-            total_member_count: 0,
-            quota_allowance_ms: 86_400_000,
-            created_at: Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap(),
-            updated_at: Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap(),
-        })
-        .expect("group"),
-        serde_json::to_value(Resource {
-            id: owner,
-            job_id: owner,
-            transition: Transition::Start,
-            kind: "docker_container".into(),
-            name: "dev".into(),
-            hidden: false,
-            icon: String::new(),
-            agents: vec![],
-            metadata: vec![],
-            daily_cost_ms: 86_400_000,
-            created_at: Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap(),
-        })
-        .expect("resource"),
-    ];
-    for payload in &payloads {
-        let mut names = Vec::new();
-        keys(payload, &mut names);
-        assert!(
-            names.iter().all(|key| !key.contains("credit")),
-            "retired credit-flavored key in payload: {names:?}"
-        );
-        assert!(
-            names.iter().any(|key| key.ends_with("_ms")),
-            "payload carries no ms duration key: {names:?}"
-        );
-    }
-    // Identity: renaming the field names never moved a value.
-    let quota: WorkspaceQuota =
-        serde_json::from_value(payloads[0].clone()).expect("workspace quota roundtrip");
-    assert_eq!(quota.allowance_ms, 7_200_000);
-    assert_eq!(quota.consumed_ms, 3_600_000);
+    let timestamp = Utc.with_ymd_and_hms(2026, 12, 18, 9, 30, 0).unwrap();
+    let group = serde_json::to_value(Group {
+        id: owner,
+        organization_id: owner,
+        name: "devs".into(),
+        display_name: "Devs".into(),
+        avatar_url: String::new(),
+        source: GroupSource::User,
+        members_count: 0,
+        quota_allowance_credits: Some(3),
+        quota_allowance_ms: 86_400_000,
+        created_at: timestamp,
+        updated_at: timestamp,
+    })
+    .expect("group");
+    assert_eq!(group["quota_allowance_credits"], json!(3));
+    assert_eq!(group["quota_allowance_ms"], json!(86_400_000));
+
+    let mut legacy_group_json = group.clone();
+    legacy_group_json
+        .as_object_mut()
+        .expect("group object")
+        .remove("quota_allowance_credits");
+    let legacy_group: Group =
+        serde_json::from_value(legacy_group_json).expect("legacy group without credit field");
+    assert_eq!(legacy_group.quota_allowance_credits, None);
+    assert_eq!(legacy_group.quota_allowance_ms, 86_400_000);
+
+    let resource = serde_json::to_value(Resource {
+        id: owner,
+        job_id: owner,
+        transition: Transition::Start,
+        kind: "docker_container".into(),
+        name: "dev".into(),
+        hidden: false,
+        icon: String::new(),
+        agents: vec![],
+        metadata: vec![],
+        daily_cost_credits: Some(2),
+        daily_cost_ms: Some(86_400_000),
+        created_at: timestamp,
+    })
+    .expect("resource");
+    assert_eq!(resource["daily_cost_credits"], json!(2));
+    assert_eq!(resource["daily_cost_ms"], json!(86_400_000));
+    let decoded: Resource = serde_json::from_value(resource).expect("resource roundtrip");
+    assert_eq!(decoded.daily_cost_ms, Some(86_400_000));
+
+    let update = serde_json::to_value(UpdateQuotaPolicy {
+        owner_id: owner,
+        allowance_credits: Some(4),
+        allowance_ms: None,
+    })
+    .expect("update policy");
+    assert_eq!(update, json!({"owner_id": owner, "allowance_credits": 4}));
 }
 
 #[test]
@@ -137,10 +123,12 @@ fn create_build_request_uses_rich_parameters_and_base64_state() {
             name: "region".into(),
             value: "us-east".into(),
         }],
+        variable_values: None,
         preset_id: None,
         dry_run: true,
         state: Some("AAEC/w==".into()),
         orphan: true,
+        secrets: vec![],
     };
     let expected = json!({
         "transition": "start",
@@ -162,10 +150,12 @@ fn create_build_request_omits_only_optional_none_fields() {
         transition: Transition::Stop,
         template_version_id: None,
         rich_parameter_values: vec![],
+        variable_values: None,
         preset_id: None,
         dry_run: false,
         state: None,
         orphan: false,
+        secrets: vec![],
     };
     assert_eq!(
         serde_json::to_value(request).expect("serialize"),
@@ -216,7 +206,8 @@ fn response_nullable_fields_are_explicit_null() {
     let encoded = serde_json::to_value(build).expect("serialize build");
     assert_eq!(encoded.get("preset_id"), Some(&Value::Null));
     assert_eq!(encoded.get("deadline"), Some(&Value::Null));
-    assert_eq!(encoded["job"]["input"].get("error"), Some(&Value::Null));
+    assert_eq!(encoded["job"].get("error"), Some(&Value::Null));
+    assert_eq!(encoded.get("matched_provisioners"), Some(&Value::Null));
 }
 
 #[test]
@@ -242,6 +233,7 @@ fn token_dtos_match_the_server_shape() {
         name: Some("automation".into()),
         lifetime_ms: Some(3_600_000),
         scopes: vec!["read".into()],
+        allowed_resources: vec![],
     };
     assert_eq!(
         serde_json::to_value(&create).expect("serialize create"),
@@ -259,6 +251,7 @@ fn token_dtos_match_the_server_shape() {
             name: None,
             lifetime_ms: None,
             scopes: vec![],
+            allowed_resources: vec![],
         })
         .expect("serialize defaults"),
         json!({"scopes": []})
@@ -306,6 +299,25 @@ fn create_token_request_rejects_unsupported_fields() {
     );
 }
 
+/// Byte-pin the shared DTO against the mounted backfill projection. This
+/// covers explicit nulls, the service-account/login-type coupling, and the
+/// nested role's nullable organization id in the same field order as Serde's
+/// server response.
+#[test]
+fn user_dto_matches_mounted_backfill_payload_byte_for_byte() {
+    let payload = r#"{"id":"018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55","username":"robot","name":"Robot","avatar_url":"","email":"","created_at":"2026-12-18T09:30:00Z","updated_at":"2026-12-18T09:30:00Z","last_seen_at":null,"status":"active","login_type":"none","is_service_account":true,"organization_ids":["018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55"],"roles":[{"name":"member","display_name":"Member","organization_id":null}]}"#;
+    let decoded: User = serde_json::from_str(payload).expect("mounted user payload");
+    assert_eq!(decoded.status, UserStatus::Active);
+    assert_eq!(decoded.login_type, libredev_types::LoginType::None);
+    assert!(decoded.is_service_account);
+    assert_eq!(decoded.last_seen_at, None);
+    assert_eq!(decoded.roles[0].organization_id, None);
+    assert_eq!(
+        serde_json::to_string(&decoded).expect("serialize mounted user"),
+        payload
+    );
+}
+
 #[test]
 fn bootstrap_uses_the_compact_user_view() {
     let body = json!({
@@ -326,55 +338,31 @@ fn bootstrap_uses_the_compact_user_view() {
 }
 
 fn build_json() -> Value {
-    let user = json!({
-        "id": ID,
-        "username": "dev",
-        "name": "Dev",
-        "avatar_url": "",
-    });
+    // The mounted server view (`builds::store::BuildView`): flat
+    // `initiator_id`, the embedded `BuildJob` summary, and resources only
+    // once projected.
     json!({
         "id": ID,
         "workspace_id": ID,
         "workspace_name": "dev",
-        "workspace_owner": user,
         "template_version_id": ID,
         "template_version_name": "v1",
         "build_number": 1,
         "transition": "start",
-        "initiator": user,
+        "reason": "initiator",
+        "initiator_id": ID,
         "job": {
             "id": ID,
-            "organization_id": ID,
-            "initiator_id": ID,
-            "kind": "workspace_build",
             "status": "pending",
-            "error": null,
-            "error_code": null,
             "created_at": TIMESTAMP,
             "started_at": null,
             "completed_at": null,
             "canceled_at": null,
-            "file_id": ID,
-            "tags": {},
-            "queue_position": 0,
-            "queue_size": 0,
-            "input": {
-                "template_version_id": null,
-                "workspace_build_id": null,
-                "error": null,
-            },
-            "available_worker_ids": [],
-            "logs_overflowed": false,
         },
-        "reason": "initiator",
-        "resources": [],
-        "deadline": null,
-        "max_deadline": null,
         "status": "pending",
+        "daily_cost_credits": null,
         "daily_cost_ms": 0,
-        "matched_provisioners": null,
         "has_external_agent": false,
-        "preset_id": null,
         "created_at": TIMESTAMP,
         "updated_at": TIMESTAMP,
     })

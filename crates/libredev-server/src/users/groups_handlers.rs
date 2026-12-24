@@ -18,9 +18,13 @@ use crate::{
 };
 
 use super::model::{GroupResponse, UpdateGroupMembersRequest, UpdateGroupRequest};
-use super::{ApiResult, group_snapshot, internal, pool, record_audit, store, validation};
+use super::{ApiResult, group_snapshot, internal, pool, record_audit_tx, store, validation};
 
-/// `GET /groups`: every group whose organization the caller can read.
+/// `GET /groups`: every group whose organization passes the caller's
+/// `read group` decision with the credential scope attached. There is no
+/// deployment-owner shortcut: owners ride their site wildcard grant
+/// through the same funnel, so restricted owner PATs and explicit denies
+/// project exactly like they do on every other surface.
 ///
 /// # Errors
 ///
@@ -34,13 +38,12 @@ pub(crate) async fn list_all_groups(
     let visible: Vec<GroupResponse> = groups
         .into_iter()
         .filter(|group| {
-            authz.is_deployment_owner()
-                || authz
-                    .decision(
-                        Action::Read,
-                        &Resource::new(resources::GROUP).in_org(group.organization_id),
-                    )
-                    .is_allow()
+            authz
+                .decision(
+                    Action::Read,
+                    &Resource::new(resources::GROUP).in_org(group.organization_id),
+                )
+                .is_allow()
         })
         .collect();
     Ok(Json(json!({ "groups": visible })))
@@ -67,9 +70,8 @@ pub(crate) async fn get_group(
     Ok(Json(group_payload(db, group_id).await?))
 }
 
-/// `PATCH /groups/{group}`. `quota_allowance_ms` is outside the audit
-/// lane's tracked group fields, so quota changes land in
-/// `additional_fields`.
+/// `PATCH /groups/{group}`. Credit and legacy quota fields are outside the
+/// audit lane's tracked group fields, so changes land in `additional_fields`.
 ///
 /// # Errors
 ///
@@ -91,8 +93,15 @@ pub(crate) async fn update_group(
             .with_id(group_id)
             .in_org(organization_id),
     )?;
-    let quota = body.quota_allowance_ms;
-    if quota.is_some_and(|quota| quota < 0) {
+    let quota_credits = body.quota_allowance_credits;
+    let quota_ms = body.quota_allowance_ms;
+    if quota_credits.flatten().is_some_and(|quota| quota < 0) {
+        return Err(validation(
+            "quota_allowance_credits",
+            "must be zero or a positive whole credit/day value",
+        ));
+    }
+    if quota_ms.is_some_and(|quota| quota < 0) {
         return Err(validation("quota_allowance_ms", "must be zero or positive"));
     }
     if let Some(name) = body.name.as_deref() {
@@ -118,21 +127,30 @@ pub(crate) async fn update_group(
         }
     }
     let before = group_payload(db, group_id).await?;
-    let mut conn = db
-        .acquire()
+    // The store applies `COALESCE` per column and `CASE` for the credit
+    // knob, so the post-update values are known before the write commits and
+    // the audit event can join the mutation transaction.
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| internal("acquire", &error))?;
+        .map_err(|error| internal("begin", &error))?;
     store::update_group(
-        &mut conn,
+        &mut tx,
         group_id,
         body.name.as_deref(),
         body.display_name.as_deref(),
         body.avatar_url.as_deref(),
-        quota,
+        quota_ms,
+        quota_credits,
     )
     .await?;
-    drop(conn);
-    let after = group_payload(db, group_id).await?;
+    let after_name = body.name.as_deref().unwrap_or(before.name.as_str());
+    let after_display_name = body
+        .display_name
+        .as_deref()
+        .unwrap_or(before.display_name.as_str());
+    let after_quota_ms = quota_ms.unwrap_or(before.quota_allowance_ms);
+    let after_quota_credits = quota_credits.unwrap_or(before.quota_allowance_credits);
 
     let mut event = AuditEvent::from_auth(
         &parts,
@@ -143,19 +161,39 @@ pub(crate) async fn update_group(
     )
     .with_optional_diff(
         Some(&group_snapshot(&before)),
-        Some(&group_snapshot(&after)),
+        Some(&group_payload_snapshot(after_name, after_display_name)),
     );
-    if before.quota_allowance_ms != after.quota_allowance_ms {
-        event = event.with_additional(json!({
-            "quota_allowance_ms": {
-                "old": before.quota_allowance_ms,
-                "new": after.quota_allowance_ms,
-            },
-        }));
+    let mut quota_audit = serde_json::Map::new();
+    if before.quota_allowance_ms != after_quota_ms {
+        quota_audit.insert(
+            "quota_allowance_ms".to_owned(),
+            json!({ "old": before.quota_allowance_ms, "new": after_quota_ms }),
+        );
     }
-    record_audit(&state.audit, &event).await?;
+    if before.quota_allowance_credits != after_quota_credits {
+        quota_audit.insert(
+            "quota_allowance_credits".to_owned(),
+            json!({
+                "old": before.quota_allowance_credits,
+                "new": after_quota_credits,
+            }),
+        );
+    }
+    if !quota_audit.is_empty() {
+        event = event.with_additional(serde_json::Value::Object(quota_audit));
+    }
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
 
-    Ok(Json(after))
+    Ok(Json(group_payload(db, group_id).await?))
+}
+
+/// Snapshot shaped exactly like [`super::group_snapshot`] for the update
+/// diff, built from the values the store is about to write.
+fn group_payload_snapshot(name: &str, display_name: &str) -> serde_json::Value {
+    serde_json::json!({ "name": name, "display_name": display_name })
 }
 
 /// `DELETE /groups/{group}`: soft delete plus hard removal of membership
@@ -180,14 +218,11 @@ pub(crate) async fn delete_group(
             .in_org(organization_id),
     )?;
     let before = group_payload(db, group_id).await?;
-    let mut conn = db
-        .acquire()
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| internal("acquire", &error))?;
-    store::delete_group(&mut conn, group_id).await?;
-    drop(conn);
-    invalidate_role_cache();
-
+        .map_err(|error| internal("begin", &error))?;
+    store::delete_group(&mut tx, group_id).await?;
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -197,7 +232,11 @@ pub(crate) async fn delete_group(
             .with_deleted(true),
     )
     .with_optional_diff(Some(&group_snapshot(&before)), None);
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+    invalidate_role_cache();
 
     Ok(Json(json!({ "id": group_id, "deleted": true })))
 }
@@ -257,11 +296,6 @@ pub(crate) async fn replace_members(
         .await
         .map_err(|error| internal("begin", &error))?;
     let (added, removed) = store::replace_group_members(&mut tx, group_id, &body.users).await?;
-    tx.commit()
-        .await
-        .map_err(|error| internal("commit", &error))?;
-    invalidate_role_cache();
-
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -273,7 +307,11 @@ pub(crate) async fn replace_members(
         "added": added.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "removed": removed.iter().map(ToString::to_string).collect::<Vec<_>>(),
     }));
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+    invalidate_role_cache();
 
     let member_ids = store::group_member_ids(db, group_id).await?;
     let users = crate::backfill::users::load(db, &member_ids).await?;

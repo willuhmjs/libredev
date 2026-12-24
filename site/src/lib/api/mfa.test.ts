@@ -150,6 +150,30 @@ describe('security surface reads and deletes', () => {
 		expect(fetchMock.mock.calls[0][1]?.method).toBe('DELETE');
 	});
 
+	it('raises the factor-removal step-up challenge from a stale session', async () => {
+		// The retry contract: `withStepUpRetry` replays the delete only when
+		// the rejection carries the 428 envelope with its challenge, so the
+		// error must survive `deletePasskey` intact (same shape enrollment
+		// and TOTP disable produce).
+		setCsrfCookie('proof');
+		mockFetch(
+			jsonResponse(
+				{
+					message: 'Re-authenticate to remove this factor; your last sign-in is too old.',
+					code: 'PRECONDITION_REQUIRED',
+					challenge: { reason: 'factor_removal', methods: ['password'], max_age_secs: 600 },
+				},
+				428
+			)
+		);
+
+		await expect(deletePasskey('p1')).rejects.toMatchObject({
+			status: 428,
+			code: 'PRECONDITION_REQUIRED',
+			challenge: { reason: 'factor_removal', methods: ['password'], max_age_secs: 600 },
+		} satisfies Partial<ApiError>);
+	});
+
 	it('begins the pending-MFA passkey ceremony without CSRF when pending', async () => {
 		setCsrfCookie(undefined);
 		const fetchMock = mockFetch(jsonResponse({ challenge: {}, ceremony_id: 'c2' }));

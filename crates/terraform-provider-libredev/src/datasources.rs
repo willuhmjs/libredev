@@ -1,6 +1,8 @@
 //! Data source reads for `libredev_workspace`, `libredev_workspace_owner`,
-//! `libredev_provisioner`, and `libredev_parameter` (spec 20 sections 3.3,
-//! 5.5, and 5.6).
+//! `libredev_provisioner`, `libredev_parameter`, `libredev_workspace_preset`,
+//! `libredev_workspace_tags`, and `libredev_script_order` (spec 20 sections
+//! 3.3, 5.5, and 5.6). Tags and ordering rules are offline declaration echoes;
+//! external authentication remains deferred and fail-closed.
 //!
 //! Like the agent resource, every data source is offline: values resolve
 //! from the environment the bridge injects into the `OpenTofu` child process
@@ -45,6 +47,9 @@ pub const IMPLEMENTED_TYPES: &[&str] = &[
     schemas::WORKSPACE_OWNER_TYPE,
     schemas::PROVISIONER_TYPE,
     schemas::PARAMETER_TYPE,
+    schemas::WORKSPACE_PRESET_TYPE,
+    schemas::WORKSPACE_TAGS_TYPE,
+    schemas::SCRIPT_ORDER_TYPE,
 ];
 
 /// Lowercase hex SHA-256, matching `JobContext::sha256_hex` in the bridge.
@@ -189,8 +194,224 @@ pub fn read(
         schemas::WORKSPACE_OWNER_TYPE => read_workspace_owner(env),
         schemas::PROVISIONER_TYPE => Ok(read_provisioner(platform)),
         schemas::PARAMETER_TYPE => read_parameter(config, env),
+        schemas::WORKSPACE_PRESET_TYPE => read_preset(config),
+        schemas::WORKSPACE_TAGS_TYPE => read_workspace_tags(config),
+        schemas::SCRIPT_ORDER_TYPE => read_script_order(config),
         other => Err(vec![unsupported_data_source_diagnostic(other)]),
     }
+}
+
+fn parse_workspace_tags(config: &Value) -> Result<Value, Vec<pb::Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let mut tags: Vec<(String, Value)> = match config.get("tags") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Map(entries)) => entries
+            .iter()
+            .map(|(key, value)| {
+                if matches!(value, Value::Unknown) {
+                    invalid(
+                        &mut diagnostics,
+                        "tags",
+                        format!("Unknown workspace tag {key:?}"),
+                        "workspace tag values must be known at data source read time.".to_owned(),
+                    );
+                    (key.clone(), Value::Null)
+                } else if matches!(value, Value::Null) {
+                    (key.clone(), Value::Str(String::new()))
+                } else {
+                    (key.clone(), Value::Str(coerce_string(value)))
+                }
+            })
+            .collect(),
+        Some(other) => {
+            invalid(
+                &mut diagnostics,
+                "tags",
+                "Invalid `tags` value".to_owned(),
+                format!("`tags` must be a map of strings, got {other:?}."),
+            );
+            Vec::new()
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    tags.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(Value::Map(tags))
+}
+
+/// Echo workspace tags into canonical data-source state.
+///
+/// # Errors
+///
+/// Returns an attribute diagnostic for a non-map or unknown tag value.
+pub fn read_workspace_tags(config: &Value) -> Result<Value, Vec<pb::Diagnostic>> {
+    let tags = parse_workspace_tags(config)?;
+    Ok(Value::object([("id", uuid()), ("tags", tags)]))
+}
+
+fn script_order_string_list(
+    block: &Value,
+    key: &'static str,
+    index: usize,
+    diagnostics: &mut Vec<pb::Diagnostic>,
+) -> Vec<String> {
+    match block.get(key) {
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for (item_index, item) in items.iter().enumerate() {
+                match item {
+                    Value::Str(value) if !value.is_empty() => values.push(value.clone()),
+                    Value::Unknown => invalid(
+                        diagnostics,
+                        key,
+                        format!("Unknown `{key}` selector"),
+                        format!("rule {index} selector {item_index} must be known at read time."),
+                    ),
+                    other => invalid(
+                        diagnostics,
+                        key,
+                        format!("Invalid `{key}` selector"),
+                        format!(
+                            "rule {index} selector {item_index} must be a non-empty string, got {other:?}."
+                        ),
+                    ),
+                }
+            }
+            if values.is_empty() {
+                invalid(
+                    diagnostics,
+                    key,
+                    format!("Missing `{key}` selectors"),
+                    format!("rule {index} must select at least one script."),
+                );
+            }
+            values
+        }
+        Some(Value::Unknown) => {
+            invalid(
+                diagnostics,
+                key,
+                format!("Unknown `{key}` value"),
+                format!("rule {index} selectors must be known at read time."),
+            );
+            Vec::new()
+        }
+        other => {
+            invalid(
+                diagnostics,
+                key,
+                format!("Missing or invalid `{key}` value"),
+                format!("rule {index} requires a list of script selectors, got {other:?}."),
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn parse_script_order_rules(config: &Value) -> Result<Vec<Value>, Vec<pb::Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let rules = match config.get("rule") {
+        Some(Value::Array(rules)) => rules.clone(),
+        Some(Value::Unknown) => {
+            return Err(vec![error_diagnostic(
+                "Unknown `rule` value".to_owned(),
+                "script-order rules must be known at data source read time.".to_owned(),
+            )]);
+        }
+        other => {
+            return Err(vec![error_diagnostic(
+                "Missing or invalid `rule` blocks".to_owned(),
+                format!("expected a list of rule blocks, got {other:?}."),
+            )]);
+        }
+    };
+    if rules.is_empty() {
+        return Err(vec![error_diagnostic(
+            "Missing `rule` blocks".to_owned(),
+            "declare at least one script-order rule.".to_owned(),
+        )]);
+    }
+    let mut echoed = Vec::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
+        if !matches!(rule, Value::Map(_)) {
+            invalid(
+                &mut diagnostics,
+                "rule",
+                "Invalid `rule` block".to_owned(),
+                format!("rule {index} must be an object, got {rule:?}."),
+            );
+            continue;
+        }
+        let run = script_order_string_list(rule, "run", index, &mut diagnostics);
+        let after = script_order_string_list(rule, "after", index, &mut diagnostics);
+        let requires = match rule.get("requires") {
+            None | Some(Value::Null) => "success".to_owned(),
+            Some(Value::Str(value)) if value.is_empty() || value == "success" => {
+                "success".to_owned()
+            }
+            Some(Value::Str(value)) if value == "completion" => value.clone(),
+            Some(other) => {
+                invalid(
+                    &mut diagnostics,
+                    "requires",
+                    "Invalid `requires` value".to_owned(),
+                    format!("rule {index} requires `success` or `completion`, got {other:?}."),
+                );
+                "success".to_owned()
+            }
+        };
+        let phase = match rule.get("phase") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::Str(value))
+                if value.is_empty() || matches!(value.as_str(), "start" | "stop") =>
+            {
+                value.clone()
+            }
+            Some(other) => {
+                invalid(
+                    &mut diagnostics,
+                    "phase",
+                    "Invalid `phase` value".to_owned(),
+                    format!("rule {index} phase must be `start` or `stop`, got {other:?}."),
+                );
+                String::new()
+            }
+        };
+        echoed.push(Value::object(
+            schemas::SCRIPT_ORDER_RULE_ATTRIBUTES.iter().map(|key| {
+                let value = match *key {
+                    "run" => Value::Array(run.iter().cloned().map(Value::Str).collect()),
+                    "after" => Value::Array(after.iter().cloned().map(Value::Str).collect()),
+                    "requires" => Value::Str(requires.clone()),
+                    "phase" => Value::Str(phase.clone()),
+                    other => unreachable!("undeclared script-order attribute {other}"),
+                };
+                (*key, value)
+            }),
+        ));
+    }
+    if diagnostics.is_empty() {
+        Ok(echoed)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Echo script-order rules without sorting or dropping selectors. The bridge's
+/// extractor resolves them into dependency edges and validates cross-agent or
+/// conflicting rules.
+///
+/// # Errors
+///
+/// Returns diagnostics for missing rules, invalid selectors, phases, or
+/// prerequisite requirements.
+pub fn read_script_order(config: &Value) -> Result<Value, Vec<pb::Diagnostic>> {
+    let rules = parse_script_order_rules(config)?;
+    Ok(Value::object([
+        ("id", uuid()),
+        ("rule", Value::Array(rules)),
+    ]))
 }
 
 /// `libredev_workspace`: everything comes from `LIBREDEV_WORKSPACE_*` plus
@@ -1092,6 +1313,247 @@ pub fn read_parameter(config: &Value, env: EnvLookup<'_>) -> Result<Value, Vec<p
     Ok(Value::Map(state))
 }
 
+/// One parsed `prebuild` nested block of a preset (spec 20 section 5.5).
+#[derive(Clone, Default)]
+struct PrebuildConfig {
+    instances: i64,
+    expiration_policy: String,
+    scheduling: String,
+}
+
+/// Decoded `libredev_workspace_preset` config. The read is a pure echo: a
+/// preset is a declaration the bridge's import graph extraction reads back
+/// out of the plan (spec 22 preset import), so the state must be the config
+/// itself plus the honest-empty `last_run_at` (runtime state deferred).
+struct PresetConfig {
+    name: String,
+    description: String,
+    icon: String,
+    preset_default: bool,
+    parameters: Vec<(String, String)>,
+    prebuild: Option<PrebuildConfig>,
+}
+
+/// Read an optional string attribute; unknown values fail because a preset
+/// must be fully known for the import graph to extract it.
+fn preset_string(config: &Value, key: &str, diagnostics: &mut Vec<pb::Diagnostic>) -> String {
+    match config.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Str(value)) => value.clone(),
+        Some(Value::Unknown) => {
+            invalid(
+                diagnostics,
+                key,
+                format!("Unknown `{key}` value"),
+                format!("`{key}` must be known at preset read time (no resource references)."),
+            );
+            String::new()
+        }
+        Some(other) => coerce_string(other),
+    }
+}
+
+/// Decode a `libredev_workspace_preset` config; every unusable attribute
+/// yields an attribute-scoped diagnostic.
+fn parse_preset_config(config: &Value) -> Result<PresetConfig, Vec<pb::Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let name = match config.get("name") {
+        Some(Value::Str(name)) if !name.is_empty() => name.clone(),
+        Some(Value::Unknown | Value::Null) | None => {
+            invalid(
+                &mut diagnostics,
+                "name",
+                "Missing required attribute `name`".to_owned(),
+                "`name` must be a known, non-empty string.".to_owned(),
+            );
+            String::new()
+        }
+        Some(Value::Str(_)) => {
+            invalid(
+                &mut diagnostics,
+                "name",
+                "Missing required attribute `name`".to_owned(),
+                "`name` must not be empty.".to_owned(),
+            );
+            String::new()
+        }
+        Some(other) => {
+            invalid(
+                &mut diagnostics,
+                "name",
+                "Invalid `name` value".to_owned(),
+                format!("`name` must be a string, got {other:?}."),
+            );
+            String::new()
+        }
+    };
+    let description = preset_string(config, "description", &mut diagnostics);
+    let icon = preset_string(config, "icon", &mut diagnostics);
+    let preset_default = match config.get("default") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(other) => {
+            invalid(
+                &mut diagnostics,
+                "default",
+                "Invalid `default` value".to_owned(),
+                format!("`default` must be a boolean, got {other:?}."),
+            );
+            false
+        }
+    };
+    let parameters = match config.get("parameters") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Map(entries)) => {
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                match value {
+                    Value::Str(value) => pairs.push((key.clone(), value.clone())),
+                    Value::Unknown => invalid(
+                        &mut diagnostics,
+                        "parameters",
+                        format!("Unknown value for preset parameter {key:?}"),
+                        "preset parameter values must be known at read time.".to_owned(),
+                    ),
+                    other => pairs.push((key.clone(), coerce_string(other))),
+                }
+            }
+            pairs.sort();
+            pairs
+        }
+        Some(other) => {
+            invalid(
+                &mut diagnostics,
+                "parameters",
+                "Invalid `parameters` value".to_owned(),
+                format!("`parameters` must be a map of strings, got {other:?}."),
+            );
+            Vec::new()
+        }
+    };
+    let prebuild = match config.get("prebuild") {
+        None | Some(Value::Null) => None,
+        // Nested blocks decode as cty lists; `max_items = 1` bounds them.
+        Some(Value::Array(items)) if items.len() > 1 => {
+            invalid(
+                &mut diagnostics,
+                "prebuild",
+                "Too many `prebuild` blocks".to_owned(),
+                "at most one `prebuild` block is allowed.".to_owned(),
+            );
+            None
+        }
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(|item| parse_prebuild(item, &mut diagnostics)),
+        Some(other @ Value::Map(_)) => parse_prebuild(other, &mut diagnostics),
+        Some(other) => {
+            invalid(
+                &mut diagnostics,
+                "prebuild",
+                "Invalid `prebuild` block".to_owned(),
+                format!("`prebuild` must be a block, got {other:?}."),
+            );
+            None
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    Ok(PresetConfig {
+        name,
+        description,
+        icon,
+        preset_default,
+        parameters,
+        prebuild,
+    })
+}
+
+fn parse_prebuild(block: &Value, diagnostics: &mut Vec<pb::Diagnostic>) -> Option<PrebuildConfig> {
+    let instances = match block.get("instances") {
+        None | Some(Value::Null) => 0,
+        Some(value) => match value.as_i64() {
+            Some(instances) if instances >= 0 => instances,
+            Some(instances) => {
+                invalid(
+                    diagnostics,
+                    "instances",
+                    "Invalid `instances` value".to_owned(),
+                    format!("`instances` must not be negative, got {instances}."),
+                );
+                0
+            }
+            None => {
+                invalid(
+                    diagnostics,
+                    "instances",
+                    "Invalid `instances` value".to_owned(),
+                    format!("`instances` must be a whole number, got {value:?}."),
+                );
+                0
+            }
+        },
+    };
+    Some(PrebuildConfig {
+        instances,
+        expiration_policy: preset_string(block, "expiration_policy", diagnostics),
+        scheduling: preset_string(block, "scheduling", diagnostics),
+    })
+}
+
+/// `libredev_workspace_preset`: echo the declaration into canonical state.
+/// Parameter-name membership against `libredev_parameter` blocks is enforced
+/// by the bridge's import extraction (it sees the whole plan; a single data
+/// source read cannot).
+///
+/// # Errors
+///
+/// Returns the attribute-scoped diagnostics collected during parsing.
+pub fn read_preset(config: &Value) -> Result<Value, Vec<pb::Diagnostic>> {
+    let preset = parse_preset_config(config)?;
+    let prebuild_echo = preset.prebuild.as_ref().map_or_else(
+        || Value::Array(Vec::new()),
+        |prebuild| {
+            Value::Array(vec![Value::object(
+                schemas::PRESET_PREBUILD_ATTRIBUTES.iter().map(|key| {
+                    let value = match *key {
+                        "instances" => Value::Int(prebuild.instances),
+                        "expiration_policy" => Value::Str(prebuild.expiration_policy.clone()),
+                        "scheduling" => Value::Str(prebuild.scheduling.clone()),
+                        other => unreachable!("undeclared prebuild attribute {other}"),
+                    };
+                    (*key, value)
+                }),
+            )])
+        },
+    );
+    let mut state: Vec<(String, Value)> = schemas::PRESET_ATTRIBUTES
+        .iter()
+        .map(|key| {
+            let value = match *key {
+                "id" => uuid(),
+                "name" => Value::Str(preset.name.clone()),
+                "description" => Value::Str(preset.description.clone()),
+                "icon" => Value::Str(preset.icon.clone()),
+                "default" => Value::Bool(preset.preset_default),
+                "parameters" => Value::Map(
+                    preset
+                        .parameters
+                        .iter()
+                        .map(|(name, value)| (name.clone(), Value::Str(value.clone())))
+                        .collect(),
+                ),
+                "last_run_at" => Value::Map(Vec::new()),
+                other => unreachable!("undeclared preset attribute {other}"),
+            };
+            ((*key).to_owned(), value)
+        })
+        .collect();
+    state.push(("prebuild".to_owned(), prebuild_echo));
+    Ok(Value::Map(state))
+}
+
 /// Static checks for `ValidateDataResourceConfig`. Implemented data sources
 /// get their config checks; deferred and unknown types get the honest
 /// unsupported-type diagnostic (runtime checks live in [`read`]).
@@ -1099,6 +1561,15 @@ pub fn read_parameter(config: &Value, env: EnvLookup<'_>) -> Result<Value, Vec<p
 pub fn validate(type_name: &str, config: &Value) -> Vec<pb::Diagnostic> {
     if type_name == schemas::PARAMETER_TYPE {
         return parse_parameter_config(config).err().unwrap_or_default();
+    }
+    if type_name == schemas::WORKSPACE_PRESET_TYPE {
+        return parse_preset_config(config).err().unwrap_or_default();
+    }
+    if type_name == schemas::WORKSPACE_TAGS_TYPE {
+        return parse_workspace_tags(config).err().unwrap_or_default();
+    }
+    if type_name == schemas::SCRIPT_ORDER_TYPE {
+        return parse_script_order_rules(config).err().unwrap_or_default();
     }
     if IMPLEMENTED_TYPES.contains(&type_name) {
         return Vec::new();
@@ -1110,8 +1581,9 @@ pub fn validate(type_name: &str, config: &Value) -> Vec<pb::Diagnostic> {
 mod tests {
     use super::{
         FORM_TYPES, PARAMETER_TYPES, coerce_string, parameter_env_name,
-        parameter_env_name_previous, provisioner_platform, read_parameter, read_provisioner,
-        read_workspace, read_workspace_owner, resolve_form_type, sha256_hex, validate,
+        parameter_env_name_previous, provisioner_platform, read_parameter, read_preset,
+        read_provisioner, read_script_order, read_workspace, read_workspace_owner,
+        read_workspace_tags, resolve_form_type, sha256_hex, validate,
     };
     use crate::msgpack::Value;
     use crate::schemas;
@@ -1127,6 +1599,68 @@ mod tests {
                 .find(|(k, _)| k == name)
                 .map(|(_, v)| v.clone())
         }
+    }
+
+    #[test]
+    fn workspace_tags_and_script_order_reads_preserve_declarations() {
+        let tags = Value::object([(
+            "tags",
+            Value::Map(vec![
+                ("region".to_owned(), Value::Str("eu".to_owned())),
+                ("debug".to_owned(), Value::Bool(true)),
+            ]),
+        )]);
+        let state = read_workspace_tags(&tags).expect("tags read");
+        assert_eq!(
+            state
+                .get("tags")
+                .and_then(|tags| tags.get("debug"))
+                .and_then(Value::as_str),
+            Some("true")
+        );
+        assert!(state.get("id").and_then(Value::as_str).is_some());
+
+        let config = Value::object([(
+            "rule",
+            Value::Array(vec![Value::object([
+                (
+                    "run",
+                    Value::Array(vec![Value::Str("libredev_script.build".to_owned())]),
+                ),
+                (
+                    "after",
+                    Value::Array(vec![Value::Str("libredev_script.clone".to_owned())]),
+                ),
+                ("requires", Value::Str("completion".to_owned())),
+                ("phase", Value::Str("start".to_owned())),
+            ])]),
+        )]);
+        assert_eq!(validate(schemas::SCRIPT_ORDER_TYPE, &config).len(), 0);
+        let state = read_script_order(&config).expect("script order read");
+        let rules = match state.get("rule") {
+            Some(Value::Array(rules)) => rules,
+            other => panic!("rules must be a list, got {other:?}"),
+        };
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].get("requires").and_then(Value::as_str),
+            Some("completion")
+        );
+        let run = match rules[0].get("run") {
+            Some(Value::Array(items)) => &items[0],
+            other => panic!("run must be a list, got {other:?}"),
+        };
+        assert_eq!(run.as_str(), Some("libredev_script.build"));
+
+        let invalid = Value::object([(
+            "rule",
+            Value::Array(vec![Value::object([
+                ("run", Value::Array(Vec::new())),
+                ("after", Value::Array(vec![Value::Str("x".to_owned())])),
+                ("requires", Value::Str("sometimes".to_owned())),
+            ])]),
+        )]);
+        assert_ne!(validate(schemas::SCRIPT_ORDER_TYPE, &invalid).len(), 0);
     }
 
     #[test]
@@ -1849,5 +2383,183 @@ mod tests {
 
         // Other implemented data sources take no config arguments.
         assert_eq!(validate(schemas::WORKSPACE_TYPE, &null).len(), 0);
+    }
+
+    fn preset_config(fields: &[(&str, Value)]) -> Value {
+        Value::Map(
+            fields
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn preset_read_echoes_the_declaration() {
+        let config = preset_config(&[
+            ("name", Value::Str("small".to_owned())),
+            ("description", Value::Str("Two cores".to_owned())),
+            ("icon", Value::Str("/icon.svg".to_owned())),
+            ("default", Value::Bool(true)),
+            (
+                "parameters",
+                Value::Map(vec![
+                    ("memory".to_owned(), Value::Str("4GiB".to_owned())),
+                    ("cpus".to_owned(), Value::Str("2".to_owned())),
+                ]),
+            ),
+            (
+                "prebuild",
+                Value::Array(vec![preset_config(&[
+                    ("instances", Value::Int(3)),
+                    ("expiration_policy", Value::Str("30m".to_owned())),
+                    ("scheduling", Value::Str("@daily".to_owned())),
+                ])]),
+            ),
+        ]);
+        let state = read_preset(&config).expect("preset read");
+        assert_eq!(state.get("name").and_then(Value::as_str), Some("small"));
+        assert_eq!(
+            state.get("description").and_then(Value::as_str),
+            Some("Two cores")
+        );
+        assert_eq!(state.get("icon").and_then(Value::as_str), Some("/icon.svg"));
+        assert_eq!(state.get("default"), Some(&Value::Bool(true)));
+        // Parameter pins echo sorted by name; numbers coerce to strings.
+        assert_eq!(
+            state.get("parameters"),
+            Some(&Value::Map(vec![
+                ("cpus".to_owned(), Value::Str("2".to_owned())),
+                ("memory".to_owned(), Value::Str("4GiB".to_owned())),
+            ]))
+        );
+        assert_eq!(state.get("last_run_at"), Some(&Value::Map(Vec::new())));
+        let id = state.get("id").and_then(Value::as_str).expect("id");
+        uuid::Uuid::parse_str(id).expect("minted id is a uuid");
+        let Value::Array(prebuild) = state.get("prebuild").expect("prebuild") else {
+            panic!("prebuild must decode as a cty list");
+        };
+        assert_eq!(prebuild.len(), 1);
+        assert_eq!(
+            prebuild[0].get("instances").and_then(Value::as_i64),
+            Some(3)
+        );
+        assert_eq!(
+            prebuild[0].get("expiration_policy").and_then(Value::as_str),
+            Some("30m")
+        );
+    }
+
+    #[test]
+    fn preset_read_defaults_are_honest() {
+        let config = preset_config(&[("name", Value::Str("dev".to_owned()))]);
+        let state = read_preset(&config).expect("preset read");
+        assert_eq!(state.get("description").and_then(Value::as_str), Some(""));
+        assert_eq!(state.get("icon").and_then(Value::as_str), Some(""));
+        assert_eq!(state.get("default"), Some(&Value::Bool(false)));
+        assert_eq!(state.get("parameters"), Some(&Value::Map(Vec::new())));
+        assert_eq!(state.get("last_run_at"), Some(&Value::Map(Vec::new())));
+        assert_eq!(state.get("prebuild"), Some(&Value::Array(Vec::new())));
+    }
+
+    #[test]
+    fn preset_read_coerces_number_parameter_values() {
+        let config = preset_config(&[
+            ("name", Value::Str("numeric".to_owned())),
+            (
+                "parameters",
+                Value::Map(vec![("count".to_owned(), Value::Int(3))]),
+            ),
+        ]);
+        let state = read_preset(&config).expect("coercion is lenient");
+        assert_eq!(
+            state.get("parameters"),
+            Some(&Value::Map(vec![(
+                "count".to_owned(),
+                Value::Str("3".to_owned())
+            )]))
+        );
+    }
+
+    #[test]
+    fn preset_read_rejects_unusable_declarations() {
+        let missing = preset_config(&[("name", Value::Unknown)]);
+        let diagnostics = read_preset(&missing).expect_err("name must be known");
+        assert!(
+            diagnostics[0]
+                .summary
+                .contains("Missing required attribute")
+        );
+
+        let empty = preset_config(&[("name", Value::Str(String::new()))]);
+        assert!(read_preset(&empty).is_err(), "empty name fails");
+
+        let bad_parameters = preset_config(&[
+            ("name", Value::Str("p".to_owned())),
+            ("parameters", Value::Str("cpus=2".to_owned())),
+        ]);
+        let diagnostics = read_preset(&bad_parameters).expect_err("map required");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.summary.contains("Invalid `parameters` value"))
+        );
+
+        let bad_prebuild = preset_config(&[
+            ("name", Value::Str("p".to_owned())),
+            (
+                "prebuild",
+                Value::Array(vec![
+                    preset_config(&[("instances", Value::Int(1))]),
+                    preset_config(&[("instances", Value::Int(2))]),
+                ]),
+            ),
+        ]);
+        let diagnostics = read_preset(&bad_prebuild).expect_err("max one block");
+        assert!(
+            diagnostics[0]
+                .summary
+                .contains("Too many `prebuild` blocks")
+        );
+
+        let negative = preset_config(&[
+            ("name", Value::Str("p".to_owned())),
+            (
+                "prebuild",
+                Value::Array(vec![preset_config(&[("instances", Value::Int(-1))])]),
+            ),
+        ]);
+        let diagnostics = read_preset(&negative).expect_err("negative instances fail");
+        assert!(diagnostics[0].summary.contains("Invalid `instances` value"));
+    }
+
+    #[test]
+    fn preset_validate_reports_config_errors_without_reading() {
+        let null = Value::Null;
+        let diagnostics = validate(schemas::WORKSPACE_PRESET_TYPE, &null);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0]
+                .summary
+                .contains("Missing required attribute")
+        );
+
+        let unknown_pin = preset_config(&[
+            ("name", Value::Str("p".to_owned())),
+            (
+                "parameters",
+                Value::Map(vec![("region".to_owned(), Value::Unknown)]),
+            ),
+        ]);
+        let diagnostics = validate(schemas::WORKSPACE_PRESET_TYPE, &unknown_pin);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0]
+                .summary
+                .contains("Unknown value for preset parameter")
+        );
+
+        let good = preset_config(&[("name", Value::Str("p".to_owned()))]);
+        assert!(validate(schemas::WORKSPACE_PRESET_TYPE, &good).is_empty());
     }
 }

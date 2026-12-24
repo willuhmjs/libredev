@@ -47,6 +47,43 @@ pub enum LockSection {
     /// Secret re-encryption (rewrap) sweep over rows sealed under retired
     /// key versions (`libredev_server::secrets::rewrap`).
     SecretRewrap,
+    /// Bounded audit and connection-log retention sweep
+    /// (`libredev_server::audit::retention`).
+    AuditRetention,
+    /// Inactive-account dormancy sweep over `users`
+    /// (`libredev_server::scheduler::dormancy`). Guards the conditional
+    /// active→dormant update, its `user_status_changes` trail rows, and the
+    /// same-transaction audit records.
+    UserDormancy,
+    /// Bounded hard-delete sweep of API keys past expiry plus the configured
+    /// grace window (`libredev_server::audit::retention::ExpiredKeyPurger`).
+    ApiKeyPurge,
+    /// Bounded terminal-notification-message retention sweep
+    /// (`libredev_notify::retention`).
+    NotificationRetention,
+    /// Bounded agent-firewall decision and childless-session retention sweep
+    /// (`libredev_server::firewall::retention`).
+    FirewallRetention,
+    /// Bounded usage-ping purge over rows durably covered by the usage-rollup
+    /// watermark (`libredev_server::scheduler::usage_retention`).
+    UsagePingRetention,
+    /// Bounded historical agent-log retention over superseded builds'
+    /// disconnected agents (`libredev_server::agents::log_retention`).
+    AgentLogRetention,
+    /// The single mesh coordinator owner (HA lane): exactly one replica runs
+    /// the coordinator and the server's dial node at a time
+    /// (`libredev_server::ha::leader`, spec 21 section 2.6). Unlike the
+    /// per-tick sections above this key guards a LONG-held session-scoped
+    /// advisory lock (live connection = live leadership), not a
+    /// transaction-scoped one; the key space is identical, so a per-tick
+    /// winner and a leader can never both hold the same key.
+    MeshCoordinatorLeader,
+    /// Leader lease for one named background job behind the
+    /// `realtime::coordination::Coordination` seam
+    /// (`libredev_server::ha::coordination::LeaderCoordination`). Session-
+    /// scoped like `MeshCoordinatorLeader`; the name is the seam's stable
+    /// `SingletonJob` name.
+    Leader(&'static str),
 }
 
 impl LockSection {
@@ -57,6 +94,15 @@ impl LockSection {
             Self::Rollup => "rollup".to_owned(),
             Self::MembershipReap => "membership-reap".to_owned(),
             Self::SecretRewrap => "secret-rewrap".to_owned(),
+            Self::AuditRetention => "audit-retention".to_owned(),
+            Self::UserDormancy => "user-dormancy".to_owned(),
+            Self::ApiKeyPurge => "api-key-purge".to_owned(),
+            Self::NotificationRetention => "notification-retention".to_owned(),
+            Self::FirewallRetention => "firewall-retention".to_owned(),
+            Self::UsagePingRetention => "usage-ping-retention".to_owned(),
+            Self::AgentLogRetention => "agent-log-retention".to_owned(),
+            Self::MeshCoordinatorLeader => "mesh-coordinator-leader".to_owned(),
+            Self::Leader(name) => format!("leader:{name}"),
             Self::MeshShard(shard) => format!("mesh-shard-{shard}"),
         }
     }
@@ -165,6 +211,37 @@ mod tests {
         assert_eq!(LockSection::Rollup.key(), 6_387_384_008_134_228_995);
         assert_eq!(LockSection::MembershipReap.key(), 9_069_921_420_884_570_236);
         assert_eq!(LockSection::MeshShard(0).key(), 2_898_709_231_570_209_248);
+        assert_eq!(
+            LockSection::MeshCoordinatorLeader.key(),
+            8_753_364_277_481_560_891
+        );
+        assert_eq!(
+            LockSection::Leader("ttl-enforcement").key(),
+            8_817_881_612_325_986_865
+        );
+        assert_eq!(
+            LockSection::NotificationRetention.key(),
+            3_601_827_435_586_210_541
+        );
+        assert_eq!(
+            LockSection::FirewallRetention.key(),
+            1_703_664_374_359_285_830
+        );
+        // Identity-lifecycle lane sweeps (account activity and expired-key
+        // retention); pinned so the durable coordination material stays
+        // stable across builds.
+        assert_eq!(LockSection::UserDormancy.key(), 8_898_605_763_826_688_114);
+        assert_eq!(LockSection::ApiKeyPurge.key(), 8_168_664_153_237_282_119);
+        // Usage-ping and agent-log retention sweeps (usage/agent-log retention
+        // lane); pinned so the durable coordination material stays stable.
+        assert_eq!(
+            LockSection::UsagePingRetention.key(),
+            1_141_385_291_065_058_720
+        );
+        assert_eq!(
+            LockSection::AgentLogRetention.key(),
+            2_716_263_950_159_624_898
+        );
     }
 
     #[test]
@@ -176,6 +253,15 @@ mod tests {
             LockSection::MeshShard(1),
             LockSection::MeshShard(2),
             LockSection::MeshShard(3),
+            LockSection::MeshCoordinatorLeader,
+            LockSection::Leader("ttl-enforcement"),
+            LockSection::Leader("cost-aggregation"),
+            LockSection::NotificationRetention,
+            LockSection::FirewallRetention,
+            LockSection::UserDormancy,
+            LockSection::ApiKeyPurge,
+            LockSection::UsagePingRetention,
+            LockSection::AgentLogRetention,
         ];
         let mut keys: Vec<i64> = sections.iter().copied().map(LockSection::key).collect();
         assert!(keys.iter().all(|key| *key >= 0));

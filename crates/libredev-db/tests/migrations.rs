@@ -1290,3 +1290,205 @@ async fn quota_contract_migration_reverses_with_values_unchanged() {
 
     fresh.destroy().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// 0018 generic credit quota migration (schema v2, explicit legacy preservation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn credit_quota_migration_preserves_legacy_values_and_unknown_costs() {
+    const VERSION: &str = "0018_generic_credit_quotas";
+    let all = required_migrations();
+    let pre: Vec<Migration> = all
+        .iter()
+        .filter(|migration| migration.version != VERSION)
+        .cloned()
+        .collect();
+    let Some(pg) = TestPg::start_or_skip()
+        .await
+        .expect("classify test Postgres availability")
+    else {
+        return;
+    };
+    let fresh = pg.fresh_db("mcq2").await.unwrap();
+    let pool = fresh.pool().await.unwrap();
+    migrate(&pool, &pre, MigrateDirection::Up).await.unwrap();
+    insert_contract_shaped_quota_rows(&pool).await;
+    sqlx::query(
+        "INSERT INTO workspace_resources (job_id, transition, type, name, daily_cost_ms)
+         VALUES (gen_random_uuid(), 'start', 'docker_container', 'legacy', 7)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = migrate(&pool, &all, MigrateDirection::Up).await.unwrap();
+    assert_eq!(outcome.applied, vec![VERSION.to_owned()]);
+
+    let builds: Vec<(Option<i64>, Option<i64>, i64, i64)> = sqlx::query_as(
+        "SELECT daily_cost_credits, reserved_cost_credits,
+                quota_consumed_credits, daily_cost_ms::bigint
+         FROM workspace_builds ORDER BY build_number",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        builds,
+        vec![(None, None, 0, 2_147_483_647), (None, None, 0, 5),],
+        "legacy costs stay unknown/NULL, never converted or relabeled as zero"
+    );
+    let resource: (Option<i64>, i64) =
+        sqlx::query_as("SELECT daily_cost_credits, daily_cost_ms::bigint FROM workspace_resources")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(resource, (None, 7));
+    let group: (Option<i64>, i64) = sqlx::query_as(
+        "SELECT quota_allowance_credits, quota_allowance_ms FROM groups WHERE name = 'mqc-devs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(group, (None, 3_600_000));
+    let policy: (Option<i64>, i64, i64) =
+        sqlx::query_as("SELECT allowance_credits, allowance_ms, consumed_ms FROM quota_policies")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(policy, (None, 2_678_400_000, 60_000_000_000));
+
+    let nullable_legacy_defaults: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name = 'daily_cost_ms'
+           AND table_name IN ('workspace_builds', 'workspace_resources')
+           AND is_nullable = 'YES' AND column_default IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(nullable_legacy_defaults, 2);
+    let new_build_legacy: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO workspace_builds
+             (workspace_id, template_version_id, build_number, transition, initiator_id, job_id)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 1, 'start', gen_random_uuid(), gen_random_uuid())
+         RETURNING daily_cost_ms",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let new_resource_legacy: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO workspace_resources (job_id, transition, type, name)
+         VALUES (gen_random_uuid(), 'start', 'docker_container', 'credit-only')
+         RETURNING daily_cost_ms",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(new_build_legacy, None);
+    assert_eq!(new_resource_legacy, None);
+
+    assert!(
+        sqlx::query("UPDATE groups SET quota_allowance_credits = -1")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "negative credit allowances must be rejected"
+    );
+    assert!(
+        sqlx::query("UPDATE workspace_builds SET daily_cost_credits = -1")
+            .execute(&pool)
+            .await
+            .is_err(),
+        "negative credit costs must be rejected"
+    );
+    assert!(
+        column_comment(&pool, "workspace_builds", "daily_cost_credits")
+            .await
+            .as_deref()
+            .is_some_and(|comment| comment.contains("NULL") && comment.contains("zero")),
+        "unknown and zero costs must be documented as distinct"
+    );
+    assert!(
+        column_comment(&pool, "workspace_builds", "daily_cost_ms")
+            .await
+            .as_deref()
+            .is_some_and(|comment| comment.contains("DEPRECATED")),
+        "the old unit must be explicitly marked legacy"
+    );
+
+    fresh.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_log_source_attribution_makes_log_tables_logged_and_attributable() {
+    let all = required_migrations();
+    let Some(pg) = TestPg::start_or_skip()
+        .await
+        .expect("classify test Postgres availability")
+    else {
+        return;
+    };
+    let fresh = pg.fresh_db("mlogsrc").await.unwrap();
+    let pool = fresh.pool().await.unwrap();
+    migrate(&pool, &all, MigrateDirection::Up).await.unwrap();
+
+    // Durable retention: both agent log/metadata tables are LOGGED, so a
+    // crash or postmaster restart keeps committed rows (the audit finding
+    // this migration closes). relpersistence 'p' = permanent.
+    let persistence: Vec<(String, String)> = sqlx::query_as(
+        "SELECT relname, relpersistence::text FROM pg_class \
+         WHERE relname IN ('workspace_agent_logs', 'workspace_agent_metadata') \
+         ORDER BY relname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        persistence,
+        vec![
+            ("workspace_agent_logs".to_owned(), "p".to_owned()),
+            ("workspace_agent_metadata".to_owned(), "p".to_owned()),
+        ],
+        "agent log tables must be LOGGED so committed rows survive a restart"
+    );
+
+    // Attribution: a nullable per-row source column plus its partial index.
+    let column: Option<String> = sqlx::query_scalar(
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name = 'workspace_agent_logs' \
+           AND column_name = 'log_source_id' AND is_nullable = 'YES'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(column.as_deref(), Some("uuid"));
+    let index_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE tablename = 'workspace_agent_logs' \
+           AND indexname = 'workspace_agent_logs_source_idx'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(index_count, 1);
+
+    // Both attributed and unattributed (legacy) rows insert cleanly.
+    sqlx::query(
+        "INSERT INTO workspace_agent_logs (agent_id, level, output, log_source_id) \
+         VALUES (gen_random_uuid(), 'info', 'attributed', gen_random_uuid()), \
+                (gen_random_uuid(), 'info', 'legacy unattributed', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sources: Vec<Option<uuid::Uuid>> =
+        sqlx::query_scalar("SELECT log_source_id FROM workspace_agent_logs ORDER BY output")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(sources.iter().any(Option::is_some));
+    assert!(sources.iter().any(Option::is_none));
+
+    fresh.destroy().await.unwrap();
+}

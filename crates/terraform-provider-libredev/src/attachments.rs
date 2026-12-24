@@ -106,13 +106,34 @@ fn normalize_item(item: &Value) -> Value {
     )
 }
 
-fn normalize_attr(name: &str, value: Value) -> Value {
-    if name != "item" {
-        return value;
+/// Normalize one `healthcheck` block element to the canonical shape
+/// (complete attributes in canonical order; values themselves are echoed).
+fn normalize_healthcheck(item: &Value) -> Value {
+    if !matches!(item, Value::Map(_)) {
+        return item.clone();
     }
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(normalize_item).collect::<Vec<_>>()),
-        other => other,
+    Value::object(
+        schemas::APP_HEALTHCHECK_ATTRIBUTES
+            .iter()
+            .map(|key| (*key, item.get(key).cloned().unwrap_or(Value::Null))),
+    )
+}
+
+fn normalize_attr(name: &str, value: Value) -> Value {
+    match name {
+        "item" => match value {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(normalize_item).collect::<Vec<_>>())
+            }
+            other => other,
+        },
+        "healthcheck" => match value {
+            Value::Array(checks) => {
+                Value::Array(checks.iter().map(normalize_healthcheck).collect::<Vec<_>>())
+            }
+            other => other,
+        },
+        _ => value,
     }
 }
 
@@ -200,6 +221,57 @@ pub fn validate(kind: Kind, config: &Value) -> Vec<pb::Diagnostic> {
                     "App has both `url` and `command`".to_owned(),
                     "an app either proxies a URL or opens a terminal command, not both.".to_owned(),
                 ));
+            }
+            if let Value::Str(open_in) = attr(config, "open_in")
+                && !open_in.is_empty()
+                && !schemas::APP_OPEN_IN_VALUES.contains(&open_in.as_str())
+            {
+                diagnostics.push(attribute_diagnostic(
+                    "Invalid `open_in` value".to_owned(),
+                    format!(
+                        "{open_in:?} is not one of: {}.",
+                        schemas::APP_OPEN_IN_VALUES.join(", ")
+                    ),
+                    "open_in",
+                ));
+            }
+            if let Value::Array(checks) = attr(config, "healthcheck") {
+                for check in checks {
+                    match attr(check, "http_headers") {
+                        Value::Null | Value::Unknown | Value::Map(_) => {}
+                        other => diagnostics.push(attribute_diagnostic(
+                            "Invalid `http_headers` value".to_owned(),
+                            format!(
+                                "healthcheck http_headers must be a string map, got {other:?}."
+                            ),
+                            "http_headers",
+                        )),
+                    }
+                    let threshold_ok = match attr(check, "threshold") {
+                        Value::Null | Value::Unknown => true,
+                        Value::Int(v) => *v >= 1,
+                        Value::Uint(v) => *v >= 1,
+                        Value::F64(v) => *v >= 1.0 && v.fract() == 0.0,
+                        other => {
+                            diagnostics.push(attribute_diagnostic(
+                                "Invalid `threshold` value".to_owned(),
+                                format!(
+                                    "healthcheck threshold must be a whole number, got {other:?}."
+                                ),
+                                "threshold",
+                            ));
+                            true
+                        }
+                    };
+                    if !threshold_ok {
+                        diagnostics.push(attribute_diagnostic(
+                            "Invalid `threshold` value".to_owned(),
+                            "healthcheck threshold must be a whole number of at least 1."
+                                .to_owned(),
+                            "threshold",
+                        ));
+                    }
+                }
             }
         }
         Kind::Metadata => {
@@ -362,6 +434,95 @@ mod tests {
         }
         assert_eq!(Kind::from_type(schemas::AGENT_TYPE), None);
         assert_eq!(Kind::from_type("libredev_nonsense"), None);
+    }
+
+    #[test]
+    fn validate_checks_open_in_and_healthcheck_fields() {
+        let bad_open_in = Value::object([
+            ("agent_id", str("a")),
+            ("slug", str("code")),
+            ("open_in", str("popup")),
+        ]);
+        let diagnostics = validate(Kind::App, &bad_open_in);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].summary.contains("open_in"));
+
+        // Both canonical and historical spellings of the default mode pass.
+        for open_in in ["tab", "window", "slim_window", "slim-window"] {
+            let ok = Value::object([
+                ("agent_id", str("a")),
+                ("slug", str("code")),
+                ("open_in", str(open_in)),
+            ]);
+            assert_eq!(validate(Kind::App, &ok), [] as [pb::Diagnostic; 0]);
+        }
+
+        let healthcheck = |threshold: Value, headers: Value| {
+            Value::object([
+                ("agent_id", str("a")),
+                ("slug", str("code")),
+                (
+                    "healthcheck",
+                    Value::Array(vec![Value::object([
+                        ("interval", str("30s")),
+                        ("threshold", threshold),
+                        ("path", str("/healthz")),
+                        ("http_headers", headers),
+                    ])]),
+                ),
+            ])
+        };
+        let headers = Value::Map(vec![("Authorization".to_owned(), str("Basic x"))]);
+        assert_eq!(
+            validate(Kind::App, &healthcheck(Value::Int(3), headers.clone())),
+            [] as [pb::Diagnostic; 0]
+        );
+        // Threshold must be a whole number >= 1.
+        let diagnostics = validate(Kind::App, &healthcheck(Value::Int(0), headers.clone()));
+        assert!(
+            diagnostics.iter().any(|d| d.summary.contains("threshold")),
+            "{diagnostics:?}"
+        );
+        // http_headers must be a string map.
+        let diagnostics = validate(Kind::App, &healthcheck(Value::Int(1), str("nope")));
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.summary.contains("http_headers")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn apply_normalizes_healthcheck_to_complete_canonical_keys() {
+        let config = Value::object([
+            ("agent_id", str("ldv_ag_x")),
+            ("slug", str("code")),
+            ("url", str("http://127.0.0.1:4000")),
+            (
+                "healthcheck",
+                Value::Array(vec![Value::object([("path", str("/healthz"))])]),
+            ),
+        ]);
+        let state = apply(Kind::App, &Value::Null, &config);
+        let Value::Array(checks) = state.get("healthcheck").expect("healthcheck") else {
+            panic!("healthcheck must stay a list");
+        };
+        let Value::Map(fields) = &checks[0] else {
+            panic!("healthcheck element must be a map");
+        };
+        let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, schemas::APP_HEALTHCHECK_ATTRIBUTES);
+        assert_eq!(
+            checks[0].get("path"),
+            Some(&str("/healthz")),
+            "declared values echo"
+        );
+        assert_eq!(
+            checks[0].get("interval"),
+            Some(&Value::Null),
+            "absent keys complete"
+        );
     }
 
     #[test]

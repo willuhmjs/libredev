@@ -37,8 +37,14 @@ reqwest = { version = "0.13", default-features = false, features = [
   "rustls",
   "http2",
   "charset",
+  "form",
+  "stream",
 ] }
 rustls = "0.23"
+# bundled Mozilla root store for hand-rolled client dials that must pin
+# DNS-validated addresses (health access probes); reqwest/tokio-tungstenite
+# carry their own copies behind features we do not enable here
+webpki-roots = "1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 # serialization and wire types
 base64 = "0.23"
@@ -93,6 +99,10 @@ minijinja = { version = "3", features = ["json", "multi_template"] }
 portable-pty = "0.9"
 regex = "1"
 tar = "0.4"
+# Gzip; `libredev-cli` declares `flate2 = { workspace = true }` for its
+# archive paths, so the workspace must provide the version (1.1.x, matching
+# the lockfile).
+flate2 = "1"
 # test-only (spec 18 item 20 property harness, lane GAP-P): never referenced
 # by any [dependencies] table, only by [dev-dependencies].
 proptest = "1"

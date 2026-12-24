@@ -32,7 +32,10 @@
 //!   value fields; the agent-api `SecretSpec` redacts in `Debug`.
 
 pub mod atrest;
+pub mod batch;
+pub(crate) mod build;
 pub mod error;
+pub mod http;
 pub mod model;
 pub mod policy;
 pub mod rewrap;
@@ -112,6 +115,14 @@ impl SecretsService {
         self.policy
     }
 
+    /// Share the deployment envelope keyring with other server-side secret
+    /// consumers, such as durable workspace build inputs.  The keyring's Debug
+    /// implementation never reveals root key material.
+    #[must_use]
+    pub(crate) fn keyring(&self) -> Arc<Keyring> {
+        Arc::clone(&self.keyring)
+    }
+
     // ----------------------------------------------------------------------
     // Vault (user) secrets: CRUD with org-scoped RBAC
     // ----------------------------------------------------------------------
@@ -130,7 +141,25 @@ impl SecretsService {
         input: CreateVaultSecret,
     ) -> Result<VaultSecret, SecretsError> {
         validate_secret_name(&input.name)?;
+        validate_description(&input.description)?;
+        validate_env_name(&input.env_name)?;
+        validate_file_path(&input.file_path)?;
         self.validate_value(&input.value)?;
+        if input.value.is_empty() {
+            return Err(SecretsError::invalid("value", "secret value is required"));
+        }
+        Self::validate_vault_target(input.enabled, &input.env_name, &input.file_path)?;
+        if self.policy.file_path == FilePathPolicy::Blocked && !input.file_path.is_empty() {
+            return Err(SecretsError::invalid(
+                "file_path",
+                "file path delivery for user secrets is disabled by the deployment administrator",
+            ));
+        }
+        if access.owner_only() && input.scope != VaultScope::Owner {
+            return Err(SecretsError::Forbidden(
+                "the self-service API creates personal owner-scope secrets only".to_owned(),
+            ));
+        }
         let owner_id = match input.scope {
             VaultScope::Owner => {
                 if input.owner_id != Some(access.actor_id) {
@@ -191,9 +220,14 @@ impl SecretsService {
             owner_id,
             workspace_id: input.workspace_id,
             name: input.name,
+            description: input.description,
             scope: input.scope,
+            env_name: input.env_name,
+            file_path: input.file_path,
+            enabled: input.enabled,
             expires_at: input.expires_at,
             created_at,
+            updated_at: created_at,
         })
     }
 
@@ -231,9 +265,57 @@ impl SecretsService {
         let mut conn = self.acquire().await?;
         let existing =
             store::select_vault_with_blob(&mut conn, access, organization_id, name).await?;
+        if access.owner_only() && (patch.owner_id.is_some() || patch.workspace_id.is_some()) {
+            return Err(SecretsError::Forbidden(
+                "user-secret ownership cannot be changed through the self-service API".to_owned(),
+            ));
+        }
+        let post_description = patch
+            .description
+            .as_deref()
+            .unwrap_or(&existing.metadata.description);
+        let post_env_name = patch
+            .env_name
+            .as_deref()
+            .unwrap_or(&existing.metadata.env_name);
+        let post_file_path = patch
+            .file_path
+            .as_deref()
+            .unwrap_or(&existing.metadata.file_path);
+        let post_enabled = patch.enabled.unwrap_or(existing.metadata.enabled);
+        validate_description(post_description)?;
+        validate_env_name(post_env_name)?;
+        validate_file_path(post_file_path)?;
+        Self::validate_vault_target(post_enabled, post_env_name, post_file_path)?;
+        if self.policy.file_path == FilePathPolicy::Blocked {
+            if patch
+                .file_path
+                .as_deref()
+                .is_some_and(|path| !path.is_empty() && path != existing.metadata.file_path)
+            {
+                return Err(SecretsError::invalid(
+                    "file_path",
+                    "file path delivery for user secrets is disabled by the deployment administrator",
+                ));
+            }
+            let predates_policy =
+                existing.metadata.enabled && existing.metadata.env_name.is_empty();
+            if post_enabled
+                && post_env_name.is_empty()
+                && (!predates_policy || patch.file_path.as_deref() == Some(""))
+            {
+                return Err(SecretsError::invalid(
+                    "env_name",
+                    "an enabled secret needs env_name while file path delivery is disabled",
+                ));
+            }
+        }
         let new_blob = match patch.value.as_ref() {
             Some(value) => {
                 self.validate_value(value)?;
+                if value.is_empty() {
+                    return Err(SecretsError::invalid("value", "secret value is required"));
+                }
                 let (key_version, blob) =
                     self.seal_vault(existing.metadata.id, value.expose().as_bytes())?;
                 let budget = store::vault_budget(
@@ -267,13 +349,18 @@ impl SecretsService {
             expires_at,
             patch.owner_id,
             patch.workspace_id,
+            patch.description.as_deref(),
+            patch.env_name.as_deref(),
+            patch.file_path.as_deref(),
+            patch.enabled,
         )
         .await?;
         store::select_vault_metadata(&mut conn, access, organization_id, name).await
     }
 
-    /// Soft-delete a vault secret. Per-build copies already carried forward
-    /// are cleared independently via [`SecretsService::clear_workspace_secrets`].
+    /// Soft-delete a vault secret. Live agent delivery stops immediately and
+    /// never falls back to a carried copy. Per-build rows can be cleared
+    /// independently via [`SecretsService::clear_workspace_secrets`].
     pub async fn delete_vault_secret(
         &self,
         access: &SecretAccess,
@@ -307,7 +394,11 @@ impl SecretsService {
         workspace_id: Uuid,
     ) -> Result<Vec<VaultSecretValue>, SecretsError> {
         let mut conn = self.acquire().await?;
-        let (_, owner_id) = store::workspace_organization(&mut conn, access, workspace_id).await?;
+        let (workspace_organization_id, owner_id) =
+            store::workspace_organization(&mut conn, access, workspace_id).await?;
+        if workspace_organization_id != organization_id {
+            return Err(SecretsError::NotFound);
+        }
         let rows =
             store::select_vault_carry_forward(&mut conn, organization_id, owner_id, workspace_id)
                 .await?;
@@ -336,8 +427,13 @@ impl SecretsService {
         input: PutWorkspaceSecret,
     ) -> Result<WorkspaceSecret, SecretsError> {
         let mut conn = self.acquire().await?;
-        let (_organization_id, _owner_id) =
-            store::workspace_organization(&mut conn, access, workspace_id).await?;
+        let (_organization_id, _owner_id) = store::workspace_build_organization(
+            &mut conn,
+            access,
+            workspace_id,
+            workspace_build_id,
+        )
+        .await?;
         validate_secret_name(&input.name)?;
         validate_env_name(&input.env_name)?;
         validate_file_path(&input.file_path)?;
@@ -349,8 +445,13 @@ impl SecretsService {
         }
         self.validate_value(&input.value)?;
 
-        let existing_id =
-            store::find_workspace_secret_id(&mut conn, workspace_build_id, &input.name).await?;
+        let existing_id = store::find_workspace_secret_id(
+            &mut conn,
+            workspace_id,
+            workspace_build_id,
+            &input.name,
+        )
+        .await?;
         let row_id = existing_id.unwrap_or_else(Uuid::now_v7);
         let (key_version, ciphertext) = atrest::seal(
             &self.keyring,
@@ -450,6 +551,19 @@ impl SecretsService {
         rows.iter().map(|row| self.open_workspace(row)).collect()
     }
 
+    /// Request-origin values for live agent delivery. Carry-forward rows are
+    /// excluded before decryption; their live vault rows are authoritative.
+    async fn workspace_request_secret_values(
+        &self,
+        access: &SecretAccess,
+        workspace_build_id: Uuid,
+    ) -> Result<Vec<WorkspaceSecretValue>, SecretsError> {
+        let mut conn = self.acquire().await?;
+        let rows =
+            store::select_workspace_request_values(&mut conn, access, workspace_build_id).await?;
+        rows.iter().map(|row| self.open_workspace(row)).collect()
+    }
+
     /// Clear every live value of a finished build: `value` becomes NULL and
     /// `cleared_at` is stamped. Metadata rows stay visible.
     pub async fn clear_workspace_secrets(
@@ -466,9 +580,9 @@ impl SecretsService {
     /// that are soft-deleted, disabled, or expired are skipped; names
     /// already present on the build (request secrets) are skipped, which is
     /// the mechanical half of "build secrets win". Returns the number of
-    /// rows inserted. `vault_secrets` carries its own injection targets
-    /// (0004); until the API wires them, inserts default the env target to
-    /// the secret name, which is also what lands on the build row.
+    /// rows inserted. The vault row's env/file targets are copied onto the
+    /// build row so carry-forward and manifest delivery use the same policy
+    /// inputs as the user-secret lifecycle API.
     pub async fn carry_forward_vault_secrets(
         &self,
         access: &SecretAccess,
@@ -476,8 +590,13 @@ impl SecretsService {
         workspace_build_id: Uuid,
     ) -> Result<usize, SecretsError> {
         let mut conn = self.acquire().await?;
-        let (organization_id, owner_id) =
-            store::workspace_organization(&mut conn, access, workspace_id).await?;
+        let (organization_id, owner_id) = store::workspace_build_organization(
+            &mut conn,
+            access,
+            workspace_id,
+            workspace_build_id,
+        )
+        .await?;
         let rows =
             store::select_vault_carry_forward(&mut conn, organization_id, owner_id, workspace_id)
                 .await?;
@@ -502,6 +621,14 @@ impl SecretsService {
                     limit: self.budgets.build_total_stored_bytes,
                 });
             }
+            if !row.metadata.env_name.is_empty()
+                && budget.env_bytes + stored > self.budgets.build_env_stored_bytes
+            {
+                return Err(SecretsError::Budget {
+                    kind: BudgetKind::BuildEnvBytes,
+                    limit: self.budgets.build_env_stored_bytes,
+                });
+            }
             if store::insert_carry_forward_if_absent(
                 &mut conn,
                 new_id,
@@ -510,6 +637,8 @@ impl SecretsService {
                 &row.metadata.name,
                 &stored_text,
                 key_version,
+                &row.metadata.env_name,
+                &row.metadata.file_path,
             )
             .await?
             {
@@ -525,8 +654,10 @@ impl SecretsService {
 
     /// Resolve what `workspace_build_id` delivers right now. Build-origin
     /// (`request`) rows claim targets before user-origin (`carry_forward`)
-    /// rows; the deployment file-path kill switch applies here. The build
-    /// API and the agent manifest must both call this function.
+    /// rows; the deployment file-path kill switch applies here. Build API
+    /// consumers use this projection; the authenticated agent path combines
+    /// live vault rows with request rows and calls the same `resolve_delivery`
+    /// policy directly.
     pub async fn resolve_build_delivery(
         &self,
         access: &SecretAccess,
@@ -554,10 +685,11 @@ impl SecretsService {
         Ok(resolve_delivery(&candidates, &self.policy))
     }
 
-    /// The agent-manifest projection of [`SecretsService::resolve_build_delivery`].
-    /// Entries satisfy the `libredev-agent` startup contract: env entries use
-    /// `name` as the environment variable; file entries set `file_path`.
-    pub async fn manifest_specs_for_agent(
+    /// Build-scoped manifest projection used by provisioning tests and other
+    /// trusted build consumers. HTTP agent handlers must call
+    /// [`SecretsService::manifest_specs_for_agent`], which also verifies the
+    /// authenticated agent belongs to this exact build.
+    pub async fn manifest_specs_for_build(
         &self,
         access: &SecretAccess,
         workspace_build_id: Uuid,
@@ -566,6 +698,58 @@ impl SecretsService {
             .resolve_build_delivery(access, workspace_build_id)
             .await?;
         Ok(manifest_specs(&resolved))
+    }
+
+    /// Decrypt and project secrets for one authenticated workspace agent.
+    /// The agent/build/owner/org tuple is verified in SQL before any value is
+    /// read. A token for an agent on another build, or an owner/org mismatch,
+    /// fails closed as not-found; ciphertext is never returned as a fallback.
+    ///
+    /// Live eligible vault rows are resolved together with build-request
+    /// rows, matching the reference agent manifest. This makes create,
+    /// disable, expiry, and delete effective without requiring a rebuild.
+    /// Carried copies are deliberately not duplicated: their live vault row
+    /// is authoritative, so a disabled/deleted vault secret cannot linger in
+    /// an agent manifest. Build-request rows still win shared targets through
+    /// [`resolve_delivery`], and the deployment file-path policy applies to
+    /// both origins.
+    pub async fn manifest_specs_for_agent(
+        &self,
+        access: &SecretAccess,
+        agent_id: Uuid,
+        workspace_build_id: Uuid,
+    ) -> Result<Vec<SecretSpec>, SecretsError> {
+        let mut conn = self.acquire().await?;
+        let (workspace_id, organization_id) =
+            store::verify_agent_build(&mut conn, access, agent_id, workspace_build_id).await?;
+        drop(conn);
+
+        let build_values = self
+            .workspace_request_secret_values(access, workspace_build_id)
+            .await?;
+        let user_values = self
+            .vault_secret_values_for_build(access, organization_id, workspace_id)
+            .await?;
+        let mut candidates = Vec::with_capacity(build_values.len() + user_values.len());
+        candidates.extend(build_values.into_iter().map(|value| DeliveryCandidate {
+            id: value.metadata.id,
+            origin: CandidateOrigin::Build,
+            name: value.metadata.name,
+            env_name: value.metadata.env_name,
+            file_path: value.metadata.file_path,
+            enabled: true,
+            value: Some(value.value),
+        }));
+        candidates.extend(user_values.into_iter().map(|value| DeliveryCandidate {
+            id: value.metadata.id,
+            origin: CandidateOrigin::User,
+            name: value.metadata.name,
+            env_name: value.metadata.env_name,
+            file_path: value.metadata.file_path,
+            enabled: true,
+            value: Some(value.value),
+        }));
+        Ok(manifest_specs(&resolve_delivery(&candidates, &self.policy)))
     }
 
     // ----------------------------------------------------------------------
@@ -666,6 +850,20 @@ impl SecretsService {
         })
     }
 
+    fn validate_vault_target(
+        enabled: bool,
+        env_name: &str,
+        file_path: &str,
+    ) -> Result<(), SecretsError> {
+        if enabled && env_name.is_empty() && file_path.is_empty() {
+            return Err(SecretsError::invalid(
+                "env_name",
+                "an enabled secret must set env_name and/or file_path; disable it to store a targetless secret",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_value(&self, value: &SecretText) -> Result<(), SecretsError> {
         if value.expose().contains('\0') {
             return Err(SecretsError::invalid(
@@ -691,8 +889,20 @@ impl From<EnvelopeError> for SecretsError {
     }
 }
 
+/// Descriptions are metadata, bounded to keep list responses predictable.
+fn validate_description(description: &str) -> Result<(), SecretsError> {
+    if description.len() <= 1024 && !description.contains('\0') {
+        Ok(())
+    } else {
+        Err(SecretsError::invalid(
+            "description",
+            "description must be at most 1024 bytes and contain no NUL",
+        ))
+    }
+}
+
 /// Secret names: 1-64 bytes, alphanumeric first, then `[A-Za-z0-9._-]`.
-fn validate_secret_name(name: &str) -> Result<(), SecretsError> {
+pub(crate) fn validate_secret_name(name: &str) -> Result<(), SecretsError> {
     let ok = !name.is_empty()
         && name.len() <= 64
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -711,7 +921,7 @@ fn validate_secret_name(name: &str) -> Result<(), SecretsError> {
 }
 
 /// Environment variable names: empty (unset) or `[A-Za-z_][A-Za-z0-9_]*`.
-fn validate_env_name(env_name: &str) -> Result<(), SecretsError> {
+pub(crate) fn validate_env_name(env_name: &str) -> Result<(), SecretsError> {
     let ok = env_name.is_empty()
         || (env_name.len() <= 128
             && env_name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -729,7 +939,7 @@ fn validate_env_name(env_name: &str) -> Result<(), SecretsError> {
 }
 
 /// File paths: empty (unset) or absolute / `~`-rooted, NUL-free, bounded.
-fn validate_file_path(file_path: &str) -> Result<(), SecretsError> {
+pub(crate) fn validate_file_path(file_path: &str) -> Result<(), SecretsError> {
     let ok = file_path.is_empty()
         || (file_path.len() <= 512
             && !file_path.contains('\0')

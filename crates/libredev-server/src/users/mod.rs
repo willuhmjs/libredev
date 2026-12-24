@@ -15,11 +15,28 @@
 
 pub mod bootstrap;
 
+mod appearance;
+mod custom_roles;
+// Dotfiles server-route lane (reports/dotfiles-server-route.md): owns
+// `users/dotfiles.rs` and this one registration; durable state is
+// `user_dotfiles` from migration 0058.
+mod dotfiles;
+mod email_change;
 mod groups_handlers;
-mod model;
+pub(crate) mod model;
 mod orgs_handlers;
-mod store;
+pub(crate) mod store;
 mod users_handlers;
+
+#[allow(unused_imports)]
+pub(crate) use users_handlers::principal_action_allowed;
+#[allow(unused_imports)]
+pub use users_handlers::require_principal_action;
+// Shared dotfiles argv-safety validators: the agent lifecycle-ingestion
+// lane (`crate::agents::dotfiles`, reports/dotfiles-lifecycle-ingestion.md)
+// binds CLI state reports with the exact same rule the user PUT uses, so
+// there is one validator, not two.
+pub(crate) use dotfiles::{validate_branch, validate_repository};
 
 use axum::{
     Router,
@@ -49,10 +66,26 @@ pub fn routes() -> Router<AppState> {
         .route("/users", post(users_handlers::create_user))
         .route("/users/roles", get(users_handlers::list_roles))
         .route(
+            "/users/me/appearance",
+            get(appearance::get).put(appearance::update),
+        )
+        .route(
+            "/users/me/dotfiles",
+            get(dotfiles::get).put(dotfiles::update),
+        )
+        .route(
             "/users/{user}",
             patch(users_handlers::update_user).delete(users_handlers::delete_user),
         )
         .route("/users/{user}/profile", put(users_handlers::update_profile))
+        .route(
+            "/users/{user}/email-change",
+            put(email_change::start).post(email_change::confirm),
+        )
+        .route(
+            "/users/{user}/email-change/resend",
+            post(email_change::resend),
+        )
         .route(
             "/users/{user}/password",
             put(users_handlers::change_password),
@@ -90,11 +123,17 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/organizations/{organization}/members/roles",
-            get(orgs_handlers::list_member_roles),
+            get(orgs_handlers::list_member_roles)
+                .post(custom_roles::handlers::create_role)
+                .put(custom_roles::handlers::update_role),
+        )
+        .route(
+            "/organizations/{organization}/members/roles/{role}",
+            get(custom_roles::handlers::get_role).delete(custom_roles::handlers::delete_role),
         )
         .route(
             "/organizations/{organization}/members/{user}",
-            delete(orgs_handlers::remove_member),
+            get(orgs_handlers::get_member).delete(orgs_handlers::remove_member),
         )
         .route(
             "/organizations/{organization}/members/{user}/roles",
@@ -181,12 +220,12 @@ pub(crate) fn validate_email(email: &str) -> Result<(), ApiError> {
 /// Audit snapshot for user events, shaped for the audit lane's
 /// `USER_FIELDS` tracked list (`name`/`avatar_url` ride along untracked so
 /// a later rule extension needs no call-site change).
-pub(crate) fn user_snapshot(username: &str, email: &str, status: &str) -> Value {
+pub(crate) fn user_snapshot(username: &str, email: &str, status: &str, login_type: &str) -> Value {
     json!({
         "username": username,
         "email": email,
         "status": status,
-        "login_type": "password",
+        "login_type": login_type,
     })
 }
 
@@ -209,9 +248,17 @@ pub(crate) fn group_snapshot(group: &crate::users::model::GroupResponse) -> Valu
     })
 }
 
-/// Record one audit event, mapping durable-store failures to 500s. Writes
-/// happen after the domain mutation commits, matching the keyring handler
-/// pattern.
+/// Record one audit event after the mutation committed, mapping durable
+/// store failures to 500s. With an export outbox attached the audit row and
+/// its queued export commit atomically; without one the write is followed by
+/// the best-effort exporter pass. Prefer [`record_audit_tx`] whenever the
+/// handler still holds its mutation transaction: that variant removes the
+/// crash window between the domain commit and the audit insert entirely.
+///
+/// Kept for pool-based lanes (builds, quotas) that mutate outside any
+/// transaction the server owns. Partial-source test harnesses that
+/// `include!` this module without those callers legitimately see it unused.
+#[allow(dead_code)]
 pub(crate) async fn record_audit(
     recorder: &AuditRecorder,
     event: &crate::audit::AuditEvent,
@@ -221,6 +268,27 @@ pub(crate) async fn record_audit(
             libredev_common::Error::internal("Audit recording failed.").with_detail(error),
         )
     })
+}
+
+/// Record one audit event on the caller's open mutation transaction. The
+/// audit row (and, with an outbox, the export queue entry) commits or rolls
+/// back together with the domain writes, so a crash cannot split them.
+/// Assemblies whose recorder store genuinely cannot join a transaction
+/// (in-memory test recorders) fall back to the standalone durable write.
+pub(crate) async fn record_audit_tx(
+    recorder: &AuditRecorder,
+    conn: &mut sqlx::PgConnection,
+    event: &crate::audit::AuditEvent,
+) -> Result<(), ApiError> {
+    recorder
+        .record_tx_or_record(conn, event)
+        .await
+        .map(|_joined_transaction| ())
+        .map_err(|error| {
+            ApiError::from(
+                libredev_common::Error::internal("Audit recording failed.").with_detail(error),
+            )
+        })
 }
 
 /// Revoke every live session for a user across both auth store halves: the
@@ -269,28 +337,27 @@ pub(crate) async fn apply_status_change(
                 "a user cannot suspend their own account",
             ));
         }
-        if store::has_site_owner_role(db, target).await? {
+        if !before.is_service_account && store::has_site_owner_role(db, target).await? {
             return Err(validation(
                 "status",
                 "a user holding the owner role cannot be suspended",
             ));
         }
     }
-    let mut conn = db
-        .acquire()
+    // One transaction over status trail, revocation, and audit: the durable
+    // security trail commits with the transition it describes.
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| internal("acquire", &error))?;
-    store::update_user_status(&mut conn, target, after_status).await?;
-    store::insert_status_change(&mut conn, target, after_status).await?;
+        .map_err(|error| internal("begin", &error))?;
+    store::update_user_status(&mut *tx, target, after_status).await?;
+    store::insert_status_change(&mut *tx, target, after_status).await?;
     if status == StatusChange::Suspend {
         // Suspension must take credential effect immediately (spec 10
         // revocation matrix), and role grants resolve through group and
         // org rows, so refresh the process-wide cache as well.
-        revoke_all_sessions(state, &mut conn, target).await?;
+        revoke_all_sessions(state, &mut *tx, target).await?;
     }
-    invalidate_role_cache();
-    drop(conn);
-
     let event = AuditEvent::from_auth(
         parts,
         auth,
@@ -303,15 +370,33 @@ pub(crate) async fn apply_status_change(
             &before.username,
             &before.email,
             &before.status,
+            &before.login_type,
         )),
         Some(&user_snapshot(
             &before.username,
             &before.email,
             after_status,
+            &before.login_type,
         )),
     )
     .with_additional(json!({ "status": after_status }));
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+    state
+        .auth
+        .store()
+        .set_user_status(
+            target,
+            match after_status {
+                "suspended" => crate::authn::store::UserStatus::Suspended,
+                "dormant" => crate::authn::store::UserStatus::Dormant,
+                _ => crate::authn::store::UserStatus::Active,
+            },
+        )
+        .await?;
+    invalidate_role_cache();
 
     let users = crate::backfill::users::load(db, &[target]).await?;
     users.into_iter().next().ok_or_else(not_found)

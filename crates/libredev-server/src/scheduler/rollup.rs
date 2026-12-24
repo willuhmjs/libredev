@@ -26,6 +26,11 @@
 //! attributed from the workspace's previous ping. Windows are truncated to
 //! the minute so replicas' notion of "the interval" is the same window
 //! boundary regardless of tick phase.
+//!
+//! Row deletion lives beside this module in [`super::usage_retention`]: an
+//! opt-in, HA-coordinated purge that only ever removes pings durably covered
+//! by the watermark this file stamps, preserving one predecessor ping per
+//! workspace at the deletion boundary so aggregation stays exact.
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -212,20 +217,33 @@ impl Rollup {
     }
 }
 
-/// Folds `(start, end]` pings into per-(workspace, day) rows. The `lag`
-/// runs over the full ping history up to `end` so an interval straddling
-/// the watermark is attributed from the ping *before* the window, exactly
-/// once; the cap bounds each ping's vouched uptime.
+/// Folds `(start, end]` pings into per-(workspace, day) rows. Each folded
+/// row's interval is attributed from its predecessor — the row with the
+/// greatest `(pinged_at, id)` strictly below it, the same row `lag()` over
+/// the full history ordered by `(pinged_at, id)` names — but the lookup is a
+/// bounded top-1 index probe per folded row instead of a window pass over
+/// every ping at or before `end`. That keeps the aggregate exact after the
+/// companion purge (`super::usage_retention`) has deleted old history: the
+/// purger preserves one predecessor ping per workspace at its deletion
+/// boundary, so the predecessor of any row that can still enter a window is
+/// either never-deleted or exactly the preserved row (see that module's
+/// docs). The cap bounds each ping's vouched uptime.
 const AGGREGATE_SQL: &str = "
-    WITH ordered AS (
-        SELECT p.workspace_id,
-               p.pinged_at,
-               lag(p.pinged_at) OVER (
-                   PARTITION BY p.workspace_id
-                   ORDER BY p.pinged_at, p.id
-               ) AS prev
+    WITH windowed AS (
+        SELECT p.workspace_id, p.pinged_at, p.id
         FROM workspace_usage_pings p
-        WHERE p.pinged_at <= $2
+        WHERE p.pinged_at > $1 AND p.pinged_at <= $2
+    ),
+    paired AS (
+        SELECT w.workspace_id,
+               w.pinged_at,
+               (SELECT q.pinged_at
+                  FROM workspace_usage_pings q
+                 WHERE q.workspace_id = w.workspace_id
+                   AND (q.pinged_at, q.id) < (w.pinged_at, w.id)
+                 ORDER BY q.pinged_at DESC, q.id DESC
+                 LIMIT 1) AS prev
+        FROM windowed w
     ),
     daily AS (
         SELECT o.workspace_id,
@@ -240,8 +258,7 @@ const AGGREGATE_SQL: &str = "
                        $3::bigint
                    )
                ) FILTER (WHERE o.prev IS NOT NULL), 0) AS active_ms
-        FROM ordered o
-        WHERE o.pinged_at > $1
+        FROM paired o
         GROUP BY 1, 2
     )
     INSERT INTO usage_rollups (workspace_id, organization_id, day, active_ms, ping_count, updated_at)
@@ -254,8 +271,10 @@ const AGGREGATE_SQL: &str = "
            updated_at = now()";
 
 /// Reads the durable watermark; an unparseable value reads as missing (the
-/// first-window rule re-establishes a sane boundary).
-async fn read_watermark(
+/// first-window rule re-establishes a sane boundary). `pub(crate)` so the
+/// companion purge (`super::usage_retention`) resolves its deletion bound
+/// through the same durable material.
+pub(crate) async fn read_watermark(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<Option<DateTime<Utc>>, libredev_common::Error> {
     let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")

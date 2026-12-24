@@ -6,11 +6,12 @@
 //! 3 terminal startup failure when `LIBREDEV_AGENT_EXIT_ON_START_ERROR=1`.
 
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use libredev_agent::devcontainer::bootstrap::BootstrapOverrides;
 use libredev_agent::ptyhost::{SETUID_EXEC_FLAG, parse_setuid_exec_args};
-use libredev_agent::{AgentConfig, run};
+use libredev_agent::{AgentConfig, debuglogs, run};
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> ExitCode {
@@ -47,7 +48,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    init_tracing();
+    init_tracing(&cfg.log_dir);
     tracing::info!(
         url = %cfg.url,
         state_dir = %cfg.state_dir.display(),
@@ -120,13 +121,43 @@ fn setuid_exec_main(args: &[String]) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn init_tracing() {
+/// Install the process subscriber: the existing process-stream layer plus
+/// the rotating runtime debug-log layer under `<log_dir>/runtime`.
+///
+/// The process-stream half keeps its historical contract exactly —
+/// `RUST_LOG`/`EnvFilter` (default `info`) and the `LIBREDEV_AGENT_LOG_JSON`
+/// line-format toggle, writing to the process stream — and is now composed
+/// as a layer so the debug-log layer can share one subscriber without
+/// displacing it. A debug-log appender failure (read-only volume, planted
+/// symlink) degrades to process-stream-only logging with a warning: the
+/// supervisor's own output is never held hostage to the debug surface.
+fn init_tracing(log_dir: &Path) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::registry::Registry;
+    use tracing_subscriber::util::SubscriberInitExt;
+
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    if std::env::var_os("LIBREDEV_AGENT_LOG_JSON").is_some() {
-        builder.json().init();
+    let base = Registry::default().with(filter);
+    // `.boxed()` inside `.with()` (not a pre-annotated box): the boxed dyn
+    // layer's subscriber parameter must be the exact layered subscriber it
+    // is applied to, and both branches erase to the same type because the
+    // base is already fixed.
+    let base = if std::env::var_os("LIBREDEV_AGENT_LOG_JSON").is_some() {
+        base.with(tracing_subscriber::fmt::layer().json().boxed())
     } else {
-        builder.init();
+        base.with(tracing_subscriber::fmt::layer().boxed())
+    };
+    let root = debuglogs::debug_log_root(log_dir);
+    match debuglogs::RuntimeLogWriter::create(&root, debuglogs::RotationConfig::default()) {
+        Ok(writer) => base.with(debuglogs::runtime_log_layer(writer)).init(),
+        Err(error) => {
+            base.init();
+            tracing::warn!(
+                error = %error,
+                root = %root.display(),
+                "runtime debug log unavailable; process-stream logging continues"
+            );
+        }
     }
 }

@@ -15,6 +15,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+libredev-db = { path = "../libredev-db" }
 libredev-proto = { path = "../libredev-proto" }
 prost = { workspace = true }
 serde_json = { workspace = true }
@@ -30,6 +31,5 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-libredev-db = { path = "../libredev-db" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = "0.1"

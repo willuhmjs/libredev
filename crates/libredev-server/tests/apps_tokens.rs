@@ -134,6 +134,108 @@ fn grant_pins_subject_and_issuer_when_requested() {
 }
 
 #[test]
+fn path_grant_folds_only_the_dns_host_not_the_route() {
+    let signer = AppTokenSigner::generate();
+    let user = Uuid::now_v7();
+    let now = now();
+    let identity = "control.test/@alice/devbox.main/apps/hub";
+    let token = signer
+        .mint_grant(ISSUER, user, identity, now, APP_TOKEN_TTL)
+        .expect("mint path grant");
+    let jwks = signer.jwks();
+
+    // DNS host spelling is case-insensitive, while path segments are route
+    // identity: an agent-qualified grant must not cross to another agent or
+    // app spelling merely because ASCII case differs.
+    assert!(
+        verify_app_grant(
+            &token,
+            &jwks,
+            Some(ISSUER),
+            Some(user),
+            Some("CONTROL.TEST/@alice/devbox.main/apps/hub"),
+            now,
+        )
+        .is_ok()
+    );
+    for other in [
+        "control.test/@alice/devbox.MAIN/apps/hub",
+        "control.test/@alice/devbox.main/apps/HUB",
+        "control.test/@alice/otherbox.main/apps/hub",
+    ] {
+        assert_eq!(
+            verify_app_grant(&token, &jwks, None, None, Some(other), now),
+            Err(AppTokenError::BadHost),
+            "path grant for {identity} must not unlock {other}"
+        );
+    }
+}
+
+#[test]
+fn signin_path_binding_expiry_and_replay_are_enforced() {
+    let signer = AppTokenSigner::generate();
+    let user = Uuid::now_v7();
+    let now = now();
+    let identity = "control.test/@alice/devbox.main/apps/hub";
+    let token = signer
+        .mint_signin(ISSUER, user, identity, now, APP_TOKEN_TTL)
+        .expect("mint path sign-in");
+    let jwks = signer.jwks();
+    let used = AppJtiSet::new(8);
+
+    assert!(
+        verify_app_signin(
+            &token,
+            &jwks,
+            Some(ISSUER),
+            Some(user),
+            Some(identity),
+            &used,
+            now,
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        verify_app_signin(
+            &token,
+            &jwks,
+            None,
+            None,
+            Some("control.test/@alice/devbox.MAIN/apps/hub"),
+            &AppJtiSet::new(8),
+            now,
+        ),
+        Err(AppTokenError::BadRequest)
+    );
+    assert_eq!(
+        verify_app_signin(&token, &jwks, None, None, Some(identity), &used, now,),
+        Err(AppTokenError::Replayed)
+    );
+
+    let expired = signer
+        .mint_signin(
+            ISSUER,
+            user,
+            identity,
+            now - Duration::seconds(180),
+            APP_TOKEN_TTL,
+        )
+        .expect("mint expired sign-in");
+    assert_eq!(
+        verify_app_signin(
+            &expired,
+            &jwks,
+            None,
+            None,
+            Some(identity),
+            &AppJtiSet::new(8),
+            now,
+        ),
+        Err(AppTokenError::Expired)
+    );
+}
+
+#[test]
 fn token_minting_clamps_ttl_to_the_cap() {
     let signer = AppTokenSigner::generate();
     let now = now();
@@ -258,18 +360,17 @@ fn signin_roundtrip_binds_request_and_refuses_replay() {
 }
 
 #[test]
-fn jti_set_accepts_each_id_once() {
+fn jti_set_is_exclusive_and_fails_closed_at_capacity() {
     let set = AppJtiSet::new(4);
     assert!(set.accept("a"));
     assert!(!set.accept("a"));
     assert!(set.accept("b"));
-    // Bounded: at the limit the set clears rather than growing without
-    // end, so a previously seen id is accepted again (same semantics as
-    // the dial codec's jti set; the grant's own expiry is the real guard).
     assert!(set.accept("c"));
     assert!(set.accept("d"));
-    assert!(set.accept("a"), "the limit clears previously seen ids");
-    assert!(!set.accept("a"), "the id is tracked again after the clear");
+    // Pressure must fail closed, never clear accepted ids and reopen replay.
+    assert!(!set.accept("e"), "a full set refuses new ids");
+    assert!(!set.accept("a"), "a full set never revives old ids");
+    assert!(AppJtiSet::default().accept("default"), "default is usable");
 }
 
 #[test]

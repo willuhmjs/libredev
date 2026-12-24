@@ -31,7 +31,47 @@
 //!    closed; redirects stay disabled. `openidconnect` 4.1 never dials
 //!    `jwks_uri` (keys are inlined in the discovery metadata); any future
 //!    JWKS fetch must route through `pinned_http`.
-//! 3. **Access-URL health self-check** (spec 17 section 2.2 `access_url`
+//! 3. **GitHub sign-in OAuth/REST** - `github_auth::provider` speaks the
+//!    same posture: `HttpGithubProvider` construction is lazy, and every
+//!    dial (token exchange, device authorize/poll, `/user`, `/user/emails`,
+//!    org and team membership) first runs `crate::net::validated_dial`
+//!    over the destination and pins the one-shot reqwest client to the
+//!    validated addresses (`resolve_to_addrs`), so screening and connect
+//!    are one atomic decision. The bases are operator config (github.com
+//!    or a GHES host), so private ranges pass
+//!    (`allow_private_networks = true`); link-local, metadata,
+//!    unspecified, and multicast addresses are denied always, and
+//!    redirects stay disabled. Regression-pinned below as
+//!    `github_signin_dials_refuse_blocked_endpoints`.
+//! 4. **External Git auth OAuth/device transports** -
+//!    `external_auth::oauth::HttpOAuthTransport` and
+//!    `external_auth::device::HttpDeviceTransport` build a one-shot client
+//!    per request through `crate::net::validated_dial` +
+//!    `resolve_to_addrs` and disable redirects. Provider endpoints are
+//!    operator config, so private ranges pass only via the explicit
+//!    per-provider `allow_private_networks` opt-in (`provider.rs`);
+//!    metadata, link-local, unspecified, and multicast addresses are
+//!    denied always. Pinned by the transports' `pinned_dial`/`dial_tests`
+//!    module tests (scripted loopback servers; no live services).
+//! 5. **Web Push delivery** - `webpush::service::ReqwestPushTransport`
+//!    dials *user-supplied* subscription endpoints, so it runs
+//!    `crate::net::validated_dial` with **no** private escape hatch
+//!    (`allow_private_networks = false`), pins the one-shot client to the
+//!    full validated address set, and disables redirects, plain HTTP, and
+//!    proxies. `validate_endpoint` additionally refuses non-HTTPS,
+//!    userinfo, localhost, and non-public literal-IP endpoints before any
+//!    resolution. Pinned below as
+//!    `webpush_dials_refuse_blocked_endpoints`.
+//! 6. **GCP instance-identity JWKS** -
+//!    `agents::instance_identity::gcp::HttpJwksSource` fetches the Google
+//!    signing keys through `crate::net::validated_dial` +
+//!    `resolve_to_addrs` with redirects disabled, one-shot per fetch
+//!    (behind its TTL cache). The base URL is operator configuration
+//!    (the `LIBREDEV_GOOGLE_JWKS_URL` override exists for private
+//!    mirrors), so private ranges pass; metadata, link-local,
+//!    unspecified, and multicast addresses are denied always. Pinned by
+//!    the `pinned_dial_tests` module tests (scripted loopback servers).
+//! 7. **Access-URL health self-check** (spec 17 section 2.2 `access_url`
 //!    section) - not implemented yet; when it lands it must reuse the
 //!    `ip_allowed` guard. `src/health.rs` must stay dial-free; asserted below.
 //!
@@ -40,9 +80,15 @@
 
 use chrono::Utc;
 use libredev_server::audit::exporters::{AuditExportError, WebhookAuditor, resolve_webhook_target};
+use libredev_server::github_auth::provider::{
+    GithubEndpoints, GithubProvider, HttpGithubProvider, ProviderError as GithubProviderError,
+};
 use libredev_server::oidc::flow::FlowState;
 use libredev_server::oidc::provider::{
     AuthorizeRequest, OidcProvider, OpenidConnectProvider, ProviderError, ProviderSettings,
+};
+use libredev_server::webpush::service::{
+    PushRequest, PushTransport, ReqwestPushTransport, WebpushError,
 };
 
 async fn resolve(raw: &str, allow_private: bool) -> Result<(), AuditExportError> {
@@ -263,9 +309,115 @@ async fn oidc_discovery_dials_deny_metadata_issuers() {
     }
 }
 
+#[tokio::test]
+async fn github_signin_dials_refuse_blocked_endpoints() {
+    // GitHub sign-in lane (`github_auth::provider`): the OAuth and API
+    // bases are operator config, so `HttpGithubProvider` resolves and
+    // screens every dial through the shared address policy and pins the
+    // one-shot client to the validated addresses (`pinned_http`);
+    // construction is lazy, so a refused base surfaces on the first dial.
+    // Numeric hosts keep this offline-deterministic: no DNS is needed.
+    for base in [
+        "http://169.254.169.254",
+        "https://169.254.36.36/latest/meta-data",
+        "http://0.0.0.0",
+        "https://224.0.0.1",
+        "http://[fe80::dead:beef]",
+    ] {
+        let endpoints = GithubEndpoints {
+            web_base: url::Url::parse(base).expect("web base"),
+            api_base: url::Url::parse(base).expect("api base"),
+        };
+        let provider =
+            HttpGithubProvider::new(endpoints, "client", "s3cret", "https://libre.example/cb")
+                .expect("construction is lazy; screening happens at first dial");
+        // Token exchange (the POST funnel carrying the code and secret)…
+        let error = provider
+            .exchange_code("code", "verifier")
+            .await
+            .expect_err("kill-path bases must be refused before connect");
+        assert!(
+            matches!(error, GithubProviderError::Verification(_)),
+            "{base}: expected a Verification refusal, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("blocked"),
+            "{base}: the address-class refusal must name the blocked address: {error}"
+        );
+        // …the REST profile read (the GET funnel)…
+        assert!(
+            matches!(
+                provider.user("opaque").await,
+                Err(GithubProviderError::Verification(_))
+            ),
+            "{base}: user() must not dial a refused api base"
+        );
+        // …and the team-membership lookup share the same gate.
+        assert!(
+            matches!(
+                provider.team_member("opaque", "acme", "devs", "ada").await,
+                Err(GithubProviderError::Verification(_))
+            ),
+            "{base}: team_member() must not dial a refused api base"
+        );
+        // The provider must never print the client secret.
+        let rendered = format!("{provider:?}");
+        assert!(!rendered.contains("s3cret"), "{rendered}");
+    }
+}
+
+#[tokio::test]
+async fn webpush_dials_refuse_blocked_endpoints() {
+    // Web Push lane (`webpush::service::ReqwestPushTransport`): push
+    // endpoints are user-supplied browser subscriptions, so they get the
+    // strictest posture — HTTPS only, no private escape hatch, redirects
+    // and proxies off, and the connection pinned to validated addresses.
+    // Kill-path literal hosts must be refused before any DNS lookup or
+    // socket, which also keeps this test offline-deterministic.
+    for endpoint in [
+        "https://169.254.169.254/push",
+        "https://169.254.36.36/push",
+        "https://127.0.0.1:9/push",
+        "https://10.0.0.9/push",
+        "https://[::1]/push",
+        "https://[fe80::dead:beef]/push",
+        "https://0.0.0.0/push",
+        "https://224.0.0.1/push",
+        "https://localhost/push",
+    ] {
+        let request = PushRequest {
+            endpoint: url::Url::parse(endpoint).expect("endpoint"),
+            body: Vec::new(),
+            headers: std::collections::BTreeMap::new(),
+        };
+        let error = ReqwestPushTransport
+            .send(request)
+            .await
+            .expect_err("blocked push endpoints must be refused before connect");
+        assert!(
+            matches!(error, WebpushError::Validation(_)),
+            "{endpoint}: expected a validation refusal, got {error:?}"
+        );
+    }
+    // The scheme gate also holds: a plain-HTTP public endpoint is refused
+    // even though its address class would be dialable.
+    let error = ReqwestPushTransport
+        .send(PushRequest {
+            endpoint: url::Url::parse("http://push.example.invalid/push").expect("endpoint"),
+            body: Vec::new(),
+            headers: std::collections::BTreeMap::new(),
+        })
+        .await
+        .expect_err("plain HTTP push endpoints stay refused");
+    assert!(
+        matches!(error, WebpushError::Validation(_)),
+        "expected a scheme refusal, got {error:?}"
+    );
+}
+
 #[test]
 fn control_plane_dial_surface_census() {
-    // Only these two modules inside the control-plane crate hold an HTTP
+    // Every module inside the control-plane crate that holds an HTTP
     // client; new dials must be added to this census with a guard.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut dialers: Vec<String> = Vec::new();
@@ -293,12 +445,42 @@ fn control_plane_dial_surface_census() {
     assert_eq!(
         dialers,
         vec![
+            "crates/libredev-server/src/agents/instance_identity/gcp.rs".to_owned(),
             "crates/libredev-server/src/audit/exporters.rs".to_owned(),
+            "crates/libredev-server/src/external_auth/device.rs".to_owned(),
+            "crates/libredev-server/src/external_auth/oauth.rs".to_owned(),
+            "crates/libredev-server/src/github_auth/provider.rs".to_owned(),
             "crates/libredev-server/src/oidc/provider.rs".to_owned(),
+            "crates/libredev-server/src/webpush/service.rs".to_owned(),
         ],
         "control-plane dial surface changed; every new fetch helper needs an \
          ip_allowed-style guard (spec 18 item 15) and a test above"
     );
+
+    // The validated-dial lanes' files must keep the three posture markers
+    // their module tests rely on: screening through `crate::net`, pinning
+    // the connection (`resolve_to_addrs`), and disabled redirects. (The
+    // audit exporter and the OIDC discovery client pin the same posture
+    // through their own transport seams, documented above.)
+    for dialer in [
+        "crates/libredev-server/src/agents/instance_identity/gcp.rs",
+        "crates/libredev-server/src/external_auth/device.rs",
+        "crates/libredev-server/src/external_auth/oauth.rs",
+        "crates/libredev-server/src/webpush/service.rs",
+    ] {
+        let text = std::fs::read_to_string(root.join(dialer)).expect("read dialer");
+        for marker in [
+            "crate::net::validated_dial",
+            "resolve_to_addrs",
+            "redirect::Policy::none",
+        ] {
+            assert!(
+                text.contains(marker),
+                "{dialer} lost the validated-dial posture marker {marker:?} \
+                 (screening, pinning, or redirect refusal)"
+            );
+        }
+    }
 
     // The health module must stay dial-free until access_url checks land;
     // when they do they must route through the same denylist.

@@ -119,32 +119,34 @@ fn importer_plan_covers_every_delivered_phase() {
         .iter()
         .find(|action| action.key == "alice")
         .expect("alice action");
-    assert!(
-        alice
-            .notes
-            .iter()
-            .any(|note| note.contains("quiet_hours_schedule")),
-        "quiet hours must be reported as dropped"
+    assert_eq!(alice.body["quiet_hours_schedule"], ALICE_QUIET_HOURS);
+    let quiet = plan
+        .actions
+        .iter()
+        .find(|action| action.kind == "quiet-hours" && action.key == "alice")
+        .expect("alice quiet-hours action");
+    assert_eq!(quiet.body["schedule"], ALICE_QUIET_HOURS);
+    let preferences = plan
+        .actions
+        .iter()
+        .find(|action| action.kind == "notification-preferences" && action.key == "alice")
+        .expect("alice notification-preferences action");
+    assert_eq!(preferences.body["map_shape"], "template_disabled_map");
+    assert_eq!(
+        preferences.body["preferences"][0]["template_name"],
+        "workspace-build-failed"
     );
 
-    // Quota durations convert to milliseconds.
+    // Coder's generic whole-credit allowance imports without unit conversion.
     let platform = plan
         .actions
         .iter()
         .find(|action| action.key == "dev/platform")
         .expect("platform action");
-    assert_eq!(platform.body["quota_allowance_ms"], 2_592_000_000i64);
+    assert_eq!(platform.body["quota_allowance_credits"], 30i64);
 
     let refused: Vec<&str> = plan.refusals.iter().map(|r| r.phase.as_str()).collect();
-    assert_eq!(
-        refused,
-        [
-            "workspaces",
-            "audit",
-            "notification-preferences",
-            "build-states"
-        ]
-    );
+    assert_eq!(refused, ["workspaces", "audit", "build-states"]);
     let workspace = &plan.refusals[0];
     assert!(
         workspace.reason.contains("POST /api/v1/workspaces"),
@@ -203,16 +205,42 @@ fn importer_plan_honors_entity_selection() {
         templates: false,
     };
     let plan = migrate::build_plan(&bundle, &sel).expect("narrow plan builds");
-    assert_eq!(plan.actions.len(), 5);
+    assert_eq!(plan.actions.len(), 7);
     assert!(
-        plan.actions
-            .iter()
-            .all(|action| matches!(action.kind.as_str(), "organization" | "user")),
+        plan.actions.iter().all(|action| matches!(
+            action.kind.as_str(),
+            "organization" | "user" | "quiet-hours" | "notification-preferences"
+        )),
         "narrow plan leaked: {:?}",
         plan.actions.iter().map(|a| &a.kind).collect::<Vec<_>>()
     );
     // Captured-but-unmapped data still refuses loudly.
     assert_ne!(plan.refusals, [] as [libredev_cli::migrate::Refusal; 0]);
+}
+
+#[test]
+fn importer_plan_retains_unsupported_quiet_hours_as_an_explicit_refusal() {
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_settings_bundle(bundle.path(), json!({}));
+    let users_path = source.join("api/users.json");
+    let mut users: Value = serde_json::from_slice(&std::fs::read(&users_path).unwrap()).unwrap();
+    users["users"][0]["quiet_hours_schedule"] = "weeknights".into();
+    std::fs::write(&users_path, users.to_string()).unwrap();
+    let bundle = migrate::load_bundle(&source).expect("settings bundle loads");
+    let work = tempfile::tempdir().unwrap();
+    let plan = migrate::build_plan(&bundle, &offline_selection(work.path()))
+        .expect("plan retains the unsupported value");
+    assert_eq!(plan.actions.len(), 1);
+    assert_eq!(plan.actions[0].kind, "user");
+    assert_eq!(plan.actions[0].body["quiet_hours_schedule"], "weeknights");
+    assert!(
+        plan.actions
+            .iter()
+            .all(|action| action.kind != "quiet-hours")
+    );
+    assert_eq!(plan.refusals.len(), 1);
+    assert_eq!(plan.refusals[0].phase, "quiet-hours");
+    assert!(plan.refusals[0].reason.contains("raw value remains"));
 }
 
 #[test]
@@ -328,6 +356,7 @@ async fn migrate_commands_drive_the_real_runner() {
 // `migrate from-coder` against a stubbed target control plane.
 // ---------------------------------------------------------------------------
 
+const SOURCE_ALICE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ORG_DEFAULT: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f401";
 const ORG_DEV: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f402";
 const USER_ALICE: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f403";
@@ -339,6 +368,8 @@ const TEMPLATE_BASE: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f408";
 const TEMPLATE_ACL: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f409";
 const VERSION_BASE: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f40a";
 const VERSION_ACL: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f40b";
+const NOTIFICATION_TEMPLATE: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f40c";
+const ALICE_QUIET_HOURS: &str = "CRON_TZ=UTC 0 18 * * *";
 
 fn target_env(server: &MockServer, config_dir: &Path) -> Env {
     Env::default()
@@ -440,9 +471,9 @@ async fn mount_target(server: &MockServer, populated: bool) {
     let groups = if populated {
         json!({"groups": [
             {"id": GROUP_PLATFORM, "name": "platform", "display_name": "Platform team",
-             "avatar_url": "/avatar/platform.png", "quota_allowance_ms": 2_592_000_000i64},
+             "avatar_url": "/avatar/platform.png", "quota_allowance_credits": 30i64},
             {"id": GROUP_OIDC, "name": "oidc-synced", "display_name": "Synced from IdP",
-             "avatar_url": "", "quota_allowance_ms": 0},
+             "avatar_url": "", "quota_allowance_credits": 0},
         ]})
     } else {
         json!({"groups": []})
@@ -538,6 +569,110 @@ async fn mount_target(server: &MockServer, populated: bool) {
         )
         .mount(server)
         .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/notifications/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": NOTIFICATION_TEMPLATE,
+            "name": "workspace-build-failed",
+            "enabled_by_default": true,
+            "methods": ["inbox"]
+        }])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/alice/quiet-hours"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(if populated {
+            json!({"raw_schedule": ALICE_QUIET_HOURS, "user_set": true, "user_can_set": true})
+        } else {
+            json!({"raw_schedule": "", "user_set": false, "user_can_set": true})
+        }))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/users/alice/quiet-hours"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "raw_schedule": ALICE_QUIET_HOURS, "user_set": true, "user_can_set": true
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/alice/notifications/preferences"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(if populated {
+            json!([{
+                "id": NOTIFICATION_TEMPLATE,
+                "notification_template_id": NOTIFICATION_TEMPLATE,
+                "disabled": true
+            }])
+        } else {
+            json!([])
+        }))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/users/alice/notifications/preferences"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": NOTIFICATION_TEMPLATE,
+            "notification_template_id": NOTIFICATION_TEMPLATE,
+            "disabled": true
+        }])))
+        .mount(server)
+        .await;
+}
+
+fn write_settings_bundle(root: &Path, preferences: Value) -> PathBuf {
+    let api = root.join("api");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format": migrate::BUNDLE_FORMAT,
+            "source_url": "https://coder.example.com",
+            "coder_version": "2.39.0",
+            "captured_at": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("organizations.json"),
+        json!({"organizations": []}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("users.json"),
+        json!({"users": [{
+            "id": SOURCE_ALICE,
+            "username": "alice",
+            "name": "Alice Anderson",
+            "email": "alice@example.com",
+            "status": "active",
+            "quiet_hours_schedule": ALICE_QUIET_HOURS,
+            "organization_ids": [],
+            "roles": [{"name": "owner"}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("notification_preferences.json"),
+        preferences.to_string(),
+    )
+    .unwrap();
+    root.to_path_buf()
+}
+
+fn settings_argv<'a>(source: &'a Path, work: &'a Path) -> Vec<&'a str> {
+    vec![
+        "migrate",
+        "from-coder",
+        "--source",
+        source.to_str().unwrap(),
+        "--workdir",
+        work.to_str().unwrap(),
+        "--entities",
+        "users",
+    ]
 }
 
 #[tokio::test]
@@ -563,8 +698,8 @@ async fn importer_dry_run_writes_plan_json_and_sends_nothing() {
     assert!(out.contains("refused [workspaces]"), "stdout: {out}");
     let plan: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("plan.json")).unwrap()).unwrap();
-    assert_eq!(plan["actions"].as_array().unwrap().len(), 12);
-    assert_eq!(plan["refusals"].as_array().unwrap().len(), 4);
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 14);
+    assert_eq!(plan["refusals"].as_array().unwrap().len(), 3);
     assert_eq!(plan["manual"].as_array().unwrap().len(), 6);
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -671,7 +806,9 @@ async fn importer_apply_creates_reconciles_and_records_everything() {
         "{out}"
     );
     assert!(
-        out.contains("10 created, 1 updated, 1 skipped, 4 refused, 6 manual, 0 failed"),
+        out.contains(
+            "10 created, 3 updated, 1 skipped, 0 policy-skipped, 3 refused, 6 manual, 0 failed"
+        ),
         "{out}"
     );
 
@@ -704,6 +841,38 @@ async fn importer_apply_creates_reconciles_and_records_everything() {
         alice.get("password").is_none(),
         "must never send a password"
     );
+
+    let quiet_updates = body_at("PUT", "/api/v1/users/alice/quiet-hours");
+    assert_eq!(quiet_updates.len(), 1);
+    assert_eq!(quiet_updates[0]["schedule"], ALICE_QUIET_HOURS);
+    let preference_updates = body_at("PUT", "/api/v1/users/alice/notifications/preferences");
+    assert_eq!(preference_updates.len(), 1);
+    assert_eq!(
+        preference_updates[0]["template_disabled_map"][NOTIFICATION_TEMPLATE],
+        true
+    );
+    let user_create = requests
+        .iter()
+        .position(|request| {
+            request.method == "POST"
+                && request.url.path() == "/api/v1/users"
+                && String::from_utf8_lossy(&request.body).contains("alice")
+        })
+        .expect("alice create request");
+    let quiet_write = requests
+        .iter()
+        .position(|request| {
+            request.method == "PUT" && request.url.path() == "/api/v1/users/alice/quiet-hours"
+        })
+        .expect("quiet-hours write");
+    let preference_write = requests
+        .iter()
+        .position(|request| {
+            request.method == "PUT"
+                && request.url.path() == "/api/v1/users/alice/notifications/preferences"
+        })
+        .expect("notification-preference write");
+    assert!(user_create < quiet_write && user_create < preference_write);
 
     let member_posts = body_at("POST", &format!("/api/v1/organizations/{ORG_DEV}/members"));
     let alice_member = member_posts
@@ -763,9 +932,10 @@ async fn importer_apply_creates_reconciles_and_records_everything() {
 
     let report: Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["planned"], 12);
+    assert_eq!(report["planned"], 14);
     assert_eq!(report["failed"], 0);
-    assert_eq!(report["refused"], 4);
+    assert_eq!(report["refused"], 3);
+    assert_eq!(report["policy_skipped"], 0);
 }
 
 #[tokio::test]
@@ -788,7 +958,9 @@ async fn importer_second_run_converges_to_all_skips() {
     .await;
     assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
     assert!(
-        out.contains("0 created, 0 updated, 12 skipped, 4 refused, 6 manual, 0 failed"),
+        out.contains(
+            "0 created, 0 updated, 14 skipped, 0 policy-skipped, 3 refused, 6 manual, 0 failed"
+        ),
         "{out}"
     );
     let requests = server.received_requests().await.unwrap();
@@ -804,6 +976,274 @@ async fn importer_second_run_converges_to_all_skips() {
         mutating.is_empty(),
         "a reconciled target must receive no writes: {mutating:?}"
     );
+}
+
+#[tokio::test]
+async fn importer_settings_round_trip_and_replay_accept_disabled_map_shape() {
+    let server = MockServer::start().await;
+    mount_target(&server, false).await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_settings_bundle(
+        bundle.path(),
+        json!({SOURCE_ALICE: {"disabled": {"workspace-build-failed": true}}}),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let env = target_env(&server, work.path());
+    let argv = settings_argv(&source, work.path());
+    let (code, out, err) = run(&argv, &env).await;
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        out.contains(
+            "1 created, 2 updated, 0 skipped, 0 policy-skipped, 0 refused, 0 manual, 0 failed"
+        ),
+        "{out}"
+    );
+    let plan: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 3);
+    let preferences = plan["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["kind"] == "notification-preferences")
+        .expect("preference action");
+    assert_eq!(preferences["body"]["map_shape"], "disabled");
+    let requests = server.received_requests().await.unwrap();
+    let update = requests
+        .iter()
+        .find(|request| {
+            request.method.as_str() == "PUT"
+                && request.url.path() == "/api/v1/users/alice/notifications/preferences"
+        })
+        .expect("preference update");
+    let body: Value = serde_json::from_slice(&update.body).unwrap();
+    assert_eq!(body["disabled"][NOTIFICATION_TEMPLATE], true);
+    assert!(body.get("template_disabled_map").is_none());
+
+    server.reset().await;
+    mount_target(&server, true).await;
+    let (code, out, err) = run(&argv, &env).await;
+    assert_eq!(code, 0, "replay stderr: {err}\nstdout: {out}");
+    assert!(
+        out.contains(
+            "0 created, 0 updated, 3 skipped, 0 policy-skipped, 0 refused, 0 manual, 0 failed"
+        ),
+        "{out}"
+    );
+    let replay = server.received_requests().await.unwrap();
+    assert!(
+        replay
+            .iter()
+            .all(|request| !matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")),
+        "idempotent replay sent a write: {replay:?}"
+    );
+}
+
+async fn assert_notification_mapping_refusal(catalog: Value, expected: &str) {
+    let server = MockServer::start().await;
+    mount_target(&server, false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/notifications/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(catalog))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_settings_bundle(
+        bundle.path(),
+        json!({SOURCE_ALICE: [{
+            "template_name": "workspace-build-failed",
+            "disabled": true
+        }]}),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &settings_argv(&source, work.path()),
+        &target_env(&server, work.path()),
+    )
+    .await;
+    assert_eq!(code, 1, "stderr: {err}\nstdout: {out}");
+    assert!(out.contains(expected), "{out}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.iter().all(|request| {
+            request.method.as_str() != "PUT"
+                || request.url.path() != "/api/v1/users/alice/notifications/preferences"
+        }),
+        "mapping refusal must not partially write preferences: {requests:?}"
+    );
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["failed"], 1);
+    assert!(
+        report["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains(expected),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn importer_refuses_unknown_notification_template_mapping() {
+    assert_notification_mapping_refusal(
+        json!([{"id": NOTIFICATION_TEMPLATE, "name": "another-template"}]),
+        "unknown",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn importer_refuses_ambiguous_notification_template_mapping() {
+    assert_notification_mapping_refusal(
+        json!([
+            {"id": NOTIFICATION_TEMPLATE, "name": "workspace-build-failed"},
+            {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40d",
+                "name": "workspace-build-failed"
+            }
+        ]),
+        "ambiguous",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn importer_reports_deployment_policy_skip_without_failing_preferences() {
+    let server = MockServer::start().await;
+    mount_target(&server, false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/alice/quiet-hours"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "raw_schedule": "CRON_TZ=UTC 0 2 * * *", "user_set": false,
+            "user_can_set": false
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_settings_bundle(
+        bundle.path(),
+        json!({SOURCE_ALICE: [{
+            "template_name": "workspace-build-failed",
+            "disabled": true
+        }]}),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &settings_argv(&source, work.path()),
+        &target_env(&server, work.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        out.contains("policy-skipped [users] quiet-hours alice"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "1 created, 1 updated, 0 skipped, 1 policy-skipped, 0 refused, 0 manual, 0 failed"
+        ),
+        "{out}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|request| {
+        request.method.as_str() != "PUT" || request.url.path() != "/api/v1/users/alice/quiet-hours"
+    }));
+    assert!(
+        requests.iter().any(|request| {
+            request.method.as_str() == "PUT"
+                && request.url.path() == "/api/v1/users/alice/notifications/preferences"
+        }),
+        "policy skip must not suppress independent preference preservation"
+    );
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["policy_skipped"], 1);
+    assert!(
+        report["statuses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|status| status["kind"] == "quiet-hours" && status["status"] == "policy-skipped"),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn importer_reconciles_user_create_conflict_before_applying_settings() {
+    let server = MockServer::start().await;
+    mount_target(&server, false).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [], "next_cursor": null
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": USER_ALICE,
+                "username": "alice",
+                "name": "Alice Anderson",
+                "email": "alice@example.com",
+                "status": "active",
+                "roles": [{"name": "owner", "organization_id": null}]
+            }],
+            "next_cursor": null
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/users"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "concurrent create won"
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_settings_bundle(
+        bundle.path(),
+        json!({SOURCE_ALICE: [{
+            "template_name": "workspace-build-failed",
+            "disabled": true
+        }]}),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &settings_argv(&source, work.path()),
+        &target_env(&server, work.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(
+        out.contains(
+            "0 created, 2 updated, 1 skipped, 0 policy-skipped, 0 refused, 0 manual, 0 failed"
+        ),
+        "{out}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    for path in [
+        "/api/v1/users/alice/quiet-hours",
+        "/api/v1/users/alice/notifications/preferences",
+    ] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.method.as_str() == "PUT" && request.url.path() == path
+                })
+                .count(),
+            1,
+            "missing post-conflict settings write to {path}: {requests:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -909,4 +1349,327 @@ async fn importer_keeps_committed_mapping_rows_through_a_failed_action() {
         .collect();
     assert!(leftovers.is_empty(), "temp files remained: {leftovers:?}");
     assert!(!err.contains("error:"), "stderr: {err}");
+}
+
+// ---------------------------------------------------------------------------
+// Coder archive provider-boundary compatibility and idempotent import.
+// ---------------------------------------------------------------------------
+
+fn write_coder_archive_bundle(root: &Path, main_tf: &str) -> PathBuf {
+    let api = root.join("api");
+    let files = root.join("files");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(
+        root.join("manifest.json"),
+        json!({
+            "format": migrate::BUNDLE_FORMAT,
+            "source_url": "https://coder.example.com",
+            "coder_version": "2.39.0",
+            "captured_at": "2026-01-01T00:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("organizations.json"),
+        json!({"organizations": [{"id": "org-coder", "name": "dev"}]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("templates.json"),
+        json!({"templates": [{
+            "id": "tpl-coder",
+            "name": "base",
+            "organization_id": "org-coder",
+            "default_active_version_id": "ver-coder"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        api.join("template_versions.json"),
+        json!({"template_versions": [{
+            "id": "ver-coder",
+            "template_id": "tpl-coder",
+            "name": "v1",
+            "job": {"file_id": "file-coder", "status": "succeeded"}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_path("main.tf").unwrap();
+    header.set_size(main_tf.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header.set_cksum();
+    builder.append(&header, main_tf.as_bytes()).unwrap();
+    std::fs::write(files.join("file-coder.tar"), builder.into_inner().unwrap()).unwrap();
+    root.to_path_buf()
+}
+
+const SUPPORTED_CODER_TEMPLATE: &str = r#"
+terraform {
+  required_providers {
+    coder = { source = "coder/coder" }
+  }
+}
+provider "coder" {}
+resource "coder_agent" "main" {
+  os   = "linux"
+  arch = "amd64"
+}
+resource "coder_script" "clone" {
+  agent_id     = coder_agent.main.id
+  display_name = "Clone"
+  script       = "git clone example"
+  run_on_start = true
+}
+resource "coder_script" "build" {
+  agent_id     = coder_agent.main.id
+  display_name = "Build"
+  script       = "make all"
+  run_on_start = true
+}
+resource "coder_env" "path" {
+  agent_id       = coder_agent.main.id
+  name           = "PATH"
+  value          = "/opt/bin"
+  merge_strategy = "append"
+}
+data "coder_parameter" "region" {
+  name    = "region"
+  default = "eu"
+}
+data "coder_parameter" "selector" {
+  name      = "selector"
+  type      = "list(string)"
+  form_type = "tag-select"
+  default   = "[\"eu\"]"
+}
+data "coder_workspace_tags" "tags" {
+  tags = { region = data.coder_parameter.region.value }
+}
+data "coder_script_order" "order" {
+  rule {
+    run      = ["coder_script.build"]
+    after    = ["coder_script.clone"]
+    requires = "completion"
+    phase    = "start"
+  }
+}
+"#;
+
+async fn mount_coder_target(server: &MockServer, populated: bool) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/organizations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "organizations": [org_row(ORG_DEV, "dev", "Product engineering")]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(if populated {
+            json!({"items": [{
+                "id": TEMPLATE_BASE,
+                "name": "base",
+                "active_version_id": VERSION_BASE
+            }]})
+        } else {
+            json!({"items": []})
+        }))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": TEMPLATE_BASE, "name": "base", "active_version_id": null
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_BASE}/versions")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(if populated {
+            json!({"items": [{
+                "id": VERSION_BASE,
+                "name": "auto-1",
+                "source_file_id": "file-target"
+            }]})
+        } else {
+            json!({"items": []})
+        }))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/files"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "file-target", "hash": "content-addressed"
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_BASE}/versions")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": VERSION_BASE, "name": "auto-1", "job_status": "succeeded"
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/v1/templates/{TEMPLATE_BASE}/versions/active"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn coder_archive_import_transforms_and_reruns_without_writes() {
+    let server = MockServer::start().await;
+    mount_coder_target(&server, false).await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_coder_archive_bundle(bundle.path(), SUPPORTED_CODER_TEMPLATE);
+    let work = tempfile::tempdir().unwrap();
+    let env = target_env(&server, work.path());
+    let argv = [
+        "migrate",
+        "from-coder",
+        "--source",
+        source.to_str().unwrap(),
+        "--workdir",
+        work.path().to_str().unwrap(),
+        "--entities",
+        "templates",
+    ];
+    let (code, out, err) = run(&argv, &env).await;
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+
+    let plan: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("plan.json")).unwrap()).unwrap();
+    let version = &plan["actions"][0]["body"]["versions"][0];
+    assert_eq!(version["provider_rewrite"], true);
+    assert_eq!(version["archive_sha256"].as_str().unwrap().len(), 64);
+
+    let requests = server.received_requests().await.unwrap();
+    let upload = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v1/files")
+        .expect("one transformed archive upload");
+    let body = String::from_utf8_lossy(&upload.body);
+    for expected in [
+        "libredev/libredev",
+        "libredev_agent",
+        "libredev_script",
+        "libredev_env",
+        "libredev_workspace_tags",
+        "libredev_script_order",
+        "tagselect",
+    ] {
+        assert!(
+            body.contains(expected),
+            "uploaded archive missing {expected}"
+        );
+    }
+    assert!(
+        !body.contains("coder_"),
+        "uploaded archive retained Coder provider types"
+    );
+    assert!(!body.contains("coder/coder"));
+
+    // The rewritten required_provider resolves only through the bundled
+    // libredev filesystem mirror; no coder/coder alias is needed or advertised.
+    let mirror = tempfile::tempdir().unwrap();
+    let provider_source = mirror.path().join("provider-binary");
+    std::fs::write(&provider_source, b"test provider").unwrap();
+    let cli_config = libredev_provisioner_terraform::materialize(
+        &mirror.path().join("mirror"),
+        "1.0.0",
+        &provider_source,
+        None,
+    )
+    .expect("materialize libredev mirror");
+    let cli_config = std::fs::read_to_string(cli_config).unwrap();
+    for registry in ["registry.opentofu.org", "registry.terraform.io"] {
+        assert!(
+            libredev_provisioner_terraform::provider_binary_path(
+                &mirror.path().join("mirror"),
+                "1.0.0",
+                registry,
+            )
+            .is_file(),
+            "missing mirrored provider for {registry}"
+        );
+    }
+    assert!(cli_config.contains("registry.opentofu.org/libredev/libredev"));
+    assert!(cli_config.contains("registry.terraform.io/libredev/libredev"));
+    assert!(!cli_config.contains("coder/coder"));
+
+    let first_mapping =
+        std::fs::read_to_string(work.path().join("coder-to-libredev.json")).unwrap();
+    assert!(first_mapping.contains("archive_sha256"));
+
+    server.reset().await;
+    mount_coder_target(&server, true).await;
+    let (code, out, err) = run(&argv, &env).await;
+    assert_eq!(code, 0, "second run stderr: {err}\nstdout: {out}");
+    assert!(out.contains("0 created, 0 updated, 1 skipped"), "{out}");
+    let second_requests = server.received_requests().await.unwrap();
+    assert!(
+        second_requests.iter().all(|request| {
+            !matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+        }),
+        "idempotent rerun sent a write: {second_requests:?}"
+    );
+    let second_mapping =
+        std::fs::read_to_string(work.path().join("coder-to-libredev.json")).unwrap();
+    let archive_hash = |mapping: &str| {
+        let mapping: Value = serde_json::from_str(mapping).unwrap();
+        mapping["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["entity"] == "template-version")
+            .unwrap()["archive_sha256"]
+            .clone()
+    };
+    assert_eq!(
+        archive_hash(&first_mapping),
+        archive_hash(&second_mapping),
+        "a no-op rerun must preserve the imported archive identity"
+    );
+}
+
+#[tokio::test]
+async fn coder_archive_refuses_external_auth_before_any_upload() {
+    let server = MockServer::start().await;
+    let bundle = tempfile::tempdir().unwrap();
+    let source = write_coder_archive_bundle(
+        bundle.path(),
+        "data \"coder_external_auth\" \"github\" { id = \"github\" }",
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &[
+            "migrate",
+            "from-coder",
+            "--source",
+            source.to_str().unwrap(),
+            "--workdir",
+            work.path().to_str().unwrap(),
+            "--entities",
+            "templates",
+        ],
+        &target_env(&server, work.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}\nstdout: {out}");
+    assert!(out.contains("external authentication is deferred"), "{out}");
+    let plan: Value =
+        serde_json::from_slice(&std::fs::read(work.path().join("plan.json")).unwrap()).unwrap();
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 0);
+    assert_eq!(plan["refusals"].as_array().unwrap().len(), 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

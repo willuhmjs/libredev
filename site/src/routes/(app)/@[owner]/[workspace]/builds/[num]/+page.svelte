@@ -6,10 +6,14 @@
 		previousWorkspaceBuildQueryOptions,
 		workspaceBuildByNumQueryOptions,
 		workspaceByNameQueryOptions,
+		workspaceKeys,
 	} from '$lib/api/queries/workspaces';
-	import { streamBuildLogs, type JobLog } from '$lib/api/builds';
+	import { cancelBuild, streamBuildLogs, type JobLog } from '$lib/api/builds';
+	import { useQueryClient } from '@tanstack/svelte-query';
 	import Button from '$lib/components/ui/button.svelte';
 	import Card from '$lib/components/ui/card.svelte';
+	import AgentStartupLogs from '$lib/components/agent-startup-logs.svelte';
+	import BuildTimeline from '$lib/components/build-timeline.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
 	import { goto } from '$app/navigation';
 	import { resolveOwner } from '$lib/guard';
@@ -17,6 +21,7 @@
 	import { isControlPlaneUnavailable, isJobTerminal } from '$lib/status';
 	import { buildHref, parseWorkspaceSegment, workspaceHref } from '$lib/urls';
 
+	const queryClient = useQueryClient();
 	const params = $derived($page.params);
 	const owner = $derived(resolveOwner(params.owner, $page.data.me));
 	const parsed = $derived(parseWorkspaceSegment(params.workspace ?? ''));
@@ -46,6 +51,8 @@
 	let streamStatus = $state<'idle' | 'streaming' | 'done' | 'error' | 'unavailable'>('idle');
 	let streamError = $state<string | null>(null);
 	let terminalStatus = $state<string | null>(null);
+	let canceling = $state(false);
+	let cancelError = $state<string | null>(null);
 	let logPane = $state<HTMLElement | null>(null);
 	let lastLogId = 0;
 	const streamBuildId = $derived(build.data?.id);
@@ -59,23 +66,33 @@
 		terminalStatus = null;
 		if (!buildId) return;
 		streamStatus = 'streaming';
-		const handle = streamBuildLogs(buildId, {
-			onLog(log) {
-				// A refetch restarts the pump from id 0; skip re-seen lines so
-				// the keyed each never sees duplicates.
-				if (log.id <= lastLogId) return;
-				lastLogId = log.id;
-				logs.push(log);
+		const handle = streamBuildLogs(
+			buildId,
+			{
+				onLog(log) {
+					// Reconnects resume after the last delivered id; keep this guard
+					// so a retry can never duplicate a keyed log row.
+					if (log.id <= lastLogId) return;
+					lastLogId = log.id;
+					logs.push(log);
+					streamError = null;
+				},
+				onTerminal(status) {
+					terminalStatus = status;
+					streamError = null;
+					streamStatus = 'done';
+					void queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
+				},
+				onReconnect(_error, cursor) {
+					streamError = `Connection interrupted; resuming after log ${cursor}…`;
+				},
+				onError(error) {
+					streamError = error instanceof Error ? error.message : 'Log stream failed.';
+					streamStatus = isControlPlaneUnavailable(error, false) ? 'unavailable' : 'error';
+				},
 			},
-			onTerminal(status) {
-				terminalStatus = status;
-				streamStatus = 'done';
-			},
-			onError(error) {
-				streamError = error instanceof Error ? error.message : 'Log stream failed.';
-				streamStatus = isControlPlaneUnavailable(error, false) ? 'unavailable' : 'error';
-			},
-		});
+			{ reconnect: true, after: lastLogId }
+		);
 		return () => handle.close();
 	});
 
@@ -83,6 +100,19 @@
 		const count = logs.length;
 		if (count > 0) void tick().then(() => logPane?.scrollTo(0, logPane.scrollHeight));
 	});
+
+	async function cancelActiveBuild(buildId: string) {
+		canceling = true;
+		cancelError = null;
+		try {
+			await cancelBuild(buildId);
+			await queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
+		} catch (error) {
+			cancelError = error instanceof Error ? error.message : 'Could not cancel this build.';
+		} finally {
+			canceling = false;
+		}
+	}
 
 	const levelColor: Record<string, string> = {
 		warn: 'text-[var(--ld-warning)]',
@@ -141,23 +171,41 @@
 							{/if}
 						</div>
 					</div>
-					{#if previous.data}
-						{@const previousBuild = previous.data}
-						<Button
-							variant="outline"
-							onclick={() =>
-								void goto(
-									resolve(
-										buildHref(
-											{ owner: ws.owner.username, workspace: ws.name },
-											previousBuild.build_number
+					<div class="flex flex-wrap gap-2">
+						{#if b.job.status === 'pending' || b.job.status === 'running'}
+							<Button
+								variant="destructive"
+								loading={canceling}
+								onclick={() => void cancelActiveBuild(b.id)}
+							>
+								Cancel build
+							</Button>
+						{/if}
+						{#if previous.data}
+							{@const previousBuild = previous.data}
+							<Button
+								variant="outline"
+								onclick={() =>
+									void goto(
+										resolve(
+											buildHref(
+												{ owner: ws.owner.username, workspace: ws.name },
+												previousBuild.build_number
+											)
 										)
-									)
-								)}
-						>
-							Previous build #{previousBuild.build_number}
-						</Button>
-					{/if}
+									)}
+							>
+								Previous build #{previousBuild.build_number}
+							</Button>
+						{/if}
+					</div>
+				</div>
+				{#if cancelError}
+					<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">{cancelError}</p>
+				{/if}
+
+				<div class="mb-6">
+					<BuildTimeline buildId={b.id} />
 				</div>
 
 				<Card class="mb-6 p-5">
@@ -165,7 +213,7 @@
 						<h2 class="text-content text-sm font-semibold">Provisioner logs</h2>
 						<span class="text-content-faint text-xs" role="status">
 							{#if streamStatus === 'streaming' && !isJobTerminal(jobStatus)}
-								streaming
+								{streamError ? 'reconnecting' : 'streaming'}
 							{:else if streamStatus === 'done'}
 								stream complete ({terminalStatus ?? 'unknown'})
 							{:else if streamStatus === 'unavailable'}
@@ -195,6 +243,9 @@
 									class={levelColor[log.level] ?? ''}>{log.output}</span
 								>{/each}</pre>
 					{/if}
+					{#if streamStatus === 'streaming' && streamError}
+						<p class="text-content-muted mt-2 text-sm" role="status">{streamError}</p>
+					{/if}
 					{#if streamStatus === 'error'}
 						<p class="text-content-muted mt-2 text-sm" role="alert">
 							Log stream interrupted: {streamError ?? 'unknown error'}.
@@ -219,9 +270,14 @@
 											<span class="text-content-faint text-xs">{resource.transition}</span>
 										</div>
 										{#if (resource.agents ?? []).length > 0}
-											<p class="text-content-muted mt-1 text-xs">
-												Agents: {(resource.agents ?? []).map((agent) => agent.name).join(', ')}
-											</p>
+											<ul class="mt-1 space-y-1">
+												{#each resource.agents ?? [] as agent (agent.id)}
+													<li>
+														<p class="text-content-muted text-xs">Agent: {agent.name}</p>
+														<AgentStartupLogs agentId={agent.id} agentName={agent.name} />
+													</li>
+												{/each}
+											</ul>
 										{/if}
 									</li>
 								{/each}
@@ -229,8 +285,7 @@
 						{/if}
 					{:else}
 						<p class="text-content-muted mt-2 text-sm">
-							The delivered build view does not embed resources yet; the resource fan-out endpoint
-							arrives with the boot assembly. Nothing is shown in its place.
+							No resources have been projected for this build yet.
 						</p>
 					{/if}
 				</Card>

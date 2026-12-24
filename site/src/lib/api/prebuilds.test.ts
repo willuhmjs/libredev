@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	claimPrebuild,
 	deletePrebuildPool,
+	invalidateActiveVersionPresets,
 	listPrebuildPools,
 	listPrebuildPoolStatuses,
+	listTemplatePresets,
+	listTemplateVersionPresets,
 	prebuildPoolHealth,
 	putPrebuildPool,
 } from './prebuilds';
@@ -185,5 +188,163 @@ describe('prebuildPoolHealth', () => {
 		expect(prebuildPoolHealth('hard_limited')).toBe('hard_limited');
 		expect(prebuildPoolHealth('validation_failed')).toBe('validation_failed');
 		expect(prebuildPoolHealth('something_new')).toBe('unknown');
+	});
+});
+
+describe('template preset listing wire shape', () => {
+	it('lists the active version presets as a plain array on the presets route', async () => {
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse([
+				{
+					id: 'preset-id',
+					template_version_id: 'version-id',
+					name: 'medium',
+					description: 'balanced',
+					icon: '',
+					is_default: true,
+					default_values: [{ name: 'size', value: 'm' }],
+					created_at: '2026-01-01T00:00:00Z',
+					updated_at: '2026-01-01T00:00:00Z',
+				},
+			])
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const presets = await listTemplatePresets('tpl/odd');
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/templates/tpl%2Fodd/presets');
+		expect(fetchMock.mock.calls[0][1]?.method).toBe('GET');
+		expect(presets[0].is_default).toBe(true);
+		expect(presets[0].default_values).toEqual([{ name: 'size', value: 'm' }]);
+	});
+
+	it('empty listings resolve to an empty array', async () => {
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse([]));
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(listTemplatePresets('tpl-id')).resolves.toEqual([]);
+	});
+});
+
+describe('version-scoped preset listing wire shape', () => {
+	it('lists one version\'s presets on the nested version route', async () => {
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse([
+				{
+					id: 'preset-id',
+					template_version_id: 'version-id',
+					name: 'v1-only',
+					description: 'pinned',
+					icon: '',
+					is_default: false,
+					default_values: [{ name: 'region', value: 'eu' }],
+					created_at: '2026-01-01T00:00:00Z',
+					updated_at: '2026-01-01T00:00:00Z',
+				},
+			])
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const presets = await listTemplateVersionPresets('tpl/odd', 'ver/odd');
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			'/api/v1/templates/tpl%2Fodd/versions/ver%2Fodd/presets'
+		);
+		expect(fetchMock.mock.calls[0][1]?.method).toBe('GET');
+		expect(presets[0].name).toBe('v1-only');
+		expect(presets[0].template_version_id).toBe('version-id');
+	});
+
+	it('empty and foreign-version listings keep their plain shapes', async () => {
+		const emptyFetch = vi.fn<Fetch>(async () => jsonResponse([]));
+		vi.stubGlobal('fetch', emptyFetch);
+		await expect(listTemplateVersionPresets('tpl-id', 'version-id')).resolves.toEqual([]);
+
+		vi.unstubAllGlobals();
+		const notFound = vi.fn<Fetch>(async () =>
+			jsonResponse({ message: 'Not found.', code: 'NOT_FOUND' }, 404)
+		);
+		vi.stubGlobal('fetch', notFound);
+		await expect(listTemplateVersionPresets('tpl-id', 'foreign-version')).rejects.toMatchObject({
+			status: 404,
+		});
+	});
+});
+
+describe('bulk active-version preset invalidation wire shape', () => {
+	it('posts the empty-bodied sweep to the prebuilds route and decodes the stamp view', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse({
+				active_version_id: 'version-id',
+				invalidated_at: '2026-12-23T12:34:56Z',
+				preset_ids: ['preset-a', 'preset-b'],
+			})
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(invalidateActiveVersionPresets('tpl/odd')).resolves.toEqual({
+			active_version_id: 'version-id',
+			invalidated_at: '2026-12-23T12:34:56Z',
+			preset_ids: ['preset-a', 'preset-b'],
+		});
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/templates/tpl%2Fodd/prebuilds/invalidate');
+		expect(fetchMock.mock.calls[0][1]?.method).toBe('POST');
+		expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('X-CSRF-Token')).toBe('proof');
+	});
+
+	it('the empty sweep resolves with an empty id list (nothing to conflict about)', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse({
+				active_version_id: 'version-id',
+				invalidated_at: '2026-12-23T12:34:56Z',
+				preset_ids: [],
+			})
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const sweep = await invalidateActiveVersionPresets('tpl-id');
+		expect(sweep.preset_ids).toEqual([]);
+	});
+
+	it('denials keep their pinned envelopes: 404 hides, 403 refuses, 409 conflicts', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const hidden = vi.fn<Fetch>(async () =>
+			jsonResponse(
+				{
+					message: 'Resource not found or you do not have access to this resource',
+					code: 'NOT_FOUND',
+				},
+				404
+			)
+		);
+		vi.stubGlobal('fetch', hidden);
+		await expect(invalidateActiveVersionPresets('tpl-id')).rejects.toMatchObject({ status: 404 });
+
+		vi.unstubAllGlobals();
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const refused = vi.fn<Fetch>(async () =>
+			jsonResponse(
+				{ message: 'You do not have permission to perform this action.', code: 'FORBIDDEN' },
+				403
+			)
+		);
+		vi.stubGlobal('fetch', refused);
+		await expect(invalidateActiveVersionPresets('tpl-id')).rejects.toMatchObject({ status: 403 });
+
+		vi.unstubAllGlobals();
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const conflicted = vi.fn<Fetch>(async () =>
+			jsonResponse(
+				{
+					message: 'The template has no active version whose presets could be invalidated.',
+					code: 'CONFLICT',
+					validations: [{ field: 'template_id', detail: 'template has no active version' }],
+				},
+				409
+			)
+		);
+		vi.stubGlobal('fetch', conflicted);
+		await expect(invalidateActiveVersionPresets('tpl-id')).rejects.toMatchObject({
+			status: 409,
+		});
 	});
 });

@@ -1,14 +1,29 @@
-import { queryOptions } from '@tanstack/svelte-query';
+import {
+	queryOptions,
+	type CreateMutationOptions,
+	type QueryClient,
+} from '@tanstack/svelte-query';
 import { api } from '../client';
-import { listItems } from '../list';
-import type { BrandingSettings, Edge, HealthReport, LocalBuildInfo } from '../types.gen';
+import { getDeploymentConfig, listRegions } from '../meta';
+import { getHealthSettings, updateHealthSettings, type HealthSettings } from '../health';
+import {
+	getDeploymentQuietHours,
+	updateDeploymentQuietHours,
+	type DeploymentQuietHoursView,
+	type UpdateDeploymentQuietHoursRequest,
+} from '../workspaces';
+import type { BrandingSettings, HealthReport, LocalBuildInfo } from '../types.gen';
+import { workspaceKeys } from './workspaces';
 
 export const metaKeys = {
 	all: ['meta'] as const,
 	build: () => [...metaKeys.all, 'build'] as const,
 	health: () => [...metaKeys.all, 'health'] as const,
+	healthSettings: () => [...metaKeys.all, 'health-settings'] as const,
 	branding: () => [...metaKeys.all, 'branding'] as const,
-	edges: () => [...metaKeys.all, 'edges'] as const,
+	regions: () => [...metaKeys.all, 'regions'] as const,
+	deploymentConfig: () => [...metaKeys.all, 'deploymentConfig'] as const,
+	deploymentQuietHours: () => [...metaKeys.all, 'deployment-quiet-hours'] as const,
 };
 
 /** Local build identity; served without authentication. */
@@ -30,6 +45,30 @@ export const healthQueryOptions = () =>
 		staleTime: 15_000,
 	});
 
+/**
+ * Persisted mute list for the System Health mute controls. Short stale
+ * window (15 s) and no retries, matching the OAuth2 settings pattern: the
+ * page is a write surface, and a stale view of what is muted is worse than
+ * one extra GET.
+ */
+export const healthSettingsQueryOptions = () =>
+	queryOptions({
+		queryKey: metaKeys.healthSettings(),
+		queryFn: getHealthSettings,
+		staleTime: 15_000,
+		retry: 0,
+	});
+
+/** The mute list goes up in one replace; the body IS the variables. */
+export const updateHealthSettingsMutationOptions = (): CreateMutationOptions<
+	HealthSettings,
+	Error,
+	HealthSettings
+> => ({
+	mutationKey: [...metaKeys.all, 'update-health-settings'] as const,
+	mutationFn: (settings) => updateHealthSettings(settings),
+});
+
 export const brandingQueryOptions = () =>
 	queryOptions({
 		queryKey: metaKeys.branding(),
@@ -38,11 +77,51 @@ export const brandingQueryOptions = () =>
 		retry: 0,
 	});
 
-/** Entry points for the navbar edges menu (M6; relays are not menu entries). */
-export const edgesQueryOptions = () =>
+/** Authenticated region and app-base entry points for the navbar menu. */
+export const regionsQueryOptions = () =>
 	queryOptions({
-		queryKey: metaKeys.edges(),
-		queryFn: () => listItems<Edge>('/edges'),
+		queryKey: metaKeys.regions(),
+		queryFn: listRegions,
 		staleTime: 60_000,
 		retry: 0,
 	});
+
+/** RBAC-gated, secret-safe deployment configuration for the System page. */
+export const deploymentConfigQueryOptions = () =>
+	queryOptions({
+		queryKey: metaKeys.deploymentConfig(),
+		queryFn: getDeploymentConfig,
+		staleTime: 60_000,
+		retry: 0,
+	});
+
+/** Deployment-wide default quiet hours and the custom-schedule allowance. */
+export const deploymentQuietHoursQueryOptions = () =>
+	queryOptions({
+		queryKey: metaKeys.deploymentQuietHours(),
+		queryFn: getDeploymentQuietHours,
+		staleTime: 15_000,
+		retry: 0,
+	});
+
+export const updateDeploymentQuietHoursMutationOptions = (): CreateMutationOptions<
+	DeploymentQuietHoursView,
+	Error,
+	UpdateDeploymentQuietHoursRequest
+> => ({
+	mutationKey: [...metaKeys.all, 'update-deployment-quiet-hours'] as const,
+	mutationFn: (input) => updateDeploymentQuietHours(input),
+});
+
+/**
+ * Refresh both the administration document and per-user quiet-hours views,
+ * which resolve against the deployment default and custom-schedule allowance.
+ */
+export async function invalidateDeploymentQuietHoursQueries(
+	queryClient: QueryClient
+): Promise<void> {
+	await Promise.all([
+		queryClient.invalidateQueries({ queryKey: metaKeys.deploymentQuietHours() }),
+		queryClient.invalidateQueries({ queryKey: workspaceKeys.all }),
+	]);
+}

@@ -4,6 +4,7 @@
 	import '$lib/styles/tokens.css';
 	import '../app.css';
 	import Sonner from '$lib/components/ui/sonner.svelte';
+	import AppearanceController from '$lib/components/appearance-controller.svelte';
 	import type { Snippet } from 'svelte';
 
 	let { children }: { children: Snippet } = $props();
@@ -20,6 +21,7 @@
 </script>
 
 <QueryClientProvider client={queryClient}>
+	<AppearanceController />
 	{@render children()}
 	<Sonner />
 </QueryClientProvider>

@@ -39,11 +39,23 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
 /// Directory or file names dropped before allowlist validation.
 const IGNORED_NAMES: &[&str] = &[".git", ".terraform", ".DS_Store"];
 
+/// One retained regular file from a validated template archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveFile {
+    pub path: String,
+    pub data: Vec<u8>,
+}
+
 /// A validated archive, ready to store and enqueue.
 #[derive(Debug, Clone)]
 pub struct ValidatedArchive {
-    /// Relative paths of every retained regular file, in archive order.
+    /// Relative paths of retained import inputs, in archive order. The root
+    /// manifest and README are captured separately and also appear in `files`.
     pub paths: Vec<String>,
+    /// Every retained file, including the root manifest and README. Source
+    /// editing uses this lossless view instead of reconstructing an archive
+    /// from the import-only `paths` list.
+    pub files: Vec<ArchiveFile>,
     /// The captured root manifest bytes, when a `libredev.yaml` was present.
     pub manifest: Option<Vec<u8>>,
     /// The captured root `README.md` (spec 04: version readme), when present.
@@ -59,6 +71,34 @@ impl ValidatedArchive {
     }
 }
 
+/// Build a deterministic distribution tar from regular-file entries: the
+/// entries land in the given order with fixed mode `0o644`, zero ids, and no
+/// directory entries, so the same input files always produce the same bytes.
+/// This is the archive shape import validation accepts, and the shape the
+/// template builder composes; `validate_archive` is the round-trip contract.
+#[must_use]
+pub fn build_archive(files: &[ArchiveFile]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for file in files {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        // Paths arrive validated or embedded; a path the tar crate refuses
+        // (absolute, traversal) can never have been accepted upstream.
+        header
+            .set_path(&file.path)
+            .unwrap_or_else(|_| panic!("archive path `{}` must be storable", file.path));
+        header.set_size(file.data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append(&header, file.data.as_slice())
+            .unwrap_or_else(|_| panic!("append archive path `{}`", file.path));
+    }
+    builder
+        .into_inner()
+        .expect("in-memory tar build cannot fail")
+}
+
 /// # Errors
 ///
 /// Returns a validation message for a malformed archive or a policy
@@ -70,6 +110,7 @@ pub fn validate_archive(bytes: &[u8]) -> Result<ValidatedArchive, String> {
     let mut entries: u64 = 0;
     let mut inflated: u64 = 0;
     let mut paths = Vec::new();
+    let mut files = Vec::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut readme: Option<String> = None;
 
@@ -135,7 +176,8 @@ pub fn validate_archive(bytes: &[u8]) -> Result<ValidatedArchive, String> {
                     "`{MANIFEST_PATH}` exceeds the {MAX_MANIFEST_BYTES}-byte limit"
                 ));
             }
-            manifest = Some(data);
+            manifest = Some(data.clone());
+            files.push(ArchiveFile { path, data });
             continue;
         }
         if path == "README.md" {
@@ -145,11 +187,13 @@ pub fn validate_archive(bytes: &[u8]) -> Result<ValidatedArchive, String> {
                 ));
             }
             readme = Some(String::from_utf8_lossy(&data).into_owned());
+            files.push(ArchiveFile { path, data });
             continue;
         }
 
         validate_extension(&path)?;
-        paths.push(path);
+        paths.push(path.clone());
+        files.push(ArchiveFile { path, data });
     }
 
     if entries == 0 {
@@ -157,6 +201,7 @@ pub fn validate_archive(bytes: &[u8]) -> Result<ValidatedArchive, String> {
     }
     Ok(ValidatedArchive {
         paths,
+        files,
         manifest,
         readme,
     })
@@ -307,6 +352,41 @@ pub(super) mod tests {
         assert!(validated.contains_root_manifest());
         assert_eq!(validated.paths, vec!["main.tf".to_owned()]);
         assert!(validated.readme.is_none());
+    }
+
+    #[test]
+    fn retains_manifest_readme_and_source_files_for_editing() {
+        let archive = tar_bytes(&[
+            ("libredev.yaml", b"version: 1\n"),
+            ("main.tf", b"variable \"image\" {}\n"),
+            ("README.md", b"# Starter\n"),
+        ]);
+        let validated = validate_archive(&archive).expect("valid archive");
+        let files: Vec<(&str, &[u8])> = validated
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.data.as_slice()))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("libredev.yaml", &b"version: 1\n"[..]),
+                ("main.tf", &b"variable \"image\" {}\n"[..]),
+                ("README.md", &b"# Starter\n"[..]),
+            ]
+        );
+        assert_eq!(validated.paths, vec!["main.tf".to_owned()]);
+    }
+
+    #[test]
+    fn duplicate_source_entries_remain_visible_to_the_editing_layer() {
+        // Normal duplicate entries were accepted before source editing existed;
+        // preserve import compatibility and let the editing endpoint reject a
+        // lossy round-trip explicitly instead of changing validation globally.
+        let archive = tar_bytes(&[("main.tf", b"first"), ("./main.tf", b"second")]);
+        let validated = validate_archive(&archive).expect("existing import behavior");
+        assert_eq!(validated.files.len(), 2);
+        assert!(validated.files.iter().all(|file| file.path == "main.tf"));
     }
 
     #[test]

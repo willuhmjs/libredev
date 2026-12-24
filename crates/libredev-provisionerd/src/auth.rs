@@ -14,7 +14,10 @@ use async_trait::async_trait;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 
-use crate::tags::{Tags, default_scope, key_tags_satisfied, mutate_tags_for_session, parse_tags};
+use crate::tags::{
+    OWNER_TAG, SCOPE_TAG, SCOPE_USER, Tags, key_tags_satisfied, normalize_session_tags,
+    normalize_tags, parse_tags, validate_scope,
+};
 
 /// Sole provisioner-daemon token prefix (decision F2; `oat_` retired).
 pub const TOKEN_PREFIX: &str = "ldv_pr_";
@@ -196,11 +199,11 @@ impl Handshake {
         if provisioners.is_empty() {
             return Err(Status::invalid_argument("missing x-libredev-provisioners"));
         }
-        let mut tags = match get(MD_TAGS)? {
+        let tags = match get(MD_TAGS)? {
             Some(raw) => parse_tags(&raw).map_err(Status::invalid_argument)?,
             None => Tags::new(),
         };
-        default_scope(&mut tags);
+        validate_scope(&tags).map_err(|error| Status::invalid_argument(error.to_string()))?;
         let Some(major) = get(MD_PROTO_MAJOR)? else {
             return Err(Status::failed_precondition(
                 "missing x-libredev-proto-major",
@@ -256,6 +259,31 @@ fn reject_version(h: &Handshake) -> Result<(), Status> {
     Ok(())
 }
 
+/// PSK and scoped-key credentials are organization-scoped by construction:
+/// their enforced identity is `scope=organization, owner=""` — ownership is
+/// a property of the credential, never of the declaration (only session
+/// credentials carry a user identity). Normalization would silently rewrite
+/// a contradicting declaration; reject it instead, so a caller can never
+/// (even briefly) register a daemon under borrowed ownership, the daemon's
+/// own logs name the conflict, and a spoof attempt surfaces as a refused
+/// connection rather than a quietly narrowed tag set. An empty declared
+/// `owner=` matches the enforced value and stays acceptable.
+fn enforce_org_scoped_identity(tags: &Tags) -> Result<(), Status> {
+    if tags.get(OWNER_TAG).is_some_and(|owner| !owner.is_empty()) {
+        return Err(Status::permission_denied(
+            "the owner tag is enforced from the credential; a non-empty \
+             declared owner is only valid for session daemons",
+        ));
+    }
+    if tags.get(SCOPE_TAG).is_some_and(|scope| scope == SCOPE_USER) {
+        return Err(Status::permission_denied(
+            "the user scope is enforced from session credentials; preshared \
+             and provisioner-key daemons are organization-scoped",
+        ));
+    }
+    Ok(())
+}
+
 /// Extract auth + handshake metadata and resolve the connection identity.
 /// `default_organization` selects the org for PSK tokens that omit it.
 pub async fn resolve_identity(
@@ -297,11 +325,14 @@ pub async fn resolve_identity(
                      (provisioner daemon --organization or LIBREDEV_ORGANIZATION)",
                     )
                 })?;
+            enforce_org_scoped_identity(&h.tags)?;
+            let tags = normalize_tags(&h.tags, None)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
             (
                 org.to_string(),
                 format!("psk:{}", token.id),
                 h.name.clone(),
-                h.tags.clone(),
+                tags,
             )
         }
         TokenFlavor::Scoped {
@@ -318,7 +349,12 @@ pub async fn resolve_identity(
                     "declared organization does not match the provisioner key",
                 ));
             }
-            if !key_tags_satisfied(fixed_tags, &h.tags) {
+            enforce_org_scoped_identity(&h.tags)?;
+            let fixed_tags = normalize_tags(fixed_tags, None)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
+            let declared_tags = normalize_tags(&h.tags, None)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
+            if !key_tags_satisfied(&fixed_tags, &declared_tags) {
                 return Err(Status::permission_denied(
                     "declared tags do not contain the provisioner key's fixed tags",
                 ));
@@ -334,12 +370,12 @@ pub async fn resolve_identity(
                 organization_id.clone(),
                 key_id.clone(),
                 h.name.clone(),
-                h.tags.clone(),
+                declared_tags,
             )
         }
         TokenFlavor::Session { user_id } => {
-            let mut tags = h.tags.clone();
-            mutate_tags_for_session(&mut tags, user_id);
+            let tags = normalize_session_tags(&h.tags, user_id)
+                .map_err(|error| Status::permission_denied(error.to_string()))?;
             let organization = default_organization.ok_or_else(|| {
                 Status::invalid_argument("session daemons require an organization")
             })?;
@@ -437,8 +473,36 @@ mod tests {
             .expect("id");
         assert_eq!(id.organization_id, "org-1");
         assert_eq!(id.tags["scope"], "organization");
+        assert_eq!(id.tags["owner"], "");
         assert_eq!(id.tags["region"], "eu");
         assert_eq!(id.provisioners, vec!["terraform", "echo"]);
+
+        for raw in [
+            "scope=user",
+            "scope=invalid",
+            // Owner identity is enforced from the credential: a PSK daemon
+            // declaring any owner — malformed, non-UUID, or a real (other)
+            // user's UUID — is refused, never silently rewritten.
+            "owner=not-a-uuid",
+            "owner=018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+            "scope=user,owner=018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ] {
+            let rejected = full_handshake(&[("x-libredev-tags", raw)]);
+            assert!(
+                resolve_identity(&rejected, &auth, Some("org-1"))
+                    .await
+                    .is_err(),
+                "PSK must not accept {raw}"
+            );
+        }
+
+        // The enforced owner value itself remains declarable: `owner=` is
+        // exactly what organization daemons normalize to.
+        let empty_owner = full_handshake(&[("x-libredev-tags", "region=eu,owner=")]);
+        let id = resolve_identity(&empty_owner, &auth, Some("org-1"))
+            .await
+            .expect("empty owner matches the enforced identity");
+        assert_eq!(id.tags["owner"], "");
     }
 
     #[tokio::test]
@@ -470,17 +534,41 @@ mod tests {
         ]);
         let err = resolve_identity(&wrong_org, &auth, None).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Owner spoofing over a scoped key — malformed, non-UUID, a real
+        // other user's UUID, or an explicit user scope — never registers.
+        for raw in [
+            "env=prod,owner=not-a-uuid",
+            "env=prod,owner=018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+            "env=prod,scope=user,owner=018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ] {
+            let spoof = full_handshake(&[("x-libredev-tags", raw)]);
+            let err = resolve_identity(&spoof, &auth, None)
+                .await
+                .expect_err(&format!("{raw} must be denied"));
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{raw}");
+        }
+
+        // The empty (enforced) owner stays acceptable alongside the
+        // satisfying fixed tags.
+        let empty_owner = full_handshake(&[("x-libredev-tags", "env=prod,owner=")]);
+        let id = resolve_identity(&empty_owner, &auth, None)
+            .await
+            .expect("organization owner='' is the enforced identity");
+        assert_eq!(id.tags["owner"], "");
+        assert_eq!(id.tags["env"], "prod");
     }
 
     #[tokio::test]
     async fn session_token_pins_user_scope() {
+        let user_id = uuid::Uuid::now_v7().to_string();
         let auth = StaticAuth(vec![(
             RawToken {
                 id: "0196e2c0abcd".into(),
                 secret: "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s".into(),
             },
             TokenFlavor::Session {
-                user_id: "u-9".into(),
+                user_id: user_id.clone(),
             },
         )]);
         let mut m = full_handshake(&[("x-libredev-tags", "scope=organization,owner=other")]);
@@ -494,7 +582,26 @@ mod tests {
             .await
             .expect("id");
         assert_eq!(id.tags["scope"], "user");
-        assert_eq!(id.tags["owner"], "u-9");
+        assert_eq!(id.tags["owner"], user_id);
+
+        // A session daemon may not borrow another user's identity either:
+        // even a well-formed cross-user UUID in the declaration is replaced
+        // by the authenticated user the token resolved to.
+        let mut borrowed = full_handshake(&[(
+            "x-libredev-tags",
+            "scope=user,owner=018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        )]);
+        borrowed.insert(
+            "authorization",
+            "Bearer ldv_at_0196e2c0abcd_q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s"
+                .parse()
+                .expect("session token"),
+        );
+        let id = resolve_identity(&borrowed, &auth, Some("org-1"))
+            .await
+            .expect("session identity is the token's user");
+        assert_eq!(id.tags["scope"], "user");
+        assert_eq!(id.tags["owner"], user_id);
     }
 
     #[tokio::test]

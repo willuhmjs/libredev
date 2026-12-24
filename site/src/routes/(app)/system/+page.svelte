@@ -3,11 +3,16 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/stores';
 	import Card from '$lib/components/ui/card.svelte';
-	import EmptyState from '$lib/components/empty-state.svelte';
 	import Table from '$lib/components/ui/table.svelte';
-	import { buildInfoQueryOptions, healthQueryOptions } from '$lib/api/queries/meta';
+	import DeploymentQuietHours from '$lib/components/deployment-quiet-hours.svelte';
+	import {
+		buildInfoQueryOptions,
+		deploymentConfigQueryOptions,
+		healthQueryOptions,
+	} from '$lib/api/queries/meta';
 	import { ApiError } from '$lib/api/client';
 	import type { HealthSeverity, LocalBuildInfo } from '$lib/api/types.gen';
+	import { deploymentOptionDisplay } from '$lib/system';
 
 	// The root layout hydrates the same `GET /buildinfo` payload, so first
 	// paint does not waterfall on this query (spec 12 bootstrap blob).
@@ -16,10 +21,19 @@
 	);
 	const buildInfo = createQuery(() => buildInfoQueryOptions());
 	const health = createQuery(() => healthQueryOptions());
+	const deploymentConfig = createQuery(() => deploymentConfigQueryOptions());
+
+	let optionFilter = $state('');
 
 	const info = $derived(buildInfo.data ?? buildFromData);
 	const report = $derived(health.data);
 	const sections = $derived(report?.sections ?? []);
+	const options = $derived(deploymentConfig.data?.options ?? []);
+	const filteredOptions = $derived(
+		options.filter((option) =>
+			`${option.name} ${option.description}`.toLowerCase().includes(optionFilter.toLowerCase())
+		)
+	);
 
 	function severityClass(severity: HealthSeverity | undefined): string {
 		if (severity === 'ok') return 'text-[var(--ld-success)]';
@@ -141,8 +155,10 @@
 				</Table>
 				<a
 					class="text-action mt-3 inline-block text-sm font-medium"
-					href={resolve('/system/health')}>Full health report</a
+					href={resolve('/system/health')}
 				>
+					Full health report
+				</a>
 			{:else}
 				<p class="text-content-muted mt-3 text-sm">
 					The health report completed without any section results.
@@ -162,12 +178,68 @@
 </div>
 
 <div class="mt-6">
-	<EmptyState
-		title="Deployment configuration editing unavailable"
-		description="Spec 12 maps the config editor to a deployment-config API that this server does not serve yet. No options are fabricated here; see the System health page for the checks the delivered API reports."
-	>
-		<a href={resolve('/system/health')}
-			><span class="text-sm font-medium">Open system health</span></a
-		>
-	</EmptyState>
+	<DeploymentQuietHours />
 </div>
+
+<Card class="mt-6 p-5">
+	<div class="flex flex-wrap items-start justify-between gap-3">
+		<div>
+			<h2 class="text-content text-sm font-semibold">Deployment configuration</h2>
+			<p class="text-content-muted mt-1 text-xs">
+				Read-only resolved values and option metadata. Sensitive values are never returned.
+			</p>
+		</div>
+		{#if deploymentConfig.data}
+			<span class="text-content-faint text-xs">{options.length} options</span>
+		{/if}
+	</div>
+
+	{#if deploymentConfig.data}
+		<div class="mt-4">
+			<label class="text-content-muted mb-1 block text-xs" for="deployment-option-filter">
+				Filter options
+			</label>
+			<input
+				id="deployment-option-filter"
+				bind:value={optionFilter}
+				class="border-line bg-canvas text-content placeholder:text-content-faint w-full max-w-sm rounded-md border px-3 py-2 text-sm"
+				placeholder="Filter by name or description"
+				type="search"
+			/>
+		</div>
+		{#if filteredOptions.length > 0}
+			<Table class="mt-3 border-0">
+				<caption class="sr-only">Read-only deployment configuration options</caption>
+				<thead>
+					<tr>
+						<th class={thClass}>Option</th>
+						<th class={thClass}>Type</th>
+						<th class={thClass}>Value</th>
+						<th class={thClass}>Description</th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each filteredOptions as option (option.name)}
+						<tr>
+							<td class={`${tdClass} font-code text-xs`}>{option.name}</td>
+							<td class={tdClass}>{option.type}</td>
+							<td class={`${tdClass} font-code max-w-md text-xs break-words`}>
+								{deploymentOptionDisplay(option)}
+							</td>
+							<td class={`${tdClass} text-content-muted text-sm`}>{option.description}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</Table>
+		{:else}
+			<p class="text-content-muted mt-3 text-sm">No options match this filter.</p>
+		{/if}
+	{:else if deploymentConfig.isError}
+		<p class="mt-3 text-sm text-[var(--ld-danger)]" role="alert">
+			Deployment configuration unavailable: {deploymentConfig.error?.message ??
+				'The request failed.'}
+		</p>
+	{:else}
+		<p class="text-content-muted mt-3 text-sm" role="status">Loading deployment configuration…</p>
+	{/if}
+</Card>

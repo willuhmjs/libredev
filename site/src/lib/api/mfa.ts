@@ -75,7 +75,12 @@ export function finishPasskeyRegistration(
 	});
 }
 
-/** `DELETE /auth/webauthn/passkeys/{id}`. */
+/**
+ * `DELETE /auth/webauthn/passkeys/{id}`. Factor removal steps up: a stale
+ * session answers `428` with a step-up challenge, and callers replay through
+ * `withStepUpRetry` exactly as for enrollment and `disableTotp` (see the
+ * account-security page). The refused attempt leaves the passkey untouched.
+ */
 export function deletePasskey(id: string): Promise<void> {
 	return api<void>(`/auth/webauthn/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }

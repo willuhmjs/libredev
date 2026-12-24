@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     AuthService,
-    store::{TokenKind, TokenRecord, UserRecord, UserStatus},
+    store::{AuthMethod, TokenKind, TokenRecord, UserRecord, UserStatus},
     tokens,
 };
 
@@ -62,6 +62,24 @@ impl AuthContext {
                 "Token scope does not permit this operation.",
             )))
         }
+    }
+
+    /// The credential's derived authorization-engine
+    /// [`crate::authorization::model::Scope`], or `None` when the
+    /// credential is fully unrestricted (see
+    /// [`super::store::TokenRecord::authorization_scope`]: plain scopes
+    /// AND the resource allow-list both intersect today; only
+    /// `libredev:all` without an allow-list rides free). Every
+    /// request-scoped authorization funnel attaches this to the actor so
+    /// the engine intersects role authority with the token scope
+    /// (spec 03: final decision is roles ∩ scope). Machine principals
+    /// (login type `None`) always carry the derived scope.
+    #[must_use]
+    pub fn authorization_scope(&self) -> Option<crate::authorization::model::Scope> {
+        if self.user.login_type == AuthMethod::None {
+            return Some(self.token.service_account_authorization_scope());
+        }
+        self.token.authorization_scope()
     }
 }
 
@@ -147,6 +165,12 @@ pub async fn require_session(
     if user.status == UserStatus::Suspended {
         return Err(unauthorized());
     }
+    // Machine principals have no interactive session or OAuth grant. Their
+    // only accepted credential is a personal API token, even if an old or
+    // hand-crafted session row somehow exists.
+    if user.login_type == AuthMethod::None && record.kind != TokenKind::Pat {
+        return Err(unauthorized());
+    }
 
     if !service.cached_verification(&raw, &record.id) {
         // The durable store verifies through its own ring so a hit against a
@@ -205,6 +229,18 @@ pub async fn require_session(
         if update_last_used {
             record.last_used_at = Some(now);
             record.last_used_ip = ip;
+            // Dormancy-lane activity touch: a credential that keeps being
+            // used keeps its owner's account visibly active (dormancy
+            // sweeper's cutoff source). Rides the same once-per-hour
+            // throttle. Detached and best-effort: activity tracking must
+            // never block or fail an authenticated request.
+            let store = service.store().clone();
+            let user_id = user.id;
+            tokio::spawn(async move {
+                if let Err(error) = store.mark_user_seen(user_id, now).await {
+                    tracing::debug!(%user_id, %error, "failed to update user last_seen_at");
+                }
+            });
         }
         if let Some(expiry) = new_expiry {
             record.expires_at = expiry;

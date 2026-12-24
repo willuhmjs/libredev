@@ -82,6 +82,7 @@ impl TerminalAuthorizer for AllowAll {
     async fn authorize_connect(
         &self,
         _user: &UserRecord,
+        _token_scope: Option<libredev_server::authorization::model::Scope>,
         _agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError> {
         Ok(TerminalGrant {

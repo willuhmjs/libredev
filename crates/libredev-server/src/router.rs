@@ -20,12 +20,15 @@ use crate::{
     AppState, embedded, health,
     middleware::{
         self,
+        canonicalization::{CanonicalPolicy, canonicalize},
         csrf::csrf_guard,
         metrics::http_metrics,
+        proxy_trust::ProxyTrust,
         rate_limit::rate_limit,
-        real_ip::{self, Cidr, TrustedProxies},
+        real_ip,
         request_id::{RequestIdExt, request_id},
-        security_headers::{csp_report, security_headers},
+        security_headers::{HstsPolicy, csp_report, security_headers},
+        timeouts::{HttpTimeouts, http_timeouts},
     },
 };
 
@@ -33,36 +36,37 @@ use crate::{
 ///
 /// Middleware order, outermost first:
 ///
-/// 1. `request_id` mints/reuses the request id and stamps envelope bodies.
-/// 2. CORS (only relevant when a wildcard domain is configured).
-/// 3. Security headers (CSP etc.) on every response.
-/// 4. HTTP metrics (counts everything, including 429s and rejections).
-/// 5. Real client IP resolution from trusted proxies (feeds rate limiting).
-/// 6. Per-caller rate limit (512/min default, spec 17 section 1.9).
-/// 7. CSRF matcher for cookie-authenticated state changes.
+/// 1. HTTP read/write/idle deadlines.
+/// 2. Canonical access-URL host/scheme redirects and protocol exceptions.
+/// 3. Wildcard/path workspace app proxy guard.
+/// 4. `request_id` mints/reuses the request id and stamps envelope bodies.
+/// 5. CORS (only relevant when a wildcard domain is configured).
+/// 6. Security headers (CSP etc.) on every response.
+/// 7. HTTP metrics (counts everything, including 429s and rejections).
+/// 8. Real client IP resolution from trusted proxies (feeds rate limiting).
+/// 9. Per-caller rate limit (512/min default, spec 17 section 1.9).
+/// 10. CSRF matcher for cookie-authenticated state changes.
 pub fn base_router(state: AppState) -> Router {
     // One per-caller budget for the whole listener: the middleware chain
     // and the app-proxy guard (below) share this instance so an app
     // hammering a workspace app cannot spend a fresh budget on the API.
     let limiter = state.rate_limiter.clone();
-    let trusted = TrustedProxies(
-        state
-            .config
-            .trusted_proxies
-            .iter()
-            .map(|net| match net.addr() {
-                std::net::IpAddr::V4(addr) => Cidr::V4 {
-                    addr,
-                    prefix: net.prefix_len(),
-                },
-                std::net::IpAddr::V6(addr) => Cidr::V6 {
-                    addr,
-                    prefix: net.prefix_len(),
-                },
-            })
-            .collect(),
-    );
+    let trusted = ProxyTrust::from_config(state.config.as_ref());
+    let canonical_policy = CanonicalPolicy::from_config(state.config.as_ref());
+    let http_timeouts = HttpTimeouts::from_config(&state.config.http);
     let cors = middleware::cors::cors_layer(&state);
+    // Validate once at assembly. Invalid HSTS configuration fails closed by
+    // withholding the header; it must never produce a partial projection.
+    let hsts = match state.config.tls.as_ref() {
+        Some(tls) => match HstsPolicy::from_tls_config(tls) {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::error!(%error, "invalid HSTS configuration; HSTS disabled");
+                None
+            }
+        },
+        None => None,
+    };
     // Dial-key JWKS (spec 37): agents fetch the verification key before the
     // dial, so this sits at the root outside auth (and outside `/api/v1`).
     let dial_keys = state
@@ -87,12 +91,15 @@ pub fn base_router(state: AppState) -> Router {
         // sit outside `/api/v1` but still inside the CSRF guard.
         .nest(
             "/oauth2",
-            crate::oauth2::oauth2_provider_router(state.auth.clone()),
+            crate::oauth2::oauth2_provider_router(&state, state.auth.clone()),
         )
         // RFC 8414 authorization-server metadata at the spec-fixed root
         // path (spec 02 "OAuth2 provider" row; audit G4). Public GET;
         // the document answers `Cache-Control: no-store`.
-        .merge(crate::oauth2::oauth2_wellknown_router(state.auth.clone()))
+        .merge(crate::oauth2::oauth2_wellknown_router(
+            &state,
+            state.auth.clone(),
+        ))
         .fallback_service(fallback)
         .layer(from_fn(csrf_guard))
         .layer(from_fn(move |req: Request, next: Next| {
@@ -104,12 +111,23 @@ pub fn base_router(state: AppState) -> Router {
         .layer(from_fn(security_headers))
         .layer(cors)
         .layer(from_fn(request_id))
-        // Outermost: wildcard-domain app traffic is answered before the
-        // dashboard's CSP/CSRF/security-header chain (an app origin is not
-        // the dashboard's document); everything else falls through. The
-        // guard draws from the same `limiter` instance as step 6.
+        // Wildcard-domain app traffic is answered before the dashboard's
+        // CSP/CSRF/security-header chain (an app origin is not the dashboard's
+        // document); canonicalization and deadlines remain outside this guard.
+        // The guard draws from the same `limiter` instance as step 9.
         .layer(from_fn_with_state(state.clone(), crate::apps::proxy_guard))
+        // Canonicalization and deadlines are outer to application routing. The
+        // serving loop inserts per-connection timeout state and, only on the
+        // dedicated plain listener, the RedirectOnly marker.
+        .layer(from_fn_with_state(canonical_policy, canonicalize))
+        .layer(from_fn_with_state(http_timeouts, http_timeouts))
         .with_state(state);
+    // This outer extension is visible to the security_headers middleware and
+    // carries only the validated projection, never the raw option list.
+    let app = match hsts {
+        Some(policy) => app.layer(axum::Extension(policy)),
+        None => app,
+    };
     // Rotation admin view reports live counters when boot installed them
     // (rotation lane HANDOFFS item 4).
     let app = match rotation {
@@ -132,6 +150,7 @@ pub fn api_router(state: &AppState) -> Router<AppState> {
 
 /// Assembles the API with an explicit authentication service.
 pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -> Router<AppState> {
+    let webpush = std::sync::Arc::new(crate::webpush::WebpushService::from_state(state));
     let api = Router::new()
         // System identity answers locally from build-time environment.
         .route("/buildinfo", get(buildinfo))
@@ -144,12 +163,27 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         .route("/csp-report", post(csp_report))
         // Domain routes use paths relative to `/api/v1`.
         .merge(auth_routes(auth.clone()))
+        // Per-user external Git OAuth links (independent of OIDC login).
+        .merge(crate::external_auth::routes())
         // Token-key rotation admin surface (spec 35 P5): three new paths,
         // authorization and audit inside the handlers.
         .merge(crate::authn::rotation::router())
         // Provider login surface exists only when a provider is configured.
         .merge(crate::oidc::oidc_routes_for(state, &auth).unwrap_or_default())
+        // GitHub relying-party sign-in (distinct from the external-auth
+        // linking surface above): conditional browser handoff + device pair.
+        .merge(crate::github_auth::github_routes_for(state, &auth).unwrap_or_default())
         .merge(users_routes())
+        // Coder Agents AI-provider metadata and encrypted credential surface.
+        // Later chat/attachment/MCP/skill families remain unmounted.
+        .merge(crate::coder_agents::provider_routes())
+        // SCIM 2.0 provisioning surface (RFC 7644): header-authenticated
+        // user create/read/list/replace/patch/delete under `/scim/v2`,
+        // gated inside its own nest so a disabled deployment answers a
+        // SCIM-shaped 404 instead of the HTML fallback.
+        .merge(crate::scim::routes(state))
+        .merge(crate::git_ssh::routes())
+        .merge(crate::secrets::http::routes())
         .merge(workspaces_routes())
         // Quota policy reads/edits and the enforcement module's API half
         // (R3.2); enforcement itself rides inside the build paths above.
@@ -158,7 +192,41 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         // template tree, `POST /workspaces/claim-prebuild`, and the status
         // surface; the reconciler itself is a sweeper task (boot handoff).
         .merge(crate::prebuilds::handlers::routes())
+        // Core provisioner administration (daemon inventory + job
+        // list/details/cancel) plus self-hosted scoped provisioner-key
+        // CRUD (mint with one-time token, list, revoke).
+        .merge(crate::provisioners::routes())
+        .merge(crate::provisioners::key_routes())
+        // Self-hosted workspace proxies: inventory CRUD (mint with one-time
+        // `ldv_px_` credential, list, detail, revoke) plus the `me` plane
+        // (register/heartbeat/deregister) the proxy daemon authenticates
+        // with its own credential — no session is involved there.
+        .merge(crate::workspace_proxy::routes())
         .merge(agent_routes(state))
+        // User-facing agent startup/shutdown log reads (client contract
+        // `GET /agents/{id}/startup-logs`): workspace-read RBAC over the
+        // agent API's existing log ingestion, with cursor resume.
+        .merge(crate::agents::startup_log_routes())
+        // Authorized agent detail read plus the reported-metadata SSE watch
+        // (same workspace-read gate, shared agent projection).
+        .merge(crate::agents::agent_detail_routes())
+        // Public external-agent install scripts/binaries (the copyable
+        // dashboard install command pipes these; no secret in the script).
+        .merge(crate::workspaces::external_agent::init_script_routes())
+        // Agent Firewall management and decision-trail reads (spec 15
+        // governed design): versioned org policy under `agent_firewall`
+        // RBAC, sessions/decisions under owner/auditor RBAC. The agent
+        // half (`/agent/firewall/*`) merges below with its token service.
+        .merge(crate::firewall::routes())
+        // Organization workspace-sharing policy (`none` / `everyone` /
+        // `service_accounts`) behind organization RBAC; the mode gates the
+        // workspace permission mutations and a stricter mode transactionally
+        // revokes the ACLs it no longer permits.
+        .merge(crate::sharing_policy::routes())
+        // Self-hosted connection-log reads over `connection_logs`: one
+        // filtered, owner/auditor-scoped GET (`/connectionlog`); the row
+        // writers stay in the agents and terminal lanes.
+        .merge(crate::connectionlog::routes())
         // Devcontainer control plane (spec 38 section 18): parent-agent
         // scoped reads plus the recreate/delete verbs. The agent-facing
         // bootstrap consume and reserved-log-source rejection ride the
@@ -166,12 +234,18 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         .merge(crate::devcontainers::routes())
         .merge(crate::terminal::terminal_routes())
         .merge(crate::ssh::routes())
+        // TCP port-forward tunnel and agent listening-port reads (spec 09
+        // Ports surface): workspace `connect` gated, `tcp.v1` scoped dials.
+        .merge(crate::portforward::routes())
+        .merge(crate::ports_stream::routes())
         .merge(admin_routes())
         .merge(backfill_routes())
         // R2 notification inbox: unread count and the mark-read verb
         // alias (list and POST read stay on the backfill router above;
         // no method+path overlap with it).
         .merge(crate::notify::routes())
+        // Browser Web Push subscriptions, VAPID config, and owner-scoped tests.
+        .merge(crate::webpush::routes())
         // Realtime streams (spec 21): workspace events + notifications,
         // SSE with exact `Last-Event-ID` resume plus WebSocket twins. Auth
         // and RBAC run per request inside the handlers.
@@ -181,10 +255,19 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         .merge(crate::scheduler::replicas::routes())
         .merge(debug_routes())
         .merge(mesh_routes())
+        // Operational region and secret-safe deployment-configuration reads.
+        .merge(crate::meta::routes())
         // OAuth2 provider management API (spec 10). The browser-facing
         // `/oauth2/{authorize,tokens,revoke}` endpoints nest at the root in
         // [`base_router`].
         .merge(crate::oauth2::oauth2_api_router())
+        // OAuth2 provider enable/registration switches. Deliberately a
+        // separate tree: it stays mounted while the provider is disabled,
+        // so an operator can always turn it on.
+        .merge(crate::oauth2::oauth2_settings_router())
+        // Per-user authorized-application listing and grant revocation
+        // (`/oauth2/grants*`), same envelope tree, subject-scoped.
+        .merge(crate::oauth2::oauth2_grants_router())
         // External applications surface: registration, links, and the
         // launch-proxy routes the signed-in browser hits.
         .merge(crate::apps::routes())
@@ -192,6 +275,12 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         // family, app-domain handler): merged next to the agents lane's
         // `/agent` nest, carrying its own agent-service extension.
         .merge(crate::apps::agent_routes(state))
+        // Agent-reported TCP listening-port snapshot for the Ports surface
+        // (`/agent/listening-ports`), same agent-service extension.
+        .merge(crate::portforward::agent_routes(state))
+        // Agent firewall policy pull and decision reporting
+        // (`/agent/firewall/{rules,logs}`), same agent-service extension.
+        .merge(crate::firewall::agent_routes(state))
         // RBAC check endpoint (spec 03): real owner/org/ACL facts once a
         // pool exists, fail-closed probe without one.
         .merge(match &state.db {
@@ -209,6 +298,7 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         None => api,
     };
     api.layer(AddExtensionLayer::new(auth))
+        .layer(AddExtensionLayer::new(webpush))
         .with_state(state.clone())
 }
 
@@ -247,12 +337,16 @@ pub fn admin_routes() -> Router<AppState> {
     crate::audit::audit_router()
 }
 
-/// Operator debug surface placeholder: currently empty. `OpenAPI` ships as
-/// the generated `openapi.json` snapshot (xtask), and the ops health and
-/// metrics listeners serve their own ports (spec 17 section 2.6), not
-/// this router.
+/// Operator debug surface: the deployment health mute settings
+/// (`GET`/`PUT /debug/health/settings`) and the runtime profile collector
+/// (`GET /debug/profile`, `GET /debug/profile/{profile}`), authenticated
+/// and deployment-RBAC gated inside the handlers. `OpenAPI` ships as the
+/// generated `openapi.json` snapshot (xtask), and the ops health and
+/// metrics listeners serve their own ports (spec 17 section 2.6), not this
+/// router — the profiler deliberately has no ops-listener twin, so no
+/// unauthenticated deployment can ever collect a profile.
 pub fn debug_routes() -> Router<AppState> {
-    Router::new()
+    crate::health::debug_routes().merge(crate::debug::profile::routes())
 }
 
 /// Mesh coordination, relay-token, and relay WebSocket routes (specs 08/22).

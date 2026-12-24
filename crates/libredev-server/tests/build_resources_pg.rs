@@ -22,6 +22,7 @@ use libredev_server::builds::{BuildProjector, PepperedAgentTokenHasher};
 use libredev_server::{builds, workspaces};
 use prost::Message as _;
 use serde_json::json;
+use sqlx::Row as _;
 use sqlx::postgres::PgPoolOptions;
 use tower_http::add_extension::AddExtensionLayer;
 use uuid::Uuid;
@@ -154,6 +155,15 @@ impl Fixture {
         .execute(&pool)
         .await
         .expect("seed template");
+        sqlx::query(
+            "INSERT INTO quota_policies (owner_id, organization_id, allowance_credits)
+             VALUES ($1, $2, 100)",
+        )
+        .bind(user_id)
+        .bind(organization_id)
+        .execute(&pool)
+        .await
+        .expect("seed credit allowance");
 
         let mut state = AppState::new(config);
         state.db = Some(pool.clone());
@@ -265,6 +275,20 @@ impl Fixture {
     /// Terminalize a job the way the provisionerd store does, with one
     /// resource carrying one agent.
     async fn complete_with_agent(&self, job_id: Uuid, resource_id: Uuid, agent_id: Uuid) {
+        self.complete_with_agent_apps(job_id, resource_id, agent_id, Vec::new())
+            .await;
+    }
+
+    /// As [`Self::complete_with_agent`], with the agent's declared apps.
+    /// Calling it again re-terminalizes the job (a fresh `completed_at`),
+    /// which is what re-projection gates on.
+    async fn complete_with_agent_apps(
+        &self,
+        job_id: Uuid,
+        resource_id: Uuid,
+        agent_id: Uuid,
+        apps: Vec<pb::App>,
+    ) {
         let payload = pb::CompletedJob {
             job_id: job_id.to_string(),
             r#type: Some(pb::completed_job::Type::WorkspaceBuild(
@@ -280,18 +304,20 @@ impl Fixture {
                             resource_id: resource_id.to_string(),
                             arch: "amd64".into(),
                             operating_system: "linux".into(),
-                            apps: Vec::new(),
+                            apps,
                             scripts: Vec::new(),
                             display_apps: vec!["vscode".into(), "web_terminal".into()],
+                            ..Default::default()
                         }],
                         instance_type: "t3.medium".into(),
                         arch: "amd64".into(),
-                        daily_cost: 5.4,
+                        daily_cost: 5.0,
+                        ..Default::default()
                     }],
                     timings: Vec::new(),
                     modules: Vec::new(),
                     resource_replacements: Vec::new(),
-                    daily_cost: 5.4,
+                    daily_cost: 5.0,
                 },
             )),
         }
@@ -409,7 +435,8 @@ async fn fanout_embeds_projected_resources_and_live_agent_state() {
     assert_eq!(resource["transition"], "start");
     assert_eq!(resource["kind"], "libredev_instance");
     assert_eq!(resource["name"], "main");
-    assert_eq!(resource["daily_cost_ms"], 5);
+    assert_eq!(resource["daily_cost_credits"], 5);
+    assert_eq!(resource["daily_cost_ms"], serde_json::Value::Null);
     let agent = &resource["agents"][0];
     assert_eq!(agent["id"], agent_id.to_string());
     assert_eq!(
@@ -533,6 +560,464 @@ async fn fanout_embeds_projected_resources_and_live_agent_state() {
     assert_eq!(resources[0]["agents"][0]["status"], "disconnected");
     assert_eq!(resources[0]["agents"][0]["lifecycle_state"], "ready");
     assert_eq!(resources[0]["agents"][0]["health"]["healthy"], false);
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn dashboard_projects_template_config_and_redacts_sensitive_metadata() {
+    let Some(f) = Fixture::start("buildres_template_config").await else {
+        return;
+    };
+    let created = f.create_workspace("dev").await;
+    let build_id =
+        Uuid::parse_str(created["latest_build"]["id"].as_str().expect("id")).expect("uuid");
+    let job_id = f.job_for_build(build_id).await;
+    let resource_id = Uuid::now_v7();
+    let agent_id = Uuid::now_v7();
+    let clone_id = Uuid::now_v7();
+    let build_script_id = Uuid::now_v7();
+    let completed = pb::CompletedWorkspaceBuild {
+        resources: vec![pb::Resource {
+            id: resource_id.to_string(),
+            name: "dev".into(),
+            r#type: "docker_container".into(),
+            hide: true,
+            icon: "/metadata.svg".into(),
+            metadata: vec![
+                pb::ResourceMetadata {
+                    key: "visible".into(),
+                    value: "yes".into(),
+                    ..Default::default()
+                },
+                pb::ResourceMetadata {
+                    key: "empty".into(),
+                    ..Default::default()
+                },
+                pb::ResourceMetadata {
+                    key: "secret".into(),
+                    value: "hunter2".into(),
+                    sensitive: true,
+                    ..Default::default()
+                },
+                pb::ResourceMetadata {
+                    key: "null".into(),
+                    is_null: true,
+                    ..Default::default()
+                },
+            ],
+            agents: vec![pb::Agent {
+                id: agent_id.to_string(),
+                name: "main".into(),
+                resource_id: resource_id.to_string(),
+                arch: "amd64".into(),
+                operating_system: "linux".into(),
+                env: std::collections::HashMap::from([("DIRECT".into(), "agent".into())]),
+                extra_envs: vec![
+                    pb::Env {
+                        name: "PATH".into(),
+                        value: "/one".into(),
+                        ..Default::default()
+                    },
+                    pb::Env {
+                        name: "PATH".into(),
+                        value: "/two".into(),
+                        merge_strategy: "prepend".into(),
+                    },
+                ],
+                metadata: vec![pb::AgentMetadata {
+                    key: "commit".into(),
+                    display_name: "Commit".into(),
+                    script: "git rev-parse HEAD".into(),
+                    interval_seconds: 15,
+                    timeout_seconds: 3,
+                    ..Default::default()
+                }],
+                resource_metadata: vec![pb::ResourceMetadata {
+                    key: "agent_note".into(),
+                    value: "present".into(),
+                    ..Default::default()
+                }],
+                scripts: vec![
+                    pb::Script {
+                        id: clone_id.to_string(),
+                        display_name: "Clone".into(),
+                        script: "git clone https://example.test/repo".into(),
+                        run_on_start: true,
+                        resource_address: "coder_script.clone".into(),
+                        ..Default::default()
+                    },
+                    pb::Script {
+                        id: build_script_id.to_string(),
+                        display_name: "Build".into(),
+                        script: "make all".into(),
+                        run_on_start: true,
+                        run_on_stop: true,
+                        timeout_seconds: 60,
+                        log_file_path: "build.log".into(),
+                        resource_address: "coder_script.build".into(),
+                        dependencies: vec![pb::ScriptDependency {
+                            prerequisite_resource_address: "coder_script.clone".into(),
+                            requirement: pb::ScriptDependencyRequirement::Completion as i32,
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let payload = pb::CompletedJob {
+        job_id: job_id.to_string(),
+        r#type: Some(pb::completed_job::Type::WorkspaceBuild(completed)),
+    }
+    .encode_to_vec();
+    sqlx::query(
+        "UPDATE provisioner_jobs
+          SET started_at = COALESCE(started_at, now()), completed_at = now(),
+              error = '', terminal_payload = $2
+        WHERE id = $1",
+    )
+    .bind(job_id)
+    .bind(&payload)
+    .execute(&f.pool)
+    .await
+    .expect("terminalize template config");
+    assert_eq!(f.projector().project_pending(10).await.expect("project"), 1);
+
+    let (status, resources) = f
+        .json_of(
+            reqwest::Method::GET,
+            &format!("/api/v1/builds/{build_id}/resources"),
+        )
+        .await;
+    assert!(status.is_success(), "resources: {resources}");
+    let resource = &resources[0];
+    assert_eq!(resource["hidden"], true);
+    assert_eq!(resource["icon"], "/metadata.svg");
+    let metadata = resource["metadata"].as_array().expect("metadata");
+    assert_eq!(
+        metadata.len(),
+        4,
+        "null entries are omitted, empty metadata is retained"
+    );
+    assert!(
+        metadata
+            .iter()
+            .any(|item| item["key"] == "visible" && item["value"] == "yes")
+    );
+    assert!(
+        metadata
+            .iter()
+            .any(|item| item["key"] == "empty" && item["value"] == "")
+    );
+    assert!(metadata.iter().any(|item| {
+        item["key"] == "secret" && item["value"] == "[redacted]" && item["sensitive"] == true
+    }));
+    assert!(metadata.iter().any(|item| item["key"] == "agent_note"));
+    assert!(!metadata.iter().any(|item| item["key"] == "null"));
+    let agent = &resource["agents"][0];
+    assert_eq!(agent["environment_variables"]["DIRECT"], "agent");
+    assert_eq!(agent["environment_variables"]["PATH"], "/two:/one");
+    let scripts = agent["scripts"].as_array().expect("scripts");
+    let build = scripts
+        .iter()
+        .find(|script| script["display_name"] == "Build")
+        .expect("build script");
+    assert_eq!(build["script"], "make all");
+    assert_eq!(build["run_on_start"], true);
+    assert_eq!(build["run_on_stop"], true);
+    assert_eq!(build["timeout_ms"], 60_000);
+    assert_eq!(build["log_path"], "build.log");
+    assert_eq!(build["resource_address"], "coder_script.build");
+    assert_eq!(build["dependencies"][0]["script_id"], clone_id.to_string());
+    assert_eq!(build["dependencies"][0]["requirement"], "completion");
+    assert!(
+        scripts
+            .iter()
+            .any(|script| script["id"] == clone_id.to_string())
+    );
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn agent_view_reports_log_overflow_against_the_configured_cap() {
+    async fn agent_view(f: &Fixture, build_id: Uuid) -> serde_json::Value {
+        let (status, resources) = f
+            .json_of(
+                reqwest::Method::GET,
+                &format!("/api/v1/builds/{build_id}/resources"),
+            )
+            .await;
+        assert!(status.is_success(), "resources: {resources}");
+        resources[0]["agents"][0].clone()
+    }
+
+    let Some(f) = Fixture::start("buildres_overflow").await else {
+        return;
+    };
+
+    let created = f.create_workspace("noisy").await;
+    let build_id =
+        Uuid::parse_str(created["latest_build"]["id"].as_str().expect("id")).expect("uuid");
+    let job_id = f.job_for_build(build_id).await;
+    let resource_id = Uuid::now_v7();
+    let agent_id = Uuid::now_v7();
+    f.complete_with_agent(job_id, resource_id, agent_id).await;
+    assert_eq!(f.projector().project_pending(10).await.expect("project"), 1);
+
+    // Under the cap the view stays honestly false.
+    sqlx::query("INSERT INTO workspace_agent_logs (agent_id, output) VALUES ($1, 'hello')")
+        .bind(agent_id)
+        .execute(&f.pool)
+        .await
+        .expect("seed small log");
+    let agent = agent_view(&f, build_id).await;
+    assert_eq!(agent["logs_length"], 5);
+    assert_eq!(
+        agent["logs_overflowed"], false,
+        "under the cap: not overflowed"
+    );
+
+    // One stored byte past the configured per-agent cap flips the view.
+    let oversized = "x".repeat(
+        usize::try_from(libredev_server::agents::DEFAULT_MAX_AGENT_LOG_BYTES + 16).unwrap(),
+    );
+    sqlx::query("INSERT INTO workspace_agent_logs (agent_id, output) VALUES ($1, $2)")
+        .bind(agent_id)
+        .bind(&oversized)
+        .execute(&f.pool)
+        .await
+        .expect("seed oversize log");
+    let agent = agent_view(&f, build_id).await;
+    let length = agent["logs_length"].as_i64().expect("logs_length");
+    assert!(
+        length > libredev_server::agents::DEFAULT_MAX_AGENT_LOG_BYTES,
+        "stored total past the cap: {length}"
+    );
+    assert_eq!(
+        agent["logs_overflowed"], true,
+        "the view recomputes overflow from the configured cap, never hardcoded"
+    );
+
+    f.finish().await;
+}
+
+/// The provisioner projection must carry the whole app declaration (spec 16
+/// presentation + healthcheck fields) into `workspace_apps`, seed health
+/// honestly, and keep live verdicts unless the declaration changed.
+#[tokio::test]
+async fn app_declaration_projection_carries_metadata_and_seeds_health() {
+    let Some(f) = Fixture::start("buildres_apps").await else {
+        return;
+    };
+
+    let created = f.create_workspace("dev").await;
+    let build_id =
+        Uuid::parse_str(created["latest_build"]["id"].as_str().expect("id")).expect("uuid");
+    let job_id = f.job_for_build(build_id).await;
+    let resource_id = Uuid::now_v7();
+    let agent_id = Uuid::now_v7();
+
+    let declared = |threshold: i32| {
+        vec![
+            pb::App {
+                slug: "code".into(),
+                display_name: "code-server".into(),
+                url: "http://127.0.0.1:19999".into(),
+                subdomain: true,
+                share_level: "owner".into(),
+                healthcheck_url: "http://127.0.0.1:19999/healthz".into(),
+                healthcheck_interval_ms: 30_000,
+                healthcheck_threshold: threshold,
+                healthcheck_headers: std::collections::HashMap::from([(
+                    "X-Health".to_owned(),
+                    "probe".to_owned(),
+                )]),
+                group: "editors".into(),
+                order: 1,
+                open_in: "tab".into(),
+                tooltip: "Open code-server".into(),
+                ..Default::default()
+            },
+            pb::App {
+                slug: "preview".into(),
+                url: "http://127.0.0.1:5173".into(),
+                share_level: "authenticated".into(),
+                // Unknown open modes degrade to the schema default rather
+                // than failing the whole projection.
+                open_in: "popup".into(),
+                hidden: true,
+                ..Default::default()
+            },
+        ]
+    };
+
+    f.complete_with_agent_apps(job_id, resource_id, agent_id, declared(3))
+        .await;
+    assert_eq!(f.projector().project_pending(10).await.expect("project"), 1);
+
+    let code = sqlx::query(
+        "SELECT healthcheck_url,
+                EXTRACT(EPOCH FROM healthcheck_interval)::float8 AS interval_secs,
+                healthcheck_threshold, headers->>'X-Health' AS probe_header,
+                display_group, display_order, open_in, hidden, tooltip,
+                health, sharing_level
+           FROM workspace_apps WHERE agent_id = $1 AND slug = 'code'",
+    )
+    .bind(agent_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("stored code app");
+    fn text(row: &sqlx::postgres::PgRow, name: &str) -> String {
+        row.try_get::<String, _>(name)
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+    }
+    assert_eq!(
+        text(&code, "healthcheck_url"),
+        "http://127.0.0.1:19999/healthz"
+    );
+    assert_eq!(
+        code.try_get::<f64, _>("interval_secs").expect("interval"),
+        30.0
+    );
+    assert_eq!(
+        code.try_get::<i32, _>("healthcheck_threshold")
+            .expect("threshold"),
+        3
+    );
+    assert_eq!(text(&code, "probe_header"), "probe");
+    assert_eq!(text(&code, "display_group"), "editors");
+    assert_eq!(code.try_get::<i32, _>("display_order").expect("order"), 1);
+    assert_eq!(text(&code, "open_in"), "tab");
+    assert_eq!(
+        code.try_get::<bool, _>("hidden").expect("hidden"),
+        false,
+        "declared visible"
+    );
+    assert_eq!(text(&code, "tooltip"), "Open code-server");
+    assert_eq!(
+        text(&code, "health"),
+        "initializing",
+        "a declared healthcheck seeds initializing, not a stale verdict"
+    );
+
+    let preview = sqlx::query(
+        "SELECT healthcheck_url, display_group, open_in, hidden, health, healthcheck_threshold
+           FROM workspace_apps WHERE agent_id = $1 AND slug = 'preview'",
+    )
+    .bind(agent_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("stored preview app");
+    assert_eq!(text(&preview, "healthcheck_url"), "");
+    assert!(
+        preview
+            .try_get::<Option<String>, _>("display_group")
+            .expect("group")
+            .is_none(),
+        "empty group stores as NULL"
+    );
+    assert_eq!(
+        text(&preview, "open_in"),
+        "slim_window",
+        "unknown open_in degrades to the default"
+    );
+    assert!(preview.try_get::<bool, _>("hidden").expect("hidden"));
+    assert_eq!(
+        text(&preview, "health"),
+        "disabled",
+        "no healthcheck declared means disabled"
+    );
+    assert_eq!(
+        preview
+            .try_get::<i32, _>("healthcheck_threshold")
+            .expect("threshold"),
+        1
+    );
+
+    // The wire view composes the wildcard label server-side (spec 22 §3.7)
+    // and surfaces presentation fields: `{slug}--{workspace}--{owner}`.
+    let (status, resources) = f
+        .json_of(
+            reqwest::Method::GET,
+            &format!("/api/v1/builds/{build_id}/resources"),
+        )
+        .await;
+    assert!(status.is_success(), "resources: {resources}");
+    let apps = resources[0]["agents"][0]["apps"].as_array().expect("apps");
+    let by_slug = |slug: &str| {
+        apps.iter()
+            .find(|app| app["slug"] == json!(slug))
+            .cloned()
+            .unwrap_or_else(|| panic!("app {slug} in {apps:?}"))
+    };
+    let code = by_slug("code");
+    assert_eq!(code["subdomain_name"], json!("code--dev--ada"));
+    assert_eq!(code["group"], json!("editors"));
+    assert_eq!(code["tooltip"], json!("Open code-server"));
+    assert_eq!(code["open_in"], json!("tab"));
+    assert_eq!(code["health"], json!("initializing"));
+    assert_eq!(code["healthcheck"]["interval_ms"], json!(30_000));
+    assert_eq!(code["healthcheck"]["threshold"], json!(3));
+    assert_eq!(by_slug("preview")["health"], json!("disabled"));
+    assert_eq!(
+        by_slug("preview")["subdomain_name"],
+        json!(null),
+        "non-subdomain apps carry no label"
+    );
+
+    // A live probe verdict must survive re-projection while the
+    // declaration is byte-identical.
+    sqlx::query(
+        "UPDATE workspace_apps SET health = 'unhealthy' WHERE agent_id = $1 AND slug = 'code'",
+    )
+    .bind(agent_id)
+    .execute(&f.pool)
+    .await
+    .expect("drift health");
+    f.complete_with_agent_apps(job_id, resource_id, agent_id, declared(3))
+        .await;
+    assert!(
+        f.projector().project_job(job_id).await.expect("reproject"),
+        "a newer terminal payload re-projects"
+    );
+    let health: String = sqlx::query_scalar(
+        "SELECT health FROM workspace_apps WHERE agent_id = $1 AND slug = 'code'",
+    )
+    .bind(agent_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("health after unchanged re-projection");
+    assert_eq!(health, "unhealthy", "live verdicts survive re-deploy");
+
+    // Changing the healthcheck declaration invalidates the stale verdict:
+    // the next probe cycle starts from `initializing`.
+    f.complete_with_agent_apps(job_id, resource_id, agent_id, declared(5))
+        .await;
+    assert!(
+        f.projector().project_job(job_id).await.expect("reproject"),
+        "a changed declaration re-projects"
+    );
+    let (health, threshold): (String, i32) = sqlx::query(
+        "SELECT health, healthcheck_threshold
+           FROM workspace_apps WHERE agent_id = $1 AND slug = 'code'",
+    )
+    .bind(agent_id)
+    .fetch_one(&f.pool)
+    .await
+    .map(|row| {
+        (
+            row.try_get("health").expect("health"),
+            row.try_get("healthcheck_threshold").expect("threshold"),
+        )
+    })
+    .expect("health after changed re-projection");
+    assert_eq!(health, "initializing", "changed declaration resets health");
+    assert_eq!(threshold, 5);
 
     f.finish().await;
 }

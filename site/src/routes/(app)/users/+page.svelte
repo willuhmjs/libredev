@@ -1,14 +1,18 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { createQuery } from '@tanstack/svelte-query';
 	import Button from '$lib/components/ui/button.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
 	import Table from '$lib/components/ui/table.svelte';
 	import Input from '$lib/components/ui/input.svelte';
+	import { authorizationCheckQueryOptions } from '$lib/api/queries/auth';
 	import { listUsers } from '$lib/api/users';
 	import { usersPageQueryOptions } from '$lib/api/queries/users';
 	import type { User } from '$lib/api/types.gen';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
+	import { accountLabel } from '$lib/user-admin';
 
 	// Search and status ride the delivered `GET /users` filters; the query key
 	// changes so each keystroke (debounced by the input's onchange) refetches.
@@ -20,6 +24,14 @@
 			status: status || undefined,
 		})
 	);
+
+	// `POST /users` is mounted; the button only reflects whether the signed-in
+	// role may create users. The server stays the RBAC authority (a stale
+	// allowance still gets a clean 403 on the form).
+	const createPermission = createQuery(() =>
+		authorizationCheckQueryOptions({ action: 'create', resource: 'user' })
+	);
+	const createDisabled = $derived(createPermission.data?.allowed === false);
 
 	type UserPage = { items: User[]; next_cursor: string | null };
 	let olderPages = $state<UserPage[]>([]);
@@ -94,9 +106,22 @@
 				<option value="suspended">Suspended</option>
 			</select>
 		</form>
-		<Button variant="secondary" disabled title="User creation lands with the users API"
-			>Invite user</Button
+		<Button
+			variant="outline"
+			disabled={createDisabled}
+			title={createDisabled ? 'Your role does not allow creating users.' : undefined}
+			onclick={() => void goto(resolve('/(app)/users/new?service_account=true'))}
 		>
+			Service account
+		</Button>
+		<Button
+			variant="secondary"
+			disabled={createDisabled}
+			title={createDisabled ? 'Your role does not allow creating users.' : undefined}
+			onclick={() => void goto(resolve('/(app)/users/new'))}
+		>
+			Invite user
+		</Button>
 	</div>
 </div>
 
@@ -106,6 +131,9 @@
 	hasData={Boolean(firstPage.data)}
 	empty={items.length === 0}
 	loadingText="Loading users…"
+	loadingVariant="table"
+	loadingRows={6}
+	onRetry={() => void firstPage.refetch()}
 	errorTitle={unavailable ? CONTROL_PLANE_TITLE : 'Users unavailable'}
 	errorDescription={unavailable ? CONTROL_PLANE_DESCRIPTION : failure.description}
 	notFoundTitle={CONTROL_PLANE_TITLE}
@@ -134,6 +162,7 @@
 						>
 							@{user.username}
 						</a>
+						<span class="text-content-faint ml-2 text-xs">{accountLabel(user)}</span>
 					</td>
 					<td class={`${tdClass} text-content-muted`}>{user.email}</td>
 					<td class={tdClass}>

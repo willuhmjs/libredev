@@ -3,22 +3,23 @@
 use std::collections::BTreeSet;
 
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Query, State},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row as _};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
     context::AuditAccess,
     event::{AuditEvent, AuditResourceType},
-    store::{AUDIT_COUNT_CAP, AuditCursor, AuditFilters, AuditStore, MAX_PAGE_SIZE},
+    store::{self, AUDIT_COUNT_CAP, AuditCursor, AuditFilters, AuditStore, MAX_PAGE_SIZE},
 };
 use crate::{
     ApiError, ApiResult, AppState,
-    authn::{AuthContext, store::Role},
+    authn::AuthContext,
+    authorization::{Action, Authorizer, Resource, resources},
 };
 
 /// Raw query parameters. The `q` search string and direct filter fields are
@@ -330,8 +331,8 @@ pub async fn list(
     })
 }
 
-/// Route handler using the authentication extractor and resolved audit
-/// permission. Organization access is pushed into the store query.
+/// Route handler using the authentication extractor and the request-scoped
+/// [`Authorizer`]. Organization access is pushed into the store query.
 ///
 /// # Errors
 ///
@@ -340,120 +341,51 @@ pub async fn list(
 pub async fn list_route(
     State(state): State<AppState>,
     auth: AuthContext,
-    access: Option<Extension<AuditAccess>>,
+    authz: Authorizer,
     Query(params): Query<AuditQueryParams>,
 ) -> ApiResult<Json<AuditListResponse>> {
     auth.require_scope("audit_log:read")?;
-    let access = resolve_access(&state, &auth, access.map(|Extension(access)| access)).await?;
+    let access = resolve_access(&authz, state.db.as_ref()).await?;
     list(state.audit.store(), params, &access).await.map(Json)
 }
 
-async fn resolve_access(
-    state: &AppState,
-    auth: &AuthContext,
-    extension: Option<AuditAccess>,
-) -> Result<AuditAccess, ApiError> {
-    if let Some(access) = extension {
-        return (access.actor_id == auth.user.id)
-            .then_some(access)
-            .ok_or_else(forbidden);
+/// Resolve the caller's visibility with the shared engine, mirroring the
+/// connection-log resolver: a bare `audit_log` resource fires only
+/// site-level grants (org grants need `in_org`, see the engine), so the
+/// bare decision is exactly "site-wide auditor"; otherwise enumerate
+/// organizations and keep the ones whose org-scoped decision allows.
+///
+/// The extractor attaches the credential's derived scope to the actor, so
+/// the owner/auditor role authority is always intersected with the
+/// credential's plain scopes and resource allow-list, and explicit denies
+/// decide before allows at the voting level. In particular, site-wide
+/// access requires an actually unrestricted credential for this check: a
+/// PAT allow-listed to an organization never answers the bare type-set
+/// question and keeps exactly its pinned organizations, never site-wide or
+/// foreign rows. Without a database only the deployment-owner fallback
+/// exists, so organization enumeration yields nothing. An empty allowed
+/// set is the canonical 403 — foreign organizations never surface as an
+/// empty-list oracle.
+async fn resolve_access(authz: &Authorizer, db: Option<&PgPool>) -> Result<AuditAccess, ApiError> {
+    let bare = Resource::new(resources::AUDIT_LOG);
+    if authz.decision(Action::Read, &bare).is_allow() {
+        return Ok(AuditAccess::site_wide(authz.actor_id()));
     }
-    if let Some(pool) = &state.db
-        && let Some(access) = database_access(pool, auth).await?
-    {
-        return Ok(access);
-    }
-    if auth.user.role == Role::Owner && state.db.is_none() {
-        return Ok(AuditAccess::site_wide(auth.user.id));
-    }
-    Err(forbidden())
-}
-
-async fn database_access(
-    pool: &PgPool,
-    auth: &AuthContext,
-) -> Result<Option<AuditAccess>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT r.name, r.organization_id AS role_organization,
-                ra.organization_id AS assignment_organization,
-                rg.level, rg.effect, rg.resource_type, rg.action
-         FROM role_assignments ra
-         JOIN roles r ON r.id = ra.role_id AND r.deleted_at IS NULL
-         LEFT JOIN role_grants rg ON rg.role_id = r.id
-         WHERE ra.user_id = $1",
-    )
-    .bind(auth.user.id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| internal(&error))?;
-
-    let mut site_allow = auth.user.role == Role::Owner;
-    let mut site_deny = false;
-    let mut organization_allow = BTreeSet::new();
-    let mut organization_deny = BTreeSet::new();
-    for row in rows {
-        let name: String = row.try_get("name").map_err(|error| internal(&error))?;
-        let role_organization: Option<Uuid> = row
-            .try_get("role_organization")
-            .map_err(|error| internal(&error))?;
-        let assignment_organization: Uuid = row
-            .try_get("assignment_organization")
-            .map_err(|error| internal(&error))?;
-        let organization =
-            role_organization.filter(|organization| *organization == assignment_organization);
-        let site = role_organization.is_none();
-        if site && matches!(name.as_str(), "owner" | "auditor") {
-            site_allow = true;
-        }
-        if organization.is_some() && name == "organization-auditor" {
-            organization_allow.insert(assignment_organization);
-        }
-
-        let level: Option<String> = row.try_get("level").map_err(|error| internal(&error))?;
-        let effect: Option<String> = row.try_get("effect").map_err(|error| internal(&error))?;
-        let resource_type: Option<String> = row
-            .try_get("resource_type")
-            .map_err(|error| internal(&error))?;
-        let action: Option<String> = row.try_get("action").map_err(|error| internal(&error))?;
-        let (Some(level), Some(effect), Some(resource_type), Some(action)) =
-            (level, effect, resource_type, action)
-        else {
-            continue;
-        };
-        if !matches!(resource_type.as_str(), "*" | "audit_log")
-            || !matches!(action.as_str(), "*" | "read")
+    let mut organization_ids = BTreeSet::new();
+    if let Some(db) = db {
+        for organization in store::organization_ids(db)
+            .await
+            .map_err(|error| internal(&error))?
         {
-            continue;
-        }
-        let deny = effect == "deny";
-        if site && level == "site" {
-            if deny {
-                site_deny = true;
-            } else {
-                site_allow = true;
-            }
-        } else if let Some(organization) = organization
-            && level == "org"
-        {
-            if deny {
-                organization_deny.insert(organization);
-            } else {
-                organization_allow.insert(organization);
+            let resource = Resource::new(resources::AUDIT_LOG).in_org(organization);
+            if authz.decision(Action::Read, &resource).is_allow() {
+                organization_ids.insert(organization);
             }
         }
     }
-    if site_deny {
-        return Ok(None);
-    }
-    if site_allow {
-        return Ok(Some(AuditAccess::site_wide(auth.user.id)));
-    }
-    let organization_ids = organization_allow
-        .difference(&organization_deny)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    Ok((!organization_ids.is_empty())
-        .then(|| AuditAccess::for_organizations(auth.user.id, organization_ids)))
+    (!organization_ids.is_empty())
+        .then(|| AuditAccess::for_organizations(authz.actor_id(), organization_ids))
+        .ok_or_else(forbidden)
 }
 
 #[cfg(test)]
@@ -465,6 +397,7 @@ mod tests {
         AuditAction, AuditRecorder, AuditResource, AuditUser, InMemoryStore,
         event::AuditOrganizationRef,
     };
+    use crate::authn::store::Role;
     use axum::{
         Router,
         body::Body,
@@ -594,22 +527,24 @@ mod tests {
         assert_eq!(response.items[0].organization_id, Some(allowed));
     }
 
-    async fn member_app(
+    async fn mounted_app(
         store: Arc<InMemoryStore>,
-        organization_ids: Option<BTreeSet<Uuid>>,
+        role: Role,
         scopes: &[&str],
     ) -> (Router, String, Uuid) {
+        use crate::audit::audit_router;
         use crate::authn::{
             AuthService, InMemoryAuthStore,
             passwords::{Argon2Params, PasswordHasher},
-            store::{Amr, AuthMethod, AuthStore, NewToken, Role, TokenKind},
+            store::{Amr, AuthMethod, AuthStore, NewToken, TokenKind},
             tokens::{self, TokenHasher},
         };
+        use tower_http::add_extension::AddExtensionLayer;
 
         let config = libredev_config::Deployment::default();
         let auth_store = Arc::new(InMemoryAuthStore::new());
         let user = auth_store
-            .create_user("ada@example.com", "ada", "not-used", Role::Member)
+            .create_user("ada@example.com", "ada", "not-used", role)
             .await
             .expect("user");
         let token_hasher = TokenHasher::test_default();
@@ -647,15 +582,10 @@ mod tests {
 
         let recorder = AuditRecorder::new(store).without_exporters();
         let state = AppState::new(config).with_audit(Arc::new(recorder));
-        let api = crate::router::api_router_with_auth(&state, service);
-        let app = Router::new().nest("/api/v1", api);
-        let app = match organization_ids {
-            Some(organization_ids) => app.layer(Extension(AuditAccess::for_organizations(
-                user.id,
-                organization_ids,
-            ))),
-            None => app,
-        };
+        let app = Router::new().nest(
+            "/api/v1",
+            audit_router().layer(AddExtensionLayer::new(service)),
+        );
         (app.with_state(state), token, user.id)
     }
 
@@ -671,16 +601,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mounted_route_authenticates_checks_scope_and_applies_org_scope() {
+    async fn mounted_route_authenticates_checks_scope_and_resolves_via_the_engine() {
         let store = Arc::new(InMemoryStore::new());
         let allowed = Uuid::new_v4();
         let other = Uuid::new_v4();
-        let (app, token, actor) = member_app(
-            store.clone(),
-            Some(BTreeSet::from([allowed])),
-            &["audit_log:read"],
-        )
-        .await;
+        // The deployment owner on an unpinned `audit_log:read` credential:
+        // the scope covers the bare type-set question, so the owner role
+        // still decides site-wide and every organization's rows are visible.
+        let (app, token, actor) =
+            mounted_app(store.clone(), Role::Owner, &["audit_log:read"]).await;
         store.record(&event(actor, allowed, 1)).await.expect("seed");
         store.record(&event(actor, other, 2)).await.expect("seed");
 
@@ -691,14 +620,25 @@ mod tests {
             .await
             .expect("body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
-        assert_eq!(body["total"], 1);
-        assert_eq!(body["items"].as_array().expect("items").len(), 1);
-        assert_eq!(body["items"][0]["organization"]["id"], allowed.to_string());
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"].as_array().expect("items").len(), 2);
 
-        let (app, token, _) = member_app(
+        // The coarse `audit_log:read` gate stays: a differently named scope
+        // 403s even for the owner, before any role evaluation.
+        let (app, token, _) =
+            mounted_app(Arc::new(InMemoryStore::new()), Role::Owner, &["audit:read"]).await;
+        assert_eq!(
+            get(&app, Some(&token)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Without a database only the deployment-owner fallback exists: a
+        // plain member's `audit_log:read` credential has no role grants to
+        // intersect and resolves no organization set — 403, not empty rows.
+        let (app, token, _) = mounted_app(
             Arc::new(InMemoryStore::new()),
-            Some(BTreeSet::from([allowed])),
-            &["audit:read"],
+            Role::Member,
+            &["audit_log:read"],
         )
         .await;
         assert_eq!(
@@ -706,8 +646,16 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        let (app, token, _) =
-            member_app(Arc::new(InMemoryStore::new()), None, &["audit_log:read"]).await;
+        // A resource-allow-listed owner credential is never site-wide: the
+        // pin fails the bare decision, and organization enumeration needs
+        // the database the fallback has none of — fail closed.
+        let pinned = format!("resource:{}", Uuid::new_v4());
+        let (app, token, _) = mounted_app(
+            Arc::new(InMemoryStore::new()),
+            Role::Owner,
+            &["audit_log:read", pinned.as_str()],
+        )
+        .await;
         assert_eq!(
             get(&app, Some(&token)).await.status(),
             StatusCode::FORBIDDEN

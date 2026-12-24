@@ -151,10 +151,10 @@ pub async fn agent_facts(
         .map_err(|error| db_err("devcontainers:agent_facts", &error))
 }
 
-/// Every child of one parent agent inside the parent's organization (the
-/// org equality is the defense-in-depth re-check spec 38 section 10 asks
-/// for; a row whose `organization_id` drifted from the workspace is
-/// invisible rather than listable).
+/// Resolve the parent's current lineage and list its children. Unknown or
+/// deleted parents produce an empty result (existence hiding); callers that
+/// already authorized facts should use [`list_by_parent_in_workspace`] to
+/// avoid a second facts lookup.
 ///
 /// # Errors
 ///
@@ -164,18 +164,48 @@ pub async fn list_by_parent(
     parent_agent_id: Uuid,
     organization_id: Uuid,
 ) -> Result<Vec<DevcontainerRow>, libredev_common::Error> {
+    let Some(facts) = agent_facts(db, parent_agent_id).await? else {
+        return Ok(Vec::new());
+    };
+    list_by_parent_in_workspace(db, parent_agent_id, organization_id, facts.workspace_id).await
+}
+
+/// List children pinned to an already-resolved workspace and organization.
+/// The SQL also re-checks the parent's latest-build lineage against that
+/// workspace. A workspace move therefore cannot turn this into a read of the
+/// destination workspace under the caller's old grant, and a reconnect after
+/// a move cannot resurrect old-workspace rows under the destination grant.
+/// The organization equality is the defense-in-depth re-check spec 38
+/// section 10 asks for; drifted rows are invisible rather than listable.
+///
+/// # Errors
+///
+/// Propagates storage failures.
+pub async fn list_by_parent_in_workspace(
+    db: &PgPool,
+    parent_agent_id: Uuid,
+    organization_id: Uuid,
+    workspace_id: Uuid,
+) -> Result<Vec<DevcontainerRow>, libredev_common::Error> {
     let sql = format!(
         "SELECT {COLS} FROM workspace_devcontainers d \
-         JOIN workspaces w ON w.id = d.workspace_id AND w.deleted_at IS NULL \
+         JOIN workspace_agents a ON a.id = d.parent_agent_id AND a.deleted_at IS NULL \
+         JOIN workspace_resources r ON r.id = a.resource_id \
+         JOIN workspace_builds wb ON wb.job_id = r.job_id AND wb.workspace_id = $3 \
+         JOIN workspaces w ON w.id = d.workspace_id AND w.id = $3 \
+                        AND w.organization_id = $2 AND w.deleted_at IS NULL \
          WHERE d.parent_agent_id = $1 AND d.organization_id = $2 \
+           AND wb.build_number = (SELECT MAX(b2.build_number) FROM workspace_builds b2 \
+                                  WHERE b2.workspace_id = $3) \
          ORDER BY d.name, d.created_at"
     );
     sqlx::query_as::<_, DevcontainerRow>(sqlx::AssertSqlSafe(sql.clone()))
         .bind(parent_agent_id)
         .bind(organization_id)
+        .bind(workspace_id)
         .fetch_all(db)
         .await
-        .map_err(|error| db_err("devcontainers:list_by_parent", &error))
+        .map_err(|error| db_err("devcontainers:list_by_parent_in_workspace", &error))
 }
 
 /// One child by id, bound to the parent and organization; anything else is
@@ -759,6 +789,10 @@ pub async fn last_connected_at(
 /// agent-shipped logs; the sequence bookkeeping lives in the
 /// [`crate::agents::AgentService`] log-seq map the agent API uses).
 ///
+/// The row is attributed to the child's reserved source id (migration
+/// 0047), the reserved source row is ensured so the read side resolves,
+/// and the batch publishes the `agent_logs` follow-wake commit-atomically.
+///
 /// # Errors
 ///
 /// Propagates storage failures.
@@ -768,16 +802,37 @@ pub async fn append_reserved_log_line(
     level: &str,
     output: &str,
 ) -> Result<(), libredev_common::Error> {
-    let sql = "INSERT INTO workspace_agent_logs (agent_id, created_at, level, output) \
-         VALUES ($1, now(), $2::log_level, $3)";
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|error| db_err("devcontainers:append_reserved_log_line", &error))?;
+    insert_reserved_log_source_tx(&mut *tx, child_agent_id).await?;
+    let sql = "INSERT INTO workspace_agent_logs \
+         (agent_id, created_at, level, output, log_source_id) \
+         VALUES ($1, now(), $2::log_level, $3, $4)";
     sqlx::query(sql)
         .bind(child_agent_id)
         .bind(level)
         .bind(output)
-        .execute(db)
+        .bind(reserved_log_source_id(child_agent_id))
+        .execute(&mut *tx)
         .await
-        .map(|_| ())
-        .map_err(|error| db_err("devcontainers:append_reserved_log_line", &error))
+        .map_err(|error| db_err("devcontainers:append_reserved_log_line", &error))?;
+    crate::realtime::wake::publish_in_tx(
+        &mut tx,
+        &crate::realtime::topic::Topic::agent_logs(child_agent_id),
+        b"",
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|error| db_err("devcontainers:append_reserved_log_line", &error))?;
+    crate::realtime::wake::publish_local(
+        &crate::realtime::topic::Topic::agent_logs(child_agent_id),
+        b"",
+    )
+    .await;
+    Ok(())
 }
 
 /// Reconcile sweep: rows whose container is gone from Docker are marked

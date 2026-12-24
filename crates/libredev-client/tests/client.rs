@@ -4,7 +4,7 @@
 use libredev_client::types::{self as types, ApiError, ErrorCode};
 use libredev_client::{Client, Cursor, Error, ListWorkspacesQuery};
 use serde_json::json;
-use wiremock::matchers::{body_json, header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn id() -> types::Id {
@@ -86,6 +86,46 @@ async fn sends_bearer_token() {
 }
 
 #[tokio::test]
+async fn scope_catalog_is_a_public_get_decoded_into_typed_entries() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/scopes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "scopes": [
+                {"name": "read", "description": "Read-side verb."},
+                {"name": "workspace:create", "description": "Create workspaces."}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    // Anonymous client: discovery needs no credential, and the request must
+    // carry no auth material at all.
+    let catalog = Client::anonymous(server.uri())
+        .scope_catalog()
+        .await
+        .expect("scope catalog");
+    assert_eq!(catalog.scopes.len(), 2);
+    assert_eq!(catalog.scopes[0].name, "read");
+    assert_eq!(catalog.scopes[0].description, "Read-side verb.");
+    assert_eq!(catalog.scopes[1].name, "workspace:create");
+    let requests = recorded_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(request_header(&requests[0], "authorization"), None);
+
+    // Round-trips back to the exact wire shape (stable contract).
+    assert_eq!(
+        serde_json::to_value(&catalog).expect("serialize"),
+        json!({
+            "scopes": [
+                {"name": "read", "description": "Read-side verb."},
+                {"name": "workspace:create", "description": "Create workspaces."}
+            ]
+        })
+    );
+}
+
+#[tokio::test]
 async fn pagination_params_are_sent() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -107,6 +147,7 @@ async fn pagination_params_are_sent() {
         },
         owner: Some("dev".into()),
         name: None,
+        favorites: None,
     };
     let page = client.workspaces(&query).await.expect("page");
     assert_eq!(page.items.len(), 0);
@@ -140,8 +181,10 @@ async fn error_envelope_is_decoded() {
             template_version_id: None,
             preset_id: None,
             parameters: vec![],
+            variable_values: None,
             autostart_schedule: None,
             ttl_ms: None,
+            secrets: vec![],
         })
         .await
         .expect_err("conflict");
@@ -196,10 +239,33 @@ async fn non_json_failure_becomes_status_error() {
 }
 
 #[tokio::test]
+async fn non_json_error_body_truncates_at_a_multibyte_boundary() {
+    let server = MockServer::start().await;
+    let prefix = "a".repeat(1023);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/buildinfo"))
+        .respond_with(ResponseTemplate::new(502).set_body_string(format!("{prefix}étail")))
+        .mount(&server)
+        .await;
+
+    let err = Client::anonymous(server.uri())
+        .build_info()
+        .await
+        .expect_err("502");
+    let Error::Status { status, body } = err else {
+        panic!("expected status error: {err:?}")
+    };
+    assert_eq!(status, 502);
+    assert_eq!(body, prefix);
+    assert_eq!(body.len(), 1023);
+    assert!(body.is_char_boundary(body.len()));
+}
+
+#[tokio::test]
 async fn unknown_error_code_degrades_gracefully() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/edges"))
+        .and(path("/api/v1/buildinfo"))
         .respond_with(ResponseTemplate::new(503).set_body_json(json!({
             "message": "maintenance", "code": "MAINTENANCE", "request_id": "r1"
         })))
@@ -207,7 +273,7 @@ async fn unknown_error_code_degrades_gracefully() {
         .await;
 
     let client = Client::new(server.uri(), "t");
-    let err = client.edges().await.expect_err("503");
+    let err = client.build_info().await.expect_err("503");
     let Error::Api { error, .. } = err else {
         panic!("expected api error: {err:?}")
     };
@@ -268,6 +334,7 @@ async fn cookie_login_stores_credentials_and_adds_csrf_only_to_mutations() {
             name: Some("automation".into()),
             lifetime_ms: Some(3_600_000),
             scopes: vec!["read".into()],
+            allowed_resources: vec![],
         })
         .await
         .expect("create token");
@@ -298,10 +365,10 @@ async fn cookie_login_stores_credentials_and_adds_csrf_only_to_mutations() {
 async fn cookie_updates_and_clears_are_applied_to_later_requests() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
-        .and(path("/api/v1/token-policy"))
+        .and(path(format!("/api/v1/users/{}/status/suspend", id())))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"max_token_lifetime_ms": 123}))
+                .set_body_json(user_json())
                 .append_header(
                     "set-cookie",
                     "__Host-libredev_session_token=session-new; Path=/; Max-Age=3600",
@@ -311,10 +378,8 @@ async fn cookie_updates_and_clears_are_applied_to_later_requests() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/token-policy"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "max_token_lifetime_ms": 123,
-        })))
+        .and(path(format!("/api/v1/users/{}", id())))
+        .respond_with(ResponseTemplate::new(200).set_body_json(user_json()))
         .mount(&server)
         .await;
     Mock::given(method("DELETE"))
@@ -342,12 +407,10 @@ async fn cookie_updates_and_clears_are_applied_to_later_requests() {
 
     let client = Client::with_cookies(server.uri(), "session-old", "csrf-old");
     client
-        .set_token_policy(&types::TokenConfig {
-            max_token_lifetime_ms: 123,
-        })
+        .set_user_status(id(), types::UserStatus::Suspended)
         .await
-        .expect("update policy");
-    client.token_policy().await.expect("read policy");
+        .expect("update status");
+    client.user(id()).await.expect("read user");
     client.logout().await.expect("logout");
     client.auth_methods().await.expect("methods");
 
@@ -391,6 +454,7 @@ async fn bearer_mutations_keep_bearer_auth_without_cookie_or_csrf_headers() {
             name: None,
             lifetime_ms: None,
             scopes: vec![],
+            allowed_resources: vec![],
         })
         .await
         .expect("create token");
@@ -465,10 +529,12 @@ async fn create_build_sends_the_complete_wire_request() {
                     name: "region".into(),
                     value: "us-east".into(),
                 }],
+                variable_values: None,
                 preset_id: None,
                 dry_run: false,
                 state: Some("AAEC/w==".into()),
                 orphan: true,
+                secrets: vec![],
             },
         )
         .await
@@ -568,6 +634,7 @@ async fn cookie_max_age_precedence_and_expires_clearing_reach_real_requests() {
             name: Some("automation".into()),
             lifetime_ms: Some(1_000),
             scopes: vec!["read".into()],
+            allowed_resources: vec![],
         })
         .await
         .expect("create token");
@@ -633,6 +700,7 @@ async fn secure_cookies_require_https_except_for_loopback_transport() {
                 name: None,
                 lifetime_ms: None,
                 scopes: vec![],
+                allowed_resources: vec![],
             })
             .await
             .expect("create token");
@@ -667,6 +735,15 @@ fn bearer_token_is_redacted_from_debug_output() {
     let debug = format!("{client:?}");
     assert!(!debug.contains("bearer-secret-value"));
     assert!(!debug.contains("Authorization"));
+}
+
+fn user_json() -> serde_json::Value {
+    json!({
+        "id": id(), "username": "dev", "name": "Dev", "avatar_url": "", "email": "d@e.io",
+        "created_at": "2026-12-18T09:30:00Z", "updated_at": "2026-12-18T09:30:00Z",
+        "last_seen_at": null, "status": "active", "login_type": "password",
+        "is_service_account": false, "organization_ids": [], "roles": []
+    })
 }
 
 fn token_json(token_id: &str) -> serde_json::Value {
@@ -712,4 +789,438 @@ fn request_header<'a>(request: &'a wiremock::Request, name: &str) -> Option<&'a 
         .headers
         .get(name)
         .and_then(|value| value.to_str().ok())
+}
+
+fn job_json(id: &str, status: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "organization_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a55",
+        "initiator_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+        "kind": "workspace_build",
+        "status": status,
+        "error": null,
+        "error_code": null,
+        "created_at": "2026-01-01T00:00:00Z",
+        "started_at": null,
+        "completed_at": null,
+        "canceled_at": null,
+        "file_id": "00000000-0000-0000-0000-000000000000",
+        "tags": {},
+        "queue_position": 0,
+        "queue_size": 0,
+        "input": {},
+        "available_worker_ids": [],
+        "logs_overflowed": false
+    })
+}
+
+#[tokio::test]
+async fn provisioner_jobs_sends_filters_and_decodes_the_page() {
+    let server = MockServer::start().await;
+    let first = id();
+    let second = types::Id::parse_str("018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a99").expect("id");
+    let initiator = types::Id::parse_str("018f6d7f-6a3c-7f2e-8a71-8f4d0e7b0000").expect("id");
+    Mock::given(method("GET"))
+        .and(path("/api/v1/provisioner-jobs"))
+        .and(query_param("kind", "workspace_build"))
+        .and(query_param("status", "pending,running"))
+        .and(query_param("ids", format!("{first},{second}")))
+        .and(query_param("tags", "region=eu,tier=gold"))
+        .and(query_param("initiator", initiator.to_string()))
+        .and(query_param("organization_id", first.to_string()))
+        .and(query_param("limit", "10"))
+        .and(query_param("after", "42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [job_json("018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55", "pending")],
+            "next_cursor": "41"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let page = client
+        .provisioner_jobs(&libredev_client::ProvisionerJobsQuery {
+            kind: vec!["workspace_build".into()],
+            // Multi-values ride as one comma-separated parameter, in order.
+            status: vec!["pending".into(), "running".into()],
+            ids: vec![first, second],
+            tags: std::collections::BTreeMap::from([
+                ("region".to_owned(), "eu".to_owned()),
+                ("tier".to_owned(), "gold".to_owned()),
+            ]),
+            initiator: Some(initiator),
+            organization_id: Some(first),
+            limit: Some(10),
+            after: Some("42".into()),
+        })
+        .await
+        .expect("job page");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].status, types::JobStatus::Pending);
+    assert_eq!(page.items[0].kind, types::JobKind::WorkspaceBuild);
+    assert_eq!(page.next_cursor.as_deref(), Some("41"));
+}
+
+#[tokio::test]
+async fn provisioner_jobs_omits_unset_filters() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/provisioner-jobs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"items": [], "next_cursor": null})),
+        )
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let page = client
+        .provisioner_jobs(&libredev_client::ProvisionerJobsQuery::default())
+        .await
+        .expect("empty page");
+    assert_eq!(page.items, []);
+    let requests = recorded_requests(&server).await;
+    let query = requests[0].url.query().unwrap_or_default();
+    assert!(
+        !query.contains("kind")
+            && !query.contains("status")
+            && !query.contains("ids")
+            && !query.contains("tags")
+            && !query.contains("initiator")
+            && !query.contains("after"),
+        "unset filters must not appear: {query}"
+    );
+}
+
+#[tokio::test]
+async fn provisioner_job_detail_uses_the_id_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v1/provisioner-jobs/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(job_json("018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55", "running")),
+        )
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let job = client.provisioner_job(id()).await.expect("job detail");
+    assert_eq!(job.id, id());
+    assert_eq!(job.status, types::JobStatus::Running);
+}
+
+#[tokio::test]
+async fn cancel_provisioner_job_posts_and_decodes_the_updated_job() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/provisioner-jobs/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55/cancel",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(job_json(
+            "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+            "canceling",
+        )))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let job = client
+        .cancel_provisioner_job(id())
+        .await
+        .expect("canceled job");
+    assert_eq!(job.status, types::JobStatus::Canceling);
+}
+
+#[tokio::test]
+async fn cancel_provisioner_job_surfaces_terminal_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/provisioner-jobs/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55/cancel",
+        ))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "The job has already completed.",
+            "detail": null,
+            "validations": [],
+            "code": "CONFLICT",
+            "request_id": "01JCANCEL"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let err = client
+        .cancel_provisioner_job(id())
+        .await
+        .expect_err("terminal conflict");
+    let Error::Api { status, error } = err else {
+        panic!("expected api error, got {err:?}");
+    };
+    assert_eq!(status, 409);
+    assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn delete_template_force_reaches_the_query_flag() {
+    let server = MockServer::start().await;
+    let template_id = id();
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{template_id}")))
+        .and(wiremock::matchers::query_param("force", "true"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    client
+        .delete_template_with_force(template_id, true)
+        .await
+        .expect("forced delete accepted");
+    let requests = recorded_requests(&server).await;
+    assert_eq!(requests.len(), 1, "one forced delete request");
+}
+
+#[tokio::test]
+async fn delete_template_without_force_surfaces_the_workspace_conflict() {
+    let server = MockServer::start().await;
+    let template_id = id();
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{template_id}")))
+        .and(wiremock::matchers::query_param_is_missing("force"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "template base has 2 active workspaces (alpha, beta); delete them first or repeat with force",
+            "code": "CONFLICT",
+            "request_id": "r-del"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let err = client
+        .delete_template_with_force(template_id, false)
+        .await
+        .expect_err("workspace conflict");
+    let Error::Api { status, error } = err else {
+        panic!("expected api error, got {err:?}");
+    };
+    assert_eq!(status, 409);
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.contains("active workspaces"),
+        "{:?}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn set_template_version_archived_patches_the_nested_path() {
+    let server = MockServer::start().await;
+    let (template_id, version_id) = (id(), id());
+    Mock::given(method("PATCH"))
+        .and(path(format!(
+            "/api/v1/templates/{template_id}/versions/{version_id}"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": version_id.to_string(),
+            "template_id": template_id.to_string(),
+            "organization_id": id().to_string(),
+            "name": "v2",
+            "message": "",
+            "readme": "",
+            "source_file_id": null,
+            "import_job_id": id().to_string(),
+            "archived": true,
+            "job_status": "succeeded",
+            "workspace_count": 0,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let version = client
+        .set_template_version_archived(template_id, version_id, true)
+        .await
+        .expect("archive reply");
+    assert!(version.archived);
+    assert_eq!(version.id, version_id);
+    assert_eq!(version.job_status, "succeeded");
+    let requests = recorded_requests(&server).await;
+    assert_eq!(requests.len(), 1, "one nested archive PATCH");
+    let sent: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("request body json");
+    assert_eq!(sent, json!({ "archived": true }));
+}
+
+fn workspace_fixture(owner_username: &str) -> serde_json::Value {
+    json!({
+        "id": id().to_string(),
+        "name": "app",
+        "organization_id": id().to_string(),
+        "owner": {
+            "id": id().to_string(),
+            "username": owner_username,
+            "name": owner_username,
+            "avatar_url": ""
+        },
+        "template_id": id().to_string(),
+        "template_name": "docker",
+        "last_used_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "favorite": false,
+        "automatic_updates": "never",
+        "lock_updates": false,
+        "outdated": false,
+        "status": "pending",
+        "health": { "healthy": true, "failing_agents": [] },
+        "shared_with": []
+    })
+}
+
+fn delegated_create_request() -> types::CreateWorkspaceRequest {
+    types::CreateWorkspaceRequest {
+        name: "app".into(),
+        template_id: id(),
+        template_version_id: None,
+        preset_id: None,
+        parameters: vec![],
+        variable_values: None,
+        autostart_schedule: None,
+        ttl_ms: None,
+        secrets: vec![],
+    }
+}
+
+#[tokio::test]
+async fn create_workspace_for_user_posts_to_the_owner_scoped_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/users/target/workspaces"))
+        .and(body_json(
+            json!({"name": "app", "template_id": id().to_string(), "parameters": []}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(workspace_fixture("target")))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let workspace = client
+        .create_workspace_for_user("target", &delegated_create_request())
+        .await
+        .expect("delegated create");
+    assert_eq!(workspace.name, "app");
+    assert_eq!(workspace.owner.username, "target");
+    let requests = recorded_requests(&server).await;
+    assert_eq!(requests.len(), 1, "one owner-scoped create POST");
+}
+
+#[tokio::test]
+async fn available_workspace_owners_hits_the_template_route() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates/docker/available-owners"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "owners": [
+                {
+                    "id": id().to_string(),
+                    "username": "ada",
+                    "name": "Ada",
+                    "avatar_url": ""
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let owners = client
+        .available_workspace_owners("docker")
+        .await
+        .expect("owner listing");
+    assert_eq!(owners.owners.len(), 1);
+    assert_eq!(owners.owners[0].username, "ada");
+}
+
+#[tokio::test]
+async fn available_workspace_owners_in_organization_sends_the_organization_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates/dev/available-owners"))
+        .and(query_param("organization", "acme"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "owners": [
+                {
+                    "id": id().to_string(),
+                    "username": "ada",
+                    "name": "Ada",
+                    "avatar_url": ""
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let owners = client
+        .available_workspace_owners_in_organization("dev", "acme")
+        .await
+        .expect("organization-qualified owner listing");
+    assert_eq!(owners.owners.len(), 1);
+    assert_eq!(owners.owners[0].username, "ada");
+    let requests = recorded_requests(&server).await;
+    assert_eq!(requests.len(), 1, "one qualified owner-discovery GET");
+}
+
+#[tokio::test]
+async fn available_workspace_owners_compatibility_omits_the_organization_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates/dev/available-owners"))
+        .and(query_param_is_missing("organization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "owners": [] })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let owners = client
+        .available_workspace_owners("dev")
+        .await
+        .expect("compatibility owner listing");
+    assert!(owners.owners.is_empty());
+}
+
+#[tokio::test]
+async fn ambiguous_unscoped_owners_surface_the_validation_envelope() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates/dev/available-owners"))
+        .and(query_param_is_missing("organization"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "message": "The template name is ambiguous across organizations.",
+            "code": "VALIDATION_FAILED",
+            "request_id": "01JREQ",
+            "validations": [
+                { "field": "organization", "detail": "pass the organization query parameter" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::new(server.uri(), "t");
+    let error = client
+        .available_workspace_owners("dev")
+        .await
+        .expect_err("ambiguous unscoped names are refused, not guessed");
+    match error {
+        Error::Api { status, error } => {
+            assert_eq!(status, 400);
+            assert_eq!(error.code, ErrorCode::ValidationFailed);
+            assert_eq!(error.validations[0].field, "organization");
+        }
+        other => panic!("expected the validation envelope, got {other:?}"),
+    }
 }

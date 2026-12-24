@@ -1,26 +1,23 @@
-//! One-time terminal dial grants (spec 37, Option A).
+//! Short-lived, single-use, scoped mesh dial grants.
 //!
-//! The server mints a short-lived, single-use JWT before dialing an agent's
-//! terminal service; the dialing server presents it inside the `HELLO` frame
-//! of the already mesh-authenticated stream, and the agent verifies it
-//! against the server's published JWKS before accepting the session. The
-//! plaintext agent token never crosses the terminal stream.
+//! The control plane mints a grant only after the caller's workspace
+//! authorization (normally `connect`, or `read` for the diagnostic local-API
+//! read) and agent-liveness checks. Every grant binds an authenticated
+//! end-user `sub`, a target workspace/agent, an exact service family/routing
+//! host, and an allowed loopback port range. Terminal, app, SSH, and future
+//! CLI TCP forwards share this codec; legacy unscoped JWTs do not verify.
 //!
-//! This module owns the whole codec so the server-mint and agent-verify
-//! paths cannot drift:
+//! - [`DialScope`] validates resource/service invariants and port containment.
+//!   `agent-local.v1` is a fixed local-API service with no host or port; the
+//!   agent alone maps it to its Unix socket.
+//! - [`DialClaims`] carries the subject, scope, nonce, expiry, and single-use
+//!   `jti`, signed as compact ES256 JWS by [`DialSigningKey`].
+//! - [`verify_dial_jwt`] pins the algorithm, key, issuer, subject, complete
+//!   scope, nonce, and time window against [`DialExpectations`].
+//! - [`JtiSet`] is the responder's replay guard. Terminal grants are consumed
+//!   at HELLO; app/TCP/agent-local grants are consumed at outer dial acceptance.
 //!
-//! - [`DialClaims`]: the claim set spec 37 defines (`iss`, fixed `aud`,
-//!   `sub` = agent id, `nonce`, one-time `jti`, `iat`/`nbf`/`exp` with
-//!   `exp` at most [`DIAL_TTL_MAX`] after `iat`).
-//! - [`DialSigningKey`]: ephemeral P-256 signing (compact JWS, `ES256`,
-//!   RFC 7638 thumbprint `kid`); the private half lives only in the minting
-//!   process (spec 18 item 1: zero persistent server secrets).
-//! - [`verify_dial_jwt`]: pinned-algorithm verification against a [`Jwks`]
-//!   with issuer/subject/nonce binding and clock-skew tolerance.
-//! - [`JtiSet`]: the replay guard the responder keeps for accepted `jti`s.
-//!
-//! The compact-JWS shape (base64url header `.` claims `.` signature) mirrors
-//! `libredev-mesh::token`'s relay token so one reading style covers both.
+//! The compact-JWS shape mirrors `libredev-mesh::token`'s relay token.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -38,8 +35,17 @@ use uuid::Uuid;
 /// algorithm and never reads it from the token to choose a code path.
 pub const ALGORITHM: &str = "ES256";
 
-/// Fixed audience for terminal dial grants (spec 37 Option A step 1).
-pub const AUDIENCE: &str = "libredev-terminal-dial";
+/// Fixed audience for scoped mesh dial grants.
+pub const AUDIENCE: &str = "libredev-dial-v1";
+/// Service family for an interactive terminal.
+pub const TERMINAL_DIAL_SERVICE: &str = "terminal.v1";
+/// Service family for HTTP/app and SSH loopback streams.
+pub const APP_DIAL_SERVICE: &str = "app.v1";
+/// Service family reserved for authenticated TCP port forwarding.
+pub const TCP_DIAL_SERVICE: &str = "tcp.v1";
+/// Service family for the agent-local Unix-socket API. The agent maps this
+/// exact service onto its loopback local API; it is not a public TCP port.
+pub const AGENT_LOCAL_API_DIAL_SERVICE: &str = "agent-local.v1";
 
 /// Where the deployment publishes the dial JWKS; absolute path, merged at
 /// the router root, served with `Cache-Control: no-store`.
@@ -75,15 +81,210 @@ pub struct JwsHeader {
     pub kid: String,
 }
 
-/// The dial grant claim set (spec 37 Option A step 1):
-/// `iss` = server canonical access URL, `aud` = [`AUDIENCE`],
-/// `sub` = target agent id, `nonce` = coordination session nonce,
-/// `jti` = single-use identifier, `iat`/`nbf`/`exp` in Unix seconds.
+/// The resource and service scope signed into every dial grant.
+///
+/// `service` is a family (`terminal.v1`, `agent-local.v1`, `app.v1`, or
+/// `tcp.v1`), not an arbitrary caller-provided authorization decision. `host`
+/// is the routing identity for app/TCP streams and is empty for terminal and
+/// agent-local streams. A grant may cover a port range; a dial request must
+/// fit wholly inside that range.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DialScope {
+    pub agent_id: Uuid,
+    pub workspace_id: Uuid,
+    pub service: String,
+    pub host: String,
+    pub port_min: u16,
+    pub port_max: u16,
+}
+
+impl DialScope {
+    /// Construct the exact scope of a terminal dial.
+    #[must_use]
+    pub fn terminal(agent_id: Uuid, workspace_id: Uuid) -> Self {
+        Self {
+            agent_id,
+            workspace_id,
+            service: TERMINAL_DIAL_SERVICE.to_owned(),
+            host: String::new(),
+            port_min: 0,
+            port_max: 0,
+        }
+    }
+
+    /// Construct the exact scope of an agent-local API dial. Like the
+    /// terminal service, this names an in-process local surface rather than
+    /// a caller-selectable host or loopback port.
+    #[must_use]
+    pub fn agent_local_api(agent_id: Uuid, workspace_id: Uuid) -> Self {
+        Self {
+            agent_id,
+            workspace_id,
+            service: AGENT_LOCAL_API_DIAL_SERVICE.to_owned(),
+            host: String::new(),
+            port_min: 0,
+            port_max: 0,
+        }
+    }
+
+    /// Parse a request service into `(family, routing host, port)` without
+    /// making an authorization decision. App and TCP services use
+    /// `{family}:{host}:{port}`; terminal and agent-local services are exact
+    /// names with no host or port. The host is metadata, never a dial target.
+    /// Grammar only: unknown families, missing or non-canonical hosts (empty,
+    /// too long, uppercase, whitespace or control characters), and
+    /// unparsable ports are refused here so no responder ever routes on a
+    /// malformed service name.
+    pub fn parse_service(service: &str) -> Result<(String, String, u16), DialJwtError> {
+        if service == TERMINAL_DIAL_SERVICE || service == AGENT_LOCAL_API_DIAL_SERVICE {
+            return Ok((service.to_owned(), String::new(), 0));
+        }
+        let (family, rest) = service
+            .split_once(':')
+            .ok_or(DialJwtError::BadService(service.to_owned()))?;
+        if family != APP_DIAL_SERVICE && family != TCP_DIAL_SERVICE {
+            return Err(DialJwtError::BadService(service.to_owned()));
+        }
+        let (host, port) = rest
+            .rsplit_once(':')
+            .ok_or(DialJwtError::BadService(service.to_owned()))?;
+        if host.is_empty()
+            || host.len() > 253
+            || host != host.to_ascii_lowercase()
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(DialJwtError::BadService(service.to_owned()));
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| DialJwtError::BadService(service.to_owned()))?;
+        Ok((family.to_owned(), host.to_owned(), port))
+    }
+
+    /// Parse an exact request service into a scope. App/TCP agents always
+    /// connect to loopback, regardless of the routing host text; terminal and
+    /// agent-local services have no routing host.
+    pub fn for_service(
+        agent_id: Uuid,
+        workspace_id: Uuid,
+        service: &str,
+    ) -> Result<Self, DialJwtError> {
+        let (family, host, port) = Self::parse_service(service)?;
+        if family == TERMINAL_DIAL_SERVICE {
+            return Ok(Self::terminal(agent_id, workspace_id));
+        }
+        if family == AGENT_LOCAL_API_DIAL_SERVICE {
+            return Ok(Self::agent_local_api(agent_id, workspace_id));
+        }
+        Self::for_port_range(agent_id, workspace_id, &family, &host, port, port)
+    }
+
+    /// Construct a scoped grant for an exact port or an allowed range. This
+    /// is the entry point a future authenticated CLI port-forward can use;
+    /// it does not consult or require a public port-share row.
+    pub fn for_port_range(
+        agent_id: Uuid,
+        workspace_id: Uuid,
+        service: &str,
+        host: &str,
+        port_min: u16,
+        port_max: u16,
+    ) -> Result<Self, DialJwtError> {
+        let scope = Self {
+            agent_id,
+            workspace_id,
+            service: service.to_owned(),
+            host: host.to_owned(),
+            port_min,
+            port_max,
+        };
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    /// Validate the scope's structural invariants. Unknown services, nil
+    /// identities, reserved ports, non-canonical hosts, and inverted ranges
+    /// are rejected rather than interpreted as wildcards.
+    pub fn validate(&self) -> Result<(), DialJwtError> {
+        if self.agent_id.is_nil() {
+            return Err(DialJwtError::BadAgent);
+        }
+        if self.workspace_id.is_nil() {
+            return Err(DialJwtError::BadWorkspace);
+        }
+        if self.service == TERMINAL_DIAL_SERVICE
+            || self.service == AGENT_LOCAL_API_DIAL_SERVICE
+        {
+            if !self.host.is_empty() || self.port_min != 0 || self.port_max != 0 {
+                return Err(DialJwtError::BadService(self.service.clone()));
+            }
+            return Ok(());
+        }
+        if self.service != APP_DIAL_SERVICE && self.service != TCP_DIAL_SERVICE {
+            return Err(DialJwtError::BadService(self.service.clone()));
+        }
+        if self.host.is_empty()
+            || self.host.len() > 253
+            || self.host != self.host.to_ascii_lowercase()
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(DialJwtError::BadService(self.service.clone()));
+        }
+        if self.port_min < 9 || self.port_max < self.port_min {
+            return Err(DialJwtError::BadPort);
+        }
+        Ok(())
+    }
+
+    /// Check that `requested` is exactly the same resource/service and fits
+    /// inside this grant's port range.
+    pub fn check_allows(&self, requested: &Self) -> Result<(), DialJwtError> {
+        self.validate()?;
+        requested.validate()?;
+        if self.agent_id != requested.agent_id {
+            return Err(DialJwtError::BadAgent);
+        }
+        if self.workspace_id != requested.workspace_id {
+            return Err(DialJwtError::BadWorkspace);
+        }
+        if self.service != requested.service || self.host != requested.host {
+            return Err(DialJwtError::BadService(requested.service.clone()));
+        }
+        if requested.port_min < self.port_min || requested.port_max > self.port_max {
+            return Err(DialJwtError::BadPort);
+        }
+        Ok(())
+    }
+
+    /// Render an exact scope as a dial request service name. Range grants are
+    /// used with a separately supplied exact request service instead.
+    pub fn service_name(&self) -> Result<String, DialJwtError> {
+        self.validate()?;
+        if self.service == TERMINAL_DIAL_SERVICE
+            || self.service == AGENT_LOCAL_API_DIAL_SERVICE
+        {
+            return Ok(self.service.clone());
+        }
+        if self.port_min != self.port_max {
+            return Err(DialJwtError::BadPort);
+        }
+        Ok(format!("{}:{}:{}", self.service, self.host, self.port_min))
+    }
+}
+
+/// The scoped dial grant claim set. `sub` is the authenticated end-user
+/// subject; `scope` binds the target workspace/agent and allowed service and
+/// loopback ports. `jti` is single-use and `exp` is capped by [`DIAL_TTL_MAX`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DialClaims {
     pub iss: String,
     pub aud: String,
     pub sub: Uuid,
+    #[serde(flatten)]
+    pub scope: DialScope,
     pub nonce: String,
     pub jti: String,
     pub iat: i64,
@@ -91,13 +292,13 @@ pub struct DialClaims {
     pub exp: i64,
 }
 
-/// The `HELLO` payload the dialer presents (spec 37 Option A step 2: the
-/// HELLO frame carries the grant bound to the agent). Strict decoding: the
-/// old `{"token":...}` shape and any extra field are refused, not ignored.
+/// The `HELLO` payload the dialer presents. Strict decoding rejects legacy
+/// unscoped credentials and unknown fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HelloDial {
     pub agent_id: Uuid,
+    pub subject: Uuid,
     pub jwt: String,
 }
 
@@ -128,6 +329,26 @@ pub struct Jwks {
     pub issuer: Option<String>,
 }
 
+impl Jwks {
+    /// Merge another key set into this one, de-duplicating by `kid` and
+    /// preferring this document's issuer. Dial-key rotation publishes the
+    /// current and previous epoch's keys together so grants minted before a
+    /// rotation keep verifying during the grace window (HA lane).
+    #[must_use]
+    pub fn merge(&self, other: &Jwks) -> Jwks {
+        let mut keys = self.keys.clone();
+        for key in &other.keys {
+            if !keys.iter().any(|existing| existing.kid == key.kid) {
+                keys.push(key.clone());
+            }
+        }
+        Jwks {
+            keys,
+            issuer: self.issuer.clone().or_else(|| other.issuer.clone()),
+        }
+    }
+}
+
 /// RFC 7638 thumbprint over the alphabetically ordered required members,
 /// computed by hand so the result cannot depend on `serde_json` map ordering.
 fn thumbprint(x_b64: &str, y_b64: &str) -> String {
@@ -155,8 +376,16 @@ pub enum DialJwtError {
     BadAudience(String),
     #[error("bad-issuer: dial grant issuer does not match this deployment")]
     BadIssuer,
-    #[error("bad-subject: dial grant is bound to another agent")]
+    #[error("bad-subject: dial grant is bound to another authenticated subject")]
     BadSubject,
+    #[error("bad-agent: dial grant is bound to another agent")]
+    BadAgent,
+    #[error("bad-workspace: dial grant is bound to another workspace")]
+    BadWorkspace,
+    #[error("bad-service: dial grant service or host is out of scope: {0}")]
+    BadService(String),
+    #[error("bad-port: dial grant port is out of scope")]
+    BadPort,
     #[error("bad-nonce: dial grant nonce does not match this session")]
     BadNonce,
     #[error("replayed: dial grant has already been used")]
@@ -171,20 +400,29 @@ pub struct DialExpectations {
     /// Required `iss` (the deployment's canonical access URL), or `None` to
     /// skip issuer pinning (loopback tests, alias-fronted deployments).
     pub issuer: Option<String>,
-    /// This agent's id; `sub` must equal it.
+    /// Authenticated end-user subject expected for this dial.
     pub subject: Uuid,
+    /// Exact resource/service requested by the dialer. Its port range must be
+    /// contained by the signed grant scope.
+    pub scope: DialScope,
     /// The coordination session nonce, when the accept path can see it.
     pub nonce: Option<String>,
 }
 
 impl DialExpectations {
     #[must_use]
-    pub fn new(subject: Uuid) -> Self {
+    pub fn new(subject: Uuid, scope: DialScope) -> Self {
         Self {
             issuer: None,
             subject,
+            scope,
             nonce: None,
         }
+    }
+
+    #[must_use]
+    pub fn terminal(subject: Uuid, agent_id: Uuid, workspace_id: Uuid) -> Self {
+        Self::new(subject, DialScope::terminal(agent_id, workspace_id))
     }
 }
 
@@ -243,6 +481,29 @@ impl DialSigningKey {
         }
     }
 
+    /// Rebuild a keypair from its PKCS#8 document (SEC1 encoding with the
+    /// public point, exactly what `p256`'s `to_pkcs8_der` emits). This is the
+    /// shared-key path: a deployment that derives the dial key deterministically
+    /// from (root key, epoch) reconstructs the SAME keypair on every replica,
+    /// so every replica's published JWKS is identical and a grant minted on
+    /// one replica verifies against another's keys (HA lane, spec 08's
+    /// multi-replica note in `terminal_auth::authorizer`). Same pinned
+    /// signing algorithm as [`Self::generate`]; a reconstructed key signs
+    /// and publishes byte-identically.
+    ///
+    /// # Errors
+    ///
+    /// [`DialJwtError::Malformed`] when the document does not parse as a
+    /// P-256 keypair.
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self, DialJwtError> {
+        let random = SystemRandom::new();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &random)
+            .map_err(|_| {
+                DialJwtError::Malformed("dial signing key rejected the PKCS#8 document")
+            })?;
+        Ok(Self::from_pair(pair))
+    }
+
     fn coordinates(sec1: &[u8]) -> (String, String) {
         // SEC1 uncompressed: 0x04 || X(32) || Y(32); only X carries the tag.
         let (x, y) = sec1.split_at(33);
@@ -294,11 +555,16 @@ impl DialSigningKey {
         &self,
         issuer: &str,
         subject: Uuid,
+        scope: DialScope,
         nonce: impl Into<String>,
         jti: Uuid,
         now: DateTime<Utc>,
         ttl: Duration,
     ) -> Result<String, DialJwtError> {
+        if subject.is_nil() {
+            return Err(DialJwtError::BadSubject);
+        }
+        scope.validate()?;
         let header = JwsHeader {
             alg: ALGORITHM.to_owned(),
             type_: "JWT".to_owned(),
@@ -309,6 +575,7 @@ impl DialSigningKey {
             iss: issuer.to_owned(),
             aud: AUDIENCE.to_owned(),
             sub: subject,
+            scope,
             nonce: nonce.into(),
             jti: jti.as_hyphenated().to_string(),
             iat,
@@ -408,9 +675,10 @@ pub fn verify_dial_jwt(
     {
         return Err(DialJwtError::BadIssuer);
     }
-    if claims.sub != expected.subject {
+    if claims.sub.is_nil() || claims.sub != expected.subject {
         return Err(DialJwtError::BadSubject);
     }
+    claims.scope.check_allows(&expected.scope)?;
     if let Some(nonce) = &expected.nonce
         && claims.nonce != *nonce
     {
@@ -426,6 +694,25 @@ pub fn verify_dial_jwt(
         return Err(DialJwtError::NotValidYet);
     }
     Ok(claims)
+}
+
+/// Decode the claims of a compact dial JWT **without verifying the
+/// signature**. Server-side bookkeeping only — recording the `jti`/`exp` of
+/// a grant this deployment just minted into the shared replay ledger. This
+/// is never a trust path: acceptance MUST go through [`verify_dial_jwt`].
+///
+/// # Errors
+///
+/// [`DialJwtError::Malformed`] when the token is not a three-segment compact
+/// JWS with a JSON claims segment.
+pub fn decode_claims_unverified(token: &str) -> Result<DialClaims, DialJwtError> {
+    let segments: Vec<&str> = token.split('.').collect();
+    if segments.len() != 3 {
+        return Err(DialJwtError::Malformed("expected three segments"));
+    }
+    let claims_bytes = unb64(segments[1])?;
+    serde_json::from_slice(&claims_bytes)
+        .map_err(|_| DialJwtError::Malformed("claims are not valid JSON"))
 }
 
 /// Single-use guard: accepts a `jti` exactly once. Bounded like a cache: an
@@ -447,6 +734,18 @@ impl JtiSet {
             seen: Mutex::new(HashSet::new()),
             limit: limit.max(1),
         }
+    }
+
+    /// Whether this process has already accepted `jti`. This read-only check
+    /// lets a dial authorizer reject replays before accepting a stream; the
+    /// final handshake must still call [`Self::accept`] atomically.
+    #[must_use]
+    pub fn contains(&self, jti: &str) -> bool {
+        let guard = match self.seen.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.contains(jti)
     }
 
     /// `true` when `jti` has not been seen (and is now recorded), `false`
@@ -472,10 +771,27 @@ mod tests {
         Uuid::parse_str("3f6e8f0c-0000-4000-8000-000000000001").expect("test uuid")
     }
 
+    fn subject() -> Uuid {
+        Uuid::parse_str("3f6e8f0c-0000-4000-8000-000000000002").expect("test uuid")
+    }
+
+    fn workspace() -> Uuid {
+        Uuid::parse_str("3f6e8f0c-0000-4000-8000-000000000003").expect("test uuid")
+    }
+
+    fn scope() -> DialScope {
+        DialScope::terminal(agent(), workspace())
+    }
+
+    fn expectations() -> DialExpectations {
+        DialExpectations::new(subject(), scope())
+    }
+
     fn minted(key: &DialSigningKey, now: DateTime<Utc>) -> String {
         key.sign_dial(
             "https://libre.example.ts.net",
-            agent(),
+            subject(),
+            scope(),
             "nonce-abc",
             Uuid::new_v4(),
             now,
@@ -489,9 +805,11 @@ mod tests {
         let key = DialSigningKey::generate();
         let now = Utc::now();
         let token = minted(&key, now);
-        let claims = verify_dial_jwt(&token, &key.jwks(), &DialExpectations::new(agent()), now)
+        let claims = verify_dial_jwt(&token, &key.jwks(), &expectations(), now)
             .expect("fresh grant verifies");
-        assert_eq!(claims.sub, agent());
+        assert_eq!(claims.sub, subject());
+        assert_eq!(claims.scope.agent_id, agent());
+        assert_eq!(claims.scope.workspace_id, workspace());
         assert_eq!(claims.aud, AUDIENCE);
         assert_eq!(claims.iss, "https://libre.example.ts.net");
         assert_eq!(claims.exp - claims.iat, DIAL_TTL_MAX.num_seconds());
@@ -519,18 +837,13 @@ mod tests {
         sig[0] = if sig[0] == 'A' { 'B' } else { 'A' };
         token.truncate(last + 1);
         token.extend(sig.iter());
-        let error = verify_dial_jwt(&token, &key.jwks(), &DialExpectations::new(agent()), now)
+        let error = verify_dial_jwt(&token, &key.jwks(), &expectations(), now)
             .expect_err("tampered signature must fail");
         assert!(matches!(error, DialJwtError::BadSignature));
 
         let foreign = DialSigningKey::generate();
-        let error = verify_dial_jwt(
-            &minted(&key, now),
-            &foreign.jwks(),
-            &DialExpectations::new(agent()),
-            now,
-        )
-        .expect_err("foreign key set must not know the kid");
+        let error = verify_dial_jwt(&minted(&key, now), &foreign.jwks(), &expectations(), now)
+            .expect_err("foreign key set must not know the kid");
         assert!(matches!(error, DialJwtError::UnknownKey(_)), "{error}");
     }
 
@@ -539,15 +852,18 @@ mod tests {
         let key = DialSigningKey::generate();
         let old = Utc::now() - Duration::seconds(120);
         let token = key
-            .sign_dial("iss", agent(), "n", Uuid::new_v4(), old, DIAL_TTL_MAX)
+            .sign_dial(
+                "iss",
+                subject(),
+                scope(),
+                "n",
+                Uuid::new_v4(),
+                old,
+                DIAL_TTL_MAX,
+            )
             .expect("sign");
-        let error = verify_dial_jwt(
-            &token,
-            &key.jwks(),
-            &DialExpectations::new(agent()),
-            Utc::now(),
-        )
-        .expect_err("120s past a 10s grant must fail");
+        let error = verify_dial_jwt(&token, &key.jwks(), &expectations(), Utc::now())
+            .expect_err("120s past a 10s grant must fail");
         assert!(matches!(error, DialJwtError::Expired));
         assert!(error.to_string().starts_with("expired"));
     }
@@ -558,7 +874,8 @@ mod tests {
         let token = key
             .sign_dial(
                 "iss",
-                agent(),
+                subject(),
+                scope(),
                 "n",
                 Uuid::new_v4(),
                 Utc::now(),
@@ -595,14 +912,15 @@ mod tests {
         // Signature now breaks first; that is the point: claims cannot be
         // edited without detection. To exercise the claim checks themselves,
         // re-sign with a custom claim set via a fresh signature.
-        let error = verify_dial_jwt(&forged, &jwks, &DialExpectations::new(agent()), now)
+        let error = verify_dial_jwt(&forged, &jwks, &expectations(), now)
             .expect_err("edited claims break the signature");
         assert!(matches!(error, DialJwtError::BadSignature));
 
         let signed_other = key
             .sign_dial(
                 "https://other.test",
-                agent(),
+                subject(),
+                scope(),
                 "n",
                 Uuid::new_v4(),
                 now,
@@ -614,7 +932,8 @@ mod tests {
             &jwks,
             &DialExpectations {
                 issuer: Some("https://libre.example.ts.net".to_owned()),
-                subject: agent(),
+                subject: subject(),
+                scope: scope(),
                 nonce: None,
             },
             now,
@@ -625,7 +944,7 @@ mod tests {
         let wrong_subject = verify_dial_jwt(
             &minted(&key, now),
             &jwks,
-            &DialExpectations::new(Uuid::new_v4()),
+            &DialExpectations::new(Uuid::new_v4(), scope()),
             now,
         )
         .expect_err("a grant for another agent must not authenticate me");
@@ -636,13 +955,169 @@ mod tests {
             &jwks,
             &DialExpectations {
                 issuer: None,
-                subject: agent(),
+                subject: subject(),
+                scope: scope(),
                 nonce: Some("different-nonce".to_owned()),
             },
             now,
         )
         .expect_err("nonce binding must hold");
         assert!(matches!(wrong_nonce, DialJwtError::BadNonce));
+    }
+
+    #[test]
+    fn parse_service_enforces_host_grammar_before_any_routing() {
+        // Well-formed request names parse to (family, host, port).
+        assert_eq!(
+            DialScope::parse_service("app.v1:localhost:8080").expect("app parses"),
+            ("app.v1".to_owned(), "localhost".to_owned(), 8080)
+        );
+        assert_eq!(
+            DialScope::parse_service("tcp.v1:ws-agent.apps.libre.dev:12345").expect("tcp parses"),
+            (
+                "tcp.v1".to_owned(),
+                "ws-agent.apps.libre.dev".to_owned(),
+                12345
+            )
+        );
+        // The routing host may carry a host:port authority (path-form
+        // identities); the last segment is always the dial port.
+        assert_eq!(
+            DialScope::parse_service("app.v1:localhost:3001:8080").expect("host:port host parses"),
+            ("app.v1".to_owned(), "localhost:3001".to_owned(), 8080)
+        );
+        assert_eq!(
+            DialScope::parse_service("terminal.v1").expect("terminal parses"),
+            ("terminal.v1".to_owned(), String::new(), 0)
+        );
+        assert_eq!(
+            DialScope::parse_service(AGENT_LOCAL_API_DIAL_SERVICE)
+                .expect("agent-local API parses"),
+            (
+                AGENT_LOCAL_API_DIAL_SERVICE.to_owned(),
+                String::new(),
+                0
+            )
+        );
+        // Grammar failures refuse instead of routing on an empty,
+        // non-canonical, or unknown service.
+        for malformed in [
+            "app.v1::80",
+            "app.v1::",
+            "tcp.v1::80",
+            "app.v1:LocalHost:8080",
+            "app.v1:local host:8080",
+            "app.v1:localhost",
+            "app.v1:localhost:notaport",
+            "app.v1:localhost:70000",
+            "app.v1",
+            "other.v1:localhost:8080",
+            "agent-local.v1:localhost:4",
+            "agent-local.v1:localhost",
+            "term",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    DialScope::parse_service(malformed),
+                    Err(DialJwtError::BadService(_))
+                ),
+                "{malformed} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn scope_binds_subject_workspace_agent_service_and_port_range() {
+        let key = DialSigningKey::generate();
+        let now = Utc::now();
+        let granted = DialScope::for_port_range(
+            agent(),
+            workspace(),
+            TCP_DIAL_SERVICE,
+            "localhost",
+            8000,
+            9000,
+        )
+        .expect("valid range");
+        let token = key
+            .sign_dial(
+                "iss",
+                subject(),
+                granted,
+                "n",
+                Uuid::new_v4(),
+                now,
+                DIAL_TTL_MAX,
+            )
+            .expect("sign");
+        let verify = |scope: DialScope| {
+            verify_dial_jwt(
+                &token,
+                &key.jwks(),
+                &DialExpectations::new(subject(), scope),
+                now,
+            )
+        };
+
+        let allowed = DialScope::for_service(agent(), workspace(), "tcp.v1:localhost:8080")
+            .expect("request scope");
+        assert!(verify(allowed).is_ok(), "an in-range port must verify");
+
+        let wrong_port = DialScope::for_service(agent(), workspace(), "tcp.v1:localhost:9001")
+            .expect("request scope");
+        assert!(matches!(verify(wrong_port), Err(DialJwtError::BadPort)));
+
+        let wrong_host = DialScope::for_service(agent(), workspace(), "tcp.v1:otherhost:8080")
+            .expect("request scope");
+        assert!(matches!(
+            verify(wrong_host),
+            Err(DialJwtError::BadService(_))
+        ));
+
+        let wrong_workspace =
+            DialScope::for_service(agent(), Uuid::new_v4(), "tcp.v1:localhost:8080")
+                .expect("request scope");
+        assert!(matches!(
+            verify(wrong_workspace),
+            Err(DialJwtError::BadWorkspace)
+        ));
+
+        let wrong_agent =
+            DialScope::for_service(Uuid::new_v4(), workspace(), "tcp.v1:localhost:8080")
+                .expect("request scope");
+        assert!(matches!(verify(wrong_agent), Err(DialJwtError::BadAgent)));
+
+        let error = verify_dial_jwt(
+            &token,
+            &key.jwks(),
+            &DialExpectations::new(
+                Uuid::new_v4(),
+                DialScope::for_service(agent(), workspace(), "tcp.v1:localhost:8080")
+                    .expect("request scope"),
+            ),
+            now,
+        )
+        .expect_err("another authenticated user must deny");
+        assert!(matches!(error, DialJwtError::BadSubject));
+    }
+
+    #[test]
+    fn agent_local_api_scope_is_exact_and_cannot_be_repointed() {
+        let scope = DialScope::agent_local_api(agent(), workspace());
+        assert_eq!(scope.service_name().expect("service name"), AGENT_LOCAL_API_DIAL_SERVICE);
+        assert_eq!(
+            DialScope::for_service(agent(), workspace(), AGENT_LOCAL_API_DIAL_SERVICE)
+                .expect("request scope"),
+            scope
+        );
+        let mut with_port = scope.clone();
+        with_port.port_min = 4;
+        with_port.port_max = 4;
+        assert!(matches!(with_port.validate(), Err(DialJwtError::BadService(_))));
+        let mut with_host = scope;
+        with_host.host = "localhost".to_owned();
+        assert!(matches!(with_host.validate(), Err(DialJwtError::BadService(_))));
     }
 
     #[test]
@@ -670,7 +1145,7 @@ mod tests {
             ),
         ];
         for token in malformed_cases {
-            let error = verify_dial_jwt(&token, &jwks, &DialExpectations::new(agent()), now)
+            let error = verify_dial_jwt(&token, &jwks, &expectations(), now)
                 .expect_err("junk must never verify");
             assert!(
                 matches!(
@@ -699,7 +1174,7 @@ mod tests {
     #[test]
     fn hello_payload_is_strict() {
         let decoded: HelloDial = serde_json::from_str(
-            r#"{"agent_id":"3f6e8f0c-0000-4000-8000-000000000001","jwt":"a.b.c"}"#,
+            r#"{"agent_id":"3f6e8f0c-0000-4000-8000-000000000001","subject":"3f6e8f0c-0000-4000-8000-000000000002","jwt":"a.b.c"}"#,
         )
         .expect("hello decodes");
         assert_eq!(decoded.jwt, "a.b.c");
@@ -710,9 +1185,63 @@ mod tests {
         );
         assert!(
             serde_json::from_str::<HelloDial>(
-                r#"{"agent_id":"3f6e8f0c-0000-4000-8000-000000000001","jwt":"a.b.c","token":"x"}"#
+                r#"{"agent_id":"3f6e8f0c-0000-4000-8000-000000000001","subject":"3f6e8f0c-0000-4000-8000-000000000002","jwt":"a.b.c","token":"x"}"#
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn from_pkcs8_round_trips_through_the_pinned_signing_path() {
+        // The HA shared-key path rebuilds one keypair per (root, epoch) from
+        // its PKCS#8 document on every replica. Prove here that a rebuilt key
+        // publishes the SAME kid and its grants verify against the original's
+        // JWKS (and vice versa) - the cross-replica verify property the
+        // shared JWKS relies on.
+        let random = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random)
+            .expect("generation produces a document");
+        let first = DialSigningKey::from_pkcs8(pkcs8.as_ref()).expect("rebuild parses");
+        let second = DialSigningKey::from_pkcs8(pkcs8.as_ref()).expect("rebuild is deterministic");
+        assert_eq!(first.kid(), second.kid(), "rebuilds share the kid");
+        assert_eq!(first.jwk(), second.jwk());
+        let now = Utc::now();
+        let token = minted(&first, now);
+        verify_dial_jwt(&token, &second.jwks(), &expectations(), now)
+            .expect("a grant minted on one replica verifies on another");
+        // Garbage documents are rejected, never accepted with a fresh key.
+        assert!(DialSigningKey::from_pkcs8(&[0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn jwks_merge_unions_by_kid_and_prefers_the_local_issuer() {
+        let current = DialSigningKey::generate();
+        let previous = DialSigningKey::generate();
+        let mut current_doc = current.jwks();
+        current_doc.issuer = Some("https://canonical.example".to_owned());
+        let mut previous_doc = previous.jwks();
+        previous_doc.issuer = Some("https://ignored.example".to_owned());
+        let merged = current_doc.merge(&previous_doc);
+        assert_eq!(merged.keys.len(), 2);
+        assert_eq!(merged.issuer.as_deref(), Some("https://canonical.example"));
+        // Merging the same set again does not duplicate keys.
+        assert_eq!(merged.merge(&current_doc).keys.len(), 2);
+        // Grants from both epochs verify against the merged document.
+        let now = Utc::now();
+        for key in [&current, &previous] {
+            verify_dial_jwt(&minted(key, now), &merged, &expectations(), now)
+                .expect("either epoch's grants verify during grace");
+        }
+    }
+
+    #[test]
+    fn decode_claims_unverified_reads_jti_without_trust() {
+        let key = DialSigningKey::generate();
+        let token = minted(&key, Utc::now());
+        let claims = decode_claims_unverified(&token).expect("minted grants decode");
+        assert_eq!(claims.sub, subject());
+        Uuid::parse_str(&claims.jti).expect("jti is a uuid");
+        assert!(decode_claims_unverified("not.a.jwt").is_err());
+        assert!(decode_claims_unverified("a.!!!!.c").is_err());
     }
 }

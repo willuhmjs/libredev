@@ -5,13 +5,13 @@
 
 use std::time::Duration;
 
-use libredev_mesh::coordinator::Coordinator;
+use libredev_mesh::coordinator::{AllowAllPolicy, Coordinator};
 use libredev_mesh::framing::SUBPROTOCOL;
 use libredev_mesh::protocol as pb;
 use libredev_mesh::ws::{
     CoordinationClient, WssClientTls, generate_session_nonce, serve_bridge, wss_client_config,
 };
-use libredev_mesh::{MeshAddr, Node};
+use libredev_mesh::{InMemoryStore, MeshAddr, Node};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -39,7 +39,7 @@ async fn recv(client: &mut CoordinationClient) -> pb::CoordResponse {
 
 #[tokio::test]
 async fn client_hello_upsert_and_tunnel_ack_over_ws() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let authority = spawn_bridge(coordinator.clone()).await;
     let node = Node::generate().expect("identity");
 

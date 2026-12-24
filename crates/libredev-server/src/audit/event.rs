@@ -135,6 +135,7 @@ pub enum AuditResourceType {
     Group,
     Template,
     TemplateVersion,
+    TemplateDryRun,
     Workspace,
     WorkspaceBuild,
     WorkspaceAgent,
@@ -144,6 +145,7 @@ pub enum AuditResourceType {
     Oauth2App,
     Oauth2AppSecret,
     ProvisionerKey,
+    WorkspaceProxy,
     VaultSecret,
     GitSshKey,
     FavoriteWorkspace,
@@ -153,13 +155,14 @@ pub enum AuditResourceType {
 
 impl AuditResourceType {
     /// Built-in values in wire order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::User,
         Self::Organization,
         Self::OrganizationMember,
         Self::Group,
         Self::Template,
         Self::TemplateVersion,
+        Self::TemplateDryRun,
         Self::Workspace,
         Self::WorkspaceBuild,
         Self::WorkspaceAgent,
@@ -169,6 +172,7 @@ impl AuditResourceType {
         Self::Oauth2App,
         Self::Oauth2AppSecret,
         Self::ProvisionerKey,
+        Self::WorkspaceProxy,
         Self::VaultSecret,
         Self::GitSshKey,
         Self::FavoriteWorkspace,
@@ -184,6 +188,7 @@ impl AuditResourceType {
             Self::Group => "group",
             Self::Template => "template",
             Self::TemplateVersion => "template_version",
+            Self::TemplateDryRun => "template_dry_run",
             Self::Workspace => "workspace",
             Self::WorkspaceBuild => "workspace_build",
             Self::WorkspaceAgent => "workspace_agent",
@@ -193,6 +198,7 @@ impl AuditResourceType {
             Self::Oauth2App => "oauth2_app",
             Self::Oauth2AppSecret => "oauth2_app_secret",
             Self::ProvisionerKey => "provisioner_key",
+            Self::WorkspaceProxy => "workspace_proxy",
             Self::VaultSecret => "vault_secret",
             Self::GitSshKey => "git_ssh_key",
             Self::FavoriteWorkspace => "favorite_workspace",
@@ -941,6 +947,42 @@ mod tests {
                 .expect("deserialize"),
             AuditResourceType::WorkspaceBuild
         );
+    }
+
+    #[test]
+    fn template_dry_run_is_a_first_class_resource_type() {
+        // Promoted out of `Other`: the wire string is stable in both
+        // directions, so rows written before the promotion still resolve.
+        assert_eq!(
+            AuditResourceType::from("template_dry_run"),
+            AuditResourceType::TemplateDryRun
+        );
+        assert_ne!(
+            AuditResourceType::from("template_dry_run"),
+            AuditResourceType::Other("template_dry_run".to_owned())
+        );
+        assert_eq!(
+            AuditResourceType::TemplateDryRun.as_str(),
+            "template_dry_run"
+        );
+        assert_eq!(
+            serde_json::to_value(&AuditResourceType::TemplateDryRun).expect("serialize"),
+            json!("template_dry_run")
+        );
+        assert_eq!(
+            serde_json::from_value::<AuditResourceType>(json!("template_dry_run"))
+                .expect("deserialize"),
+            AuditResourceType::TemplateDryRun
+        );
+        assert!(AuditResourceType::ALL.contains(&AuditResourceType::TemplateDryRun));
+        let mut names = std::collections::BTreeSet::new();
+        for resource in AuditResourceType::ALL {
+            assert!(
+                names.insert(resource.as_str().to_owned()),
+                "duplicate wire name {:?}",
+                resource.as_str()
+            );
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
+use libredev_proto::provisioner::v1 as pb;
 use libredev_server::AppState;
 use libredev_server::authn::AuthService;
 use libredev_server::authn::passwords::{Argon2Params, PasswordHasher};
@@ -27,6 +28,7 @@ use libredev_server::authn::store::{
 };
 use libredev_server::authn::tokens::{self, TokenHasher};
 use libredev_server::templates::{DOCKER_LOCAL_ID, MULTIPART_FIELD, templates_routes};
+use prost::Message;
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
@@ -43,6 +45,8 @@ struct Fixture {
     app: Router,
     /// Session token (full scope) for the org-A member.
     session: String,
+    /// Session token (full scope) for a second org-A member.
+    peer_session: String,
     /// Session token (full scope) for the org-B outsider.
     outsider_session: String,
     /// PAT carrying only `template:manage`.
@@ -54,6 +58,8 @@ struct Fixture {
     config: libredev_config::Deployment,
     #[allow(dead_code)]
     member_id: Uuid,
+    peer_id: Uuid,
+    outsider_id: Uuid,
     org_a: Uuid,
     org_b: Uuid,
 }
@@ -122,6 +128,23 @@ impl Fixture {
             .expect("issue outsider session")
             .token;
 
+        // A same-organization peer is essential for file authorization:
+        // membership alone must not grant another user's source archive.
+        let peer = auth_store
+            .create_user(
+                "peer@example.com",
+                "peer",
+                "not-a-password-hash",
+                Role::Member,
+            )
+            .await
+            .expect("create peer");
+        let peer_session = service
+            .issue_session(&peer, AuthMethod::Password, Amr::PWD, false)
+            .await
+            .expect("issue peer session")
+            .token;
+
         let org_a = Uuid::now_v7();
         let org_b = Uuid::now_v7();
         sqlx::query(
@@ -135,20 +158,25 @@ impl Fixture {
         .expect("seed organizations");
         sqlx::query(
             "INSERT INTO users (id, username, email, status) \
-             VALUES ($1, 'ada', 'ada@example.com', 'active'), ($2, 'bob', 'bob@example.com', 'active')",
+             VALUES ($1, 'ada', 'ada@example.com', 'active'), \
+                    ($2, 'bob', 'bob@example.com', 'active'), \
+                    ($3, 'peer', 'peer@example.com', 'active')",
         )
         .bind(member.id)
         .bind(outsider.id)
+        .bind(peer.id)
         .execute(&pool)
         .await
         .expect("seed users");
         sqlx::query(
-            "INSERT INTO organization_members (user_id, organization_id) VALUES ($1, $2), ($3, $4)",
+            "INSERT INTO organization_members (user_id, organization_id) \
+             VALUES ($1, $2), ($3, $4), ($5, $2)",
         )
         .bind(member.id)
         .bind(org_a)
         .bind(outsider.id)
         .bind(org_b)
+        .bind(peer.id)
         .execute(&pool)
         .await
         .expect("seed memberships");
@@ -177,6 +205,7 @@ impl Fixture {
             pool,
             app,
             session: issued.token,
+            peer_session,
             outsider_session,
             manage_pat,
             bare_pat,
@@ -184,6 +213,8 @@ impl Fixture {
             auth_store,
             config,
             member_id: member.id,
+            peer_id: peer.id,
+            outsider_id: outsider.id,
             org_a,
             org_b,
         })
@@ -285,10 +316,14 @@ impl Fixture {
     }
 
     async fn upload(&self, content: &[u8]) -> (StatusCode, Value) {
+        self.upload_as(&self.session, content).await
+    }
+
+    async fn upload_as(&self, token: &str, content: &[u8]) -> (StatusCode, Value) {
         self.send(
             "POST",
             "/api/v1/files",
-            Some(&self.session),
+            Some(token),
             Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
             multipart_body(Some(MULTIPART_FIELD), content),
         )
@@ -308,11 +343,32 @@ impl Fixture {
         self.ok("POST", "/api/v1/templates", Some(body)).await
     }
 
+    async fn create_template_as(&self, token: &str, body: Value) -> (StatusCode, Value) {
+        self.send(
+            "POST",
+            "/api/v1/templates",
+            Some(token),
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await
+    }
+
     async fn create_version(&self, template_id: &str, body: Value) -> (StatusCode, Value) {
+        self.create_version_as(&self.session, template_id, body)
+            .await
+    }
+
+    async fn create_version_as(
+        &self,
+        token: &str,
+        template_id: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         self.send(
             "POST",
             &format!("/api/v1/templates/{template_id}/versions"),
-            Some(&self.session),
+            Some(token),
             Some("application/json"),
             body.to_string().into_bytes(),
         )
@@ -357,6 +413,31 @@ impl Fixture {
             .execute(&self.pool)
             .await
             .expect("archive version row");
+    }
+
+    async fn grant_template_update(&self, template_id: &str, user_id: Uuid) {
+        self.grant_template_action(template_id, user_id, "update")
+            .await;
+    }
+
+    async fn grant_template_read(&self, template_id: &str, user_id: Uuid) {
+        self.grant_template_action(template_id, user_id, "read")
+            .await;
+    }
+
+    async fn grant_template_action(&self, template_id: &str, user_id: Uuid, action: &str) {
+        let updated = sqlx::query(
+            "UPDATE templates SET user_acl = jsonb_build_object($2::text, jsonb_build_array($3::text)) \
+             WHERE id = $1",
+        )
+        .bind(Uuid::parse_str(template_id).expect("template uuid"))
+        .bind(user_id.to_string())
+        .bind(action)
+        .execute(&self.pool)
+        .await
+        .expect("grant template action")
+        .rows_affected();
+        assert_eq!(updated, 1, "template {template_id}");
     }
 
     /// The job row correlated through the input envelope's version id.
@@ -420,6 +501,39 @@ fn starter_archive() -> Vec<u8> {
         ("libredev.yaml", b"version: 1\n"),
         ("main.tf", b"resource \"libredev_agent\" \"a\" {}\n"),
         ("README.md", b"# Golden\n"),
+    ])
+}
+
+fn stored_messages<T: Message>(messages: &[T]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    for message in messages {
+        let bytes = message.encode_to_vec();
+        encoded.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("message length")
+                .to_be_bytes(),
+        );
+        encoded.extend_from_slice(&bytes);
+    }
+    encoded
+}
+
+fn classic_schema() -> Vec<u8> {
+    stored_messages(&[
+        pb::TemplateVariable {
+            name: "image".to_owned(),
+            description: "Container image".to_owned(),
+            r#type: "string".to_owned(),
+            default_value: "alpine".to_owned(),
+            ..Default::default()
+        },
+        pb::TemplateVariable {
+            name: "token".to_owned(),
+            r#type: "string".to_owned(),
+            required: true,
+            sensitive: true,
+            ..Default::default()
+        },
     ])
 }
 
@@ -558,7 +672,7 @@ async fn version_creation_enqueues_the_import_job() {
     assert_eq!(input["provisioner"], "terraform");
     assert_eq!(input["parameter_values"][0]["name"], "image");
     let tags: Value = job.get("tags");
-    assert_eq!(tags, json!({}));
+    assert_eq!(tags, json!({"scope": "organization", "owner": ""}));
 
     // The version row keeps the durable content-addressed link (0005).
     let source_file_id: Option<String> =
@@ -1295,6 +1409,477 @@ async fn embedded_examples_are_listed_and_pushable() {
         .create_version(&template_id, json!({ "example_id": "nope" }))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    fixture.finish().await;
+}
+
+/// Classic variable/source editing reads the same prost payloads and source
+/// files as the real provisioner flow, redacts secrets, enforces manage
+/// scope, and inherits explicit values into a new same-template version.
+#[tokio::test]
+async fn classic_variable_and_source_editing_use_the_sql_import_store() {
+    let Some(fixture) = Fixture::start("tpl_classic_editing", Role::Member).await else {
+        return;
+    };
+    let file = fixture.upload_ok(&starter_archive()).await;
+    let template = fixture
+        .create_template(json!({ "name": "classic-editing" }))
+        .await;
+    let template_id = template["id"].as_str().expect("id").to_owned();
+    let first = fixture
+        .create_version_ok(
+            &template_id,
+            json!({
+                "file_id": file["id"],
+                "name": "v1",
+                "variable_values": {"image": "alpine", "token": "secret"}
+            }),
+        )
+        .await;
+    let first_id = first["id"].as_str().expect("id").to_owned();
+    fixture.complete_job_for_version(&first_id).await;
+    sqlx::query(
+        "UPDATE provisioner_jobs SET template_variables = $2 \
+         WHERE id = (SELECT import_job_id FROM template_versions WHERE id = $1)",
+    )
+    .bind(Uuid::parse_str(&first_id).expect("version uuid"))
+    .bind(classic_schema())
+    .execute(&fixture.pool)
+    .await
+    .expect("store classic schema");
+
+    let variables_path = format!("/api/v1/templates/{template_id}/versions/{first_id}/variables");
+    let (status, variables) = fixture
+        .send(
+            "GET",
+            &variables_path,
+            Some(&fixture.session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{variables}");
+    assert_eq!(variables[0]["name"], "image");
+    assert_eq!(variables[0]["value"], "alpine");
+    assert_eq!(variables[1]["value"], "*redacted*");
+    assert_eq!(variables[1]["has_value"], true);
+
+    let (status, body) = fixture
+        .send(
+            "GET",
+            &variables_path,
+            Some(&fixture.bare_pat),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = fixture
+        .send(
+            "GET",
+            &variables_path,
+            Some(&fixture.outsider_session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let source_path = format!("/api/v1/templates/{template_id}/versions/{first_id}/source");
+    let (status, source) = fixture
+        .send(
+            "GET",
+            &source_path,
+            Some(&fixture.session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{source}");
+    assert_eq!(source["files"].as_array().map(Vec::len), Some(3));
+    assert_eq!(source["files"][0]["path"], "libredev.yaml");
+    assert_eq!(source["files"][2]["content"], "# Golden\n");
+
+    let second = fixture
+        .create_version_ok(
+            &template_id,
+            json!({
+                "file_id": file["id"],
+                "name": "v2",
+                "inherit_variables_from_version_id": first_id,
+                "variable_values": {"image": "debian"}
+            }),
+        )
+        .await;
+    let second_id = second["id"].as_str().expect("id").to_owned();
+    fixture.complete_job_for_version(&second_id).await;
+    sqlx::query(
+        "UPDATE provisioner_jobs SET template_variables = $2 \
+         WHERE id = (SELECT import_job_id FROM template_versions WHERE id = $1)",
+    )
+    .bind(Uuid::parse_str(&second_id).expect("version uuid"))
+    .bind(classic_schema())
+    .execute(&fixture.pool)
+    .await
+    .expect("store second classic schema");
+    let (status, variables) = fixture
+        .send(
+            "GET",
+            &format!("/api/v1/templates/{template_id}/versions/{second_id}/variables"),
+            Some(&fixture.session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{variables}");
+    assert_eq!(variables[0]["value"], "debian");
+    assert_eq!(variables[1]["has_value"], true, "sensitive value inherited");
+    assert_eq!(variables[1]["value"], "*redacted*");
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn file_deduplication_is_scoped_to_the_creator() {
+    let Some(fixture) = Fixture::start("tpl_file_creator_dedup", Role::Member).await else {
+        return;
+    };
+    let archive = starter_archive();
+
+    let (status, first) = fixture.upload(&archive).await;
+    assert_eq!(status, StatusCode::CREATED, "first upload: {first}");
+    let (status, same_creator) = fixture.upload(&archive).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "same creator dedupe: {same_creator}"
+    );
+    assert_eq!(same_creator["id"], first["id"]);
+
+    let (status, peer) = fixture.upload_as(&fixture.peer_session, &archive).await;
+    assert_eq!(status, StatusCode::CREATED, "peer upload: {peer}");
+    assert_ne!(
+        peer["id"], first["id"],
+        "another creator gets a distinct row"
+    );
+    let (status, peer_again) = fixture.upload_as(&fixture.peer_session, &archive).await;
+    assert_eq!(status, StatusCode::OK, "peer dedupe: {peer_again}");
+    assert_eq!(peer_again["id"], peer["id"]);
+
+    let hash = first["hash"].as_str().expect("hash");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE hash = $1 AND kind = 0")
+        .bind(hash)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("count creator files");
+    assert_eq!(rows, 2, "one row per creator, not one global row");
+
+    fixture.finish().await;
+}
+
+async fn raw_file_response(
+    fixture: &Fixture,
+    token: &str,
+    file_id: &str,
+) -> (StatusCode, String, Vec<u8>) {
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/files/{file_id}").as_str())
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("body")
+        .to_vec();
+    (status, content_type, bytes)
+}
+
+#[tokio::test]
+async fn raw_file_download_is_exact_and_creator_or_template_update_authorized() {
+    let Some(fixture) = Fixture::start("tpl_raw_file_download", Role::Member).await else {
+        return;
+    };
+    let archive = starter_archive();
+    let file = fixture.upload_ok(&archive).await;
+    let file_id = file["id"].as_str().expect("file id").to_owned();
+
+    let (status, content_type, bytes) =
+        raw_file_response(&fixture, &fixture.session, &file_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type, "application/octet-stream");
+    assert_eq!(
+        bytes, archive,
+        "download must not rebuild or normalize bytes"
+    );
+    let (status, body) = fixture
+        .send(
+            "GET",
+            &format!("/api/v1/files/{file_id}?format=zip"),
+            Some(&fixture.session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, _, _) = raw_file_response(&fixture, &fixture.peer_session, &file_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "membership alone is not file access"
+    );
+    let (status, _, _) = raw_file_response(&fixture, &fixture.outsider_session, &file_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = raw_file_response(&fixture, &fixture.session, "not-a-uuid").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = raw_file_response(&fixture, &fixture.bare_pat, &file_id).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "read scope is required");
+
+    let template = fixture
+        .create_template(json!({ "name": "raw-download" }))
+        .await;
+    let template_id = template["id"].as_str().expect("template id").to_owned();
+    fixture
+        .create_version_ok(
+            &template_id,
+            json!({ "file_id": file_id.clone(), "name": "v1" }),
+        )
+        .await;
+
+    fixture
+        .grant_template_read(&template_id, fixture.peer_id)
+        .await;
+    let (status, _, _) = raw_file_response(&fixture, &fixture.peer_session, &file_id).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "template read is not update access"
+    );
+    fixture
+        .grant_template_update(&template_id, fixture.peer_id)
+        .await;
+    let (status, _, bytes) = raw_file_response(&fixture, &fixture.peer_session, &file_id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, archive);
+
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn file_import_and_source_read_require_creator_or_source_template_update() {
+    let Some(fixture) = Fixture::start("tpl_file_authz", Role::Member).await else {
+        return;
+    };
+    let archive = starter_archive();
+    let file = fixture.upload_ok(&archive).await;
+    let file_id = file["id"].as_str().expect("file id").to_owned();
+
+    let owner_template = fixture
+        .create_template(json!({ "name": "source-owner" }))
+        .await;
+    let owner_template_id = owner_template["id"]
+        .as_str()
+        .expect("template id")
+        .to_owned();
+    let (status, peer_template) = fixture
+        .create_template_as(
+            &fixture.peer_session,
+            json!({ "name": "peer-target", "organization_name": "alpha" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "peer template: {peer_template}"
+    );
+    let peer_template_id = peer_template["id"]
+        .as_str()
+        .expect("template id")
+        .to_owned();
+    let (status, outsider_template) = fixture
+        .create_template_as(
+            &fixture.outsider_session,
+            json!({ "name": "outsider-target", "organization_name": "beta" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "outsider template: {outsider_template}"
+    );
+    let outsider_template_id = outsider_template["id"]
+        .as_str()
+        .expect("template id")
+        .to_owned();
+
+    // Before any version uses the file, neither another user nor another
+    // organization can import it merely by guessing its ID.
+    let (status, body) = fixture
+        .create_version_as(
+            &fixture.peer_session,
+            &peer_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "peer-before" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "cross-user import: {body}");
+    let (status, body) = fixture
+        .create_version_as(
+            &fixture.outsider_session,
+            &outsider_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "outsider-before" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "cross-org import: {body}");
+
+    // The peer can still use identical content through their own creator-
+    // owned row; denial of the original ID must not become a content ban.
+    let (status, peer_own_file) = fixture.upload_as(&fixture.peer_session, &archive).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "peer own upload: {peer_own_file}"
+    );
+    assert_ne!(peer_own_file["id"], file["id"]);
+    let (status, peer_own_version) = fixture
+        .create_version_as(
+            &fixture.peer_session,
+            &peer_template_id,
+            json!({ "file_id": peer_own_file["id"], "name": "peer-own" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "peer own import: {peer_own_version}"
+    );
+
+    let owner_version = fixture
+        .create_version_ok(
+            &owner_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "v1" }),
+        )
+        .await;
+    let owner_version_id = owner_version["id"].as_str().expect("version id").to_owned();
+    let source_path =
+        format!("/api/v1/templates/{owner_template_id}/versions/{owner_version_id}/source");
+
+    // Read-only sharing is not update authority and must not unlock either
+    // operation, even though the peer belongs to the same organization.
+    fixture
+        .grant_template_read(&owner_template_id, fixture.peer_id)
+        .await;
+
+    // The source-template association does not weaken the rule: same-org
+    // membership and cross-org membership are both insufficient by themselves.
+    let (status, body) = fixture
+        .create_version_as(
+            &fixture.peer_session,
+            &peer_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "peer-still-denied" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "associated cross-user import: {body}"
+    );
+    let (status, body) = fixture
+        .create_version_as(
+            &fixture.outsider_session,
+            &outsider_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "outsider-still-denied" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "associated cross-org import: {body}"
+    );
+    for (label, token) in [
+        ("peer", fixture.peer_session.as_str()),
+        ("outsider", fixture.outsider_session.as_str()),
+    ] {
+        let (status, body) = fixture
+            .send("GET", &source_path, Some(token), None, Vec::new())
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{label} source read: {body}");
+    }
+
+    // A cross-org ACL row is not a membership grant and must not become a
+    // back door around the organization boundary.
+    fixture
+        .grant_template_update(&owner_template_id, fixture.outsider_id)
+        .await;
+    let (status, body) = fixture
+        .create_version_as(
+            &fixture.outsider_session,
+            &outsider_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "outsider-with-acl" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-org ACL bypass: {body}"
+    );
+
+    // Update access to a template already using the file is the explicit
+    // fallback for both import and stored-source reads.
+    fixture
+        .grant_template_update(&owner_template_id, fixture.peer_id)
+        .await;
+    let (status, peer_version) = fixture
+        .create_version_as(
+            &fixture.peer_session,
+            &peer_template_id,
+            json!({ "file_id": file_id.as_str(), "name": "peer-allowed" }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "update fallback import: {peer_version}"
+    );
+    let (status, source) = fixture
+        .send(
+            "GET",
+            &source_path,
+            Some(&fixture.peer_session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "update fallback source read: {source}"
+    );
+    assert_eq!(source["source_file_id"], file_id);
+
+    // The creator retains the original path as well.
+    let (status, source) = fixture
+        .send(
+            "GET",
+            &source_path,
+            Some(&fixture.session),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "creator source read: {source}");
 
     fixture.finish().await;
 }

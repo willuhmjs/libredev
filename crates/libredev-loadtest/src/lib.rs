@@ -24,6 +24,7 @@
 
 pub mod config;
 pub mod driver;
+pub mod fleet;
 pub mod metrics;
 pub mod report;
 pub mod run;

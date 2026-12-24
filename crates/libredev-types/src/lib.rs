@@ -26,21 +26,37 @@ pub mod audit;
 pub mod auth;
 pub mod buildinfo;
 pub mod builds;
+pub mod coder_agents;
 pub mod common;
+pub mod deployment;
+// Dotfiles server-route lane (reports/dotfiles-server-route.md): shared DTOs
+// for GET/PUT /users/me/dotfiles, pinned to the completed site client and CLI
+// state file; registration only, no re-export churn beyond the wildcard below.
+pub mod dotfiles;
 pub mod edges;
+pub mod external_auth;
 pub mod groups;
 pub mod health;
 pub mod jobs;
 pub mod notifications;
+pub mod oidc_claims;
+pub mod oauth2;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 pub mod organizations;
+pub mod port_shares;
 pub mod provisioners;
 pub mod quotas;
 pub mod resources;
+pub mod template_extra;
+// Template-ACL principal discovery lane (reports/template-acl-principal-discovery.md):
+// registration only, no re-export churn — consumers address these through
+// the module path, matching the operational-SDK-family style below.
+pub mod template_principals;
 pub mod templates;
 pub mod users;
 pub mod vault;
+pub mod workspace_operations;
 
 pub use agents::*;
 pub use apps::*;
@@ -48,23 +64,52 @@ pub use audit::*;
 pub use auth::*;
 pub use buildinfo::*;
 pub use builds::*;
+pub use coder_agents::*;
 pub use common::*;
+pub use deployment::*;
+pub use dotfiles::*;
 pub use edges::*;
+pub use external_auth::*;
 pub use groups::*;
 pub use health::*;
 pub use jobs::*;
 pub use notifications::*;
+pub use oidc_claims::*;
+pub use oauth2::*;
 #[cfg(feature = "utoipa")]
 pub use openapi::ApiDoc;
 pub use organizations::*;
+pub use port_shares::*;
 pub use provisioners::*;
 pub use quotas::*;
 pub use resources::*;
+pub use template_extra::*;
 pub use templates::*;
 pub use users::*;
 pub use vault::*;
+pub use workspace_operations::*;
+pub use workspace_proxies::*;
 pub use workspaces::*;
+pub mod workspace_proxies;
 pub mod workspaces;
+// Operational SDK families lane (reports/operational-sdk-families-lane.md):
+// registration only, no re-export churn — consumers address these through
+// their module paths.
+pub mod account;
+pub mod connectionlog;
+pub mod insights;
+pub mod sharing_policy;
+// Mounted domain SDK modules lane (reports/domain-sdk-modules-account-recovery.md):
+// same registration-only style for the apps-management, firewall, web-push,
+// and token-key-rotation wire DTOs.
+pub mod firewall;
+pub mod rotation;
+pub mod webpush;
+// Runtime profile collection lane (reports/runtime-profile-collection.md):
+// registration only, no re-export churn — consumers address these through
+// the module path, matching the operational-SDK-family style above. The
+// exact OpenAPI schema registration is left to the surface owner.
+pub mod profiling;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

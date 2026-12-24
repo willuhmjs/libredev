@@ -7,16 +7,27 @@
 //! `validate_ack` treats any other shape as a protocol violation and stops
 //! shipping logs. Divergent sequences (replay overlap after a server restart
 //! that lost the in-memory high-water, or a gap) are stored and warned about
-//! rather than rejected: the storage table is UNLOGGED best-effort output,
-//! and a redial cannot repair sequence state the agent also forgot.
+//! rather than rejected: duplicate lines are the honest failure of an
+//! at-least-once log pipe, while a 400 would stall the journal forever.
+//! Since migration 0047 the storage table is LOGGED, so rows also survive a
+//! crash/restart; the in-memory high-water is still per-process, which is
+//! exactly the overlap this warn-and-store path covers.
 //!
 //! `logs_overflowed` mirrors the reference server's stored-bytes cap: once
 //! the agent's stored log total passes the configured limit the agent stops
-//! enqueueing new output (spec 07 "Script logs").
+//! enqueueing new output (spec 07 "Script logs"). That cap is a live,
+//! per-agent write-pressure signal and nothing more: it never deletes
+//! history. Fleet-wide historical cleanup is a separate, explicitly opt-in
+//! mechanism ([`super::log_retention`]) driven by age, liveness, and
+//! build-supersession rules — never by these byte totals. The append path
+//! keeps returning the true stored total even when retention is enabled, so
+//! the overflow signal stays honest as a purge shrinks the basis; and an
+//! agent over the cap is still never purged *because of* the cap.
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
+use chrono::Utc;
 use libredev_agent_api::{
     LogBatchRequest, LogBatchResponse, LogLevel, LogSource, LogSourcesResponse,
 };
@@ -163,9 +174,12 @@ pub(super) async fn append_logs(
         );
     }
 
+    let mut tx = db.begin().await.map_err(internal)?;
+
     if !req.logs.is_empty() {
         let mut builder = QueryBuilder::new(
-            "INSERT INTO workspace_agent_logs (agent_id, created_at, level, output) ",
+            "INSERT INTO workspace_agent_logs \
+             (agent_id, created_at, level, output, log_source_id) ",
         );
         builder.push_values(req.logs.iter(), |mut values, entry| {
             values
@@ -173,10 +187,42 @@ pub(super) async fn append_logs(
                 .push_bind(entry.created_at)
                 .push_bind(level_name(entry.level))
                 .push_unseparated("::log_level")
-                .push_bind(&entry.output);
+                .push_bind(&entry.output)
+                .push_bind(source_id);
         });
-        builder.build().execute(db).await.map_err(internal)?;
+        builder.build().execute(&mut *tx).await.map_err(internal)?;
     }
+
+    // Follow-wake (spec 21 section 2.1 rule 3): commit-atomic NOTIFY plus
+    // local fanout ride the insert transaction, so a follower never
+    // subscribes into a gap between commit and wake. Payload is the
+    // created-at floor the topic contract carries; watchers refetch by
+    // row-id cursor regardless (rule 1).
+    if !req.logs.is_empty() {
+        let payload = serde_json::json!({ "created_after": Utc::now().to_rfc3339() })
+            .to_string()
+            .into_bytes();
+        crate::realtime::wake::publish_in_tx(
+            &mut tx,
+            &crate::realtime::topic::Topic::agent_logs(agent_id),
+            &payload,
+        )
+        .await
+        .map_err(internal)?;
+    }
+
+    tx.commit().await.map_err(internal)?;
+    if !req.logs.is_empty() {
+        // This call owns the commit: re-wake locally afterwards so local
+        // followers see the batch even without the PgListen backend
+        // (wake.rs ordering caveat).
+        crate::realtime::wake::publish_local(
+            &crate::realtime::topic::Topic::agent_logs(agent_id),
+            b"",
+        )
+        .await;
+    }
+
     service.advance_log_seq(
         agent_id,
         source_id,
@@ -184,6 +230,9 @@ pub(super) async fn append_logs(
     );
 
     let logs_length = agent_log_bytes(db, agent_id).await?;
+    // Live per-agent overflow basis, deliberately independent of fleet
+    // retention (`log_retention`): this byte total answers `logs_overflowed`
+    // only, and no retention state feeds the comparison.
     Ok(Json(LogBatchResponse {
         accepted: req.seq_len,
         next_seq: req.seq_from.saturating_add(req.seq_len),

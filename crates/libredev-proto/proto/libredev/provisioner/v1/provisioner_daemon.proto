@@ -3,6 +3,7 @@ syntax = "proto3";
 package libredev.provisioner.v1;
 
 import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
 
 // Identity and version arrive as gRPC metadata on every RPC (see the Auth
 // handshake in spec 06); nothing in-band is trusted for identity.
@@ -45,6 +46,9 @@ message AcquiredJob {
   string user_name = 4;
   bytes template_source_archive = 5;    // tar; for template_import/dry_run
   map<string, string> trace_metadata = 6;
+  // Resolved immediately before delivery by the control plane. These tokens
+  // are never written to the stored job payload or template source archive.
+  repeated ExternalAuthProvider external_auth_providers = 10;
   oneof type {
     WorkspaceBuildJob workspace_build = 7;
     TemplateImportJob template_import = 8;
@@ -62,6 +66,20 @@ message WorkspaceBuildJob {
   bytes state = 7;                      // prior terraform state bytes
   LogLevel log_level = 8;
   repeated VariableValue previous_parameter_values = 9;
+  // Provider IDs declared by the exact template version. Access tokens are
+  // resolved at claim time and travel only on AcquiredJob, never in this
+  // stored payload.
+  repeated ExternalAuthProviderResource external_auth_providers = 10;
+}
+
+message ExternalAuthProviderResource {
+  string id = 1;
+  bool optional = 2;
+}
+
+message ExternalAuthProvider {
+  string id = 1;
+  string access_token = 2;
 }
 
 message TemplateImportJob {
@@ -236,6 +254,19 @@ message Resource {
   string instance_type = 5;
   string arch = 6;
   double daily_cost = 7;
+  // Dashboard metadata declared by coder_metadata/libredev_metadata. Values
+  // remain in the provisioner payload; the dashboard masks sensitive entries.
+  repeated ResourceMetadata metadata = 8;
+  bool hide = 9;
+  string icon = 10;
+  string module_path = 11;
+}
+
+message ResourceMetadata {
+  string key = 1;
+  string value = 2;
+  bool sensitive = 3;
+  bool is_null = 4;
 }
 
 message Agent {
@@ -247,6 +278,37 @@ message Agent {
   repeated App apps = 6;
   repeated Script scripts = 7;
   repeated string display_apps = 8;
+  // Agent attributes are kept separate from authentication material. The
+  // agent token is deliberately not part of this message.
+  map<string, string> env = 9;
+  repeated AgentMetadata metadata = 10;
+  // Metadata resources targeting the agent are carried alongside its
+  // collectors so the build projection can expose them on the agent resource.
+  repeated ResourceMetadata resource_metadata = 11;
+  repeated Env extra_envs = 12;
+  string name = 13;
+}
+
+message AgentMetadata {
+  string key = 1;
+  string display_name = 2;
+  string script = 3;
+  // The Terraform provider declares these durations in seconds.
+  int64 interval_seconds = 4;
+  int64 timeout_seconds = 5;
+  int64 order = 6;
+  // Reference-compatible aliases. New Libredev provisioners populate both
+  // spellings; readers accept either and prefer the explicit _seconds fields.
+  int64 interval = 7;
+  int64 timeout = 8;
+}
+
+message Env {
+  string name = 1;
+  string value = 2;
+  // replace (the default), append, prepend, or error. Direct agent env entries
+  // override the merged extra-env result during control-plane projection.
+  string merge_strategy = 3;
 }
 
 message App {
@@ -259,6 +321,24 @@ message App {
   bool external = 7;
   bool subdomain = 8;
   string share_level = 9;
+  // Healthcheck declaration. Empty healthcheck_url means the app declares
+  // no healthcheck (health stays `disabled` and the agent never probes).
+  // The interval travels in whole milliseconds; the threshold is the
+  // consecutive-failure count that flips the app to unhealthy.
+  string healthcheck_url = 10;
+  int64 healthcheck_interval_ms = 11;
+  int32 healthcheck_threshold = 12;
+  // Headers the healthcheck probe sends, carried through so the
+  // declaration survives projection (workspace_apps.headers).
+  map<string, string> healthcheck_headers = 13;
+  // Dashboard presentation: tile group label, display order (lowest
+  // first), open mode (tab, window, or slim_window), hidden tiles, and
+  // the hover tooltip.
+  string group = 14;
+  int64 order = 15;
+  string open_in = 16;
+  bool hidden = 17;
+  string tooltip = 18;
 }
 
 message Script {
@@ -268,14 +348,46 @@ message Script {
   string log_file_path = 4;
   string run_as = 5;
   int64 timeout_seconds = 6;
+  // start_on_login is the original field name for start_blocks_login. Keep it
+  // for wire compatibility with older provisioners.
   bool start_on_login = 7;
+  string script = 8;
+  string cron = 9;
+  bool run_on_start = 10;
+  bool run_on_stop = 11;
+  // Empty only for legacy startup/shutdown scripts synthesized from agent
+  // attributes. Modern coder_script/libredev_script entries use their full
+  // Terraform address so dependency edges remain stable across modules.
+  string resource_address = 12;
+  repeated ScriptDependency dependencies = 13;
+  // Reference-compatible aliases for the original Libredev field names.
+  bool start_blocks_login = 14;
+  string log_path = 15;
+}
+
+message ScriptDependency {
+  string prerequisite_resource_address = 1;
+  ScriptDependencyRequirement requirement = 2;
+}
+
+enum ScriptDependencyRequirement {
+  SCRIPT_DEPENDENCY_REQUIREMENT_UNSPECIFIED = 0;
+  SCRIPT_DEPENDENCY_REQUIREMENT_SUCCESS = 1;
+  SCRIPT_DEPENDENCY_REQUIREMENT_COMPLETION = 2;
 }
 
 message Timing {
+  // Original duration-only fields remain for compatibility with older
+  // provisioners. New producers populate the absolute range and display
+  // fields below so the control plane can render a real timeline.
   string stage = 1;
   string action = 2;
   string section = 3;
   int64 duration_ms = 4;
+  google.protobuf.Timestamp start = 5;
+  google.protobuf.Timestamp end = 6;
+  string source = 7;
+  string resource = 8;
 }
 
 message Module {
@@ -293,6 +405,20 @@ message ResourceReplacement {
 message Preset {
   string name = 1;
   repeated VariableValue parameters = 2;
+  // Declaration metadata captured at import from the
+  // `libredev_workspace_preset` data source (spec 20 section 5.5).
+  string description = 3;
+  string icon = 4;
+  // True on the preset create forms preselect. The import graph rejects
+  // more than one default per template version.
+  bool default = 5;
+  // Prebuild pool declaration; instances == 0 means no pool.
+  int32 desired_instances = 6;
+  // Unpicked ready-instance lifetime as a duration string (for example
+  // "30m"); empty or "never" means the instances do not expire.
+  string prebuild_expiration_policy = 7;
+  // Cron expression restricting pool refills; empty means always.
+  string prebuild_scheduling = 8;
 }
 
 message RichParameter {

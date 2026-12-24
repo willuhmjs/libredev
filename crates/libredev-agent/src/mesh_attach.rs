@@ -28,6 +28,16 @@
 //! The module stays default-off: nothing here runs unless
 //! `LIBREDEV_AGENT_MESH` is set explicitly ([`AgentConfig::mesh_enabled`]).
 //!
+//! Every inbound dial must carry a scoped one-time grant binding the
+//! authenticated subject, manifest workspace/agent, service/host, and allowed
+//! loopback ports. Terminal grants are verified again in HELLO. App, SSH,
+//! future `tcp.v1` forwarding, and `agent-local.v1` grants are consumed at
+//! outer acceptance before any loopback connection; unknown services and
+//! out-of-scope ports deny. The `agent-local.v1` family carries no host or
+//! port anywhere: its handler ([`crate::agent_local_bridge`]) answers only
+//! from the agent's own `<state_dir>/agent.sock` local API socket, so no
+//! dialer can repoint it at another target.
+//!
 //! Deferred by design (integration gaps, not silent omissions): relay-routed
 //! data channels need a relay client the agent does not depend on yet (the
 //! relay JWT mint path is `POST /api/v1/mesh/relay-token`, spec 31 F3, whose
@@ -39,24 +49,31 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use libredev_mesh::protocol as pb;
 use libredev_mesh::ws::{CoordinationClient, coordinate_url, generate_session_nonce};
 use libredev_mesh::{
-    DialError, DialHandler, DialHost, DialRejectCode, IncomingDial, Node, TERMINAL_SERVICE,
-    TcpStreamListener,
+    AGENT_LOCAL_API_SERVICE, DialAuthorizer, DialError, DialHandler, DialHost, DialRejectCode,
+    DialRequest, IncomingDial, Node, TERMINAL_SERVICE, TcpStreamListener,
 };
+use libredev_mesh_proto::dial::{DialScope, HelloDial};
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::watch,
+};
 use uuid::Uuid;
 
 use crate::{
+    agent_local_bridge::AgentLocalBridge,
     backoff::ReconnectBackoff,
     config::AgentConfig,
-    mesh::{MeshAcceptor, MeshError},
+    mesh::{DialVerifier, MeshAcceptor, MeshError},
+    stats::StatsCounters,
 };
 
 /// Idle budget on the coordinate stream before a keepalive ping is sent;
@@ -71,6 +88,8 @@ const ATTACH_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum AttachError {
     #[error("manifest agent_id {0:?} is not a UUID; mesh attach refuses")]
     InvalidAgentId(String),
+    #[error("manifest workspace_id {0:?} is not a UUID; mesh attach refuses")]
+    InvalidWorkspaceId(String),
     #[error("mesh listen address {0:?} is invalid")]
     InvalidListen(String),
     #[error("mesh identity could not be loaded or created: {0}")]
@@ -151,7 +170,8 @@ impl std::fmt::Debug for MeshAttachment {
 impl MeshAttachment {
     /// Prepare (does not yet connect): validate ids, load or create the
     /// node key bound to `agent_id`, bind the dial listener, and register
-    /// the terminal service on the dial host.
+    /// the terminal, loopback app/SSH/forward, and `agent-local.v1` debug-log
+    /// services on the dial host.
     ///
     /// # Errors
     ///
@@ -160,14 +180,18 @@ impl MeshAttachment {
     pub fn prepare(
         cfg: &AgentConfig,
         agent_id: &str,
+        workspace_id: &str,
         disable_direct_connections: bool,
         acceptor: MeshAcceptor,
+        stats_counters: Arc<StatsCounters>,
     ) -> Result<Self, AttachError> {
         let agent_uuid = Uuid::parse_str(agent_id.trim())
             .map_err(|_| AttachError::InvalidAgentId(agent_id.to_owned()))?;
-        // Spec 37: dial grants must name this exact agent as `sub`; until
-        // bound, the verifier refuses every grant.
-        acceptor.bind_dial_identity(agent_uuid);
+        let workspace_uuid = Uuid::parse_str(workspace_id.trim())
+            .map_err(|_| AttachError::InvalidWorkspaceId(workspace_id.to_owned()))?;
+        // Every grant must name both manifest identities; until bound, the
+        // verifier refuses everything.
+        acceptor.bind_dial_identity(agent_uuid, workspace_uuid);
         let listen: SocketAddr = cfg
             .mesh_listen
             .parse()
@@ -190,15 +214,26 @@ impl MeshAttachment {
             key_path = %key_path.display(),
             "mesh node identity ready; agent_id and mesh node_id are one identity (spec 37)",
         );
-        let dial_host = Arc::new(DialHost::new(
-            identity.node_id(),
-            Arc::new(RoutingDialHandler {
-                terminal: TerminalDialHandler {
-                    acceptor: acceptor.clone(),
-                },
-                app: AppDialHandler,
-            }) as Arc<dyn DialHandler>,
-        ));
+        let dial_host = Arc::new(
+            DialHost::new(
+                identity.node_id(),
+                Arc::new(RoutingDialHandler {
+                    terminal: TerminalDialHandler {
+                        acceptor: acceptor.clone(),
+                    },
+                    app: AppDialHandler {
+                        counters: stats_counters,
+                    },
+                    // Fixed path: the agent's own local API socket for this
+                    // epoch's state dir. No dial or request byte selects it.
+                    local: AgentLocalBridge::for_state_dir(&cfg.state_dir),
+                }) as Arc<dyn DialHandler>,
+            )
+            .with_authorizer(Arc::new(AgentDialAuthorizer {
+                verifier: Arc::clone(acceptor.dial_verifier()),
+                workspace_id: workspace_uuid,
+            })),
+        );
         Ok(Self {
             identity,
             coordinate_base: cfg.url.clone(),
@@ -298,6 +333,14 @@ impl MeshAttachment {
     ) -> Result<(), AttachError> {
         let nonce =
             generate_session_nonce().map_err(|error| AttachError::Coordinate(error.to_string()))?;
+        // Spec 37 session binding: every dial grant presented for this
+        // agent must carry exactly this coordination session's nonce, so a
+        // grant minted for (or intercepted from) any earlier or different
+        // session - reconnect, resume, HA-failover rejoin - fails closed
+        // with `bad-nonce` before it can consume a `jti` or attach a PTY.
+        // The binding is replaced by the next session and never cleared
+        // back to an accept-anything posture.
+        self.acceptor.dial_verifier().bind_session(&nonce);
         let url = coordinate_url(&self.coordinate_base, &nonce)
             .map_err(|error| AttachError::Coordinate(error.to_string()))?;
         let mut client = tokio::time::timeout(
@@ -489,11 +532,61 @@ impl MeshAttachment {
     }
 }
 
+/// Verifies the authenticated subject and exact resource/service scope before
+/// [`DialHost`] accepts a stream. Terminal grants are consumed later by HELLO;
+/// app, SSH, TCP-forward, and `agent-local.v1` grants are consumed here
+/// because they have no second handshake. The scoped verifier is the single
+/// gate for all of them: it enforces the live coordination nonce, the
+/// manifest identity pair, and the exact service scope (the agent-local scope
+/// admits no host and no ports, so it can never be repointed). No loopback
+/// or local-socket handler runs without this check.
+struct AgentDialAuthorizer {
+    verifier: Arc<DialVerifier>,
+    workspace_id: Uuid,
+}
+
+#[async_trait]
+impl DialAuthorizer for AgentDialAuthorizer {
+    async fn authorize_request(&self, request: &DialRequest) -> Result<(), DialError> {
+        let jwt = request.grant.as_deref().ok_or_else(|| {
+            DialError::refused(
+                DialRejectCode::NotPermitted,
+                "mesh dial requires a verified one-time scoped grant",
+            )
+        })?;
+        let scope =
+            DialScope::for_service(request.destination, self.workspace_id, &request.service)
+                .map_err(|error| {
+                    DialError::refused(DialRejectCode::NotPermitted, error.to_string())
+                })?;
+        let hello = HelloDial {
+            agent_id: request.destination,
+            subject: request.subject,
+            jwt: jwt.to_owned(),
+        };
+        let verified = if request.service == TERMINAL_SERVICE {
+            self.verifier
+                .verify_dial_preview_scoped(&hello, scope)
+                .await
+        } else {
+            self.verifier
+                .verify_dial_acceptance_scoped(&hello, scope)
+                .await
+        };
+        verified.map_err(|error| {
+            DialError::refused(
+                DialRejectCode::NotPermitted,
+                format!("dial grant rejected: {error}"),
+            )
+        })?;
+        Ok(())
+    }
+}
+
 /// Bridges an authenticated mesh dial into the acceptance path: the stream
-/// arrives through [`DialHost`], and [`MeshAcceptor::accept_connection`]
-/// performs the credential handshake and terminal attach. The dial itself
-/// is attributed to a mesh node the coordinator authenticated; spec 37's
-/// `HELLO_AUTH` would additionally bind the HELLO credential on-wire.
+/// arrives through [`DialHost`] after its grant is verified, and
+/// [`MeshAcceptor::accept_connection`] consumes that grant during the
+/// credential handshake before terminal attach.
 struct TerminalDialHandler {
     acceptor: MeshAcceptor,
 }
@@ -513,85 +606,168 @@ impl DialHandler for TerminalDialHandler {
         {
             // A completed session, or a refusal that already reached the
             // peer as HELLO_NACK: end without a second error frame.
-            Ok(()) | Err(MeshError::Attach(_) | MeshError::TokenRejected) => Ok(()),
+            Ok(())
+            | Err(MeshError::Attach(_) | MeshError::TokenRejected | MeshError::DialRejected(_)) => {
+                Ok(())
+            }
             Err(error) => Err(DialError::protocol(error.to_string())),
         }
     }
 }
 
-/// The service prefix the control plane's app proxy dials with; the shared
-/// wire grammar with the server (`apps/proxy.rs::DIAL_SERVICE_PREFIX`).
-const APP_DIAL_PREFIX: &str = "app.v1:";
-
-/// Parse the port out of `app.v1:{host}:{port}`. The host segment is the
-/// ROUTING identity (the wildcard subdomain or the request host the
-/// grant was bound to), never a dial target: spec 09 dials the app on
-/// loopback inside the workspace, so the agent connects 127.0.0.1:{port}
-/// whatever the host text says. Authorization for the open lives in the
-/// one-time dial grant (connect + host claim), not in this string.
-/// Answering None - i.e. refusing as unknown service - is reserved for
-/// grammar failures: missing/invalid port or the port floor (below 9 is
-/// not an app), which no legitimate proxy plan produces.
-fn app_dial_port(service: &str) -> Option<u16> {
-    let rest = service.strip_prefix(APP_DIAL_PREFIX)?;
-    let (host, port) = rest.rsplit_once(':')?;
-    if host.is_empty() {
-        return None;
-    }
-    let port: u16 = port.parse().ok()?;
+/// Parse the loopback port from an app/SSH/TCP-forward service. Authorization
+/// has already checked the exact family, host, workspace, agent, subject, and
+/// port range before this handler is called.
+fn loopback_dial_port(service: &str) -> Option<u16> {
+    let (_, _, port) = DialScope::parse_service(service).ok()?;
     (port >= 9).then_some(port)
 }
 
-/// Answers the control plane's app dials: connect the workspace-local
-/// port on loopback and pump bytes. The dial is already
-/// grant-authenticated at connect time (spec 08: the handshake
-/// authenticates the one-time dial grant), so the session is a plain
-/// byte pipe to the app's listener - the agent never dials the service
-/// string's host segment.
-struct AppDialHandler;
+/// The SSH loopback service (`libredev_ssh::SSH_DIAL_SERVICE`, restated to
+/// keep this crate dependency-free). SSH sessions belong to terminal/SSH
+/// activity accounting, so they are deliberately excluded from the
+/// per-application session gauge; their connect latency and traffic still
+/// count as connection telemetry.
+const SSH_LOOPBACK_SERVICE: &str = "app.v1:localhost:2222";
+
+/// Per-app session-gauge label (`{host}:{port}` of the authorized loopback
+/// service). Returns `None` for non-app families and for the SSH loopback.
+fn app_session_label(service: &str) -> Option<String> {
+    if service == SSH_LOOPBACK_SERVICE {
+        return None;
+    }
+    let (family, host, port) = DialScope::parse_service(service).ok()?;
+    if family != "app.v1" && family != "tcp.v1" {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// Copy buffer per pump direction; each drained chunk counts as one packet,
+/// mirroring how the reference tunnel counts framed segments, not L3 frames.
+const PUMP_BUF_BYTES: usize = 8 * 1024;
+
+/// Loopback byte pump for authorized app, SSH, and future CLI TCP streams.
+/// The routing host is deliberately ignored: only the verified port is used,
+/// and the target is always 127.0.0.1 inside this workspace. The pump feeds
+/// the shared stats counters — connect latency, per-direction bytes and
+/// packets, and the live-session gauge for apps — so the stats report can
+/// retain what the data plane actually observed instead of dropping it.
+struct AppDialHandler {
+    counters: Arc<StatsCounters>,
+}
 
 #[async_trait]
 impl DialHandler for AppDialHandler {
     fn handles(&self, service: &str) -> bool {
-        app_dial_port(service).is_some()
+        loopback_dial_port(service).is_some()
     }
 
     async fn handle(&self, dial: IncomingDial) -> Result<(), DialError> {
-        let Some(port) = app_dial_port(&dial.service) else {
+        let Some(port) = loopback_dial_port(&dial.service) else {
             return Err(DialError::refused(
                 DialRejectCode::UnknownService,
-                "malformed app dial",
+                "malformed loopback dial",
             ));
         };
+        let app_label = app_session_label(&dial.service);
         let target = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let started = Instant::now();
         let mut app = tokio::net::TcpStream::connect(target)
             .await
             .map_err(|error| {
-                DialError::unavailable(format!("workspace app port {port} refused: {error}"))
+                DialError::unavailable(format!("workspace loopback port {port} refused: {error}"))
             })?;
+        self.counters.record_connection_latency_ms(f64::from(
+            started.elapsed().as_millis().try_into().unwrap_or(u32::MAX),
+        ));
+        let gauge_open = app_label
+            .as_deref()
+            .is_some_and(|label| self.counters.app_session_opened(label));
         let mut peer = dial.stream.into_byte_stream();
-        // Either side ending ends the session; the proxy owns HTTP
-        // framing above this pipe, so half-close subtleties are its own.
-        let _ = tokio::io::copy_bidirectional(&mut peer, &mut app).await;
+        pump_counted(&mut peer, &mut app, &self.counters).await;
+        if gauge_open && let Some(label) = app_label.as_deref() {
+            self.counters.app_session_closed(label);
+        }
         Ok(())
     }
 }
 
-/// Routes inbound dials to the terminal or app handler by service name.
+/// Bidirectional pump that retains what it moves: `rx` is peer→loopback,
+/// `tx` is loopback→peer, each drained chunk counts as one packet. Failure
+/// on either side ends both directions, matching `copy_bidirectional`'s
+/// fail-open behaviour for this best-effort data plane. Each direction
+/// writes-shutdowns only its destination half, so a half-close propagates
+/// exactly as it did through `copy_bidirectional`.
+async fn pump_counted<P, A>(peer: &mut P, app: &mut A, counters: &StatsCounters)
+where
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
+{
+    // Split so the two directions hold disjoint borrows: read one side's
+    // read-half, write the other's write-half.
+    let (mut peer_read, mut peer_write) = tokio::io::split(&mut *peer);
+    let (mut app_read, mut app_write) = tokio::io::split(&mut *app);
+    let peer_to_app = async {
+        let mut buf = vec![0_u8; PUMP_BUF_BYTES];
+        loop {
+            match peer_read.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = app_write.shutdown().await;
+                    break;
+                }
+                Ok(size) => {
+                    counters.record_rx_bytes(size as u64);
+                    counters.record_rx_packets(1);
+                    if app_write.write_all(&buf[..size]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let app_to_peer = async {
+        let mut buf = vec![0_u8; PUMP_BUF_BYTES];
+        loop {
+            match app_read.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = peer_write.shutdown().await;
+                    break;
+                }
+                Ok(size) => {
+                    counters.record_tx_bytes(size as u64);
+                    counters.record_tx_packets(1);
+                    if peer_write.write_all(&buf[..size]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    tokio::join!(peer_to_app, app_to_peer);
+}
+
+/// Routes inbound dials to the terminal, local API bridge, or app handler by
+/// service name. The agent-local service is exact-name (no host, no port);
+/// anything else with an agent-local prefix is not handled at all and is
+/// refused as an unknown service before authorization.
 struct RoutingDialHandler {
     terminal: TerminalDialHandler,
     app: AppDialHandler,
+    local: AgentLocalBridge,
 }
 
 #[async_trait]
 impl DialHandler for RoutingDialHandler {
     fn handles(&self, service: &str) -> bool {
-        self.terminal.handles(service) || self.app.handles(service)
+        self.terminal.handles(service) || self.app.handles(service) || self.local.handles(service)
     }
 
     async fn handle(&self, dial: IncomingDial) -> Result<(), DialError> {
         if self.terminal.handles(&dial.service) {
             self.terminal.handle(dial).await
+        } else if dial.service == AGENT_LOCAL_API_SERVICE {
+            self.local.handle(dial).await
         } else {
             self.app.handle(dial).await
         }
@@ -600,7 +776,7 @@ impl DialHandler for RoutingDialHandler {
 
 #[cfg(test)]
 mod app_dial_tests {
-    use super::app_dial_port;
+    use super::{SSH_LOOPBACK_SERVICE, app_session_label, loopback_dial_port};
 
     #[test]
     fn app_dials_take_the_port_and_ignore_the_routing_host() {
@@ -608,23 +784,43 @@ mod app_dial_tests {
         // Host or wildcard subdomain), never a dial target: even the
         // control-plane host:port form the path grammar carries must
         // dial, and it does so on loopback via the parsed port.
-        assert_eq!(app_dial_port("app.v1:localhost:8080"), Some(8080));
-        assert_eq!(app_dial_port("app.v1:localhost:3001:8080"), Some(8080));
+        assert_eq!(loopback_dial_port("app.v1:localhost:8080"), Some(8080));
+        assert_eq!(loopback_dial_port("app.v1:localhost:3001:8080"), Some(8080));
         assert_eq!(
-            app_dial_port("app.v1:ws-agent.apps.libre.dev:12345"),
+            loopback_dial_port("app.v1:ws-agent.apps.libre.dev:12345"),
             Some(12345)
         );
-        assert_eq!(app_dial_port("app.v1:127.0.0.1:9"), Some(9));
+        assert_eq!(loopback_dial_port("app.v1:127.0.0.1:9"), Some(9));
+        assert_eq!(loopback_dial_port("tcp.v1:localhost:8080"), Some(8080));
     }
 
     #[test]
     fn malformed_dials_are_not_ours() {
         // Grammar failures only; no legitimate plan produces these.
-        assert_eq!(app_dial_port("app.v1:localhost:0"), None);
-        assert_eq!(app_dial_port("app.v1:localhost:8"), None);
-        assert_eq!(app_dial_port("app.v1:localhost:70000"), None);
-        assert_eq!(app_dial_port("app.v1:localhost"), None);
-        assert_eq!(app_dial_port("app.v1::80"), None);
-        assert_eq!(app_dial_port("term"), None);
+        assert_eq!(loopback_dial_port("app.v1:localhost:0"), None);
+        assert_eq!(loopback_dial_port("app.v1:localhost:8"), None);
+        assert_eq!(loopback_dial_port("app.v1:localhost:70000"), None);
+        assert_eq!(loopback_dial_port("app.v1:localhost"), None);
+        assert_eq!(loopback_dial_port("app.v1::80"), None);
+        assert_eq!(loopback_dial_port("term"), None);
+        assert_eq!(loopback_dial_port("terminal.v1"), None);
+    }
+
+    #[test]
+    fn app_labels_track_apps_and_ports_but_never_ssh_or_terminal() {
+        assert_eq!(
+            app_session_label("app.v1:dev.docker:9000"),
+            Some("dev.docker:9000".to_owned())
+        );
+        assert_eq!(
+            app_session_label("tcp.v1:localhost:8080"),
+            Some("localhost:8080".to_owned())
+        );
+        // SSH rides the app.v1 grammar but belongs to SSH activity
+        // accounting; the per-app gauge must never count it.
+        assert_eq!(app_session_label(SSH_LOOPBACK_SERVICE), None);
+        assert_eq!(app_session_label("terminal.v1"), None);
+        assert_eq!(app_session_label("nonsense"), None);
+        assert_eq!(app_session_label("app.v1::80"), None);
     }
 }

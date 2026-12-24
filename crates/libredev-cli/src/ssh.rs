@@ -5,6 +5,12 @@
 //! system OpenSSH client and always delegates its transport back to `--stdio`,
 //! so there is only one tunnel implementation. The workspace's SSH server
 //! accepts the handshake inside that authorized tunnel without client keys.
+//!
+//! Target resolution keeps every latest-build agent (dev container children
+//! included) through the shared `agentresolve` module: roots keep
+//! the unqualified default, and a child is reached by naming it in the
+//! target. The server still authorizes the dial — the CLI only chooses which
+//! id to hand the authorized WebSocket.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -21,6 +27,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::{WebSocketStream, connect_async};
 use url::Url;
 
+use crate::agentresolve::{collect_agents, select_agent};
 use crate::cli::SshArgs;
 use crate::client::{ControlPlane, remote};
 use crate::{Context, EXIT_OK, EXIT_TUNNEL, resolve_workspace_id, workspace_owner_name};
@@ -32,9 +39,6 @@ use libredev_ssh::{SSH_PORT, SSH_USER};
 ///
 /// Returns target-resolution, WebSocket, and process-launch errors.
 pub async fn run(args: &SshArgs, cp: &dyn ControlPlane, ctx: &Context) -> Result<i32> {
-    if ctx.header_command.is_some() {
-        bail!("--header-command is not implemented for workspace SSH; use --header instead");
-    }
     let original = args
         .workspace
         .as_deref()
@@ -47,7 +51,7 @@ pub async fn run(args: &SshArgs, cp: &dyn ControlPlane, ctx: &Context) -> Result
 
     if args.stdio {
         let url = websocket_url(ctx.require_url()?, &target.agent_id)?;
-        let request = websocket_request(&url, ctx)?;
+        let request = websocket_request(&url, ctx).await?;
         let (socket, _) = connect_async(request)
             .await
             .context("failed to connect to the workspace SSH WebSocket")?;
@@ -85,11 +89,19 @@ struct ResolvedTarget {
     workspace_name: String,
     owner_name: String,
     root_count: usize,
+    /// True when the selected agent is a dev container child. Children must
+    /// always get the agent-qualified host: the bare workspace host would
+    /// re-resolve to the root on the ProxyCommand side.
+    child: bool,
 }
 
 impl ResolvedTarget {
     fn host(&self, prefix: &str) -> Result<String> {
-        let host = if self.root_count == 1 {
+        // The bare `libredev-<workspace>` host is honest only when it maps
+        // back to the selected agent on the stdio side: exactly one root and
+        // that root selected. A child (or a multi-root workspace) needs the
+        // agent-qualified form.
+        let host = if self.root_count == 1 && !self.child {
             format!("{prefix}{}", self.workspace_name)
         } else {
             format!(
@@ -230,82 +242,27 @@ async fn resolve_target(
         .or_else(|| resources.get("resources").and_then(Value::as_array))
         .or_else(|| resources.get("items").and_then(Value::as_array))
         .ok_or_else(|| anyhow!("malformed build resources response: expected an array"))?;
-    let agents: Vec<&Value> = rows
-        .iter()
-        .flat_map(|resource| {
-            resource
-                .get("agents")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter(|agent| {
-            matches!(agent.get("parent_id"), None | Some(Value::Null))
-                || agent
-                    .get("parent_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(str::is_empty)
-        })
-        .collect();
+    // Every latest-build agent is retained (dev container children are
+    // ordinary SSH targets the server authorizes); parent_id only drives the
+    // root default and the explanations inside the shared resolver.
+    let agents = collect_agents(rows);
     let reference = format!("{owner_name}/{workspace_name}");
-    let agent = select_agent(&agents, parsed.agent.as_deref(), &reference)?;
-    let agent_id = agent
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| anyhow!("selected workspace agent has no id"))?;
-    let agent_name = agent
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow!("selected workspace agent has no name"))?;
+    let agent = select_agent(
+        &agents,
+        parsed.agent.as_deref(),
+        &reference,
+        "specify agent.workspace.owner or owner/workspace.agent",
+    )?;
+    let root_count = agents.iter().filter(|agent| agent.is_root()).count();
 
     Ok(ResolvedTarget {
-        agent_id: agent_id.to_owned(),
-        agent_name: agent_name.to_owned(),
+        agent_id: agent.id.clone(),
+        agent_name: agent.name.clone(),
         workspace_name: workspace_name.to_owned(),
         owner_name: owner_name.to_owned(),
-        root_count: agents.len(),
+        root_count,
+        child: agent.is_child(),
     })
-}
-
-fn select_agent<'a>(
-    agents: &[&'a Value],
-    requested: Option<&str>,
-    workspace: &str,
-) -> Result<&'a Value> {
-    if agents.is_empty() {
-        bail!("workspace {workspace} has no root agents in its latest build");
-    }
-    let available = || {
-        agents
-            .iter()
-            .filter_map(|agent| agent.get("name").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    if let Some(requested) = requested {
-        let mut matches = agents
-            .iter()
-            .filter(|agent| agent.get("name").and_then(Value::as_str) == Some(requested));
-        let first = matches.next().ok_or_else(|| {
-            anyhow!(
-                "unknown agent {requested:?} for workspace {workspace}; available root agents: {}",
-                available()
-            )
-        })?;
-        if matches.next().is_some() {
-            bail!("agent name {requested:?} is ambiguous for workspace {workspace}");
-        }
-        return Ok(first);
-    }
-    if agents.len() > 1 {
-        bail!(
-            "workspace {workspace} has multiple root agents ({}); specify agent.workspace.owner or owner/workspace.agent",
-            available()
-        );
-    }
-    Ok(agents[0])
 }
 
 fn is_safe_host(host: &str) -> bool {
@@ -329,9 +286,11 @@ fn websocket_url(base: &Url, agent_id: &str) -> Result<Url> {
         .map_err(|()| anyhow!("failed to change deployment URL scheme to {scheme}"))?;
     url.set_query(None);
     url.set_fragment(None);
+    // The base path is a deployment prefix (`https://host/deploy`), so the
+    // API path is appended behind it exactly like `client::api_url` does;
+    // clearing it would bypass the prefix a path-prefix proxy strips.
     url.path_segments_mut()
         .map_err(|()| anyhow!("deployment URL cannot contain API path segments"))?
-        .clear()
         .push("api")
         .push("v1")
         .push("agents")
@@ -340,7 +299,7 @@ fn websocket_url(base: &Url, agent_id: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn websocket_request(url: &Url, ctx: &Context) -> Result<Request> {
+async fn websocket_request(url: &Url, ctx: &Context) -> Result<Request> {
     let mut request = url
         .as_str()
         .into_client_request()
@@ -348,10 +307,13 @@ fn websocket_request(url: &Url, ctx: &Context) -> Result<Request> {
     let authorization = HeaderValue::from_str(&format!("Bearer {}", ctx.require_token()?))
         .context("session token is not valid for an Authorization header")?;
     request.headers_mut().insert(AUTHORIZATION, authorization);
-    for (name, value) in &ctx.headers {
+    for (name, value) in crate::client::effective_headers(ctx)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+    {
         let name = HeaderName::from_bytes(name.as_bytes())
             .with_context(|| format!("invalid SSH WebSocket header name {name:?}"))?;
-        let value = HeaderValue::from_str(value)
+        let value = HeaderValue::from_str(&value)
             .with_context(|| format!("invalid value for SSH WebSocket header {name}"))?;
         request.headers_mut().append(name, value);
     }
@@ -570,6 +532,9 @@ mod tests {
         Context {
             url: Some(Url::parse("https://dev.example.com").unwrap()),
             token: Some("secret-token".to_owned()),
+            token_from_store: false,
+            stored_token_url: None,
+            refused_stored_token: None,
             organization: None,
             headers: vec![("x-test".to_owned(), "a b".to_owned())],
             proxy_headers: vec!["x-test=a b".to_owned()],
@@ -622,6 +587,63 @@ mod tests {
         }
     }
 
+    /// One root plus one dev container child: the shape where the root
+    /// default must survive and the child must still be nameable.
+    struct SingleRootWithChildControlPlane;
+
+    #[async_trait::async_trait]
+    impl ControlPlane for SingleRootWithChildControlPlane {
+        async fn send(
+            &self,
+            _ctx: &Context,
+            method: &str,
+            path: &str,
+            _body: Option<Value>,
+        ) -> Result<Value, ClientError> {
+            assert_eq!(method, "GET");
+            match path {
+                "/api/v1/workspaces" => Ok(json!({
+                    "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
+                })),
+                "/api/v1/workspaces/workspace-1" => Ok(json!({
+                    "id": "workspace-1",
+                    "name": "dev",
+                    "owner": {"username": "alice", "name": ""},
+                    "latest_build": {"id": "build-1"}
+                })),
+                "/api/v1/builds/build-1/resources" => Ok(json!([{
+                    "agents": [
+                        {"id": "agent-main", "name": "main", "parent_id": null},
+                        {"id": "agent-child", "name": "db", "parent_id": "agent-main"}
+                    ]
+                }])),
+                _ => Err(ClientError::Unsupported(format!(
+                    "unexpected control-plane request: {path}"
+                ))),
+            }
+        }
+    }
+
+    /// The server refusing the read (scope/connect denial) must surface
+    /// verbatim — resolution never papers over a server decision.
+    struct DeniedControlPlane;
+
+    #[async_trait::async_trait]
+    impl ControlPlane for DeniedControlPlane {
+        async fn send(
+            &self,
+            _ctx: &Context,
+            _method: &str,
+            _path: &str,
+            _body: Option<Value>,
+        ) -> Result<Value, ClientError> {
+            Err(ClientError::Api {
+                status: 403,
+                message: "workspace connect is not authorized".to_owned(),
+            })
+        }
+    }
+
     #[tokio::test]
     async fn resolves_agents_from_latest_build_resources() {
         let dir = tempfile::tempdir().unwrap();
@@ -632,6 +654,7 @@ mod tests {
             .unwrap();
         assert_eq!(selected.agent_id, "agent-main");
         assert_eq!(selected.root_count, 2);
+        assert!(!selected.child);
 
         let ambiguous = resolve_target(&cp, &ctx, "libredev-dev", &args("unused"))
             .await
@@ -641,6 +664,68 @@ mod tests {
             .await
             .unwrap_err();
         assert!(unknown.to_string().contains("unknown agent"));
+        assert!(
+            unknown.to_string().contains("child (under main)"),
+            "the suggestion list must name the child as selectable: {unknown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_child_agent_resolves_by_name_and_qualifies_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cp = FakeControlPlane;
+        let selected = resolve_target(&cp, &ctx, "libredev-child.dev.alice", &args("unused"))
+            .await
+            .expect("the child is an ordinary named SSH target");
+        assert_eq!(selected.agent_id, "agent-child");
+        assert!(selected.child);
+        assert_eq!(selected.root_count, 2);
+        // Children always ride the agent-qualified host; the bare workspace
+        // host would re-resolve to the root inside the ProxyCommand.
+        assert_eq!(
+            selected.host("libredev-").unwrap(),
+            "libredev-child.dev.alice"
+        );
+    }
+
+    #[tokio::test]
+    async fn single_root_keeps_the_default_and_children_stay_nameable() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cp = SingleRootWithChildControlPlane;
+        // Bare workspace target: unchanged root-only default.
+        let default = resolve_target(&cp, &ctx, "libredev-dev", &args("unused"))
+            .await
+            .expect("the single root keeps the default");
+        assert_eq!(default.agent_id, "agent-main");
+        assert!(!default.child);
+        assert_eq!(default.host("libredev-").unwrap(), "libredev-dev");
+        // Explicit child: selected by name, agent-qualified host.
+        let child = resolve_target(&cp, &ctx, "libredev-db.dev.alice", &args("unused"))
+            .await
+            .expect("an explicit child name resolves");
+        assert_eq!(child.agent_id, "agent-child");
+        assert!(child.child);
+        assert_eq!(child.host("libredev-").unwrap(), "libredev-db.dev.alice");
+        // Child selected by id through owner/workspace.<id>.
+        let by_id = resolve_target(&cp, &ctx, "alice/dev.agent-child", &args("unused"))
+            .await
+            .expect("an explicit child id resolves");
+        assert_eq!(by_id.agent_id, "agent-child");
+    }
+
+    #[tokio::test]
+    async fn server_denials_surface_verbatim_from_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cp = DeniedControlPlane;
+        let error = resolve_target(&cp, &ctx, "libredev-dev", &args("unused"))
+            .await
+            .expect_err("a server denial is never downgraded to a local default");
+        let message = format!("{error:#}");
+        assert!(message.contains("403"), "{message}");
+        assert!(message.contains("not authorized"), "{message}");
     }
 
     #[test]
@@ -699,35 +784,27 @@ mod tests {
         assert!(parse_target("too.many.host.parts", None, None).is_err());
     }
 
-    #[test]
-    fn agent_selection_rejects_unknown_and_ambiguous_names() {
-        let first = json!({"id": "a", "name": "main"});
-        let second = json!({"id": "b", "name": "worker"});
-        let agents = vec![&first, &second];
+    #[tokio::test]
+    async fn ssh_ambiguity_error_keeps_the_ssh_disambiguation_hint() {
+        // Selection moved to the shared resolver, but the SSH command must
+        // still answer with ITS syntax (host forms, not a flag it lacks).
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cp = FakeControlPlane;
+        let error = resolve_target(&cp, &ctx, "libredev-dev", &args("unused"))
+            .await
+            .expect_err("two roots must never guess");
         assert!(
-            select_agent(&agents, None, "alice/dev")
-                .unwrap_err()
+            error
                 .to_string()
-                .contains("multiple root agents")
+                .contains("specify agent.workspace.owner or owner/workspace.agent"),
+            "{error}"
         );
-        assert!(
-            select_agent(&agents, Some("missing"), "alice/dev")
-                .unwrap_err()
-                .to_string()
-                .contains("unknown agent")
-        );
-        assert_eq!(
-            select_agent(&agents, Some("worker"), "alice/dev")
-                .unwrap()
-                .get("id")
-                .and_then(Value::as_str),
-            Some("b")
-        );
-        assert!(select_agent(&[&first], None, "alice/dev").is_ok());
     }
 
     #[test]
     fn websocket_urls_use_secure_schemes_and_exact_api_paths() {
+        // The base path is a deployment prefix and must survive.
         assert_eq!(
             websocket_url(
                 &Url::parse("http://localhost:3000/base?q=x").unwrap(),
@@ -735,7 +812,7 @@ mod tests {
             )
             .unwrap()
             .as_str(),
-            "ws://localhost:3000/api/v1/agents/a%2Fb/ssh"
+            "ws://localhost:3000/base/api/v1/agents/a%2Fb/ssh"
         );
         assert_eq!(
             websocket_url(&Url::parse("https://dev.example.com").unwrap(), "agent-1")
@@ -745,14 +822,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn websocket_handshake_has_bearer_and_extra_headers() {
+    #[tokio::test]
+    async fn websocket_handshake_has_bearer_and_extra_headers() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
         let url = websocket_url(ctx.url.as_ref().unwrap(), "agent-1").unwrap();
-        let request = websocket_request(&url, &ctx).unwrap();
+        let request = websocket_request(&url, &ctx).await.unwrap();
         assert_eq!(request.headers()[AUTHORIZATION], "Bearer secret-token");
         assert_eq!(request.headers()["x-test"], "a b");
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_appends_header_command_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path());
+        ctx.header_command = Some("printf 'x-dyn: from-command\\nx-test: override\\n'".to_owned());
+        let url = websocket_url(ctx.url.as_ref().unwrap(), "agent-1").unwrap();
+        let request = websocket_request(&url, &ctx).await.unwrap();
+        assert_eq!(request.headers()["x-dyn"], "from-command");
+        // Explicit --header values win over the command's output.
+        assert_eq!(request.headers()["x-test"], "a b");
+    }
+
+    #[test]
+    fn proxy_command_forwards_header_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(dir.path());
+        ctx.header_command = Some("printf 'x-dynamic: from-command'".to_owned());
+        let rendered = proxy_command(
+            Path::new("/usr/local/bin/libredev"),
+            &args("dev"),
+            &ctx,
+            "dev",
+        )
+        .unwrap();
+        assert!(rendered.contains("--header-command"), "{rendered}");
+        assert!(rendered.contains("x-dynamic"), "{rendered}");
     }
 
     #[test]
@@ -771,6 +876,7 @@ mod tests {
             workspace_name: "dev".to_owned(),
             owner_name: "alice".to_owned(),
             root_count: 1,
+            child: false,
         };
         let invocation = openssh_invocation(&arguments, &ctx, &target, "alice/dev").unwrap();
         let rendered: Vec<String> = invocation
@@ -828,16 +934,23 @@ mod tests {
     }
 
     #[test]
-    fn resolved_host_uses_agent_only_for_multiple_roots() {
+    fn resolved_host_uses_agent_only_for_multiple_roots_or_children() {
         let mut target = ResolvedTarget {
             agent_id: "agent".to_owned(),
             agent_name: "main".to_owned(),
             workspace_name: "dev".to_owned(),
             owner_name: "alice".to_owned(),
             root_count: 1,
+            child: false,
         };
         assert_eq!(target.host("libredev-").unwrap(), "libredev-dev");
         target.root_count = 2;
         assert_eq!(target.host("libredev-").unwrap(), "libredev-main.dev.alice");
+        // A single root plus a selected child: the bare host would dial the
+        // root, so children always ride the qualified form.
+        target.root_count = 1;
+        target.child = true;
+        target.agent_name = "db".to_owned();
+        assert_eq!(target.host("libredev-").unwrap(), "libredev-db.dev.alice");
     }
 }

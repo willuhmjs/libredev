@@ -64,7 +64,8 @@ use std::{
 
 use libredev_agent_api::{Ack, TERMINAL_INIT_MAX_BYTES, TerminalControl, TerminalInit};
 use libredev_mesh_proto::dial::{
-    DIAL_KEYS_PATH, DialClaims, DialExpectations, HelloDial, JtiSet, Jwks, verify_dial_jwt,
+    DIAL_KEYS_PATH, DialClaims, DialExpectations, DialJwtError, DialScope, HelloDial, JtiSet, Jwks,
+    verify_dial_jwt,
 };
 pub use libredev_mesh_proto::{
     FRAME_CONTROL, FRAME_HELLO, FRAME_HELLO_ACK, FRAME_HELLO_NACK, FRAME_INIT, FRAME_INPUT,
@@ -466,8 +467,10 @@ struct VerifierInner {
     /// Bound by [`MeshAcceptor::bind_dial_identity`] once the manifest
     /// `agent_id` is known; unbound means "refuse everything".
     identity: Mutex<Option<Uuid>>,
-    /// Coordination session nonce to require in grants, when the attach
-    /// loop can observe it.
+    /// Manifest workspace that every accepted grant must name.
+    workspace: Mutex<Option<Uuid>>,
+    /// Coordination session nonce every grant must carry; `None` (before
+    /// the first attach, the fail-closed default) refuses every grant.
     expected_nonce: Mutex<Option<String>>,
     jtis: JtiSet,
 }
@@ -514,6 +517,7 @@ impl DialVerifier {
                 keys: Mutex::new(None),
                 issuer: Mutex::new(None),
                 identity: Mutex::new(None),
+                workspace: Mutex::new(None),
                 expected_nonce: Mutex::new(None),
                 jtis: JtiSet::new(4096),
             }),
@@ -538,18 +542,37 @@ impl DialVerifier {
             .expect("dial identity lock poisoned")
     }
 
-    /// Bind (or rebind, across epochs) the agent id grants must name. The
-    /// mesh attach loop calls this from `MeshAttachment::prepare`.
-    pub fn bind_identity(&self, agent_id: Uuid) {
+    /// Bind (or rebind, across epochs) the manifest agent and workspace that
+    /// every grant must name. The attach loop calls this before serving.
+    pub fn bind_identity(&self, agent_id: Uuid, workspace_id: Uuid) {
         *self
             .inner
             .identity
             .lock()
             .expect("dial identity lock poisoned") = Some(agent_id);
+        *self
+            .inner
+            .workspace
+            .lock()
+            .expect("dial workspace lock poisoned") = Some(workspace_id);
     }
 
-    /// Require grants to carry this coordination session nonce; `None`
-    /// (the default) enforces only that the nonce is non-empty.
+    /// The bound manifest workspace, once known.
+    #[must_use]
+    pub fn workspace(&self) -> Option<Uuid> {
+        *self
+            .inner
+            .workspace
+            .lock()
+            .expect("dial workspace lock poisoned")
+    }
+
+    /// Require grants to carry this coordination session nonce. `None`
+    /// unbinds the session: because every grant must prove it was minted
+    /// against the session this verifier is currently serving, an unbound
+    /// verifier refuses everything (spec 37 session binding, fail closed).
+    /// Production binding goes through [`Self::bind_session`]; the attach
+    /// loop calls it per coordinate session and never unbinds afterwards.
     pub fn set_expected_nonce(&self, nonce: Option<String>) {
         *self
             .inner
@@ -558,11 +581,20 @@ impl DialVerifier {
             .expect("dial nonce lock poisoned") = nonce.filter(|value| !value.is_empty());
     }
 
-    fn expected(&self) -> Result<DialExpectations> {
-        let subject = self
-            .identity()
-            .ok_or_else(|| MeshError::DialRejected("dial identity unbound".to_owned()))?;
-        Ok(DialExpectations {
+    /// Bind grant verification to one coordination session: from now on
+    /// every accepted grant must carry exactly `hex(session_nonce)` as its
+    /// `nonce`, so grants minted for (or captured from) any other session —
+    /// an earlier connection, a resume, or a post-failover rejoin — are
+    /// refused with `bad-nonce` before they can consume a `jti` or attach
+    /// a terminal. The agent generates the nonce itself when dialing the
+    /// coordinate WebSocket, so binding it here cannot be spoofed by the
+    /// network position the grant arrives through.
+    pub fn bind_session(&self, session_nonce: &[u8; 32]) {
+        self.set_expected_nonce(Some(libredev_mesh::ws::encode_session_nonce(session_nonce)));
+    }
+
+    fn expectations(&self, subject: Uuid, scope: DialScope) -> DialExpectations {
+        DialExpectations {
             issuer: self
                 .inner
                 .issuer
@@ -570,28 +602,105 @@ impl DialVerifier {
                 .expect("dial issuer lock poisoned")
                 .clone(),
             subject,
+            scope,
             nonce: self
                 .inner
                 .expected_nonce
                 .lock()
                 .expect("dial nonce lock poisoned")
                 .clone(),
-        })
+        }
     }
 
-    /// Full verification of one hello: codec checks, key resolution (with
-    /// one refresh on an unknown key id), then single-use `jti` acceptance.
-    /// The returned claims are for diagnostics; a returned `Ok` is the only
-    /// state in which `HELLO_ACK` may be sent.
+    fn scoped_expectations(&self, hello: &HelloDial, scope: DialScope) -> Result<DialExpectations> {
+        let agent_id = self
+            .identity()
+            .ok_or_else(|| MeshError::DialRejected("dial identity unbound".to_owned()))?;
+        let workspace_id = self
+            .workspace()
+            .ok_or_else(|| MeshError::DialRejected("dial workspace unbound".to_owned()))?;
+        if hello.agent_id != agent_id || scope.agent_id != agent_id {
+            return Err(MeshError::DialRejected(DialJwtError::BadAgent.to_string()));
+        }
+        if scope.workspace_id != workspace_id {
+            return Err(MeshError::DialRejected(
+                DialJwtError::BadWorkspace.to_string(),
+            ));
+        }
+        // Spec 37 session binding, fail closed: a grant must carry the nonce
+        // of the coordination session this agent is serving right now. While
+        // no session is bound (before the first attach) nothing
+        // authenticates, rather than falling back to the empty-check-only
+        // posture that let cross-session replays through.
+        let nonce = self
+            .inner
+            .expected_nonce
+            .lock()
+            .expect("dial nonce lock poisoned")
+            .clone()
+            .ok_or_else(|| MeshError::DialRejected("bad-nonce: dial session unbound".to_owned()))?;
+        let mut expected = self.expectations(hello.subject, scope);
+        expected.nonce = Some(nonce);
+        Ok(expected)
+    }
+
+    /// Verify a terminal grant in the outer request without consuming its
+    /// `jti`; HELLO performs the consuming check before PTY attachment.
+    pub async fn verify_dial_preview(&self, hello: &HelloDial) -> Result<DialClaims> {
+        let scope = DialScope::terminal(
+            hello.agent_id,
+            self.workspace()
+                .ok_or_else(|| MeshError::DialRejected("dial workspace unbound".to_owned()))?,
+        );
+        self.verify_dial_preview_scoped(hello, scope).await
+    }
+
+    /// Verify an exact app/TCP/terminal request scope without consuming the
+    /// grant. The scope is also checked against the manifest-bound identities.
+    pub async fn verify_dial_preview_scoped(
+        &self,
+        hello: &HelloDial,
+        scope: DialScope,
+    ) -> Result<DialClaims> {
+        let expected = self.scoped_expectations(hello, scope)?;
+        self.verify_with_expectations(hello, expected, false).await
+    }
+
+    /// Verify and consume an app/TCP grant at outer dial acceptance. These
+    /// streams have no terminal HELLO, so this is their replay barrier.
+    pub async fn verify_dial_acceptance_scoped(
+        &self,
+        hello: &HelloDial,
+        scope: DialScope,
+    ) -> Result<DialClaims> {
+        let expected = self.scoped_expectations(hello, scope)?;
+        self.verify_with_expectations(hello, expected, true).await
+    }
+
+    /// Full terminal HELLO verification, including atomic `jti` consumption.
     pub async fn verify_dial(&self, hello: &HelloDial) -> Result<DialClaims> {
-        let expected = self.expected()?;
+        let scope = DialScope::terminal(
+            hello.agent_id,
+            self.workspace()
+                .ok_or_else(|| MeshError::DialRejected("dial workspace unbound".to_owned()))?,
+        );
+        let expected = self.scoped_expectations(hello, scope)?;
+        self.verify_with_expectations(hello, expected, true).await
+    }
+
+    async fn verify_with_expectations(
+        &self,
+        hello: &HelloDial,
+        expected: DialExpectations,
+        consume: bool,
+    ) -> Result<DialClaims> {
         let jwks = self.keys(false).await?;
         let expected = pin_advertised_issuer(expected, &jwks);
         let claims = match verify_dial_jwt(&hello.jwt, &jwks, &expected, chrono::Utc::now()) {
             Ok(claims) => claims,
             // A restart rotates the ephemeral key; one forced refetch makes
             // the new key available without waiting out the cache TTL.
-            Err(libredev_mesh_proto::dial::DialJwtError::UnknownKey(_)) => {
+            Err(DialJwtError::UnknownKey(_)) => {
                 let jwks = self.keys(true).await?;
                 let expected = pin_advertised_issuer(expected, &jwks);
                 verify_dial_jwt(&hello.jwt, &jwks, &expected, chrono::Utc::now())
@@ -599,16 +708,21 @@ impl DialVerifier {
             }
             Err(error) => return Err(MeshError::DialRejected(error.to_string())),
         };
-        // The hello must be about the agent that is answering it.
-        if claims.sub != hello.agent_id {
+        if claims.scope.agent_id != hello.agent_id {
+            return Err(MeshError::DialRejected(DialJwtError::BadAgent.to_string()));
+        }
+        if claims.sub != hello.subject {
             return Err(MeshError::DialRejected(
-                "bad-subject: hello agent does not match grant subject".to_owned(),
+                DialJwtError::BadSubject.to_string(),
             ));
         }
-        if !self.inner.jtis.accept(&claims.jti) {
-            return Err(MeshError::DialRejected(
-                libredev_mesh_proto::dial::DialJwtError::Replayed.to_string(),
-            ));
+        let fresh = if consume {
+            self.inner.jtis.accept(&claims.jti)
+        } else {
+            !self.inner.jtis.contains(&claims.jti)
+        };
+        if !fresh {
+            return Err(MeshError::DialRejected(DialJwtError::Replayed.to_string()));
         }
         Ok(claims)
     }
@@ -731,8 +845,8 @@ impl MeshAcceptor {
     /// Bind the manifest `agent_id` that dial grants must name as `sub`.
     /// Until this is called the verifier refuses every grant, so a mesh
     /// identity that was never established cannot authenticate dials.
-    pub fn bind_dial_identity(&self, agent_id: Uuid) {
-        self.inner.verifier.bind_identity(agent_id);
+    pub fn bind_dial_identity(&self, agent_id: Uuid, workspace_id: Uuid) {
+        self.inner.verifier.bind_identity(agent_id, workspace_id);
     }
 
     /// Signal that mesh endpoints must be re-established. This is the seam
@@ -1207,24 +1321,67 @@ mod tests {
         Uuid::parse_str("7d0e1f2c-0000-4000-8000-0000000000aa").expect("test uuid")
     }
 
-    /// Mint a fresh, single-use grant for `subject` with the fixture key.
-    fn grant(subject: Uuid) -> String {
+    fn test_workspace() -> Uuid {
+        Uuid::parse_str("7d0e1f2c-0000-4000-8000-0000000000bb").expect("test uuid")
+    }
+
+    fn test_subject() -> Uuid {
+        Uuid::parse_str("7d0e1f2c-0000-4000-8000-0000000000cc").expect("test uuid")
+    }
+
+    /// The coordination session nonce the fixture verifier serves. Real
+    /// agents generate this per attach and bind it through
+    /// [`DialVerifier::bind_session`]; grants must carry its hex.
+    fn session_nonce() -> [u8; 32] {
+        [7_u8; 32]
+    }
+
+    fn session_nonce_hex() -> String {
+        libredev_mesh::ws::encode_session_nonce(&session_nonce())
+    }
+
+    /// A different session nonce, standing in for a reconnect/resume/failover
+    /// rejoin; grants bound to it must not authenticate on `session_nonce`.
+    fn other_session_nonce() -> [u8; 32] {
+        [9_u8; 32]
+    }
+
+    fn other_session_nonce_hex() -> String {
+        libredev_mesh::ws::encode_session_nonce(&other_session_nonce())
+    }
+
+    /// Mint a fresh, single-use terminal grant for `agent_id` with the
+    /// fixture key, bound to the fixture's live coordination session.
+    fn grant(agent_id: Uuid) -> String {
+        grant_with_nonce(agent_id, &session_nonce_hex())
+    }
+
+    /// Mint a terminal grant with an explicit nonce (rejection tests for
+    /// foreign-session replays).
+    fn grant_with_nonce(agent_id: Uuid, nonce: &str) -> String {
+        grant_at(agent_id, nonce, chrono::Utc::now())
+    }
+
+    fn grant_at(agent_id: Uuid, nonce: &str, now: chrono::DateTime<chrono::Utc>) -> String {
         signer()
             .sign_dial(
                 "https://dial.test",
-                subject,
-                uuid::Uuid::new_v4().to_string(),
+                test_subject(),
+                DialScope::terminal(agent_id, test_workspace()),
+                nonce,
                 Uuid::new_v4(),
-                chrono::Utc::now(),
+                now,
                 DIAL_TTL_MAX,
             )
             .expect("test grant signs")
     }
 
-    /// A verifier wired to the fixture key set, bound to `test_agent`.
+    /// A verifier wired to the fixture key set, bound to `test_agent` and
+    /// serving `session_nonce()` as its live coordination session.
     fn dial_verifier() -> Arc<DialVerifier> {
         let verifier = DialVerifier::new(Arc::new(StaticJwks(signer().jwks())));
-        verifier.bind_identity(test_agent());
+        verifier.bind_identity(test_agent(), test_workspace());
+        verifier.bind_session(&session_nonce());
         Arc::new(verifier)
     }
 
@@ -1295,6 +1452,7 @@ mod tests {
         async fn hello(&mut self, jwt: &str) {
             let payload = serde_json::to_vec(&HelloDial {
                 agent_id: test_agent(),
+                subject: test_subject(),
                 jwt: jwt.to_owned(),
             })
             .expect("hello is serializable");
@@ -1463,7 +1621,8 @@ mod tests {
         let forged = foreign_signer()
             .sign_dial(
                 "https://dial.test",
-                test_agent(),
+                test_subject(),
+                DialScope::terminal(test_agent(), test_workspace()),
                 "n",
                 Uuid::new_v4(),
                 chrono::Utc::now(),
@@ -1521,17 +1680,14 @@ mod tests {
     #[tokio::test]
     async fn expired_and_foreign_agent_grants_are_refused() {
         let fx = fixture(dial_verifier());
-        // A grant minted a minute ago: past expiry plus skew.
-        let expired = signer()
-            .sign_dial(
-                "https://dial.test",
-                test_agent(),
-                "n",
-                Uuid::new_v4(),
-                chrono::Utc::now() - chrono::Duration::seconds(120),
-                DIAL_TTL_MAX,
-            )
-            .expect("expired grant signs");
+        // A grant minted a minute ago: past expiry plus skew. It carries the
+        // live session nonce so the check order (nonce before expiry) cannot
+        // mask the expired verdict.
+        let expired = grant_at(
+            test_agent(),
+            &session_nonce_hex(),
+            chrono::Utc::now() - chrono::Duration::seconds(120),
+        );
         let (mut peer, session) = pair(&fx.acceptor);
         peer.hello(&expired).await;
         let reason = peer.expect_nack().await;
@@ -1545,7 +1701,7 @@ mod tests {
         let (mut peer, session) = pair(&fx.acceptor);
         peer.hello(&grant(Uuid::new_v4())).await;
         let reason = peer.expect_nack().await;
-        assert!(reason.contains("bad-subject"), "reason was {reason}");
+        assert!(reason.contains("bad-agent"), "reason was {reason}");
         assert!(matches!(
             session.await.expect("task").unwrap_err(),
             MeshError::DialRejected(_)
@@ -1579,6 +1735,125 @@ mod tests {
         ));
         assert_eq!(fx.attaches.load(Ordering::SeqCst), 1);
         fx.host.drain(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn grants_must_carry_the_live_session_nonce() {
+        let fx = fixture(dial_verifier());
+        // A grant bound to a different coordination session never
+        // authenticates here, even while fresh and unaccepted.
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&grant_with_nonce(test_agent(), &other_session_nonce_hex()))
+            .await;
+        let reason = peer.expect_nack().await;
+        assert!(reason.contains("bad-nonce"), "reason was {reason}");
+        assert!(matches!(
+            session.await.expect("task").unwrap_err(),
+            MeshError::DialRejected(_)
+        ));
+        // The same scope carrying the live session's nonce works normally.
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&grant(test_agent())).await;
+        peer.expect_ack().await;
+        peer.attach_and_collect_output(&echo_init(), b"hello-from-mesh")
+            .await;
+        assert!(session.await.expect("pump task").is_ok());
+        assert_eq!(fx.attaches.load(Ordering::SeqCst), 1);
+        fx.host.drain(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn cross_session_replay_before_first_acceptance_is_refused() {
+        // Threat model: a grant minted against live coordination session N1
+        // is intercepted before anyone presents it, then replayed while the
+        // agent serves session N2 (reconnect, resume, or HA-failover rejoin).
+        let verifier = dial_verifier();
+        let fx = fixture(Arc::clone(&verifier));
+        // Minted against the live session; the attacker intercepts it before
+        // first acceptance, so the jti ledger has never seen it.
+        let captured = grant(test_agent());
+        // The agent rejoins: the attach loop dials a fresh coordinate
+        // connection with a new session nonce and binds the verifier to it.
+        verifier.bind_session(&other_session_nonce());
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&captured).await;
+        let reason = peer.expect_nack().await;
+        assert!(reason.contains("bad-nonce"), "reason was {reason}");
+        assert!(matches!(
+            session.await.expect("task").unwrap_err(),
+            MeshError::DialRejected(_)
+        ));
+        assert_eq!(
+            fx.attaches.load(Ordering::SeqCst),
+            0,
+            "a foreign-session grant never reaches the terminal"
+        );
+        // A grant minted fresh for the new session still works, and once
+        // consumed the jti ledger keeps it out even within its session.
+        let fresh = grant_with_nonce(test_agent(), &other_session_nonce_hex());
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&fresh).await;
+        peer.expect_ack().await;
+        peer.attach_and_collect_output(&echo_init(), b"hello-from-mesh")
+            .await;
+        assert!(session.await.expect("pump task").is_ok());
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&fresh).await;
+        let reason = peer.expect_nack().await;
+        assert!(reason.contains("replayed"), "reason was {reason}");
+        assert!(matches!(
+            session.await.expect("task").unwrap_err(),
+            MeshError::DialRejected(_)
+        ));
+        fx.host.drain(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn accepted_grants_do_not_survive_the_session_they_authenticated_on() {
+        let verifier = dial_verifier();
+        let fx = fixture(Arc::clone(&verifier));
+        let jwt = grant(test_agent());
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&jwt).await;
+        peer.expect_ack().await;
+        peer.attach_and_collect_output(&echo_init(), b"hello-from-mesh")
+            .await;
+        assert!(session.await.expect("pump task").is_ok());
+        // Rejoin onto a new session nonce: the consumed grant is refused
+        // again, fail-closed, with an honest reason (session binding denies
+        // it even before the jti ledger does).
+        verifier.bind_session(&[3_u8; 32]);
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&jwt).await;
+        let reason = peer.expect_nack().await;
+        assert!(
+            reason.contains("bad-nonce") || reason.contains("replayed"),
+            "reason was {reason}"
+        );
+        assert!(matches!(
+            session.await.expect("task").unwrap_err(),
+            MeshError::DialRejected(_)
+        ));
+        assert_eq!(fx.attaches.load(Ordering::SeqCst), 1);
+        fx.host.drain(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn unbound_session_refuses_even_fresh_grants() {
+        // Between coordination sessions (before the first attach) nothing
+        // authenticates: the old non-empty-nonce-only posture is gone.
+        let verifier = Arc::new(DialVerifier::new(Arc::new(StaticJwks(signer().jwks()))));
+        verifier.bind_identity(test_agent(), test_workspace());
+        let fx = fixture(verifier);
+        let (mut peer, session) = pair(&fx.acceptor);
+        peer.hello(&grant(test_agent())).await;
+        let reason = peer.expect_nack().await;
+        assert!(reason.contains("session unbound"), "reason was {reason}");
+        assert!(matches!(
+            session.await.expect("task").unwrap_err(),
+            MeshError::DialRejected(_)
+        ));
+        assert_eq!(fx.attaches.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

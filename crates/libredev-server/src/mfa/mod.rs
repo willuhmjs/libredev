@@ -511,7 +511,7 @@ impl MfaService {
     #[allow(clippy::unused_async_trait_impl, clippy::unused_async)]
     pub async fn primary_outcome(
         &self,
-        user: &UserRecord,
+        _user: &UserRecord,
         method: AuthMethod,
     ) -> Result<PrimaryOutcome, ApiError> {
         if method == AuthMethod::Passkey {
@@ -519,7 +519,11 @@ impl MfaService {
         }
         match self.inner.settings.require_mfa {
             None => Ok(PrimaryOutcome::Complete),
-            Some(RequiredFactor::Oidc) if user.login_type == AuthMethod::Oidc => {
+            // Authorize the factor used for this login, not the mutable user
+            // profile's login_type. Durable user reconstruction and future
+            // account-linking flows must not change the policy decision for an
+            // already verified OIDC primary.
+            Some(RequiredFactor::Oidc) if method == AuthMethod::Oidc => {
                 Ok(PrimaryOutcome::Complete)
             }
             Some(RequiredFactor::Oidc) => Err(ApiError::from(libredev_common::Error::forbidden(

@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use libredev_mesh::Result;
 use libredev_mesh::coordinator::{
-    CloseReason, ConnectionHandle, CoordinationPolicy, Coordinator, DenyAllPolicy, FrameOutcome,
-    PEER_OVERWRITTEN, REQUEST_BUFFER_LIMIT, RESPONSE_BUFFER_LIMIT, TUNNEL_REFUSED,
+    AllowAllPolicy, CloseReason, ConnectionHandle, CoordinationPolicy, Coordinator, DenyAllPolicy,
+    FrameOutcome, PEER_OVERWRITTEN, REQUEST_BUFFER_LIMIT, RESPONSE_BUFFER_LIMIT, TUNNEL_REFUSED,
 };
 use libredev_mesh::protocol as pb;
 use libredev_mesh::store::{PeerChange, PeerRecord};
@@ -155,7 +155,7 @@ async fn hello_rejects_wrong_proof_without_closing_connection() {
 
 #[tokio::test]
 async fn subscribe_unsubscribe_and_disconnect_are_connection_scoped() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let node_a = Node::generate().expect("identity a");
     let node_b = Node::generate().expect("identity b");
     let destination_node = Node::generate().expect("destination identity");
@@ -237,7 +237,7 @@ async fn subscribe_unsubscribe_and_disconnect_are_connection_scoped() {
 
 #[tokio::test]
 async fn new_hello_overwrites_only_the_previous_connection_for_that_node() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let node = Node::generate().expect("identity");
     let subscriber_node = Node::generate().expect("subscriber identity");
     let (old, _) = authenticate(&coordinator, &node, false).await;
@@ -274,6 +274,87 @@ async fn new_hello_overwrites_only_the_previous_connection_for_that_node() {
 }
 
 #[tokio::test]
+async fn node_session_nonce_tracks_the_live_connection() {
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
+    let node = Node::generate().expect("node identity");
+    // Unknown node: no nonce to bind a dial grant to.
+    assert_eq!(coordinator.node_session_nonce(node.node_id()), None);
+    // A live destination session exposes its nonce in-process (this is the
+    // lookup the dial mint uses to session-bind grants; it never travels on
+    // the wire).
+    let first = [11_u8; 32];
+    let handle = coordinator.connect_with_nonce(first);
+    assert_eq!(
+        handle.hello(&node, None, 0, true).await.expect("hello"),
+        FrameOutcome::Accepted
+    );
+    assert_eq!(coordinator.node_session_nonce(node.node_id()), Some(first));
+    // Rejoin (agent reconnect/resume re-attaches with a fresh nonce): the
+    // lookup follows the live connection, and a grant bound to the previous
+    // session nonce can no longer match it.
+    let second = [22_u8; 32];
+    let rejoined = coordinator.connect_with_nonce(second);
+    assert_eq!(
+        rejoined.hello(&node, None, 0, true).await.expect("rejoin"),
+        FrameOutcome::Accepted
+    );
+    assert_eq!(coordinator.node_session_nonce(node.node_id()), Some(second));
+    // Disconnect: honest `None` until the next session registers.
+    rejoined
+        .handle_request(request(pb::coord_request::Msg::DeleteSelf(
+            pb::DeleteSelf {
+                reason: "stop".into(),
+            },
+        )))
+        .await
+        .expect("DeleteSelf");
+    assert_eq!(coordinator.node_session_nonce(node.node_id()), None);
+}
+
+#[tokio::test]
+async fn coordination_policy_trait_defaults_to_deny() {
+    let policy = DefaultPolicy;
+    let source = Uuid::new_v4();
+    let destination = Uuid::new_v4();
+    assert!(
+        !policy
+            .allow_subscribe(source, destination)
+            .await
+            .expect("deny")
+    );
+    assert!(
+        !policy
+            .allow_unsubscribe(source, destination)
+            .await
+            .expect("deny")
+    );
+    assert!(
+        !policy
+            .allow_ready_for_handshake(source, destination)
+            .await
+            .expect("deny")
+    );
+}
+
+#[tokio::test]
+async fn default_policy_refuses_subscriptions() {
+    let coordinator = Coordinator::default();
+    let source_node = Node::generate().expect("source identity");
+    let destination_node = Node::generate().expect("destination identity");
+    let (source, _) = authenticate(&coordinator, &source_node, false).await;
+    let (destination, _) = authenticate(&coordinator, &destination_node, true).await;
+
+    set_subscription(&source, destination_node.node_id(), false).await;
+    match recv(&source).await.msg {
+        Some(pb::coord_response::Msg::Error(message)) => {
+            assert_eq!(message, TUNNEL_REFUSED);
+        }
+        other => panic!("expected default-policy tunnel refusal, got {other:?}"),
+    }
+    assert_no_response(&destination);
+}
+
+#[tokio::test]
 async fn policy_refusal_does_not_create_a_tunnel_or_deliver_updates() {
     let coordinator = Coordinator::with_policy(InMemoryStore::new(), DenyAllPolicy);
     let source_node = Node::generate().expect("source identity");
@@ -297,7 +378,7 @@ async fn policy_refusal_does_not_create_a_tunnel_or_deliver_updates() {
 
 #[tokio::test]
 async fn subscription_delivery_and_ready_handshake_stay_inside_the_tunnel() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let source_node = Node::generate().expect("source identity");
     let destination_node = Node::generate().expect("destination identity");
     let outsider_node = Node::generate().expect("outsider identity");
@@ -366,7 +447,7 @@ async fn subscription_delivery_and_ready_handshake_stay_inside_the_tunnel() {
 
 #[tokio::test]
 async fn response_overflow_closes_lost_and_preserves_accepted_responses() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let source_node = Node::generate().expect("source identity");
     let destination_node = Node::generate().expect("destination identity");
     let (source, _) = authenticate(&coordinator, &source_node, false).await;
@@ -414,6 +495,27 @@ async fn response_overflow_closes_lost_and_preserves_accepted_responses() {
         drained += 1;
     }
     assert_eq!(drained, RESPONSE_BUFFER_LIMIT);
+}
+
+struct DefaultPolicy;
+
+#[async_trait]
+impl CoordinationPolicy for DefaultPolicy {}
+
+#[derive(Clone)]
+struct RevocablePolicy {
+    allow: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl CoordinationPolicy for RevocablePolicy {
+    async fn allow_subscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
+        Ok(self.allow.load(Ordering::SeqCst))
+    }
+
+    async fn allow_unsubscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 struct BlockingPolicy {
@@ -477,7 +579,7 @@ async fn request_overflow_closes_the_connection_at_the_inbound_limit() {
 
 #[tokio::test]
 async fn lost_and_disconnected_have_distinct_fanout_and_store_semantics() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let subscriber_node = Node::generate().expect("subscriber identity");
     let lost_node = Node::generate().expect("lost identity");
     let gone_node = Node::generate().expect("disconnected identity");
@@ -530,7 +632,7 @@ async fn lost_and_disconnected_have_distinct_fanout_and_store_semantics() {
 
 #[tokio::test]
 async fn resume_replays_journal_refreshes_and_falls_back_to_full_hello() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let node_a = Node::generate().expect("identity a");
     let node_b = Node::generate().expect("identity b");
     let (a, _) = authenticate(&coordinator, &node_a, false).await;
@@ -617,8 +719,109 @@ async fn resume_replays_journal_refreshes_and_falls_back_to_full_hello() {
 }
 
 #[tokio::test]
+async fn resume_rechecks_subscription_policy_instead_of_inheriting_access() {
+    let allow = Arc::new(AtomicBool::new(true));
+    let coordinator = Coordinator::with_policy(
+        InMemoryStore::new(),
+        RevocablePolicy {
+            allow: Arc::clone(&allow),
+        },
+    );
+    let node_a = Node::generate().expect("identity a");
+    let node_b = Node::generate().expect("identity b");
+    let (a, _) = authenticate(&coordinator, &node_a, false).await;
+    let (b, token_b) = authenticate(&coordinator, &node_b, false).await;
+    set_subscription(&b, node_a.node_id(), false).await;
+    assert_eq!(recv_update(&b).await.seq, 1);
+    b.close().await.expect("mark B lost");
+    let _ = recv_update(&a).await;
+
+    allow.store(false, Ordering::SeqCst);
+    let resumed = coordinator.connect();
+    assert_eq!(
+        resumed
+            .hello(&node_b, Some(token_b.token.clone()), 1, false)
+            .await
+            .expect("resume policy check"),
+        FrameOutcome::ReauthRequired,
+        "revoked subscription access must not be restored"
+    );
+    assert_no_response(&resumed);
+
+    // A full Hello is safe but receives no inherited subscription; a fresh
+    // request is checked against the now-denying policy again.
+    assert_eq!(
+        resumed
+            .hello(&node_b, None, 0, false)
+            .await
+            .expect("full Hello"),
+        FrameOutcome::Accepted
+    );
+    let (init, _) = read_hello(&resumed).await;
+    assert!(!init.resumed);
+    set_subscription(&resumed, node_a.node_id(), false).await;
+    match recv(&resumed).await.msg {
+        Some(pb::coord_response::Msg::Error(message)) => {
+            assert_eq!(message, TUNNEL_REFUSED);
+        }
+        other => panic!("expected fresh subscription refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resume_rechecks_incoming_destination_tunnels() {
+    let allow = Arc::new(AtomicBool::new(true));
+    let coordinator = Coordinator::with_policy(
+        InMemoryStore::new(),
+        RevocablePolicy {
+            allow: Arc::clone(&allow),
+        },
+    );
+    let source_node = Node::generate().expect("source identity");
+    let destination_node = Node::generate().expect("destination identity");
+    let (source, _) = authenticate(&coordinator, &source_node, false).await;
+    let (destination, destination_token) =
+        authenticate(&coordinator, &destination_node, true).await;
+    set_subscription(&source, destination_node.node_id(), false).await;
+    let _ = recv_update(&source).await;
+    let _ = recv_update(&destination).await;
+    destination.close().await.expect("mark destination lost");
+    let _ = recv_update(&source).await;
+
+    allow.store(false, Ordering::SeqCst);
+    let resumed = coordinator.connect();
+    assert_eq!(
+        resumed
+            .hello(
+                &destination_node,
+                Some(destination_token.token.clone()),
+                0,
+                true,
+            )
+            .await
+            .expect("incoming tunnel policy check"),
+        FrameOutcome::ReauthRequired,
+        "a destination must not inherit a revoked incoming tunnel"
+    );
+    assert_eq!(
+        resumed
+            .hello(&destination_node, None, 0, true)
+            .await
+            .expect("full destination Hello"),
+        FrameOutcome::Accepted
+    );
+    let _ = read_hello(&resumed).await;
+
+    // Even when policy later allows the pair again, the old tunnel is gone;
+    // a fresh subscription is required instead of replaying inherited access.
+    allow.store(true, Ordering::SeqCst);
+    let _ = upsert(&coordinator, &source, "127.0.0.1:9001", true).await;
+    assert_no_response(&resumed);
+}
+
+#[tokio::test]
 async fn resume_rejects_a_changed_identity_without_destroying_saved_state() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let original = Node::generate().expect("original identity");
     let (original_connection, token) = authenticate(&coordinator, &original, false).await;
     original_connection
@@ -717,7 +920,7 @@ impl PeerStore for BlockingStore {
 async fn hello_and_delete_self_commit_store_and_fanout_in_order() {
     let node = Node::generate().expect("identity");
     let store = BlockingStore::new(node.node_id());
-    let coordinator = Coordinator::new(store.clone());
+    let coordinator = Coordinator::with_policy(store.clone(), AllowAllPolicy);
     let subscriber_node = Node::generate().expect("subscriber identity");
     let (subscriber, _) = authenticate(&coordinator, &subscriber_node, false).await;
     set_subscription(&subscriber, node.node_id(), false).await;

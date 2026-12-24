@@ -280,15 +280,33 @@ async fn forward_lifecycle_reports_connection_events() {
         .iter()
         .find(|event| event.action == "connect")
         .expect("connect event");
-    assert_eq!(connect.method, "tcp");
+    // Canonical method vocabulary (2A): `tcp` is not and never was a
+    // `connection_logs` method; port forwards land as `port_forwarding`.
+    assert_eq!(connect.method, "port_forwarding");
     assert_eq!(connect.status_code, 101);
     assert_eq!(connect.client_session_id, "sess-7");
+    // Destination (2D): the forward target travels as the reported
+    // app_name and persists server-side as the destination column.
+    assert_eq!(connect.app_name, format!("127.0.0.1:{port}"));
     let disconnect = events
         .iter()
         .find(|event| event.action == "disconnect")
         .expect("disconnect event");
+    // One connection id names the whole forward (2A): close reuses the
+    // connect id so replays cannot duplicate rows.
+    assert_eq!(disconnect.id, connect.id, "one id per forward");
+    assert_eq!(disconnect.method, "port_forwarding");
+    assert_eq!(disconnect.app_name, format!("127.0.0.1:{port}"));
     assert_eq!(disconnect.rx_bytes, Some(8));
     assert_eq!(disconnect.tx_bytes, Some(8));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.action == "disconnect")
+            .count(),
+        1,
+        "exactly one close per forward"
+    );
     served.shutdown().await;
 }
 
@@ -302,5 +320,31 @@ async fn unreachable_forward_target_answers_bad_gateway() {
     };
     let response = served.request(&valid_upgrade(port)).await;
     assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+
+    // A failed dial must not leave an audit row open: its connect (502)
+    // and single close share one connection id.
+    wait_until("failed-connect close reported", || {
+        served.events().iter().filter(|e| e.action == "connect").count() == 1
+            && served
+                .events()
+                .iter()
+                .any(|event| event.action == "disconnect")
+    })
+    .await;
+    let events = served.events();
+    let connect = events
+        .iter()
+        .find(|event| event.action == "connect")
+        .expect("connect event for the failed dial");
+    assert_eq!(connect.method, "port_forwarding");
+    assert_eq!(connect.status_code, 502);
+    assert!(connect.reason.is_some(), "502 carries the dial error");
+    let disconnect = events
+        .iter()
+        .find(|event| event.action == "disconnect")
+        .expect("failed dial closes its row");
+    assert_eq!(disconnect.id, connect.id);
+    assert_eq!(disconnect.status_code, 502);
+    assert_eq!(events.len(), 2, "paired events, nothing else");
     served.shutdown().await;
 }

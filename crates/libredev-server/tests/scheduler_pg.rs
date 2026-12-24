@@ -59,7 +59,6 @@ impl Fix {
             .await
             .expect("migrate");
         assert_eq!(outcome.applied.len(), migrations.len());
-
         let user_id = Uuid::now_v7();
         let organization_id = Uuid::now_v7();
         // The schedule rules require an active owner for autostart.
@@ -160,6 +159,166 @@ impl Fix {
         .await
         .expect("seed template");
         (template_id, version_id)
+    }
+
+    /// Add another template version, optionally leaving its import pending.
+    async fn add_version(&self, template_id: Uuid, name: &str, import_ready: bool) -> Uuid {
+        let version_id = Uuid::now_v7();
+        let import_job_id = Uuid::now_v7();
+        let completed_at = import_ready.then(Utc::now);
+        sqlx::query(
+            "INSERT INTO provisioner_jobs
+                 (id, organization_id, initiator_id, job_type, provisioner, input,
+                  workspace_tags, completed_at)
+             VALUES ($1, $2, $3, 'template_version_import', 'terraform', '{}'::jsonb,
+                     '{}'::jsonb, $4)",
+        )
+        .bind(import_job_id)
+        .bind(self.organization_id)
+        .bind(self.user_id)
+        .bind(completed_at)
+        .execute(&self.pool)
+        .await
+        .expect("seed additional import job");
+        let source_file_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO files (id, hash, created_by, mimetype, data, kind)
+             VALUES ($1, $2, $3, 'application/x-tar', $4, 0)",
+        )
+        .bind(source_file_id)
+        .bind(format!("seed-{version_id}"))
+        .bind(self.user_id)
+        .bind(b"seed-source-archive".to_vec())
+        .execute(&self.pool)
+        .await
+        .expect("seed additional source file");
+        sqlx::query(
+            "INSERT INTO template_versions
+                 (id, template_id, organization_id, name, created_by, import_job_id,
+                  source_file_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(version_id)
+        .bind(template_id)
+        .bind(self.organization_id)
+        .bind(name)
+        .bind(self.user_id)
+        .bind(import_job_id)
+        .bind(source_file_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed additional version");
+        version_id
+    }
+
+    async fn activate_version(&self, template_id: Uuid, version_id: Uuid) {
+        sqlx::query("UPDATE templates SET active_version_id = $2 WHERE id = $1")
+            .bind(template_id)
+            .bind(version_id)
+            .execute(&self.pool)
+            .await
+            .expect("activate template version");
+    }
+
+    async fn set_update_policy(&self, workspace_id: Uuid, policy: &str) {
+        sqlx::query(
+            "UPDATE workspaces SET update_policy = $2::workspace_update_policy WHERE id = $1",
+        )
+        .bind(workspace_id)
+        .bind(policy)
+        .execute(&self.pool)
+        .await
+        .expect("set workspace update policy");
+    }
+
+    async fn set_lock_updates(&self, workspace_id: Uuid, locked: bool) {
+        sqlx::query("UPDATE workspaces SET lock_updates = $2 WHERE id = $1")
+            .bind(workspace_id)
+            .bind(locked)
+            .execute(&self.pool)
+            .await
+            .expect("set workspace update lock");
+    }
+
+    /// Seed a succeeded start followed by a succeeded stop, making an
+    /// autostart due at `now` on the workspace's current version pin.
+    async fn add_stopped_workspace(
+        &self,
+        name: &str,
+        template_id: Uuid,
+        version_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Uuid {
+        let workspace_id = self
+            .add_workspace(name, template_id, Some("0 9 * * *"), Some(now), now)
+            .await;
+        self.add_build(
+            workspace_id,
+            version_id,
+            1,
+            "start",
+            "initiator",
+            Some(now - Duration::minutes(2)),
+            false,
+            None,
+        )
+        .await;
+        self.add_build(
+            workspace_id,
+            version_id,
+            2,
+            "stop",
+            "initiator",
+            Some(now - Duration::minutes(1)),
+            false,
+            None,
+        )
+        .await;
+        workspace_id
+    }
+
+    async fn latest_build_version(&self, workspace_id: Uuid) -> Uuid {
+        sqlx::query_scalar(
+            "SELECT template_version_id FROM workspace_builds
+             WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await
+        .expect("latest build version")
+    }
+
+    /// Run one due autostart with a second version available. The returned
+    /// ids let each policy test assert the exact version selected by the
+    /// shared manual/scheduled resolver.
+    async fn run_autostart_policy_case(
+        &self,
+        name: &str,
+        policy: &str,
+        locked: bool,
+        activate_second: bool,
+        second_import_ready: bool,
+    ) -> (Uuid, Uuid, Uuid) {
+        let (template_id, first_version) = self.add_template(name, 0, 0, 0).await;
+        let second_version = self
+            .add_version(template_id, "v2", second_import_ready)
+            .await;
+        if activate_second {
+            self.activate_version(template_id, second_version).await;
+        }
+        let now = base();
+        let workspace_id = self
+            .add_stopped_workspace(name, template_id, first_version, now)
+            .await;
+        self.set_update_policy(workspace_id, policy).await;
+        self.set_lock_updates(workspace_id, locked).await;
+        let outcome = self
+            .scheduler(None)
+            .process_one(workspace_id, now)
+            .await
+            .expect("scheduled autostart");
+        assert_eq!(outcome, SweepOutcome::Acted(ScheduledAction::Start));
+        (workspace_id, first_version, second_version)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -310,6 +469,69 @@ impl Fix {
         .await
         .expect("audit count")
     }
+
+    /// Set the template's autostop reminder lead (`templates.autostop_warn_ms`).
+    async fn set_autostop_warn(&self, template_id: Uuid, ms: i64) {
+        sqlx::query("UPDATE templates SET autostop_warn_ms = $2 WHERE id = $1")
+            .bind(template_id)
+            .bind(ms)
+            .execute(&self.pool)
+            .await
+            .expect("set autostop lead");
+    }
+
+    /// Inbox rows of one kind for `user_id` (the kind is stored in
+    /// `inbox_notifications.template_name`).
+    async fn inbox_count(&self, user_id: Uuid, kind: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM inbox_notifications
+             WHERE user_id = $1 AND template_name = $2",
+        )
+        .bind(user_id)
+        .bind(kind)
+        .fetch_one(&self.pool)
+        .await
+        .expect("inbox count")
+    }
+
+    /// The `notified_autostop_deadline` ledger stamp on the latest build.
+    async fn autostop_notified(&self, workspace_id: Uuid) -> Option<DateTime<Utc>> {
+        sqlx::query_scalar(
+            "SELECT notified_autostop_deadline FROM workspace_builds
+             WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await
+        .expect("reminder ledger")
+    }
+
+    /// Move the latest build's deadline (owner activity / TTL extension).
+    async fn bump_deadline(&self, workspace_id: Uuid, deadline: DateTime<Utc>) {
+        sqlx::query(
+            "UPDATE workspace_builds SET deadline_at = $2
+             WHERE id = (SELECT id FROM workspace_builds
+                         WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1)",
+        )
+        .bind(workspace_id)
+        .bind(deadline)
+        .execute(&self.pool)
+        .await
+        .expect("bump deadline");
+    }
+
+    /// Opt the user out of one notification kind.
+    async fn disable_preference(&self, user_id: Uuid, kind: &str) {
+        sqlx::query(
+            "INSERT INTO notification_preferences (user_id, template_id, level, disabled)
+             SELECT $1, id, 'all', true FROM notification_templates WHERE name = $2",
+        )
+        .bind(user_id)
+        .bind(kind)
+        .execute(&self.pool)
+        .await
+        .expect("disable preference");
+    }
 }
 
 /// Autostop: a past `deadline_at` on the latest succeeded start produces
@@ -360,8 +582,8 @@ async fn autostop_deadline_enqueues_one_stop_build() {
 }
 
 /// Autostart: due `next_start_at` over a succeeded stop enqueues a start
-/// (`autostart` reason). Without a cron, or with `next_start_at` still
-/// NULL (the recompute lane has not run), the workspace must not move.
+/// (`autostart` reason). Without a cron the workspace never moves; a missing
+/// cursor is initialized strictly in the future rather than firing immediately.
 #[tokio::test]
 async fn autostart_requires_cron_and_due_next_start() {
     let Some(fix) = Fix::start("sched-autostart").await else {
@@ -413,8 +635,8 @@ async fn autostart_requires_cron_and_due_next_start() {
     )
     .await;
 
-    // Cron stored but next_start_at not yet computed: skipped (the cron
-    // recompute is a separate lane; see HANDOFFS).
+    // Cron stored but next_start_at not yet computed: the sweep initializes
+    // the cursor, but does not treat maintenance as a due start.
     let uncomputed = fix
         .add_workspace("uncomputed", template_id, Some("0 9 * * *"), None, now)
         .await;
@@ -440,8 +662,25 @@ async fn autostart_requires_cron_and_due_next_start() {
     assert_eq!(builds[1].1, "start");
     assert_eq!(builds[1].2, "autostart");
     assert_eq!(builds[1].3, "automation");
+    let advanced: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT next_start_at FROM workspaces WHERE id = $1")
+            .bind(due)
+            .fetch_one(&fix.pool)
+            .await
+            .expect("advanced cursor");
+    assert!(
+        advanced.is_some_and(|next| next > now),
+        "a fired cursor advances instead of firing again after the next stop"
+    );
     assert_eq!(fix.build_rows(uncroned).await.len(), 1);
     assert_eq!(fix.build_rows(uncomputed).await.len(), 1);
+    let recomputed: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT next_start_at FROM workspaces WHERE id = $1")
+            .bind(uncomputed)
+            .fetch_one(&fix.pool)
+            .await
+            .expect("recomputed cursor");
+    assert!(recomputed.is_some_and(|next| next > now));
     fix.finish().await;
 }
 
@@ -512,6 +751,12 @@ async fn warn_dormant_then_dormant_then_autodelete() {
         ("stop", "dormancy")
     );
     assert_eq!(fix.audit_kind_count(ws, "dormancy").await, 1);
+    assert_eq!(
+        fix.inbox_count(fix.user_id, "workspace-dormant-automatic")
+            .await,
+        1,
+        "the sweeper's dormancy notifies the owner once, naming no person"
+    );
 
     // dormant_at + 1h + a minute: autodelete. First terminalize the
     // dormancy stop job the way the projector lane will (completed_at);
@@ -855,5 +1100,488 @@ async fn manual_start_clearing_dormancy_suppresses_schedule_actions() {
         "no autodelete (dormancy cleared) and no autostart (latest is start)"
     );
     assert_eq!(fix.build_rows(ws).await.len(), 3);
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_automatic_upgrade_uses_ready_active_version() {
+    let Some(fix) = Fix::start("sched-auto-upgrade").await else {
+        return;
+    };
+    let (workspace_id, _first, second) = fix
+        .run_autostart_policy_case("automatic", "automatic", false, true, true)
+        .await;
+    assert_eq!(fix.latest_build_version(workspace_id).await, second);
+    assert_eq!(
+        fix.inbox_count(fix.user_id, "workspace-auto-upgraded")
+            .await,
+        1,
+        "an automatic upgrade notifies the owner post-commit"
+    );
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_manual_policy_keeps_the_pinned_version() {
+    let Some(fix) = Fix::start("sched-manual-pin").await else {
+        return;
+    };
+    let (workspace_id, first, _second) = fix
+        .run_autostart_policy_case("manual", "manual", false, true, true)
+        .await;
+    assert_eq!(fix.latest_build_version(workspace_id).await, first);
+    assert_eq!(
+        fix.inbox_count(fix.user_id, "workspace-auto-upgraded")
+            .await,
+        0,
+        "a pinned-policy autostart never claims an upgrade"
+    );
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_defers_an_unready_active_import() {
+    let Some(fix) = Fix::start("sched-unready-active").await else {
+        return;
+    };
+    let (workspace_id, first, _second) = fix
+        .run_autostart_policy_case("unready", "automatic", false, true, false)
+        .await;
+    assert_eq!(fix.latest_build_version(workspace_id).await, first);
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_locked_updates_keep_the_pinned_version() {
+    let Some(fix) = Fix::start("sched-locked-updates").await else {
+        return;
+    };
+    let (workspace_id, first, _second) = fix
+        .run_autostart_policy_case("locked", "automatic", true, true, true)
+        .await;
+    assert_eq!(fix.latest_build_version(workspace_id).await, first);
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_allows_a_locked_noop_pin() {
+    let Some(fix) = Fix::start("sched-noop-pin").await else {
+        return;
+    };
+    let (workspace_id, first, _second) = fix
+        .run_autostart_policy_case("noop", "automatic", true, false, true)
+        .await;
+    assert_eq!(fix.latest_build_version(workspace_id).await, first);
+    fix.finish().await;
+}
+
+#[tokio::test]
+async fn scheduled_autostart_writes_and_caps_to_quiet_hours_max_deadline() {
+    let Some(fix) = Fix::start("sched-quiet-max-deadline").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("quiet-max", 0, 0, 0).await;
+    let now = base();
+    let workspace_id = fix
+        .add_stopped_workspace("quiet-max", template_id, version_id, now)
+        .await;
+    sqlx::query(
+        "UPDATE templates
+         SET autostop_requirement_days_of_week = $2,
+             autostop_requirement_weeks = $3
+         WHERE id = $1",
+    )
+    .bind(template_id)
+    .bind(1_i16)
+    .bind(1_i64)
+    .execute(&fix.pool)
+    .await
+    .expect("set required stop day");
+    sqlx::query("UPDATE users SET quiet_hours_schedule = $2 WHERE id = $1")
+        .bind(fix.user_id)
+        .bind("CRON_TZ=UTC 0 0 * * *")
+        .execute(&fix.pool)
+        .await
+        .expect("set user quiet hours");
+
+    let outcome = fix
+        .scheduler(None)
+        .process_one(workspace_id, now)
+        .await
+        .expect("scheduled autostart");
+    assert_eq!(outcome, SweepOutcome::Acted(ScheduledAction::Start));
+    let row = sqlx::query(
+        "SELECT deadline_at, max_deadline_at FROM workspace_builds
+         WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .fetch_one(&fix.pool)
+    .await
+    .expect("latest scheduled build");
+    let deadline: Option<DateTime<Utc>> = row.try_get("deadline_at").expect("deadline");
+    let maximum: Option<DateTime<Utc>> = row.try_get("max_deadline_at").expect("maximum");
+    let maximum = maximum.expect("quiet-hours maximum was written");
+    assert!(maximum > now);
+    assert!(deadline.is_some_and(|deadline| deadline <= maximum));
+    fix.finish().await;
+}
+
+/// Autostop reminder end-to-end: inside the template's lead window the sweep
+/// delivers exactly one inbox row per deadline value, stamped into the
+/// per-build `notified_autostop_deadline` ledger atomically with the inbox
+/// write. A re-sweep is silent, an activity bump past the window is silent,
+/// and a later bump back into the window re-arms the reminder.
+#[tokio::test]
+async fn autostop_reminder_fires_once_per_deadline_and_rearms_on_bump() {
+    let Some(fix) = Fix::start("sched-reminder").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("reminder-tpl", 0, 0, 0).await;
+    fix.set_autostop_warn(template_id, Duration::minutes(15).num_milliseconds())
+        .await;
+    let now = base();
+    let ws = fix
+        .add_workspace("remind-me", template_id, None, None, now)
+        .await;
+    let deadline = now + Duration::minutes(10);
+    fix.add_build(
+        ws,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        Some(deadline),
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let report = scheduler.sweep_once(now, 10).await.expect("sweep 1");
+    assert_eq!(report.actions, vec!["warn-autostop"]);
+    assert_eq!(
+        fix.autostop_notified(ws).await,
+        Some(deadline),
+        "the ledger stamps the exact reminded deadline"
+    );
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 1);
+    assert_eq!(
+        fix.build_rows(ws).await.len(),
+        1,
+        "a reminder never enqueues a build"
+    );
+
+    // Re-sweep the same window: the ledger suppresses a second reminder.
+    let report = scheduler
+        .sweep_once(now + Duration::minutes(1), 10)
+        .await
+        .expect("sweep 2");
+    assert_eq!(report.acted, 0, "one reminder per deadline value");
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 1);
+
+    // Activity pushes the deadline out of the window: quiet, and the stop
+    // is nowhere near due.
+    fix.bump_deadline(ws, now + Duration::minutes(30)).await;
+    let report = scheduler
+        .sweep_once(now + Duration::minutes(2), 10)
+        .await
+        .expect("sweep 3");
+    assert_eq!(report.acted, 0);
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 1);
+
+    // The deadline re-enters the window with a new value: the ledger
+    // mismatch re-arms the reminder.
+    fix.bump_deadline(ws, now + Duration::minutes(12)).await;
+    let report = scheduler
+        .sweep_once(now + Duration::minutes(3), 10)
+        .await
+        .expect("sweep 4");
+    assert_eq!(report.actions, vec!["warn-autostop"]);
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 2);
+    assert_eq!(
+        fix.autostop_notified(ws).await,
+        Some(now + Duration::minutes(12)),
+        "the ledger follows the new deadline"
+    );
+    fix.finish().await;
+}
+
+/// The preference gate runs before any ledger write: a disabled
+/// `autostop-reminder` kind means no inbox row, and the reminder consumes
+/// nothing (the claim transaction rolls back the stamp), so re-enabling the
+/// preference can still deliver the reminder for the same deadline.
+#[tokio::test]
+async fn autostop_reminder_gated_by_preference_consumes_nothing() {
+    let Some(fix) = Fix::start("sched-reminder-gate").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("gated-tpl", 0, 0, 0).await;
+    fix.set_autostop_warn(template_id, Duration::minutes(15).num_milliseconds())
+        .await;
+    fix.disable_preference(fix.user_id, "autostop-reminder")
+        .await;
+    let now = base();
+    let ws = fix
+        .add_workspace("quiet", template_id, None, None, now)
+        .await;
+    let deadline = now + Duration::minutes(10);
+    fix.add_build(
+        ws,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        Some(deadline),
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let report = scheduler.sweep_once(now, 10).await.expect("sweep 1");
+    assert_eq!(report.acted, 0);
+    assert_eq!(report.superseded, 1, "the gated reminder is a benign no-op");
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 0);
+    assert_eq!(
+        fix.autostop_notified(ws).await,
+        None,
+        "a gated reminder never burns the ledger stamp"
+    );
+
+    // Opt back in: the same deadline still gets its one reminder.
+    sqlx::query("DELETE FROM notification_preferences WHERE user_id = $1")
+        .bind(fix.user_id)
+        .execute(&fix.pool)
+        .await
+        .expect("re-enable preferences");
+    let report = scheduler
+        .sweep_once(now + Duration::minutes(1), 10)
+        .await
+        .expect("sweep 2");
+    assert_eq!(report.actions, vec!["warn-autostop"]);
+    assert_eq!(fix.inbox_count(fix.user_id, "autostop-reminder").await, 1);
+    assert_eq!(fix.autostop_notified(ws).await, Some(deadline));
+    fix.finish().await;
+}
+
+/// Suspension is a candidate-scan fact, not merely a rule-level flag: a running
+/// workspace with no deadline and a locked workspace with a future deadline are
+/// both discovered and stopped. Failed, dormant, and already-stopped rows stay
+/// out of the suspended-owner autostop path.
+#[tokio::test]
+async fn suspended_owner_candidate_discovery_stops_running_workspaces() {
+    let Some(fix) = Fix::start("sched-suspended-owner").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("suspended-tpl", 0, 0, 0).await;
+    let now = base();
+
+    let running = fix
+        .add_workspace("running", template_id, None, None, now)
+        .await;
+    fix.add_build(
+        running,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        None,
+    )
+    .await;
+
+    let locked = fix
+        .add_workspace("locked", template_id, None, None, now)
+        .await;
+    fix.add_build(
+        locked,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        Some(now + Duration::days(1)),
+    )
+    .await;
+    sqlx::query("UPDATE workspaces SET lock_autostop = true WHERE id = $1")
+        .bind(locked)
+        .execute(&fix.pool)
+        .await
+        .expect("lock autostop");
+
+    let failed = fix
+        .add_workspace("failed", template_id, None, None, now)
+        .await;
+    fix.add_build(
+        failed,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        true,
+        None,
+    )
+    .await;
+
+    let dormant = fix
+        .add_workspace("dormant", template_id, None, None, now)
+        .await;
+    fix.add_build(
+        dormant,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE workspaces SET dormant_at = $2 WHERE id = $1")
+        .bind(dormant)
+        .bind(now)
+        .execute(&fix.pool)
+        .await
+        .expect("mark dormant");
+
+    let stopped = fix
+        .add_workspace("stopped", template_id, None, None, now)
+        .await;
+    fix.add_build(
+        stopped,
+        version_id,
+        1,
+        "stop",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        None,
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let active_report = scheduler.sweep_once(now, 10).await.expect("active sweep");
+    assert_eq!(active_report.considered, 0, "no active-owner candidate");
+    assert_eq!(active_report.acted, 0);
+
+    sqlx::query("UPDATE users SET status = 'suspended' WHERE id = $1")
+        .bind(fix.user_id)
+        .execute(&fix.pool)
+        .await
+        .expect("suspend owner");
+    let report = scheduler.sweep_once(now, 10).await.expect("suspended sweep");
+    assert_eq!(report.considered, 2, "only the two running starts are candidates");
+    assert_eq!(report.acted, 2);
+    assert_eq!(report.actions, vec!["stop-autostop", "stop-autostop"]);
+    let running_rows = fix.build_rows(running).await;
+    let locked_rows = fix.build_rows(locked).await;
+    assert_eq!(running_rows.len(), 2);
+    assert_eq!(locked_rows.len(), 2);
+    assert_eq!(fix.build_rows(failed).await.len(), 1);
+    assert_eq!(fix.build_rows(dormant).await.len(), 1);
+    assert_eq!(fix.build_rows(stopped).await.len(), 1);
+    assert_eq!(running_rows[1].2.as_str(), "autostop");
+    assert_eq!(locked_rows[1].2.as_str(), "autostop");
+    fix.finish().await;
+}
+
+/// Initial scheduled starts use the shared crossing calculation. A workspace
+/// TTL wins when user autostop is allowed; when it is disallowed, the template
+/// default wins even if a workspace override is present.
+#[tokio::test]
+async fn initial_start_deadline_crossing_uses_effective_ttl() {
+    let Some(fix) = Fix::start("sched-initial-autostart-ttl").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("initial-ttl-tpl", 0, 0, 0).await;
+    let now = base();
+    sqlx::query("UPDATE templates SET default_ttl_ms = $2 WHERE id = $1")
+        .bind(template_id)
+        .bind(Duration::hours(48).num_milliseconds())
+        .execute(&fix.pool)
+        .await
+        .expect("set template TTL");
+
+    let workspace_override = fix
+        .add_stopped_workspace("workspace-ttl", template_id, version_id, now)
+        .await;
+    sqlx::query("UPDATE workspaces SET auto_stop_ttl_ms = $2 WHERE id = $1")
+        .bind(workspace_override)
+        .bind(Duration::hours(72).num_milliseconds())
+        .execute(&fix.pool)
+        .await
+        .expect("set workspace TTL");
+    assert_eq!(
+        fix.scheduler(None)
+            .process_one(workspace_override, now)
+            .await
+            .expect("scheduled workspace-TTL start"),
+        SweepOutcome::Acted(ScheduledAction::Start)
+    );
+    let row = sqlx::query(
+        "SELECT b.deadline_at, w.next_start_at
+         FROM workspace_builds b
+         JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.workspace_id = $1
+         ORDER BY b.build_number DESC LIMIT 1",
+    )
+    .bind(workspace_override)
+    .fetch_one(&fix.pool)
+    .await
+    .expect("workspace-TTL start deadline");
+    let next = row
+        .try_get::<Option<DateTime<Utc>>, _>("next_start_at")
+        .expect("next start")
+        .expect("advanced autostart cursor");
+    let deadline = row
+        .try_get::<Option<DateTime<Utc>>, _>("deadline_at")
+        .expect("deadline")
+        .expect("initial deadline");
+    assert_eq!(deadline, next + Duration::hours(72));
+
+    sqlx::query("UPDATE templates SET allow_user_autostop = false WHERE id = $1")
+        .bind(template_id)
+        .execute(&fix.pool)
+        .await
+        .expect("disallow user autostop");
+    let template_default = fix
+        .add_stopped_workspace("template-ttl", template_id, version_id, now)
+        .await;
+    sqlx::query("UPDATE workspaces SET auto_stop_ttl_ms = $2 WHERE id = $1")
+        .bind(template_default)
+        .bind(Duration::hours(72).num_milliseconds())
+        .execute(&fix.pool)
+        .await
+        .expect("set ignored workspace TTL");
+    assert_eq!(
+        fix.scheduler(None)
+            .process_one(template_default, now)
+            .await
+            .expect("scheduled template-TTL start"),
+        SweepOutcome::Acted(ScheduledAction::Start)
+    );
+    let row = sqlx::query(
+        "SELECT b.deadline_at, w.next_start_at
+         FROM workspace_builds b
+         JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.workspace_id = $1
+         ORDER BY b.build_number DESC LIMIT 1",
+    )
+    .bind(template_default)
+    .fetch_one(&fix.pool)
+    .await
+    .expect("template-TTL start deadline");
+    let next = row
+        .try_get::<Option<DateTime<Utc>>, _>("next_start_at")
+        .expect("next start")
+        .expect("advanced autostart cursor");
+    let deadline = row
+        .try_get::<Option<DateTime<Utc>>, _>("deadline_at")
+        .expect("deadline")
+        .expect("initial deadline");
+    assert_eq!(deadline, next + Duration::hours(48));
     fix.finish().await;
 }

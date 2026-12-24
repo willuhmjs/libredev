@@ -150,6 +150,9 @@ fn config() -> pb::Config {
         provisioner_log_level: pb::LogLevel::Debug as i32,
         template_id: "template-1".into(),
         template_version_id: "version-1".into(),
+        // The bridge fixtures exercise template import and planning without
+        // user-authorized credentials; resolved providers arrive per workspace job.
+        external_auth_providers: Vec::new(),
     }
 }
 
@@ -688,7 +691,7 @@ digraph {
         planned_json,
         serde_json::from_str::<Value>(&plan_json).expect("fixture json")
     );
-    assert!((planned.daily_cost - 0.25).abs() < 1e-9);
+    assert!((planned.daily_cost - 1.0).abs() < 1e-9);
     assert_eq!(planned.resource_replacements.len(), 1);
     assert_eq!(
         planned.resource_replacements[0].resource,
@@ -749,8 +752,31 @@ digraph {
         .expect("state docker resource");
     assert_eq!(docker.agents.len(), 1);
     assert_eq!(docker.agents[0].instance_id, "container-cid");
-    assert_eq!(docker.agents[0].apps[0].slug, "code");
-    assert_eq!(docker.agents[0].apps[0].share_level, "owner");
+    // The full app declaration must survive state -> extract -> proto:
+    // healthcheck (url/interval/threshold/headers), grouping, tooltip,
+    // hidden state, and the open_in mode (kebab spelling normalized).
+    assert_eq!(docker.agents[0].apps.len(), 2);
+    let code = &docker.agents[0].apps[0];
+    assert_eq!(code.slug, "code");
+    assert_eq!(code.share_level, "owner");
+    assert!(code.subdomain);
+    assert_eq!(code.healthcheck_url, "http://127.0.0.1:19999/healthz");
+    assert_eq!(code.healthcheck_interval_ms, 30_000);
+    assert_eq!(code.healthcheck_threshold, 3);
+    assert_eq!(code.healthcheck_headers["X-Health"], "probe");
+    assert_eq!(code.group, "editors");
+    assert_eq!(code.order, 1);
+    assert_eq!(code.open_in, "slim_window");
+    assert!(!code.hidden);
+    assert_eq!(code.tooltip, "Open code-server");
+    // A numeric-slug subdomain app declares no healthcheck; the port shape
+    // host is composed server-side from the slug + agent labels.
+    let port_app = &docker.agents[0].apps[1];
+    assert_eq!(port_app.slug, "8080");
+    assert_eq!(port_app.share_level, "authenticated");
+    assert!(port_app.subdomain);
+    assert!(port_app.healthcheck_url.is_empty());
+    assert!(port_app.group.is_empty());
     assert_eq!(docker.agents[0].display_apps, ["vscode", "web_terminal"]);
     let kubernetes = state_graph
         .resources
@@ -1071,10 +1097,18 @@ async fn graph_preserves_preset_parameter_sensitivity() {
                         "name": "dev",
                         "values": {
                             "name": "dev",
+                            "description": "Dev bundle",
+                            "icon": "/i/dev.svg",
+                            "default": true,
                             "parameters": [
                                 {"name": "image", "value": "ubuntu:24.04"},
                                 {"name": "secret", "value": "hunter2"}
-                            ]
+                            ],
+                            "prebuild": [{
+                                "instances": 2,
+                                "expiration_policy": "30m",
+                                "scheduling": "@daily"
+                            }]
                         }
                     }
                 ]
@@ -1125,6 +1159,15 @@ async fn graph_preserves_preset_parameter_sensitivity() {
         .expect("secret preset value");
     assert!(!image.sensitive);
     assert!(secret.sensitive, "sensitive preset values stay marked");
+    assert_eq!(preset.description, "Dev bundle");
+    assert_eq!(preset.icon, "/i/dev.svg");
+    assert!(
+        preset.default,
+        "the default flag survives graph serialization"
+    );
+    assert_eq!(preset.desired_instances, 2);
+    assert_eq!(preset.prebuild_expiration_policy, "30m");
+    assert_eq!(preset.prebuild_scheduling, "@daily");
 }
 
 #[tokio::test]
@@ -2097,6 +2140,27 @@ provider "registry.opentofu.org/libredev/libredev" {
 }
 
 #[test]
+fn daily_cost_validation_is_whole_non_negative_generic_credits() {
+    for valid in [0.0, 1.0, f64::from(i32::MAX)] {
+        tfr::validate_daily_cost(valid, "test").expect("whole non-negative credit cost");
+    }
+    for invalid in [
+        0.25,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from(i32::MAX) + 1.0,
+    ] {
+        let error = tfr::validate_daily_cost(invalid, "test").expect_err("invalid cost");
+        assert!(
+            error.to_string().contains("generic credits/day"),
+            "unexpected error for {invalid}: {error}"
+        );
+    }
+}
+
+#[test]
 fn state_extraction_golden() {
     let state: tfr::State = serde_json::from_str(&read_fixture("state.json")).expect("state");
     let values = state.values.expect("values");
@@ -2116,8 +2180,35 @@ digraph {
     assert_eq!(agents.len(), 2, "both agents extracted");
     let dev = agents["dev"];
     assert_eq!(dev.instance_id.as_deref(), Some("container-cid"));
-    assert_eq!(dev.apps.len(), 1, "token references attach apps");
+    assert_eq!(dev.apps.len(), 2, "token references attach apps");
     assert_eq!(dev.apps[0].slug, "code");
+    assert_eq!(
+        dev.apps[0].healthcheck_url,
+        "http://127.0.0.1:19999/healthz"
+    );
+    assert_eq!(dev.apps[0].healthcheck_interval_ms, 30_000);
+    assert_eq!(dev.apps[0].healthcheck_threshold, 3);
+    assert_eq!(
+        dev.apps[0]
+            .healthcheck_headers
+            .get("X-Health")
+            .map(String::as_str),
+        Some("probe")
+    );
+    assert_eq!(dev.apps[0].group, "editors");
+    assert_eq!(dev.apps[0].order, 1);
+    assert_eq!(
+        dev.apps[0].open_in, "slim_window",
+        "the kebab spelling normalizes to the spec 16 snake_case"
+    );
+    assert!(!dev.apps[0].hidden);
+    assert_eq!(dev.apps[0].tooltip, "Open code-server");
+    assert_eq!(dev.apps[1].slug, "8080");
+    assert!(dev.apps[1].subdomain);
+    assert!(
+        dev.apps[1].healthcheck_url.is_empty(),
+        "no healthcheck block means no probe"
+    );
     assert_eq!(dev.display_apps, ["vscode", "web_terminal"]);
     assert_eq!(dev.instance_type.as_deref(), Some("ubuntu:24.04"));
     let second = agents["second"];
@@ -2130,7 +2221,10 @@ digraph {
     assert!(second.scripts[0].start_blocks_login);
     assert_eq!(second.env.get("EXTRA").map(String::as_str), Some("x"));
     let total = tfr::total_daily_cost(&extracted);
-    assert!((total - 0.25).abs() < 1e-9, "daily cost total, got {total}");
+    assert!(
+        (total - 1.0).abs() < 1e-9,
+        "daily credit total, got {total}"
+    );
 
     let bad = r#"{"version":4,"terraform_version":"1.8.4","serial":1,"values":{"root_module":{"resources":[
         {"address":"libredev_agent.bad_name","mode":"managed","type":"libredev_agent",
@@ -2172,6 +2266,170 @@ digraph {
     }
 }
 
+/// State shape for external agents: `libredev_external_agent` instances are
+/// agents too — they must extract with `external = true`, flip
+/// `has_external_agents`, keep children attached, and never leak into the
+/// plain compute-resource list.
+#[test]
+fn external_agents_extract_as_external_agents() {
+    let metal_id = "22222222-3333-4333-8444-555555555555";
+    let values: tfr::Values = serde_json::from_value(json!({
+        "root_module": {
+            "resources": [
+                {
+                    "address": "libredev_external_agent.metal",
+                    "mode": "managed",
+                    "type": "libredev_external_agent",
+                    "name": "metal",
+                    "values": {
+                        "id": metal_id,
+                        "name": "metal",
+                        "token": "ldv_ag_metal_secret",
+                        "os": "linux",
+                        "arch": "amd64",
+                        "auth": "token"
+                    }
+                },
+                {
+                    "address": "coder_external_agent.vm",
+                    "mode": "managed",
+                    "type": "coder_external_agent",
+                    "name": "vm",
+                    "values": {
+                        "id": "33333333-4444-4333-8444-555555555555",
+                        "name": "vm",
+                        "token": "",
+                        "os": "windows",
+                        "arch": "amd64",
+                        "auth": "instance-id"
+                    }
+                },
+                {
+                    "address": "libredev_script.setup",
+                    "mode": "managed",
+                    "type": "libredev_script",
+                    "name": "setup",
+                    "values": {
+                        "agent_id": metal_id,
+                        "display_name": "Setup",
+                        "script": "apt-get update",
+                        "run_on_start": true
+                    }
+                },
+                {
+                    "address": "libredev_env.zone",
+                    "mode": "managed",
+                    "type": "libredev_env",
+                    "name": "zone",
+                    "values": {"agent_id": "ldv_ag_metal_secret", "name": "ZONE", "value": "eu"}
+                },
+                {
+                    "address": "docker_container.keep",
+                    "mode": "managed",
+                    "type": "docker_container",
+                    "name": "keep",
+                    "values": {"id": "container-1"}
+                }
+            ]
+        }
+    }))
+    .expect("external agent state");
+    let extracted = tfr::convert(&values, None).expect("convert");
+    assert!(
+        extracted.has_external_agents,
+        "external agents flip the flag"
+    );
+    let agents: BTreeMap<&str, &tfr::Agent> = extracted
+        .agents
+        .iter()
+        .map(|agent| (agent.name.as_str(), agent))
+        .collect();
+    assert_eq!(agents.len(), 2, "both external agents extracted");
+    assert!(agents["metal"].external, "libredev_* spells external");
+    assert!(agents["vm"].external, "coder_* spells external too");
+    assert_eq!(agents["metal"].operating_system, "linux");
+    assert_eq!(agents["vm"].operating_system, "windows");
+    assert_eq!(
+        agents["metal"].id, metal_id,
+        "the provider's id rides along like any agent"
+    );
+    assert_eq!(
+        agents["metal"].scripts.len(),
+        1,
+        "scripts attach to external agents by agent_id"
+    );
+    assert_eq!(
+        agents["metal"].extra_envs.len(),
+        1,
+        "env attaches through the token reference too"
+    );
+    assert!(
+        !extracted
+            .resources
+            .iter()
+            .any(|resource| resource.address.contains("external_agent")),
+        "external agents never appear as compute resources"
+    );
+    assert_eq!(
+        extracted.resources.len(),
+        1,
+        "only the real compute resource remains"
+    );
+}
+
+#[test]
+fn templates_without_external_agents_never_flip_the_flag() {
+    let values: tfr::Values = serde_json::from_value(json!({
+        "root_module": {
+            "resources": [
+                {
+                    "address": "libredev_agent.dev",
+                    "mode": "managed",
+                    "type": "libredev_agent",
+                    "name": "dev",
+                    "values": {"id": "44444444-5555-4333-8444-555555555555", "token": "t"}
+                }
+            ]
+        }
+    }))
+    .expect("regular agent state");
+    let extracted = tfr::convert(&values, None).expect("convert");
+    assert!(!extracted.has_external_agents);
+    assert!(!extracted.agents[0].external);
+}
+
+#[test]
+fn external_agent_names_follow_the_same_rules_as_regular_agents() {
+    let bad_name = r#"{"version":4,"terraform_version":"1.8.4","serial":1,"values":{"root_module":{"resources":[
+        {"address":"libredev_external_agent.bad_name","mode":"managed","type":"libredev_external_agent",
+         "name":"bad_name","values":{"id":"a1","token":"t"}}]}}}"#;
+    let state: tfr::State = serde_json::from_str(bad_name).expect("bad name state");
+    assert!(
+        tfr::convert(state.values.as_ref().expect("values"), None).is_err(),
+        "external agent names with underscores are rejected"
+    );
+
+    // Duplicate names collide across kinds: a regular agent named `metal`
+    // conflicts with an external agent also named `metal`.
+    let values: tfr::Values = serde_json::from_value(json!({
+        "root_module": {
+            "resources": [
+                {"address": "libredev_agent.metal", "mode": "managed", "type": "libredev_agent",
+                 "name": "metal", "values": {"id": "55555555-6666-4333-8444-555555555555", "token": "t1"}},
+                {"address": "libredev_external_agent.metal", "mode": "managed",
+                 "type": "libredev_external_agent", "name": "metal",
+                 "values": {"id": "66666666-7777-4333-8444-555555555555", "token": "t2"}}
+            ]
+        }
+    }))
+    .expect("duplicate fixture");
+    let err = tfr::convert(&values, None).expect_err("duplicate name across kinds rejected");
+    assert!(
+        err.to_string().contains("duplicate agent name"),
+        "got {err}"
+    );
+}
+
 #[test]
 fn preset_and_prebuild_schema_surface() {
     let mut document = json!({
@@ -2210,6 +2468,8 @@ fn preset_and_prebuild_schema_surface() {
     assert_eq!(extracted.presets.len(), 1);
     let preset = &extracted.presets[0];
     assert_eq!(preset.name, "dev");
+    assert_eq!(preset.description, "Development");
+    assert_eq!(preset.icon, "/icon/dev.svg");
     assert!(preset.default);
     assert_eq!(
         preset.parameters.get("image").map(String::as_str),
@@ -2225,6 +2485,78 @@ fn preset_and_prebuild_schema_surface() {
     assert!(
         tfr::convert(&values, None).is_err(),
         "preset references must name declared parameters"
+    );
+}
+
+#[test]
+fn preset_edge_rules_enforce_shape_and_single_default() {
+    let document = |presets: Vec<serde_json::Value>| {
+        let mut resources = vec![json!({
+            "address": "data.libredev_parameter.image",
+            "mode": "data",
+            "type": "libredev_parameter",
+            "name": "image",
+            "values": {"name": "image", "type": "string", "default": "ubuntu:24.04"}
+        })];
+        for (index, values) in presets.into_iter().enumerate() {
+            resources.push(json!({
+                "address": format!("data.libredev_workspace_preset.p{index}"),
+                "mode": "data",
+                "type": "libredev_workspace_preset",
+                "name": format!("p{index}"),
+                "values": values
+            }));
+        }
+        json!({ "root_module": { "resources": resources } })
+    };
+
+    // An omitted or empty `prebuild` block means "no pool", not a shape
+    // error; the provider data source always echoes the (possibly empty) list.
+    let values: tfr::Values = serde_json::from_value(document(vec![json!({
+        "name": "plain",
+        "parameters": [],
+        "prebuild": []
+    })]))
+    .expect("values");
+    let extracted = tfr::convert(&values, None).expect("empty prebuild list reads as no pool");
+    assert!(extracted.presets[0].prebuild.is_none());
+    assert!(extracted.presets[0].parameters.is_empty());
+    assert_eq!(extracted.presets[0].description, "");
+
+    // Exactly one preset per version may claim the default flag.
+    let values: tfr::Values = serde_json::from_value(document(vec![
+        json!({"name": "first", "default": true}),
+        json!({"name": "second", "default": true}),
+    ]))
+    .expect("values");
+    let error = tfr::convert(&values, None).expect_err("two defaults must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("only one preset may declare default"),
+        "unexpected error: {error}"
+    );
+
+    // More than one prebuild block is a shape error (max_items = 1).
+    let values: tfr::Values = serde_json::from_value(document(vec![json!({
+        "name": "greedy",
+        "prebuild": [{"instances": 1}, {"instances": 2}]
+    })]))
+    .expect("values");
+    assert!(
+        tfr::convert(&values, None).is_err(),
+        "at most one prebuild block per preset"
+    );
+
+    // Duplicate preset names are rejected before persistence.
+    let values: tfr::Values = serde_json::from_value(document(vec![
+        json!({"name": "same"}),
+        json!({"name": "same"}),
+    ]))
+    .expect("values");
+    assert!(
+        tfr::convert(&values, None).is_err(),
+        "preset names are unique"
     );
 }
 

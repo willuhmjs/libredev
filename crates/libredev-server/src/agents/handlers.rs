@@ -20,15 +20,53 @@ use crate::{ApiError, ApiResult, AppState};
 use super::lifecycle;
 
 use super::auth::AuthenticatedAgent;
-use super::store::{internal, now, pool, touch_liveness};
+use super::store::{internal, now, pool, token_ttl_interval, touch_liveness};
 use super::{AgentService, manifest};
+use crate::realtime::Topic;
+use crate::realtime::wake;
 use std::sync::Arc;
+
+/// Wake vocabulary for the workspace agent-connection watch
+/// (`GET /workspaces/{id}/agent-events`): a routing signal carrying the
+/// agent identity and which handler wrote the row (spec 21 section 2.1
+/// rule 1: watchers refetch; the wake's `change` label is a coalescing
+/// hint, never state the stream trusts — the event's cause is re-derived
+/// by diffing the row). Rides the per-owner `workspace_owner:<owner_id>`
+/// channel already registered in the topic table, the same UI-watch
+/// channel the build/status stream uses.
+fn agent_connection_wake(agent: &AuthenticatedAgent, change: &str) -> Vec<u8> {
+    json!({
+        "agent_id": agent.agent_id(),
+        "workspace_id": agent.context.workspace_id,
+        "change": change,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Announce an agent connection-row write to every live in-process hub.
+/// The row write is an autocommit statement completed before this call,
+/// so local watchers always read post-write state; cross-replica delivery
+/// rides the watch's backup poll (spec 21 section 2.6).
+async fn publish_agent_watch(agent: &AuthenticatedAgent, change: &str) {
+    wake::publish_local(
+        &Topic::workspace_owner(agent.context.owner_id),
+        &agent_connection_wake(agent, change),
+    )
+    .await;
+}
 
 /// All agent control routes relative to `/api/v1`.
 pub(crate) fn agent_api_routes() -> Router<AppState> {
     Router::new()
         .route("/hello", post(hello))
         .route("/manifest", get(manifest::manifest))
+        .route("/gitsshkey", get(crate::git_ssh::agent_key_handler))
+        .route(
+            "/external-auth/{provider_id}",
+            post(crate::external_auth::agent_credential)
+                .layer(axum::middleware::from_fn(crate::external_auth::no_store)),
+        )
         .route("/startup", post(startup))
         .route("/heartbeat", post(heartbeat))
         .route("/lifecycle", post(lifecycle::lifecycle))
@@ -42,6 +80,13 @@ pub(crate) fn agent_api_routes() -> Router<AppState> {
         .route("/app-health", post(super::reports::app_health))
         .route("/stats", post(super::reports::stats))
         .route("/connections", post(super::reports::connections))
+        .route(
+            "/dotfiles-state",
+            post(super::dotfiles::dotfiles_state)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    libredev_agent_api::MAX_DOTFILES_STATE_BODY_BYTES,
+                )),
+        )
         .route("/secrets/ack", post(manifest::secrets_ack))
         .route("/close", post(close))
 }
@@ -105,11 +150,13 @@ async fn hello(
                 )));
             }
             sqlx::query(
-                "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now() \
+                "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now(), \
+                        auth_token_expires_at = now() + $3::interval \
                  WHERE id = $1",
             )
             .bind(agent.agent_id())
             .bind(&stored_hash)
+            .bind(token_ttl_interval(service.as_ref()))
             .execute(db)
             .await
             .map_err(internal)?;
@@ -135,6 +182,9 @@ async fn hello(
     .execute(db)
     .await
     .map_err(internal)?;
+    // Post-commit (autocommit) wake for the agent-connection watch: the
+    // row already reads connected, so every woken pump sees the fact.
+    publish_agent_watch(&agent, "hello").await;
     let (epoch, session_id) = service.begin_epoch(agent.agent_id());
 
     Ok(Json(HelloResponse {
@@ -144,7 +194,10 @@ async fn hello(
         heartbeat_interval_ms: service.heartbeat_interval_ms(),
         stats_interval_ms: service.stats_interval_ms(),
         log_limits: service.log_limits().clone(),
-        features: Vec::new(),
+        // Capability negotiation prevents older agents/servers from making
+        // speculative credential requests. The agent only retrieves a Git
+        // SSH identity when this feature is present.
+        features: vec!["git-ssh".to_owned()],
         // The agent treats this as opaque bootstrap material; mesh
         // registration itself rides the spec 08 coordinate endpoint. The
         // committed agent runtime never reads the field (flagged in the
@@ -204,6 +257,9 @@ async fn heartbeat(
     let req = json_body(body)?;
     service.require_epoch(agent.agent_id(), req.epoch)?;
     touch_liveness(pool(&state)?, agent.agent_id()).await?;
+    // Lease renewed: wake the connection watch so the heartbeat fact
+    // streams without waiting a backup-poll tick.
+    publish_agent_watch(&agent, "heartbeat").await;
     let (control, control_payload) = service
         .take_control(agent.agent_id())
         .unwrap_or((libredev_agent_api::HeartbeatControl::None, None));
@@ -232,6 +288,8 @@ async fn close(
     .execute(pool(&state)?)
     .await
     .map_err(internal)?;
+    // Intentional disconnect recorded: stream the close immediately.
+    publish_agent_watch(&agent, "close").await;
     tracing::info!(
         agent_id = %agent.agent_id(),
         exit_code = req.exit_code,
@@ -257,4 +315,50 @@ fn mesh_bootstrap(state: &AppState) -> Option<serde_json::Value> {
         "relay_url": state.config.relay.url.as_ref().map(ToString::to_string),
         "force_websockets": state.config.relay.force_websockets,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::AgentContext;
+    use super::*;
+
+    fn test_agent() -> AuthenticatedAgent {
+        AuthenticatedAgent {
+            context: AgentContext {
+                agent_id: uuid::Uuid::now_v7(),
+                agent_name: "dev".to_owned(),
+                parent_id: None,
+                directory: "/home/dev".to_owned(),
+                motd_file: String::new(),
+                connection_timeout_s: 120,
+                workspace_id: uuid::Uuid::now_v7(),
+                workspace_name: "dev".to_owned(),
+                organization_id: uuid::Uuid::now_v7(),
+                owner_id: uuid::Uuid::now_v7(),
+                owner_username: "ada".to_owned(),
+                template_id: uuid::Uuid::now_v7(),
+                template_name: "dev".to_owned(),
+                build_id: uuid::Uuid::now_v7(),
+            },
+            bootstrap: None,
+        }
+    }
+
+    #[test]
+    fn agent_connection_wake_carries_identity_and_change_only() {
+        // Rule 1: the wake routes and labels; it carries no state the
+        // watcher may trust (the pump re-derives the event from the row).
+        let agent = test_agent();
+        for change in ["hello", "heartbeat", "close"] {
+            let payload = agent_connection_wake(&agent, change);
+            let value: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+            assert_eq!(value["agent_id"], agent.agent_id().to_string());
+            assert_eq!(
+                value["workspace_id"],
+                agent.context.workspace_id.to_string()
+            );
+            assert_eq!(value["change"], change);
+            assert_eq!(value.as_object().expect("object").len(), 3);
+        }
+    }
 }

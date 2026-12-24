@@ -1,24 +1,48 @@
 //! `OAuth2` provider orchestration (spec 10).
 //!
-//! Turns HTTP parameters into store operations: client CRUD with
-//! one-time secrets, the authorization-code flow with PKCE(S256), token
-//! issuance against `api_keys` (kind `oauth_app`), refresh rotation with
-//! family reuse revocation, RFC 7009 revocation, and the discovery
+//! Turns HTTP parameters into store operations: client CRUD with additive
+//! secret inventories (one-time plaintext per mint, metadata listings,
+//! per-credential retirement), the authorization-code flow with PKCE(S256),
+//! token issuance against `api_keys` (kind `oauth_app`), refresh rotation
+//! with family reuse revocation, RFC 7009 revocation, and the discovery
 //! document. All presented secrets are verified through the shared
 //! [`TokenHasher`] (spec 35 section 3.1); plaintext exists only inside
-//! the responses that must return it (client create, token issue).
+//! the responses that must return it (client create, rotation, token issue).
+//!
+//! ## Subject authorization (consent/grant funnel)
+//!
+//! [`OAuth2Provider::authorize_subject`] is the ONE subject-authorization
+//! helper guarding every consent/grant operation (`/oauth2/authorize`
+//! approval, `/oauth2/consent` details, the `DELETE /oauth2/token(s)`
+//! purge, and the `GET/DELETE /oauth2/grants*` management surface). It
+//! evaluates the action (`Read` for details/listing, `Create`/`Delete` for
+//! approval/revocation) against the subject-owner-scoped
+//! `oauth2_app_code_token` resource — roles ∩ credential scope, through a
+//! lane-local owner floor the authorization core never attaches to other
+//! lanes — and, before any code reaches [`ProviderStore::store_code`],
+//! compares the requested scopes with the credential's own scope list.
+//! Empty, narrowed, or resource-allow-listed ("unprovable") restricted
+//! credentials are rejected outright: a credential that cannot carry the
+//! scopes itself may never mint OAuth grants that carry them.
 
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use uuid::Uuid;
 
+use crate::authn::AuthContext;
 use crate::authn::AuthService;
 use crate::authn::service::IssuedSession;
 use crate::authn::store::UserRecord;
+use crate::authn::store::{Role, SCOPE_ALL, canonical_scope};
 use crate::authn::tokens::{self, TokenHasher};
+use crate::authorization::resolve::Authz;
+use crate::authorization::{Action, Grant, Level, Resource, evaluate};
 
 use super::error::OAuth2Error;
-use super::store::{OAuth2Client, ProviderStore, StoreError};
+use super::store::{
+    ClientSecretRow, CodeExchangeParams, OAuth2Client, ProviderStore, RefreshRotationParams,
+    StoreError,
+};
 
 /// Authorization-code lifetime (spec 10: short-lived, single use).
 pub const CODE_TTL: Duration = Duration::minutes(10);
@@ -28,6 +52,94 @@ pub const ACCESS_TTL_SECS: i64 = 3_600;
 pub const REFRESH_TTL: Duration = Duration::days(30);
 /// Grant types this provider implements (spec 10).
 pub const GRANT_TYPES: &[&str] = &["authorization_code", "refresh_token"];
+/// The redirect-based flow: registration requires redirect URIs, and it
+/// is the only source of a first refresh token.
+pub const GRANT_AUTHORIZATION_CODE: &str = "authorization_code";
+/// Rotation-only grant. A client registered for it must also be
+/// registered for `authorization_code` (there is no other way to obtain
+/// the first refresh token on this provider).
+pub const GRANT_REFRESH_TOKEN: &str = "refresh_token";
+
+/// Validates a client's registered `grant_types` against what this
+/// provider can actually honor (audit P2: every flow must enforce the
+/// grant set, so the stored set must be sane at registration/update
+/// time). Rules:
+///
+/// - empty ⇒ the provider default (`authorization_code`), returned as
+///   such;
+/// - duplicates are rejected (an exact-grant check would silently
+///   disagree with list membership across code paths);
+/// - `refresh_token` requires `authorization_code`: on this provider a
+///   refresh token is only ever minted by the code flow, so a
+///   refresh-only registration is an unfulfillable promise;
+/// - `authorization_code` requires redirect URIs (there is nowhere to
+///   send the user otherwise);
+/// - unknown grant types are rejected — accepting them would advertise
+///   flows the token endpoint answers with `unsupported_grant_type`.
+pub fn validate_grant_metadata(
+    grant_types: &[String],
+    has_redirect_uris: bool,
+) -> Result<Vec<String>, OAuth2Error> {
+    if grant_types.is_empty() {
+        return Ok(vec![GRANT_AUTHORIZATION_CODE.to_owned()]);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for grant in grant_types {
+        if !GRANT_TYPES.contains(&grant.as_str()) {
+            return Err(OAuth2Error::invalid_request(format!(
+                "unsupported grant_type: {grant}"
+            )));
+        }
+        if !seen.insert(grant.as_str()) {
+            return Err(OAuth2Error::invalid_request(format!(
+                "duplicate grant_type: {grant}"
+            )));
+        }
+    }
+    if seen.contains(GRANT_REFRESH_TOKEN) && !seen.contains(GRANT_AUTHORIZATION_CODE) {
+        return Err(OAuth2Error::invalid_request(
+            "grant_type refresh_token requires authorization_code \
+             (the code flow is the only source of a refresh token)"
+                .to_owned(),
+        ));
+    }
+    if seen.contains(GRANT_AUTHORIZATION_CODE) && !has_redirect_uris {
+        return Err(OAuth2Error::invalid_request(
+            "grant_type authorization_code requires redirect_uris".to_owned(),
+        ));
+    }
+    Ok(grant_types.to_vec())
+}
+
+/// The exact grant a stored client must carry for one flow. A missing or
+/// drifted registration answer `unauthorized_client` (RFC 6749 §5.2),
+/// never a silent pass.
+fn require_grant(client: &OAuth2Client, grant: &str) -> Result<(), OAuth2Error> {
+    if client.grant_types.iter().any(|g| g == grant) {
+        Ok(())
+    } else {
+        Err(OAuth2Error::unauthorized_client(format!(
+            "the client is not registered for the {grant} grant"
+        )))
+    }
+}
+
+/// RFC 9728 OAuth 2.0 Protected Resource Metadata for this deployment.
+/// The resource server and this provider are the same binary, so
+/// `authorization_servers` names the provider's issuer (spec 22 §3.6) and
+/// `scopes_supported` is the platform's bearer-token scope catalog —
+/// exactly the scope names the resource server accepts (audit P2: the
+/// metadata route must tell clients the truth about this resource).
+#[must_use]
+pub fn protected_resource_metadata(resource: &str, issuer: &str) -> serde_json::Value {
+    serde_json::json!({
+        "resource": resource,
+        "authorization_servers": [issuer],
+        "scopes_supported": crate::authn::MINTABLE_SCOPES,
+        "bearer_methods_supported": ["header"],
+        "resource_name": "LibreDev",
+    })
+}
 
 /// Wire-format prefixes. Client secrets and refresh tokens are provider
 /// credentials with their own §3.1 rows, not `ldv_` access tokens from
@@ -38,10 +150,15 @@ const REFRESH_PREFIX: &str = "lrt";
 const CODE_PREFIX_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const ALPHANUMERIC: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-/// A freshly minted client secret; returned exactly once from create.
+/// A freshly minted client secret. The plaintext is returned exactly once
+/// (create/rotation response); the row id addresses it on the inventory
+/// and retirement surfaces afterwards.
 pub struct IssuedClientSecret {
     /// Plaintext secret (`lcs_<secret>`), never stored or logged.
     pub secret: String,
+    /// Inventory row id — the `app_secret_id` future grants are stamped
+    /// with and the handle the per-credential retirement route takes.
+    pub id: Uuid,
 }
 
 /// Successful token-endpoint outcome.
@@ -55,8 +172,8 @@ pub struct TokenResponse {
     pub scope: String,
 }
 
-/// Validate-then-consent payload returned by GET authorize (the browser
-/// UI confirms these values before `POSTing` approval).
+/// Validate-then-consent payload returned to the dedicated browser consent
+/// UI before it `POSTs` an approval or denial.
 #[derive(serde::Serialize)]
 pub struct ConsentRequest {
     pub client_id: String,
@@ -131,8 +248,12 @@ impl OAuth2Provider {
                 "client_type must be confidential or public.",
             ));
         }
+        // Management creates carry the provider default grant set; the
+        // same registration rules apply (the default flow is
+        // redirect-based, so it needs redirect URIs).
+        let grant_types =
+            validate_grant_metadata(&default_grant_types(), !redirect_uris.is_empty())?;
         let public_id = format!("client_{}", random_alphanumeric::<12>()?);
-        let grant_types = default_grant_types();
         let client = self
             .store
             .create_client(
@@ -161,9 +282,8 @@ impl OAuth2Provider {
     /// RFC 7591 dynamic registration insert. Metadata arrives on the
     /// wire instead of through an authenticated management call, so no
     /// creator identity exists (`created_by` stays NULL, the same shape
-    /// pre-0009 rows carry) and the caller's requested grant types are
-    /// stored verbatim (the handler validates them against
-    /// [`GRANT_TYPES`] first).
+    /// pre-0009 rows carry). The requested grant types run through
+    /// [`validate_grant_metadata`] before anything is stored.
     #[allow(clippy::too_many_arguments)]
     pub async fn register_client(
         &self,
@@ -174,6 +294,28 @@ impl OAuth2Provider {
         grant_types: &[String],
         scopes: &[String],
     ) -> Result<(OAuth2Client, Option<IssuedClientSecret>), OAuth2Error> {
+        if client_type != "confidential" && client_type != "public" {
+            return Err(OAuth2Error::invalid_request(
+                "client_type must be confidential or public.",
+            ));
+        }
+        let default_grants;
+        let grants = validate_grant_metadata(
+            if grant_types.is_empty() {
+                default_grants = default_grant_types();
+                &default_grants
+            } else {
+                grant_types
+            },
+            !redirect_uris.is_empty(),
+        )
+        // Registration metadata failures answer the RFC 7591 code
+        // (the handler pre-validates the obvious ones; this is the
+        // shared-rules backstop).
+        .map_err(|error| OAuth2Error {
+            code: "invalid_client_metadata",
+            ..error
+        })?;
         let public_id = format!("client_{}", random_alphanumeric::<12>()?);
         let client = self
             .store
@@ -184,7 +326,7 @@ impl OAuth2Provider {
                 "",
                 client_type,
                 redirect_uris,
-                grant_types,
+                &grants,
                 scopes,
                 None,
             )
@@ -198,8 +340,11 @@ impl OAuth2Provider {
         Ok((client, secret))
     }
 
-    /// Mints and stores a replacement secret for the client (create and
-    /// rotate share this path). Old secret rows are removed.
+    /// Mints and STORES one additional credential for the client (create
+    /// and rotation share this path). Issuance is ADDITIVE: existing
+    /// secret rows survive, so rotation hands out the replacement first
+    /// and the operator retires the predecessor explicitly (grace window).
+    /// Returns the plaintext (once) plus the inventory row id.
     pub async fn issue_secret(
         &self,
         client_pk: Uuid,
@@ -212,7 +357,8 @@ impl OAuth2Provider {
             .hash_secret_bytes(&secret_segment)
             .map_err(|_| server_error("secret hashing"))?;
         let display = masked_display(&secret);
-        self.store
+        let id = self
+            .store
             .issue_client_secret(
                 client_pk,
                 CLIENT_SECRET_PREFIX.as_bytes(),
@@ -222,7 +368,59 @@ impl OAuth2Provider {
             )
             .await
             .map_err(|error| storage_error("store client secret", error))?;
-        Ok(IssuedClientSecret { secret })
+        Ok(IssuedClientSecret { secret, id })
+    }
+
+    /// A client's credential inventory: metadata-only rows (id, masked
+    /// display, created/last-used/expiry), newest first. Never a hash or
+    /// a usable secret, so listings and logs stay plaintext-free.
+    ///
+    /// # Errors
+    /// Unknown/soft-deleted client answers the management 404; storage
+    /// failure maps to the RFC `server_error` shape.
+    pub async fn list_secrets(
+        &self,
+        organization_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<ClientSecretRow>, OAuth2Error> {
+        let client = self.get_client(organization_id, client_id).await?;
+        self.store
+            .list_client_secrets(client.id)
+            .await
+            .map_err(|error| storage_error("list client secrets", error))
+    }
+
+    /// Retires ONE client credential and revokes exactly the live grants
+    /// issued through it (the `app_secret_id` lineage), leaving the
+    /// client's other credentials and their grants untouched. This is the
+    /// explicit half of rotation-with-grace: mint the replacement first,
+    /// retire the predecessor once integrators have moved.
+    ///
+    /// # Errors
+    /// Unknown/soft-deleted client answers the management 404; an unknown
+    /// `secret_id` (or one owned by another client) answers an
+    /// existence-neutral 404 as well; storage failure maps to
+    /// the RFC `server_error` shape.
+    pub async fn retire_secret(
+        &self,
+        organization_id: Uuid,
+        client_id: &str,
+        secret_id: Uuid,
+    ) -> Result<(), OAuth2Error> {
+        let client = self.get_client(organization_id, client_id).await?;
+        let removed = self
+            .store
+            .delete_client_secret(client.id, secret_id)
+            .await
+            .map_err(|error| storage_error("retire client secret", error))?;
+        if !removed {
+            return Err(OAuth2Error::new(
+                axum::http::StatusCode::NOT_FOUND,
+                "not_found",
+                "Unknown client secret.",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn get_client(
@@ -277,13 +475,11 @@ impl OAuth2Provider {
         grant_types: &[String],
         scopes: &[String],
     ) -> Result<OAuth2Client, OAuth2Error> {
-        for grant in grant_types {
-            if !GRANT_TYPES.contains(&grant.as_str()) {
-                return Err(OAuth2Error::invalid_request(format!(
-                    "unsupported grant_type {grant}"
-                )));
-            }
-        }
+        // The same registration rules protect updates: a PUT that would
+        // leave the client with an unfulfillable grant set (refresh-only,
+        // unknown/duplicate types, code grant without redirect URIs) is
+        // rejected before anything is written.
+        let grants = validate_grant_metadata(grant_types, !redirect_uris.is_empty())?;
         self.store
             .update_client(
                 organization_id,
@@ -291,7 +487,7 @@ impl OAuth2Provider {
                 name,
                 icon,
                 redirect_uris,
-                grant_types,
+                &grants,
                 scopes,
             )
             .await
@@ -317,11 +513,30 @@ impl OAuth2Provider {
     /// clients present HTTP Basic; public clients authenticate by
     /// identity alone and are constrained by PKCE at exchange. Unknown
     /// or wrong-secret callers all receive the same `invalid_client`.
+    ///
+    /// Any UNEXPIRED credential of the client verifies (additive
+    /// rotation), and the winning row's `last_used_at` is refreshed.
+    /// When the caller needs the credential lineage — the token flows
+    /// stamp issued grants so retiring THAT credential revokes exactly
+    /// those grants — use [`Self::authenticate_client_with_secret`].
     pub async fn authenticate_client(
         &self,
         client_id: &str,
         secret: Option<&str>,
     ) -> Result<OAuth2Client, OAuth2Error> {
+        self.authenticate_client_with_secret(client_id, secret)
+            .await
+            .map(|(client, _)| client)
+    }
+
+    /// [`Self::authenticate_client`] plus the row id of the secret that
+    /// authenticated (`None` for public clients) — the `app_secret_id`
+    /// lineage stamped onto everything this call lets the client issue.
+    pub async fn authenticate_client_with_secret(
+        &self,
+        client_id: &str,
+        secret: Option<&str>,
+    ) -> Result<(OAuth2Client, Option<Uuid>), OAuth2Error> {
         let Ok(client) = self.store.client_by_public_id_any_org(client_id).await else {
             // Burn a hash so unknown clients cost the same as wrong ones.
             let _ = self
@@ -330,7 +545,7 @@ impl OAuth2Provider {
             return Err(OAuth2Error::invalid_client("Unknown client."));
         };
         match client.client_type.as_str() {
-            "public" => Ok(client),
+            "public" => Ok((client, None)),
             "confidential" => {
                 let Some(secret) = secret else {
                     // Burn a hash so missing and wrong secrets cost alike.
@@ -344,8 +559,8 @@ impl OAuth2Provider {
                     .verify_client_secret(client.id, secret, &self.hasher)
                     .await
                 {
-                    Ok(true) => Ok(client),
-                    Ok(false) | Err(StoreError::NoClientSecret | StoreError::InvalidSecret) => {
+                    Ok(Some(secret_id)) => Ok((client, Some(secret_id))),
+                    Ok(None) | Err(StoreError::NoClientSecret | StoreError::InvalidSecret) => {
                         Err(OAuth2Error::invalid_client("Invalid client credentials."))
                     }
                     Err(other) => Err(storage_error("verify client", other)),
@@ -355,6 +570,96 @@ impl OAuth2Provider {
                 "Unknown client type {other}."
             ))),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Subject authorization (the ONE consent/grant funnel)
+    // ------------------------------------------------------------------
+
+    /// Authorize one consent/grant operation for `subject` through the
+    /// single subject-authorization helper. Every route that reads or
+    /// mutates a subject's authorization state runs this BEFORE doing the
+    /// operation — most importantly before [`ProviderStore::store_code`]
+    /// ever persists an approval:
+    ///
+    /// 1. **Engine vote.** `action` is evaluated against
+    ///    [`OAUTH2_APP_CODE_TOKEN`] scoped to `subject` as owner, through
+    ///    the lane-local owner floor ([`oauth2_grant_owner_floor`]): the
+    ///    subject acts on their OWN grant rows with `Read`
+    ///    (consent details, grant listing) or `Create`/`Delete`
+    ///    (approval, revocation); anyone else needs an ordinary role
+    ///    grant (e.g. the site wildcard for cross-subject listing).
+    ///    The resolved actor carries `auth.authorization_scope()`, so
+    ///    the engine intersects roles with the credential exactly like
+    ///    the request guard does — an empty scope list reaches nothing,
+    ///    a `read`-only credential never reaches `Create`/`Delete`, and a
+    ///    resource-allow-listed credential cannot answer the unaddressed
+    ///    owner-scoped question at all (fail closed, "unprovable").
+    /// 2. **Requested-scope comparison.** For a restricted credential
+    ///    the requested OAuth scopes must be provably inside the
+    ///    credential's own scope list (see
+    ///    [`restricted_credential_carries_scopes`]): approving a consent
+    ///    may never mint tokens carrying scopes the presenting
+    ///    credential itself does not hold.
+    ///
+    /// Denials answer the RFC tree (`access_denied` / `insufficient_scope`,
+    /// both 403, no detail beyond the coarse reason); callers on the
+    /// management tree map them to the envelope with `api_from_rfc`.
+    ///
+    /// # Errors
+    /// `403` on any denial; `5xx` RFC `server_error` when the grant
+    /// lookup itself fails (a lookup failure never means "allow").
+    pub async fn authorize_subject(
+        &self,
+        auth: &AuthContext,
+        action: Action,
+        subject: Uuid,
+        requested_scopes: &[String],
+    ) -> Result<(), OAuth2Error> {
+        let mut resolved = Authz::new(self.store.pool().clone())
+            .resolve_user(auth.user.id, auth.user.role == Role::Owner)
+            .await
+            .map_err(|error| {
+                OAuth2Error::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    &format!("Authorization lookup failed: {}", error),
+                )
+            })?;
+        // Roles and the credential are independent constraints: the
+        // request scope rides the actor so every evaluation below is
+        // roles ∩ scope (spec 03), exactly like `Authorizer::from_context`.
+        resolved.actor.scope = auth.authorization_scope();
+        resolved.grants.extend(oauth2_grant_owner_floor());
+        let resource = Resource::new(OAUTH2_APP_CODE_TOKEN).with_owner(subject);
+        if evaluate(&resolved.actor, &resolved.grants, action, &resource).is_deny() {
+            // Coarse denial: which grant refused stays in the engine's
+            // structured logs, never on the wire.
+            tracing::debug!(
+                actor = %auth.user.id,
+                %subject,
+                action = action.as_str(),
+                resource_type = OAUTH2_APP_CODE_TOKEN,
+                "oauth2 subject authorization denied"
+            );
+            return Err(OAuth2Error::access_denied(
+                "The calling credential may not perform this grant operation.",
+            ));
+        }
+        if auth.authorization_scope().is_some()
+            && !restricted_credential_carries_scopes(
+                &auth.token.plain_scopes(),
+                !auth.token.allowed_resources().is_empty(),
+                requested_scopes,
+            )
+        {
+            return Err(OAuth2Error::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "The calling credential does not carry the requested scopes.",
+            ));
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -384,6 +689,11 @@ impl OAuth2Provider {
             .client_by_public_id_any_org(client_id)
             .await
             .map_err(|_| OAuth2Error::invalid_request("Unknown client_id."))?;
+        // Per-flow grant enforcement: the authorize endpoint belongs to
+        // the authorization_code flow, so a client not registered for it
+        // never gets a code (audit P2 — the stored grant set must gate
+        // each flow independently, not just "either grant").
+        require_grant(&client, GRANT_AUTHORIZATION_CODE)?;
         let Some(redirect_uri) = redirect_uri else {
             return Err(OAuth2Error::invalid_request("redirect_uri is required."));
         };
@@ -538,56 +848,103 @@ impl OAuth2Provider {
     // Token endpoint
     // ------------------------------------------------------------------
 
-    /// `grant_type=authorization_code`. Verifies redirect binding, PKCE
-    /// S256, single use, and client binding, then issues the pair.
+    /// `grant_type=authorization_code`. The client must be registered
+    /// for the flow; the store then runs client/redirect/PKCE validation
+    /// and consume-plus-issue in one transaction, so every rejection —
+    /// wrong client, wrong redirect, bad verifier — leaves the code live
+    /// for the legitimate redemption. `app_secret_id` is the client
+    /// credential row that authenticated the exchange (from
+    /// [`Self::authenticate_client_with_secret`]; `None` for public
+    /// clients): the issued grant is stamped with it, so retiring THAT
+    /// credential revokes exactly the grants issued through it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn exchange_code(
         &self,
         client: &OAuth2Client,
         code: &str,
         redirect_uri: Option<&str>,
         code_verifier: Option<&str>,
+        app_secret_id: Option<Uuid>,
     ) -> Result<TokenResponse, OAuth2Error> {
-        let redeemed = self
+        require_grant(client, GRANT_AUTHORIZATION_CODE)?;
+        let (api_key_id, _secret, access_token) =
+            tokens::mint("at").map_err(|_| server_error("token minting"))?;
+        let refresh_token = if client.grant_types.iter().any(|g| g == GRANT_REFRESH_TOKEN) {
+            Some(format!(
+                "{REFRESH_PREFIX}_{}_{}",
+                random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
+                random_base64url_string()?
+            ))
+        } else {
+            None
+        };
+        let now = Utc::now();
+        let family_id = Uuid::now_v7();
+        let params = CodeExchangeParams {
+            code,
+            client_pk: client.id,
+            client_public_id: &client.client_id,
+            redirect_uri,
+            code_verifier,
+            api_key_id: &api_key_id,
+            access_token: &access_token,
+            access_secs: ACCESS_TTL_SECS,
+            family_id,
+            refresh_token: refresh_token.as_deref(),
+            refresh_expires_at: refresh_token.as_ref().map(|_| now + REFRESH_TTL),
+            app_secret_id,
+        };
+        let scopes = self
             .store
-            .redeem_code(code, &self.hasher)
+            .exchange_code(&params, &self.hasher)
             .await
-            .map_err(|_| OAuth2Error::invalid_grant("Authorization code invalid or expired."))?;
-        if redeemed.client_pk != client.id {
-            return Err(OAuth2Error::invalid_grant(
-                "Authorization code was not issued to this client.",
-            ));
-        }
-        if let Some(stored) = &redeemed.redirect_uri
-            && redirect_uri != Some(stored.as_str())
-        {
-            return Err(OAuth2Error::invalid_grant(
-                "redirect_uri does not match the authorization request.",
-            ));
-        }
-        if let Some(challenge) = &redeemed.code_challenge {
-            let verifier = code_verifier
-                .ok_or_else(|| OAuth2Error::invalid_request("code_verifier is required."))?;
-            if !verify_pkce_s256(challenge, verifier) {
-                return Err(OAuth2Error::invalid_grant("PKCE verification failed."));
-            }
-        } else if code_verifier.is_some() {
-            return Err(OAuth2Error::invalid_request(
-                "The code was issued without PKCE.",
-            ));
-        }
-        self.issue_tokens(client, redeemed.user_id, redeemed.scopes, Uuid::now_v7())
-            .await
+            .map_err(exchange_error)?;
+        Ok(TokenResponse {
+            access_token,
+            token_type: "Bearer",
+            expires_in: ACCESS_TTL_SECS,
+            refresh_token,
+            scope: scopes.join(" "),
+        })
     }
 
-    /// `grant_type=refresh_token`: consume, rotate, and on reuse revoke
-    /// the whole family (spec 10; OAuth 2.0 Security BCP).
+    /// `grant_type=refresh_token`: the client must be registered for the
+    /// grant; the store then runs the client-binding check and the
+    /// consume-plus-successor-issue rotation in one transaction. On
+    /// replay the rotation rolls back and the whole family is revoked
+    /// (spec 10; OAuth 2.0 Security BCP) — the caller still only learns
+    /// `invalid_grant`. The successor inherits the credential lineage:
+    /// `app_secret_id` is the secret that authenticated this rotation,
+    /// falling back to the consumed row's stamp inside the store, so a
+    /// successor never outruns its predecessor's revocation boundary.
     pub async fn refresh(
         &self,
         client: &OAuth2Client,
         refresh_token: &str,
+        app_secret_id: Option<Uuid>,
     ) -> Result<TokenResponse, OAuth2Error> {
-        let grant = match self.store.redeem_refresh(refresh_token, &self.hasher).await {
-            Ok(grant) => grant,
+        require_grant(client, GRANT_REFRESH_TOKEN)?;
+        let (api_key_id, _secret, access_token) =
+            tokens::mint("at").map_err(|_| server_error("token minting"))?;
+        let successor = format!(
+            "{REFRESH_PREFIX}_{}_{}",
+            random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
+            random_base64url_string()?
+        );
+        let now = Utc::now();
+        let params = RefreshRotationParams {
+            refresh_token,
+            client_pk: client.id,
+            client_public_id: &client.client_id,
+            api_key_id: &api_key_id,
+            access_token: &access_token,
+            access_secs: ACCESS_TTL_SECS,
+            successor_refresh_token: Some(&successor),
+            refresh_expires_at: Some(now + REFRESH_TTL),
+            app_secret_id,
+        };
+        let outcome = match self.store.rotate_refresh(&params, &self.hasher).await {
+            Ok(outcome) => outcome,
             Err(StoreError::RefreshReuse) => {
                 // Best-effort family revoke; the caller always learns
                 // only invalid_grant.
@@ -598,20 +955,15 @@ impl OAuth2Provider {
                     "Refresh token reuse detected; the token family was revoked.",
                 ));
             }
-            Err(_) => {
-                return Err(OAuth2Error::invalid_grant(
-                    "Refresh token invalid or expired.",
-                ));
-            }
+            Err(error) => return Err(refresh_error(error)),
         };
-        if grant.client_pk != client.id {
-            return Err(OAuth2Error::invalid_grant(
-                "Refresh token was not issued to this client.",
-            ));
-        }
-        let family = grant.family_id.unwrap_or_else(Uuid::now_v7);
-        self.issue_tokens(client, grant.user_id, grant.scopes, family)
-            .await
+        Ok(TokenResponse {
+            access_token,
+            token_type: "Bearer",
+            expires_in: ACCESS_TTL_SECS,
+            refresh_token: Some(successor),
+            scope: outcome.scopes.join(" "),
+        })
     }
 
     async fn reuse_family(&self, refresh_token: &str) -> Result<Option<Uuid>, StoreError> {
@@ -621,57 +973,8 @@ impl OAuth2Provider {
         self.store.family_by_refresh_prefix(prefix).await
     }
 
-    async fn issue_tokens(
-        &self,
-        client: &OAuth2Client,
-        user_id: Uuid,
-        scopes: Vec<String>,
-        family_id: Uuid,
-    ) -> Result<TokenResponse, OAuth2Error> {
-        if !client
-            .grant_types
-            .iter()
-            .any(|grant| grant == "authorization_code" || grant == "refresh_token")
-        {
-            return Err(OAuth2Error::unauthorized_client(
-                "Client is not registered for these grant types.",
-            ));
-        }
-        let (id, _secret, access_token) =
-            tokens::mint("at").map_err(|_| server_error("token minting"))?;
-        let refresh_token = format!(
-            "{REFRESH_PREFIX}_{}_{}",
-            random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
-            random_base64url_string()?
-        );
-        let now = Utc::now();
-        self.store
-            .issue_grant(
-                client.id,
-                &client.client_id,
-                user_id,
-                &id,
-                &access_token,
-                &scopes,
-                ACCESS_TTL_SECS,
-                family_id,
-                Some(&refresh_token),
-                Some(now + REFRESH_TTL),
-                &self.hasher,
-            )
-            .await
-            .map_err(|error| storage_error("issue grant", error))?;
-        Ok(TokenResponse {
-            access_token,
-            token_type: "Bearer",
-            expires_in: ACCESS_TTL_SECS,
-            refresh_token: Some(refresh_token),
-            scope: scopes.join(" "),
-        })
-    }
-
     // ------------------------------------------------------------------
-    // Revocation (RFC 7009) and user purge (spec 10)
+    // Revocation (RFC 7009), per-app removal, and user purge (spec 10)
     // ------------------------------------------------------------------
 
     /// RFC 7009: always Ok(()) for well-formed requests, whether or not
@@ -713,9 +1016,14 @@ impl OAuth2Provider {
         Ok(())
     }
 
-    /// Spec 10 user token purge (`DELETE /oauth2/token`; the plural
+    /// Spec 10 all-apps user purge (`DELETE /oauth2/token`; the plural
     /// `DELETE /oauth2/tokens` stays mounted as a scheduled removal, see
-    /// the router comment in [`super::handlers`]).
+    /// the router comment in [`super::handlers`]). Revokes every grant the
+    /// subject holds through the provider plus their outstanding codes.
+    ///
+    /// Per-application removal (the common case from the authorized-
+    /// applications UI) is [`Self::revoke_user_app`]; it never touches
+    /// other applications' grants for the same subject.
     ///
     /// # Errors
     /// Propagates storage failure as a 5xx envelope on the API tree.
@@ -723,7 +1031,52 @@ impl OAuth2Provider {
         self.store
             .revoke_user_tokens(user_id)
             .await
+            .map(|summary| summary.grants)
             .map_err(|error| storage_error("revoke user tokens", error))
+    }
+
+    /// Per-application revocation for one subject: removes only that
+    /// application's codes, grant rows, and backing api keys. `client_id`
+    /// is required (the caller has already bounded the caller to their own
+    /// subject); an unknown/soft-deleted client answers through the
+    /// uniform client-not-found posture.
+    ///
+    /// # Errors
+    /// `ClientNotFound` for an unknown/soft-deleted `client_id`; a storage
+    /// failure maps to the RFC `server_error` shape.
+    pub async fn revoke_user_app(
+        &self,
+        user_id: Uuid,
+        client_id: &str,
+    ) -> Result<super::store::RevokedSummary, OAuth2Error> {
+        self.store
+            .revoke_user_grants_for_client(user_id, client_id)
+            .await
+            .map_err(|error| match error {
+                StoreError::ClientNotFound => OAuth2Error::new(
+                    axum::http::StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Unknown client.",
+                ),
+                other => storage_error("revoke application grants", other),
+            })
+    }
+
+    /// Per-user authorized-application listing: one projection per
+    /// application the subject has live grants on (see
+    /// [`ProviderStore::list_grants_for_user`]). Read-only; RBAC (self vs
+    /// fleet owner) is enforced at the handler.
+    ///
+    /// # Errors
+    /// Propagates storage failure as a 5xx envelope on the API tree.
+    pub async fn list_user_apps(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<super::store::GrantView>, OAuth2Error> {
+        self.store
+            .list_grants_for_user(user_id)
+            .await
+            .map_err(|error| storage_error("list authorized applications", error))
     }
 
     // ------------------------------------------------------------------
@@ -734,13 +1087,19 @@ impl OAuth2Provider {
     /// path (spec 02 "`OAuth2` provider" row). The RFC-required keys come
     /// first; the provider policy fields after them are libredev
     /// extensions the reference implementation also documents.
+    ///
+    /// `registration_endpoint` is advertised only while dynamic
+    /// registration is enabled, so discovery never points a client at an
+    /// endpoint that answers `403`. Everything a client needs to keep
+    /// exchanging tokens — token endpoint, grant types, auth methods,
+    /// revocation — is advertised unconditionally: turning off new
+    /// registrations must not break existing clients.
     #[must_use]
-    pub fn discovery(&self, issuer: &str) -> serde_json::Value {
-        serde_json::json!({
+    pub fn discovery(&self, issuer: &str, registration_enabled: bool) -> serde_json::Value {
+        let mut document = serde_json::json!({
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/oauth2/authorize"),
             "token_endpoint": format!("{issuer}/oauth2/token"),
-            "registration_endpoint": format!("{issuer}/oauth2/register"),
             "revocation_endpoint": format!("{issuer}/oauth2/revoke"),
             "response_types_supported": ["code"],
             "grant_types_supported": GRANT_TYPES,
@@ -752,7 +1111,12 @@ impl OAuth2Provider {
             "refresh_token_ttl_seconds": REFRESH_TTL.num_seconds(),
             "refresh_token_rotation": "rotate",
             "refresh_token_reuse_detection": "revoke_family",
-        })
+        });
+        if registration_enabled {
+            document["registration_endpoint"] =
+                serde_json::Value::String(format!("{issuer}/oauth2/register"));
+        }
+        document
     }
 
     // ------------------------------------------------------------------
@@ -780,6 +1144,65 @@ impl OAuth2Provider {
     }
 }
 
+/// Engine resource type for a subject's `OAuth2` consent/grant state
+/// (codes, grants, and their backing credentials). Checks always attach
+/// the owning subject, so the lane-local owner floor below fires only
+/// for the owner's own rows; cross-subject questions keep their ordinary
+/// role RBAC. Declared here (not in the authorization core): the core is
+/// not this lane's file, and the engine accepts any resource type string.
+pub const OAUTH2_APP_CODE_TOKEN: &str = "oauth2_app_code_token";
+
+/// The lane-local owner floor: a User-level wildcard on
+/// [`OAUTH2_APP_CODE_TOKEN`]. Engine semantics keep it narrow by
+/// construction — User-level grants fire only when the resource names
+/// the actor as its OWNER, so the floor never reaches a peer's rows —
+/// and the attached credential scope still intersects every allow
+/// (mirrors `coder_agents_owner_floor`; the core resolver never attaches
+/// this to other lanes' resolutions).
+fn oauth2_grant_owner_floor() -> Vec<Grant> {
+    vec![Grant::allow(Level::User, OAUTH2_APP_CODE_TOKEN, "*", None)]
+}
+
+/// The pure requested-scope comparison behind
+/// [`OAuth2Provider::authorize_subject`]'s second step. Only called for
+/// RESTRICTED credentials (an unrestricted browser session or a
+/// `libredev:all` PAT with no allow-list has nothing to prove — the
+/// engine step already covers it):
+///
+/// - a credential with a concrete `resource:<uuid>` allow-list is
+///   UNPROVABLE and never passes: the consent mints brand-new rows that
+///   cannot pre-exist in the list, so the pinned credential cannot
+///   demonstrate authority over what it would create (same fail-closed
+///   rule as the coder-agents/templates creation safeguards);
+/// - an EMPTY scope list is a restriction that carries nothing and is
+///   rejected outright — approving would escalate an inert credential
+///   into long-lived OAuth tokens;
+/// - `libredev:all` covers every requested scope (aliases canonicalized
+///   through [`canonical_scope`] so a legacy spelling still proves the
+///   wildcard);
+/// - otherwise EVERY requested scope must be one the credential itself
+///   holds. A narrowed subset is rejected: approving is delegation, not
+///   escalation, and a `read`-only credential may not mint tokens that
+///   also write.
+#[must_use]
+pub(crate) fn restricted_credential_carries_scopes(
+    token_scopes: &[String],
+    allow_listed: bool,
+    requested: &[String],
+) -> bool {
+    if allow_listed || token_scopes.is_empty() {
+        return false;
+    }
+    let held: Vec<&str> = token_scopes
+        .iter()
+        .map(|scope| canonical_scope(scope))
+        .collect();
+    held.iter().any(|scope| *scope == SCOPE_ALL)
+        || requested
+            .iter()
+            .all(|scope| held.contains(&canonical_scope(scope)))
+}
+
 fn default_grant_types() -> Vec<String> {
     GRANT_TYPES
         .iter()
@@ -799,7 +1222,7 @@ fn masked_display(secret: &str) -> String {
     format!("{CLIENT_SECRET_PREFIX}_****{tail}")
 }
 
-fn verify_pkce_s256(challenge: &str, verifier: &str) -> bool {
+pub(crate) fn verify_pkce_s256(challenge: &str, verifier: &str) -> bool {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(verifier.as_bytes());
     let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
@@ -882,4 +1305,175 @@ fn client_not_found(error: StoreError) -> OAuth2Error {
 
 fn nonfatal(error: StoreError) -> OAuth2Error {
     storage_error("token lookup", error)
+}
+
+/// Maps an atomic-exchange failure to its RFC answer. Credential-shaped
+/// failures (unknown/consumed/expired/hash-mismatch) collapse to one
+/// `invalid_grant` so probing cannot distinguish them; the binding
+/// failures keep their specific (already non-leaking) descriptions, and
+/// a storage failure after validation says `server_error` — the code was
+/// rolled back untouched either way.
+fn exchange_error(error: StoreError) -> OAuth2Error {
+    match error {
+        StoreError::InvalidCode => {
+            OAuth2Error::invalid_grant("Authorization code invalid or expired.")
+        }
+        StoreError::GrantClientMismatch => {
+            OAuth2Error::invalid_grant("Authorization code was not issued to this client.")
+        }
+        StoreError::RedirectMismatch => {
+            OAuth2Error::invalid_grant("redirect_uri does not match the authorization request.")
+        }
+        StoreError::PkceRequired => OAuth2Error::invalid_request("code_verifier is required."),
+        StoreError::PkceFailed => OAuth2Error::invalid_grant("PKCE verification failed."),
+        StoreError::PkceNotRequested => {
+            OAuth2Error::invalid_request("The code was issued without PKCE.")
+        }
+        other => storage_error("code exchange", other),
+    }
+}
+
+/// Maps an atomic-rotation failure to its RFC answer. Reuse and client
+/// mismatch both answer the uniform `invalid_grant` posture (mismatch
+/// deliberately mirrors the code-flow wording; reuse is handled by the
+/// caller before this mapper sees it).
+fn refresh_error(error: StoreError) -> OAuth2Error {
+    match error {
+        StoreError::InvalidRefresh | StoreError::RefreshReuse => {
+            OAuth2Error::invalid_grant("Refresh token invalid or expired.")
+        }
+        StoreError::GrantClientMismatch => {
+            OAuth2Error::invalid_grant("Refresh token was not issued to this client.")
+        }
+        other => storage_error("refresh rotation", other),
+    }
+}
+
+#[cfg(test)]
+mod subject_authorization_tests {
+    use super::*;
+
+    fn scopes(items: &[&str]) -> Vec<String> {
+        items.iter().map(|scope| (*scope).to_owned()).collect()
+    }
+
+    #[test]
+    fn empty_restricted_credential_carries_nothing() {
+        // The empty restriction approves nothing: minting a grant would
+        // escalate an inert credential into long-lived tokens.
+        assert!(!restricted_credential_carries_scopes(&[], false, &[]));
+        assert!(!restricted_credential_carries_scopes(
+            &[],
+            false,
+            &scopes(&["read"])
+        ));
+    }
+
+    #[test]
+    fn narrowed_credential_is_rejected_whole_not_part() {
+        let held = scopes(&["read"]);
+        assert!(restricted_credential_carries_scopes(
+            &held,
+            false,
+            &scopes(&["read"])
+        ));
+        assert!(!restricted_credential_carries_scopes(
+            &held,
+            false,
+            &scopes(&["read", "update"])
+        ));
+        assert!(!restricted_credential_carries_scopes(
+            &held,
+            false,
+            &scopes(&["update"])
+        ));
+    }
+
+    #[test]
+    fn wildcard_and_canonical_aliases_prove_every_scope() {
+        assert!(restricted_credential_carries_scopes(
+            &scopes(&["libredev:all"]),
+            false,
+            &scopes(&["read", "workspace:update"])
+        ));
+        // Legacy spellings canonicalize onto the same wildcard name.
+        let legacy = scopes(&[canonical_scope(SCOPE_ALL)]);
+        assert!(restricted_credential_carries_scopes(
+            &legacy,
+            false,
+            &scopes(&["anything"])
+        ));
+    }
+
+    #[test]
+    fn resource_allow_listed_credentials_are_unprovable() {
+        // Even a `libredev:all` + allow-list credential cannot prove
+        // authority over rows the list cannot name yet: fail closed.
+        assert!(!restricted_credential_carries_scopes(
+            &scopes(&["libredev:all", "read"]),
+            true,
+            &scopes(&["read"])
+        ));
+        assert!(!restricted_credential_carries_scopes(
+            &scopes(&["read"]),
+            true,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn read_only_floor_shape_matches_the_lane_contract() {
+        // The floor is a single User-level wildcard on the lane's
+        // resource type: engine User-level grants fire on owner-matched
+        // resources only, which is what keeps this owner-scoped.
+        let floor = oauth2_grant_owner_floor();
+        assert_eq!(floor.len(), 1);
+        assert_eq!(floor[0].level, Level::User);
+        assert_eq!(floor[0].resource_type, OAUTH2_APP_CODE_TOKEN);
+        assert_eq!(floor[0].action, "*");
+        assert_eq!(floor[0].org, None);
+    }
+
+    #[test]
+    fn owner_floor_denies_a_foreign_actor_through_the_engine() {
+        // Pure engine shape (no DB): the floor allows the owner and only
+        // the owner; a scope-less foreign actor denies by default.
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let floor = oauth2_grant_owner_floor();
+        let own = Resource::new(OAUTH2_APP_CODE_TOKEN).with_owner(owner);
+        let foreign = Resource::new(OAUTH2_APP_CODE_TOKEN).with_owner(other);
+        let mut actor = crate::authorization::Actor::user(owner);
+        // Roles alone: the floor votes for the owner's own rows.
+        assert!(evaluate(&actor, &floor, Action::Create, &own).is_allow());
+        assert!(evaluate(&actor, &floor, Action::Delete, &own).is_allow());
+        assert!(evaluate(&actor, &floor, Action::Read, &foreign).is_deny());
+        // A read-only credential scope intersects the same vote down to
+        // reads: the same row that allows Create unrestricted denies it.
+        actor.scope = Some(crate::authorization::Scope {
+            name: "pat:read".to_owned(),
+            allow: vec![("*".to_owned(), "read".to_owned())],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &floor, Action::Read, &own).is_allow());
+        assert!(evaluate(&actor, &floor, Action::Create, &own).is_deny());
+        assert!(evaluate(&actor, &floor, Action::Delete, &own).is_deny());
+        // An empty scope list reaches nothing; an allow-list cannot
+        // answer the unaddressed owner-scoped question (unprovable).
+        actor.scope = Some(crate::authorization::Scope {
+            name: "pat:empty".to_owned(),
+            allow: Vec::new(),
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &floor, Action::Read, &own).is_deny());
+        actor.scope = Some(crate::authorization::Scope {
+            name: "pat:pinned".to_owned(),
+            allow: vec![("*".to_owned(), "read".to_owned())],
+            resources: vec![Uuid::new_v4()],
+            any_resource: false,
+        });
+        assert!(evaluate(&actor, &floor, Action::Read, &own).is_deny());
+    }
 }

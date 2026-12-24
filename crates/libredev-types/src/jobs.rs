@@ -108,18 +108,37 @@ pub struct MatchedProvisioners {
 }
 
 /// Connection info for an externally run agent.
+///
+/// The mounted credentials route answers exactly one of two shapes, and this
+/// type mirrors both: legacy token auth is `{command, agent_token}`;
+/// instance-identity auth is `{command, identity_provider}` with no token at
+/// all. `skip_serializing_if` keeps an absent `agent_token` off the wire
+/// entirely — an identity answer never carries an `agent_token` key, not even
+/// as `null` — so consumers branch on key presence, and `default` accepts the
+/// other shape on decode.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExternalAgentCredentials {
     pub command: String,
-    pub agent_token: String,
+    /// Bearer install token for token-authenticated agents. Absent for
+    /// instance-identity agents; no token is minted on that path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
+    /// Exact cloud provider selector for instance-identity authentication
+    /// (for example `aws-instance-identity`). Absent for token agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_provider: Option<String>,
 }
 
 impl fmt::Debug for ExternalAgentCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExternalAgentCredentials")
             .field("command", &"<redacted>")
-            .field("agent_token", &"<redacted>")
+            .field(
+                "agent_token",
+                &self.agent_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("identity_provider", &self.identity_provider)
             .finish()
     }
 }

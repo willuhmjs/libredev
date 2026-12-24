@@ -21,12 +21,14 @@ use axum::{
     http::{Method, StatusCode, header},
 };
 use chrono::{DateTime, Utc};
+use libredev_crypto::envelope::Keyring as EnvelopeKeyring;
 use libredev_db::{MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_server::authn::passwords::{Argon2Params, PasswordHasher};
 use libredev_server::authn::store::{Amr, AuthMethod, AuthStore, Role};
 use libredev_server::authn::tokens::TokenHasher;
 use libredev_server::authn::{AuthService, InMemoryAuthStore};
 use libredev_server::backfill;
+use libredev_server::secrets::{DeliveryPolicy, SecretsBudgets, SecretsService};
 use libredev_server::shutdown::NoopRegistry;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -63,6 +65,16 @@ struct Ctx {
 
 impl Ctx {
     async fn start(tag: &str) -> Option<Self> {
+        Self::start_with(tag, |_| {}).await
+    }
+
+    /// Like [`Ctx::start`], but lets the test mutate the merged deployment
+    /// configuration before the app is assembled (deployment-policy switches
+    /// such as `disable_password_auth`).
+    async fn start_with(
+        tag: &str,
+        tune: impl FnOnce(&mut libredev_config::Deployment),
+    ) -> Option<Self> {
         let Some(pg) = TestPg::start_or_skip()
             .await
             .expect("postgres container error")
@@ -77,7 +89,8 @@ impl Ctx {
             .await
             .expect("apply migrations");
 
-        let config = libredev_config::Deployment::default();
+        let mut config = libredev_config::Deployment::default();
+        tune(&mut config);
         let store = Arc::new(InMemoryAuthStore::new());
         let auth = AuthService::with_hashers(
             store.clone(),
@@ -108,13 +121,19 @@ impl Ctx {
         // revocation writes through `state.auth` while extraction reads the
         // extension; two stores would let sessions survive password
         // changes and deletes.
-        let state = AppState::with_options(
+        let mut state = AppState::with_options(
             config,
             ServerOptions::default(),
             Some(pool.clone()),
             Arc::new(NoopRegistry),
         )
         .with_auth(auth.clone());
+        state.secrets = Some(Arc::new(SecretsService::new(
+            pool.clone(),
+            EnvelopeKeyring::new(1, [0x73; 32]),
+            SecretsBudgets::default(),
+            DeliveryPolicy::default(),
+        )));
         let app = Router::new()
             .nest(
                 "/api/v1",
@@ -1169,6 +1188,73 @@ async fn us_10_grants_allow_and_org_scope() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "create ungranted: {denied}");
+
+    ctx.close().await;
+}
+
+/// US-11: the deployment password switch (`disable_password_auth`, owned by
+/// the configuration-root lane). Password provisioning at create is refused
+/// for every caller — an Owner session included — while password-free human
+/// creation and machine principals stay available, and the RBAC-gated admin
+/// reset keeps working as break-glass credential management.
+#[tokio::test]
+async fn us_11_password_switch_gates_provisioning_and_keeps_break_glass_reset() {
+    let Some(ctx) = Ctx::start_with("us11", |config| config.disable_password_auth = true).await
+    else {
+        return;
+    };
+    let org = fixed_id(1011);
+    seed_org(&ctx.pool, org, "us11-org").await;
+
+    // Even the Owner session cannot provision a human account WITH a
+    // password: the switch exempts no role, and the refusal names the field.
+    let (status, refused) = ctx
+        .send_auth(
+            Method::POST,
+            "/api/v1/users",
+            json!({"username": "alice", "email": "alice@example.com", "password": PASSWORD,
+                   "organization_ids": [org]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "provisioning: {refused}");
+    assert_eq!(refused["code"], "FORBIDDEN");
+    assert_eq!(refused["validations"][0]["field"], "password");
+
+    // Password-free human creation still provisions (the row carries no
+    // credential while password sign-in is off).
+    let (status, human) = ctx
+        .send_auth(
+            Method::POST,
+            "/api/v1/users",
+            json!({"username": "carol", "email": "carol@example.com",
+                   "organization_ids": [org]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "password-free human: {human}");
+    let carol_id: Uuid = human["id"].as_str().unwrap().parse().expect("id");
+
+    // Machine principals are unaffected by the switch.
+    let (status, machine) = ctx
+        .send_auth(
+            Method::POST,
+            "/api/v1/users",
+            json!({"username": "bot", "service_account": true, "login_type": "none",
+                   "organization_ids": [org]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "service account: {machine}");
+
+    // Break-glass: the admin reset on the password-free human still works
+    // while sign-in is disabled (the stored password becomes usable only
+    // when password authentication is re-enabled).
+    let (status, reset) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/users/{carol_id}/password"),
+            json!({"password": STRONG_NEW}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "break-glass reset: {reset}");
 
     ctx.close().await;
 }

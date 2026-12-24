@@ -74,8 +74,10 @@ use libredev_types::{Devcontainer, DevcontainerList, DevcontainerStatus};
 use crate::ApiError;
 use crate::AppState;
 use crate::audit::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
-use crate::authn::AuthContext;
+use crate::authn::{AuthContext, AuthService};
+use crate::authn::store::{AuthMethod, AuthStore as _, TokenKind, UserStatus};
 use crate::authorization::{Action, Authorizer, Resource, resources};
+use crate::realtime::sse;
 
 use store::{AgentFacts, DevcontainerRow};
 
@@ -167,6 +169,16 @@ fn controller_unavailable() -> ApiError {
     ))
 }
 
+/// The workspace resource authorized through a parent agent's current
+/// lineage. Keeping this constructor in one place prevents the initial gate
+/// and the pump from accidentally authorizing different coordinates.
+fn workspace_resource(facts: &AgentFacts) -> Resource {
+    Resource::new(resources::WORKSPACE)
+        .with_id(facts.workspace_id)
+        .with_owner(facts.owner_id)
+        .in_org(facts.organization_id)
+}
+
 /// Cheap-clone control surface assembled from [`AppState`] per request,
 /// like the workspace and build services.
 #[derive(Clone)]
@@ -238,13 +250,7 @@ impl DevcontainerService {
             .await
             .map_err(ApiError::from)?
             .ok_or_else(|| ApiError::from(libredev_common::Error::not_found()))?;
-        authz.require(
-            action,
-            &Resource::new(resources::WORKSPACE)
-                .with_id(facts.workspace_id)
-                .with_owner(facts.owner_id)
-                .in_org(facts.organization_id),
-        )?;
+        authz.require(action, &workspace_resource(&facts))?;
         Ok(facts)
     }
 
@@ -264,9 +270,14 @@ impl DevcontainerService {
         let facts = self
             .authorize_agent(authz, auth, "read", Action::Read, agent_id)
             .await?;
-        let rows = store::list_by_parent(&self.pool, agent_id, facts.organization_id)
-            .await
-            .map_err(ApiError::from)?;
+        let rows = store::list_by_parent_in_workspace(
+            &self.pool,
+            agent_id,
+            facts.organization_id,
+            facts.workspace_id,
+        )
+        .await
+        .map_err(ApiError::from)?;
         Ok(DevcontainerList {
             devcontainers: rows.iter().map(DevcontainerRow::to_dto).collect(),
         })
@@ -291,16 +302,31 @@ impl DevcontainerService {
     }
 
     /// The SSE stream half of the watch, opened only after
-    /// [`Self::watch_target`]; the stream keeps the parent's authorized
-    /// row set, re-querying each poll (spec 38 section 18).
+    /// [`Self::watch_target`]. The request authorizer, credential, and the
+    /// originally authorized workspace resource travel with the pump: a
+    /// stream is not a permanent grant.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn watch_stream(
         &self,
+        state: &AppState,
+        auth_service: AuthService,
         parent_agent_id: Uuid,
-        organization_id: Uuid,
+        authz: Authorizer,
+        auth: AuthContext,
+        resource: Resource,
         poll: Duration,
     ) -> Response {
-        watch_response(self.pool.clone(), parent_agent_id, organization_id, poll)
+        watch_response(
+            state.clone(),
+            auth_service,
+            self.pool.clone(),
+            parent_agent_id,
+            authz,
+            auth,
+            resource,
+            poll,
+        )
     }
 
     /// `POST .../recreate`: the server-side in-place rebuild (spec 38
@@ -539,121 +565,341 @@ fn audit_resource(row: &DevcontainerRow) -> AuditResource {
 /// pump: one long-lived response, query-then-check inside).
 pub const DEFAULT_WATCH_POLL: Duration = Duration::from_millis(1_000);
 
-/// Poll budget per HTTP response: the stream ends after this many polls
-/// and the client reconnects (bounded responses keep the single-process
+/// Poll budget per HTTP response: the stream ends after this many timed
+/// polling rounds and the client reconnects (bounded responses keep the single-process
 /// v1 server honest about long-lived connections; mirrors the capped
-/// build-log pump).
+/// build-log pump). This is a response bound, never a revocation grace
+/// period: every pass, including a queued DTO emission, re-authorizes.
 const WATCH_POLLS_PER_REQUEST: u32 = 300;
+
+/// Bound on serialized DTO bytes queued for one HTTP response. The bound
+/// also bounds the pending queue; exceeding it is a terminal resync rather
+/// than an unbounded buffer or a silently truncated DTO stream.
+const WATCH_MAX_BYTES_PER_REQUEST: usize = 1024 * 1024;
+const DEVCONTAINER_FRAME_OVERHEAD: usize = "event: devcontainer\ndata: \n\n".len();
+
+fn watch_poll_exhausted(polls: u32) -> bool {
+    polls >= WATCH_POLLS_PER_REQUEST
+}
 
 /// Test seam: watch cadence rides as a request extension so tests shorten
 /// it (mirrors the builds lane's log-poll extension).
 #[derive(Debug, Clone, Copy)]
 pub struct WatchPollInterval(pub Duration);
 
-/// Builds the watch SSE response: each poll emits every row new since the
-/// last frame or advanced past its last-seen `updated_at`, as
-/// `event: devcontainer` with the full DTO. Deleted rows close their
-/// stream slot silently; clients re-list (the row set is small and the
-/// list endpoint is the authority). A storage failure emits one
-/// `event: error` and ends the stream.
-fn watch_response(
+#[derive(Debug)]
+enum WatchAuthFailure {
+    /// The credential, workspace, or RBAC decision no longer permits the
+    /// stream. This is a normal terminal resync, not a backend outage.
+    Denied,
+    /// A credential/facts/grant lookup failed and continuity cannot be
+    /// established.
+    Backend(String),
+}
+
+impl WatchAuthFailure {
+    fn resync_reason(&self) -> &'static str {
+        match self {
+            Self::Denied => sse::resync_reason::WORKSPACE_CHANGED,
+            Self::Backend(_) => sse::resync_reason::BACKEND,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WatchFrameError {
+    Overflow,
+    Serialization(IoError),
+}
+
+/// Refresh the credential projection without retaining the raw bearer
+/// secret in the pump. The request already verified the secret; each pass
+/// re-reads the same token id and user so revocation, expiry, scope and
+/// resource-allow-list changes take effect without another password or
+/// token verification round trip.
+async fn refresh_watch_auth(
+    auth_service: &AuthService,
+    auth: &AuthContext,
+) -> Result<AuthContext, WatchAuthFailure> {
+    let store = auth_service.store();
+    let token = store
+        .find_token_by_id(&auth.token.id)
+        .await
+        .map_err(|error| WatchAuthFailure::Backend(error.to_string()))?
+        .ok_or(WatchAuthFailure::Denied)?;
+    let now = chrono::Utc::now();
+    if token.user_id != auth.user.id
+        || token.kind != auth.token.kind
+        || token.revoked_at.is_some()
+        || token.pending_mfa
+        || token.expires_at <= now
+        || token.absolute_expires_at.is_some_and(|expiry| expiry <= now)
+    {
+        return Err(WatchAuthFailure::Denied);
+    }
+    let user = store
+        .find_user_by_id(auth.user.id)
+        .await
+        .map_err(|error| WatchAuthFailure::Backend(error.to_string()))?
+        .ok_or(WatchAuthFailure::Denied)?;
+    if user.id != auth.user.id
+        || user.status == UserStatus::Suspended
+        || (user.login_type == AuthMethod::None && token.kind != TokenKind::Pat)
+    {
+        return Err(WatchAuthFailure::Denied);
+    }
+    Ok(AuthContext {
+        user,
+        token,
+        transport: auth.transport,
+    })
+}
+
+/// Re-resolve the parent lineage and authorize the upcoming read. The
+/// previous authorizer is a continuity check only; the fresh authorizer is
+/// authoritative, so a cached grant can never authorize a new poll.
+#[allow(clippy::too_many_arguments)]
+async fn authorize_watch_pass(
+    state: &AppState,
+    auth_service: &AuthService,
+    pool: &PgPool,
+    auth: &AuthContext,
+    previous_authz: &Authorizer,
+    resource: &Resource,
+    parent_agent_id: Uuid,
+) -> Result<(AuthContext, Authorizer, AgentFacts), WatchAuthFailure> {
+    let fresh_auth = refresh_watch_auth(auth_service, auth).await?;
+    let facts = store::agent_facts(pool, parent_agent_id)
+        .await
+        .map_err(|error| WatchAuthFailure::Backend(error.to_string()))?
+        .ok_or(WatchAuthFailure::Denied)?;
+    let current = workspace_resource(&facts);
+    if current.id != resource.id
+        || current.owner != resource.owner
+        || current.organization != resource.organization
+    {
+        return Err(WatchAuthFailure::Denied);
+    }
+    fresh_auth
+        .require_scope("read")
+        .map_err(|_| WatchAuthFailure::Denied)?;
+    previous_authz
+        .require(Action::Read, resource)
+        .map_err(|_| WatchAuthFailure::Denied)?;
+    let fresh_authz = Authorizer::from_context(state, &fresh_auth)
+        .await
+        .map_err(|error| {
+            WatchAuthFailure::Backend(error.error.message().to_owned())
+        })?;
+    fresh_authz
+        .require(Action::Read, &current)
+        .map_err(|_| WatchAuthFailure::Denied)?;
+    Ok((fresh_auth, fresh_authz, facts))
+}
+
+struct WatchState {
+    app: AppState,
+    auth_service: AuthService,
     pool: PgPool,
     parent_agent_id: Uuid,
-    organization_id: Uuid,
+    auth: AuthContext,
+    authz: Authorizer,
+    resource: Resource,
+    interval: Duration,
+    seen: HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+    pending: VecDeque<Event>,
+    polls: u32,
+    bytes: usize,
+}
+
+/// Serialize one DTO and account for its complete SSE frame. Keeping the
+/// limit as an argument makes the bound directly unit-testable without
+/// changing production configuration or the route surface.
+fn devcontainer_event(
+    row: &DevcontainerRow,
+    used_bytes: usize,
+    byte_limit: usize,
+) -> Result<(Event, usize), WatchFrameError> {
+    let payload = serde_json::to_string(&row.to_dto())
+        .map_err(|error| WatchFrameError::Serialization(IoError::other(error)))?;
+    let frame_bytes = payload
+        .len()
+        .saturating_add(DEVCONTAINER_FRAME_OVERHEAD);
+    if used_bytes.saturating_add(frame_bytes) > byte_limit {
+        return Err(WatchFrameError::Overflow);
+    }
+    Ok((
+        Event::default().event("devcontainer").data(payload),
+        frame_bytes,
+    ))
+}
+
+/// Build the watch SSE response. Every unfold pass refreshes the credential,
+/// parent facts, workspace identity, scope and RBAC decision before either a
+/// database read or a queued DTO emission. Pending DTOs therefore cannot
+/// bypass a revocation that happened between frames. Backend and authorization
+/// failures use the shared terminal `resync` vocabulary; clients must re-list
+/// and open a freshly authorized connection.
+#[allow(clippy::too_many_arguments)]
+fn watch_response(
+    app: AppState,
+    auth_service: AuthService,
+    pool: PgPool,
+    parent_agent_id: Uuid,
+    authz: Authorizer,
+    auth: AuthContext,
+    resource: Resource,
     interval: Duration,
 ) -> Response {
-    let stream = futures_util::stream::unfold(
-        (
-            pool,
-            parent_agent_id,
-            organization_id,
-            interval,
-            HashMap::new(),
-            VecDeque::new(),
-            0u32,
-        ),
-        |(pool, parent_agent_id, organization_id, interval, mut seen, mut pending, polls)| async move {
-            if polls >= WATCH_POLLS_PER_REQUEST {
-                return None;
-            }
-            loop {
-                if let Some(event) = pending.pop_front() {
-                    return Some((
-                        event,
-                        (
-                            pool,
-                            parent_agent_id,
-                            organization_id,
-                            interval,
-                            seen,
-                            pending,
-                            polls,
-                        ),
-                    ));
-                }
-                match store::list_by_parent(&pool, parent_agent_id, organization_id).await {
-                    Ok(rows) => {
-                        for row in rows {
-                            let changed = seen
-                                .get(&row.id)
-                                .is_none_or(|seen_at| *seen_at < row.updated_at);
-                            if !changed {
-                                continue;
-                            }
-                            seen.insert(row.id, row.updated_at);
-                            let dto = row.to_dto();
-                            pending.push_back(
-                                Event::default()
-                                    .event("devcontainer")
-                                    .json_data(dto)
-                                    .map_err(IoError::other),
-                            );
-                        }
-                        if !pending.is_empty() {
-                            continue;
-                        }
+    let initial = WatchState {
+        app,
+        auth_service,
+        pool,
+        parent_agent_id,
+        auth,
+        authz,
+        resource,
+        interval,
+        seen: HashMap::new(),
+        pending: VecDeque::new(),
+        polls: 0,
+        bytes: 0,
+    };
+    let stream = futures_util::stream::unfold(initial, |mut state| async move {
+        if watch_poll_exhausted(state.polls) {
+            return None;
+        }
+        let (fresh_auth, fresh_authz, facts) =
+            match authorize_watch_pass(
+                &state.app,
+                &state.auth_service,
+                &state.pool,
+                &state.auth,
+                &state.authz,
+                &state.resource,
+                state.parent_agent_id,
+            )
+            .await
+            {
+                Ok(authorized) => authorized,
+                Err(error) => {
+                    if let WatchAuthFailure::Backend(message) = &error {
+                        tracing::warn!(%message, "devcontainer watch authorization failed");
                     }
-                    Err(error) => {
-                        let event = Ok(Event::default()
-                            .event("error")
-                            .json_data(json!({
-                                "message": error.message(),
-                            }))
-                            .unwrap_or_else(|_| Event::default().event("error").data("{}")));
-                        return Some((
-                            event,
-                            (
-                                pool,
-                                parent_agent_id,
-                                organization_id,
-                                interval,
-                                seen,
-                                pending,
-                                WATCH_POLLS_PER_REQUEST,
-                            ),
-                        ));
-                    }
+                    state.pending.clear();
+                    state.polls = WATCH_POLLS_PER_REQUEST;
+                    return Some((Ok(sse::resync_frame(error.resync_reason())), state));
                 }
-                tokio::time::sleep(interval).await;
-                let polls = polls.saturating_add(1);
-                if polls >= WATCH_POLLS_PER_REQUEST {
-                    return None;
-                }
+            };
+        state.auth = fresh_auth;
+        state.authz = fresh_authz;
+
+        // A queued frame is still an emission: it has just passed the same
+        // fresh gate, and no list query is needed for this pass.
+        if let Some(event) = state.pending.pop_front() {
+            return Some((Ok(event), state));
+        }
+
+        let rows = match store::list_by_parent_in_workspace(
+            &state.pool,
+            state.parent_agent_id,
+            facts.organization_id,
+            facts.workspace_id,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "devcontainer watch row read failed");
+                state.pending.clear();
+                state.polls = WATCH_POLLS_PER_REQUEST;
                 return Some((
-                    Ok(Event::default().comment("tick")),
-                    (
-                        pool,
-                        parent_agent_id,
-                        organization_id,
-                        interval,
-                        seen,
-                        pending,
-                        polls,
-                    ),
+                    Ok(sse::resync_frame(sse::resync_reason::BACKEND)),
+                    state,
                 ));
             }
-        },
-    );
+        };
+
+        let has_changes = rows.iter().any(|row| {
+            state
+                .seen
+                .get(&row.id)
+                .is_none_or(|seen_at| *seen_at < row.updated_at)
+        });
+        if has_changes {
+            // The row read and the authorization are separate database
+            // operations. Re-check after the read as well, so a revocation
+            // landing during that read cannot turn its rows into DTOs.
+            let (fresh_auth, fresh_authz, _) = match authorize_watch_pass(
+                &state.app,
+                &state.auth_service,
+                &state.pool,
+                &state.auth,
+                &state.authz,
+                &state.resource,
+                state.parent_agent_id,
+            )
+            .await
+            {
+                Ok(authorized) => authorized,
+                Err(error) => {
+                    if let WatchAuthFailure::Backend(message) = &error {
+                        tracing::warn!(%message, "devcontainer watch post-read authorization failed");
+                    }
+                    state.pending.clear();
+                    state.polls = WATCH_POLLS_PER_REQUEST;
+                    return Some((Ok(sse::resync_frame(error.resync_reason())), state));
+                }
+            };
+            state.auth = fresh_auth;
+            state.authz = fresh_authz;
+        }
+
+        for row in rows {
+            let changed = state
+                .seen
+                .get(&row.id)
+                .is_none_or(|seen_at| *seen_at < row.updated_at);
+            if !changed {
+                continue;
+            }
+            let (event, frame_bytes) = match devcontainer_event(
+                &row,
+                state.bytes,
+                WATCH_MAX_BYTES_PER_REQUEST,
+            ) {
+                Ok(frame) => frame,
+                Err(WatchFrameError::Overflow) => {
+                    state.pending.clear();
+                    state.polls = WATCH_POLLS_PER_REQUEST;
+                    return Some((
+                        Ok(sse::resync_frame(sse::resync_reason::OVERFLOW)),
+                        state,
+                    ));
+                }
+                Err(WatchFrameError::Serialization(error)) => {
+                    tracing::warn!(%error, "devcontainer watch DTO did not serialize");
+                    state.pending.clear();
+                    state.polls = WATCH_POLLS_PER_REQUEST;
+                    return Some((Err(error), state));
+                }
+            };
+            state.bytes = state.bytes.saturating_add(frame_bytes);
+            state.seen.insert(row.id, row.updated_at);
+            state.pending.push_back(event);
+        }
+        if let Some(event) = state.pending.pop_front() {
+            return Some((Ok(event), state));
+        }
+
+        let next_polls = state.polls.saturating_add(1);
+        if watch_poll_exhausted(next_polls) {
+            return None;
+        }
+        tokio::time::sleep(state.interval).await;
+        state.polls = next_polls;
+        Some((Ok(Event::default().comment("tick")), state))
+    });
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(interval).text("ping"))
         .into_response()
@@ -674,11 +920,21 @@ async fn watch_handler(
     Extension(poll): Extension<WatchPollInterval>,
     authz: Authorizer,
     auth: AuthContext,
+    auth_service: AuthService,
     Path(agent_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let service = DevcontainerService::from_state(&state)?;
     let facts = service.watch_target(&authz, &auth, agent_id).await?;
-    Ok(service.watch_stream(agent_id, facts.organization_id, poll.0))
+    let resource = workspace_resource(&facts);
+    Ok(service.watch_stream(
+        &state,
+        auth_service,
+        agent_id,
+        authz,
+        auth,
+        resource,
+        poll.0,
+    ))
 }
 
 async fn recreate_handler(
@@ -836,6 +1092,42 @@ mod tests {
         );
         assert_eq!(resource.resource_id, row.id.to_string());
         assert_eq!(resource.organization_id, Some(row.organization_id));
+    }
+
+    #[test]
+    fn watch_poll_bound_has_an_exact_terminal_boundary() {
+        assert!(!watch_poll_exhausted(WATCH_POLLS_PER_REQUEST - 1));
+        assert!(watch_poll_exhausted(WATCH_POLLS_PER_REQUEST));
+        assert!(watch_poll_exhausted(WATCH_POLLS_PER_REQUEST + 1));
+    }
+
+    #[test]
+    fn watch_byte_bound_rejects_the_frame_that_would_cross_it() {
+        let row = sample_row();
+        let (_, frame_bytes) = devcontainer_event(&row, 0, usize::MAX)
+            .expect("a normal DTO fits an effectively unlimited budget");
+        assert!(frame_bytes > DEVCONTAINER_FRAME_OVERHEAD);
+        assert!(
+            devcontainer_event(&row, 0, frame_bytes).is_ok(),
+            "the exact boundary remains emittable"
+        );
+        assert!(
+            matches!(
+                devcontainer_event(&row, 1, frame_bytes),
+                Err(WatchFrameError::Overflow)
+            ),
+            "one additional byte must not create an unbounded queue"
+        );
+
+        let mut oversized = sample_row();
+        oversized.error = "x".repeat(WATCH_MAX_BYTES_PER_REQUEST);
+        assert!(
+            matches!(
+                devcontainer_event(&oversized, 0, WATCH_MAX_BYTES_PER_REQUEST),
+                Err(WatchFrameError::Overflow)
+            ),
+            "the production byte ceiling rejects an oversized DTO"
+        );
     }
 
     #[test]

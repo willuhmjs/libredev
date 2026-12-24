@@ -5,10 +5,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use libredev_mesh::coordinator::{ConnectionHandle, Coordinator, FrameOutcome};
+use libredev_mesh::coordinator::{AllowAllPolicy, ConnectionHandle, Coordinator, FrameOutcome};
 use libredev_mesh::dial::{
-    DialError, DialErrorKind, DialGateway, DialHandler, DialHost, Dialer, IncomingDial,
-    TERMINAL_SERVICE,
+    AllowAllDials, DialError, DialErrorKind, DialGateway, DialHandler, DialHost, Dialer,
+    IncomingDial, TERMINAL_SERVICE,
 };
 use libredev_mesh::protocol as pb;
 use libredev_mesh::{
@@ -111,17 +111,17 @@ fn node_record(node: &Node, endpoints: Vec<String>, allow_direct: bool) -> pb::N
 /// gateway dials the registered terminal service end to end.
 #[tokio::test]
 async fn tcp_connector_reaches_dial_host_through_coordinator() {
-    let coordinator = Coordinator::default();
+    let coordinator = Coordinator::with_policy(libredev_mesh::InMemoryStore::new(), AllowAllPolicy);
     let (agent_node, agent_handle) = joined(&coordinator, true).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback listener");
     let address = listener.local_addr().expect("listener address");
-    let host = Arc::new(DialHost::new(
-        agent_node.node_id(),
-        Arc::new(EchoHost) as Arc<_>,
-    ));
+    let host = Arc::new(
+        DialHost::new(agent_node.node_id(), Arc::new(EchoHost) as Arc<_>)
+            .with_authorizer(Arc::new(AllowAllDials)),
+    );
     tokio::spawn(DialHost::spawn(
         Arc::clone(&host),
         Arc::new(TcpStreamListener::new(listener)),

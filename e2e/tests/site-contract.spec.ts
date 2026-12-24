@@ -5,6 +5,7 @@ import type {
 } from "../../site/src/lib/api/types.gen";
 import {
 	bootstrapFixture,
+	createWorkspaceResponseFixture,
 	fulfillJson,
 	mockShell,
 	templateFixture,
@@ -38,7 +39,7 @@ test.describe("site wire contracts with mocked transport", () => {
 				return;
 			}
 			if (request.method() === "GET" && url.pathname === "/api/v1/templates") {
-				await fulfillJson(route, wirePage([]));
+				await fulfillJson(route, { items: [], total: 0 });
 				return;
 			}
 			await route.fallback();
@@ -94,21 +95,43 @@ test.describe("site wire contracts with mocked transport", () => {
 
 			if (method === "GET" && path === "/api/v1/templates") {
 				templateLookup = url;
-				await fulfillJson(route, wirePage([template]));
+				await fulfillJson(route, { items: [template], total: 1 });
 				return;
 			}
 			if (method === "GET" && path === `/api/v1/templates/${template.id}/versions`) {
-				await fulfillJson(route, wirePage([version]));
+				await fulfillJson(route, { items: [version], total: 1 });
 				return;
 			}
 			if (method === "GET" && path === `/api/v1/templates/${template.id}/presets`) {
 				await fulfillJson(route, []);
 				return;
 			}
+			if (method === "POST" && path === "/api/v1/authorization/check") {
+				const check = request.postDataJSON() as {
+					action: string;
+					resource_type: string;
+					resource_id?: string;
+				};
+				// The app shell gates its OAuth2 entry with a site-scoped
+				// { action: "update", resource_type: "deployment" } check; allow
+				// unrelated checks. The version-pin gate must be the exact
+				// template-scoped update check and stays denied here.
+				if (check.action === "update" && check.resource_type === "template") {
+					expect(check).toEqual({
+						action: "update",
+						resource_type: "template",
+						resource_id: template.id,
+					});
+					await fulfillJson(route, { allow: false, reason: "not_permitted" });
+				} else {
+					await fulfillJson(route, { allow: true, reason: "granted" });
+				}
+				return;
+			}
 			if (method === "POST" && path === "/api/v1/workspaces") {
 				received = request.postDataJSON() as CreateWorkspaceRequest;
 				csrfHeader = request.headers()["x-csrf-token"];
-				await fulfillJson(route, workspace, 201);
+				await fulfillJson(route, createWorkspaceResponseFixture(workspace), 201);
 				return;
 			}
 			if (method === "GET" && path === "/api/v1/workspaces") {
@@ -124,9 +147,23 @@ test.describe("site wire contracts with mocked transport", () => {
 			await route.fallback();
 		});
 
+		const accessResponsePromise = page.waitForResponse((response) => {
+			const request = response.request();
+			if (
+				request.method() !== "POST" ||
+				new URL(response.url()).pathname !== "/api/v1/authorization/check"
+			) {
+				return false;
+			}
+			const body = request.postDataJSON() as { action?: string; resource_type?: string };
+			return body.action === "update" && body.resource_type === "template";
+		});
 		await page.goto(`/templates/${encodeURIComponent(identity.template)}/new-workspace`);
+		expect((await accessResponsePromise).status()).toBe(200);
 		const nameInput = page.getByLabel("Workspace name");
 		await expect(nameInput).toBeVisible();
+		await expect(page.getByTestId("active-template-version")).toHaveText(version.name);
+		await expect(page.locator('select[name="version"]')).toHaveCount(0);
 		// Spec 02 has no name filter on the list route; the site fetches the
 		// list and filters client-side, so the contract is "the list was
 		// consulted" (see templateByNameQueryOptions).
@@ -246,10 +283,9 @@ test.describe("site wire contracts with mocked transport", () => {
 		await expect(page.getByRole("button", { name: "Publish template", exact: true })).toBeEnabled();
 		await page.getByRole("button", { name: "Publish template", exact: true }).click();
 
-		await expect(page).toHaveURL(
-			new RegExp(`/templates/${identity.template}$`),
-			{ timeout: 30_000 }
-		);
+		await expect(page).toHaveURL(new RegExp(`/templates/${identity.template}$`), {
+			timeout: 30_000,
+		});
 
 		expect(upload?.contentType.startsWith("multipart/form-data")).toBe(true);
 		// The uploaded archive is a ustar tar: entry names appear verbatim in

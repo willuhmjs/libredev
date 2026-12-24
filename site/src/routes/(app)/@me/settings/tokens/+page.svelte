@@ -16,10 +16,31 @@
 
 	const TOKENS_QUERY_KEY = ['tokens'];
 
-	const tokens = createQuery(() => tokensQueryOptions());
+	let search = $state('');
+	let hideExpired = $state(false);
+	let showAllUsers = $state(false);
+
+	const filters = $derived({
+		...(hideExpired ? { include_expired: false } : {}),
+		...(showAllUsers ? { include_all: true } : {}),
+	});
+
+	const tokens = createQuery(() => tokensQueryOptions(filters));
 	const queryClient = useQueryClient();
 	const mint = createMutation(() => createTokenMutationOptions());
 	const revoke = createMutation(() => deleteTokenMutationOptions());
+
+	const visibleTokens = $derived.by(() => {
+		const rows = tokens.data ?? [];
+		const needle = search.trim().toLowerCase();
+		if (!needle) return rows;
+		return rows.filter(
+			(token) =>
+				token.name.toLowerCase().includes(needle) ||
+				(token.username ?? '').toLowerCase().includes(needle) ||
+				token.scopes.some((scope) => scope.toLowerCase().includes(needle))
+		);
+	});
 
 	let createOpen = $state(false);
 	let tokenName = $state('');
@@ -32,7 +53,7 @@
 		if (!tokenName.trim() || mint.isPending) return;
 		formError = null;
 		try {
-			const created = await mint.mutateAsync({ name: tokenName.trim() });
+			const created = await mint.mutateAsync({ name: tokenName.trim(), scopes: ['read'] });
 			createdSecret = created.token;
 			tokenName = '';
 			await queryClient.invalidateQueries({ queryKey: TOKENS_QUERY_KEY });
@@ -81,33 +102,75 @@
 	<Button onclick={() => (createOpen = true)}>Create token</Button>
 </div>
 
+<div class="mb-4 flex flex-wrap items-center gap-4 text-sm">
+	<label class="flex items-center gap-2">
+		<span class="sr-only">Filter tokens</span>
+		<Input
+			placeholder="Filter by name, scope, or owner"
+			bind:value={search}
+			autocomplete="off"
+			class="w-64"
+		/>
+	</label>
+	<label class="text-content-muted flex items-center gap-2">
+		<input type="checkbox" class="accent-[var(--ld-accent)]" bind:checked={hideExpired} />
+		Hide expired
+	</label>
+	<label class="text-content-muted flex items-center gap-2">
+		<input type="checkbox" class="accent-[var(--ld-accent)]" bind:checked={showAllUsers} />
+		All users (requires fleet read)
+	</label>
+</div>
+
 {#if tokens.data && tokens.data.length > 0}
 	{#if tokens.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
 			Refresh failed: {tokens.error?.message ?? 'Could not refresh tokens.'}
 		</p>
 	{/if}
-	<Card class="divide-y divide-[var(--ld-border)]">
-		{#each tokens.data as token (token.id)}
-			<div class="flex flex-wrap items-center justify-between gap-4 p-4 text-sm">
-				<span class="text-content font-medium">{token.name}</span>
-				<span class="font-code text-content-muted text-xs">{token.scopes.join(' ')}</span>
-				<span class="text-content-muted">
-					expires {token.revoked_at ? 'revoked' : token.expires_at}
-				</span>
-				<span class="text-content-muted">last used {token.last_used_at ?? 'never'}</span>
-				{#if !token.revoked_at}
-					<Button
-						variant="outline"
-						loading={revokingId === token.id}
-						onclick={() => void revokeToken(token.id)}>Revoke</Button
-					>
-				{:else}
-					<span class="text-content-faint text-xs">revoked</span>
-				{/if}
-			</div>
-		{/each}
-	</Card>
+	{#if visibleTokens.length === 0}
+		<EmptyState
+			title="No matching tokens"
+			description="Adjust the filter above to see more of this page."
+		/>
+	{:else}
+		<Card class="divide-y divide-[var(--ld-border)]">
+			{#each visibleTokens as token (token.id)}
+				<div class="flex flex-wrap items-center justify-between gap-4 p-4 text-sm">
+					<span class="text-content font-medium">
+						{token.name}{#if token.username}<span class="text-content-muted font-normal">
+								· {token.username}
+							</span>{/if}
+					</span>
+					<span class="font-code text-content-muted text-xs">{token.scopes.join(' ')}</span>
+					{#if token.allowed_resources?.length}
+						<span
+							class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs"
+							title={token.allowed_resources.join('\n')}
+						>
+							{token.allowed_resources.length} resource
+							{token.allowed_resources.length === 1 ? '' : 's'}
+						</span>
+					{/if}
+					<span class="text-content-muted">
+						expires {token.revoked_at ? 'revoked' : token.expires_at}
+					</span>
+					<span class="text-content-muted">last used {token.last_used_at ?? 'never'}</span>
+					{#if !token.revoked_at}
+						<Button
+							variant="outline"
+							loading={revokingId === token.id}
+							onclick={() => void revokeToken(token.id)}
+						>
+							Revoke
+						</Button>
+					{:else}
+						<span class="text-content-faint text-xs">revoked</span>
+					{/if}
+				</div>
+			{/each}
+		</Card>
+	{/if}
 {:else if tokens.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading tokens…</p>
 {:else if tokens.isError}
@@ -118,7 +181,7 @@
 {:else}
 	<EmptyState
 		title="No tokens yet"
-		description="Tokens look like ldv_pat_<id>_<secret>, default to read scope, and expire after one week."
+		description="Tokens look like ldv_pat_<id>_<secret>. Simple creation explicitly grants read-only access; advanced options are available for reviewed scope and resource choices."
 	/>
 {/if}
 
@@ -138,6 +201,10 @@
 		</div>
 	{:else}
 		<form class="flex flex-col gap-4" onsubmit={mintToken}>
+			<p class="text-content-muted text-sm">
+				This form creates a read-only token with the explicit <code>read</code> scope. Use advanced creation
+				options to review other scopes or resource allow-lists.
+			</p>
 			<label class="flex flex-col gap-1.5">
 				<span class="text-content-muted">Token name</span>
 				<Input placeholder="ci-pipeline" bind:value={tokenName} required autocomplete="off" />
@@ -155,5 +222,7 @@
 
 <a
 	class="text-action mt-5 inline-block text-sm hover:underline"
-	href={resolve('/(app)/@me/settings/tokens/new')}>Advanced creation options</a
+	href={resolve('/(app)/@me/settings/tokens/new')}
 >
+	Advanced creation options
+</a>

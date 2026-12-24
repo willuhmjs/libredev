@@ -1,38 +1,49 @@
-//! Quota policies, usage pings, and rollups (decision F5; C04 unit
-//! contract).
+//! Quota policies, usage pings, and rollups.
 //!
-//! Quota has exactly one unit: uptime milliseconds. Every quota value here is
-//! an `*_ms` duration; there is no credit-flavored field anywhere in this
-//! module (the retired credit DTO fields are mapped in
-//! `docs/src/content/docs/admin/quotas.mdx`).
+//! Quota schema v2 uses generic whole **credits/day**. The `*_ms` fields are
+//! deprecated quota-schema-v1 compatibility fields: they remain uptime
+//! milliseconds and are never converted to, or interpreted as, credits.
+//! `UsageRollup::active_ms` is separate activity telemetry, not quota spend.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Quota policy row (`quota_policies`): one budget per owner and organization.
+/// Quota policy row (`quota_policies`): one policy per owner and organization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct QuotaPolicy {
     /// Owner the budget belongs to (`quota_policies.owner_id`); a user id.
     pub owner_id: uuid::Uuid,
     pub organization_id: uuid::Uuid,
-    /// Budget in uptime milliseconds.
+    /// Effective generic credit allowance per day. This is the explicit
+    /// per-user credit override when set, otherwise the sum of group credits.
+    pub allowance_credits: i64,
+    /// Current generic credits/day consumed by latest builds of live workspaces.
+    pub consumed_credits: i64,
+    /// Deprecated quota-v1 budget in uptime milliseconds; never a credit value.
     pub allowance_ms: i64,
-    /// Consumption in uptime milliseconds.
+    /// Deprecated quota-v1 consumption in uptime milliseconds.
     pub consumed_ms: i64,
-    /// Optimistic-concurrency token for build-time checks.
+    /// Optimistic-concurrency token for policy changes and credit admission.
     pub fence_version: i64,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// `PUT /organizations/{id}/quotas` body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Exactly one unit family must be supplied. The millisecond form only updates
+/// the deprecated legacy columns; it does not configure credit enforcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UpdateQuotaPolicy {
     /// Owner whose budget this upserts (`quota_policies.owner_id`).
     pub owner_id: uuid::Uuid,
-    /// Replacement budget in uptime milliseconds.
-    pub allowance_ms: i64,
+    /// Replacement explicit per-user override in generic whole credits/day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_credits: Option<i64>,
+    /// Deprecated replacement legacy budget in uptime milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowance_ms: Option<i64>,
 }
 
 /// `POST /workspaces/{id}/usage` body (feeds activity + insights).
@@ -45,26 +56,34 @@ pub struct UsagePing {
     pub meta: Value,
 }
 
-/// Daily usage rollup (quota consumption + insights input).
+/// Daily activity rollup (insights input, not credit consumption).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UsageRollup {
     pub workspace_id: uuid::Uuid,
     pub day: chrono::NaiveDate,
-    /// Active uptime for the day, in milliseconds.
+    /// Active uptime for the day, in milliseconds. Activity telemetry only.
     pub active_ms: i64,
     pub ping_count: i64,
 }
 
-/// Per-workspace uptime consumption against the governing budget, both in
-/// uptime milliseconds (C04: user-level allowance, workspace-level
-/// allowance/consumed view).
+/// Per-workspace credit consumption against the governing budget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WorkspaceQuota {
     pub workspace_id: uuid::Uuid,
-    /// Governing budget in uptime milliseconds.
+    /// Effective generic credit allowance per day.
+    pub allowance_credits: i64,
+    /// This workspace's latest-build contribution in generic credits/day.
+    pub consumed_credits: i64,
+    /// False when the latest relevant start has an unknown/legacy cost. Unknown
+    /// contributes zero pending completion but is not a verified zero cost.
+    pub cost_known: bool,
+    /// Deprecated quota-v1 governing budget in uptime milliseconds.
     pub allowance_ms: i64,
-    /// Consumed uptime in milliseconds.
-    pub consumed_ms: i64,
+    /// Deprecated quota-v1 declared daily cost in uptime milliseconds. This is
+    /// legacy telemetry, not measured credit consumption or wall-clock uptime;
+    /// new credit-only builds are null rather than relabeled credit values.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub consumed_ms: Option<i64>,
 }

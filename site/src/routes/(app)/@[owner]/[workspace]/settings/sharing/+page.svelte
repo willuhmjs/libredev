@@ -3,6 +3,7 @@
 	import { workspaceByNameQueryOptions } from '$lib/api/queries/workspaces';
 	import type { User } from '$lib/api/types.gen';
 	import EmptyState from '$lib/components/empty-state.svelte';
+	import SharingPanel from '$lib/components/sharing-panel.svelte';
 	import { resolveOwner } from '$lib/guard';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { parseWorkspaceSegment } from '$lib/urls';
@@ -22,12 +23,13 @@
 			Refresh failed: {workspace.error?.message ?? 'Could not refresh the workspace.'}
 		</p>
 	{/if}
-	<div class="mt-5">
-		<EmptyState
-			title="Sharing unavailable"
-			description="A workspace-ACL query factory is required to list collaborators. No sharing changes have been made."
-		/>
-	</div>
+	<SharingPanel
+		resource="workspace"
+		id={workspace.data.id}
+		organizationId={workspace.data.organization_id}
+		resourceName={workspace.data.name}
+		noun="workspace"
+	/>
 {:else if workspace.isPending}
 	<p class="text-content-muted mt-5 text-sm" role="status">Loading sharing settings…</p>
 {:else if workspace.isError}

@@ -1,11 +1,15 @@
 name: CI
 
 # One runner per change: keep the executable test suites, but leave lint,
-# formatting, dependency audits, release binaries, and heavyweight integration
-# gates to local development so hosted-runner minutes stay bounded.
+# formatting, dependency audits, and release binaries to local development so
+# hosted-runner minutes stay bounded. The OpenAPI snapshot check and the Helm
+# chart render tests are cheap, hermetic, and gate release correctness, so
+# they run here too. publish-image.yml calls this workflow via workflow_call
+# so the exact commit that publishes must pass these same jobs.
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 
@@ -42,6 +46,8 @@ jobs:
       LIBREDEV_TEST_PG: postgres://libredev:libredev@localhost:5432/libredev
     steps:
       - uses: actions/checkout@v7
+      - name: Verify OpenAPI snapshot
+        run: cargo run --locked -p xtask -- openapi --check
       - name: Run Rust tests
         run: cargo test --workspace --locked
       - name: Set up pnpm
@@ -67,3 +73,38 @@ jobs:
         run: |
           pnpm --dir e2e exec tsc --noEmit
           pnpm --dir e2e test
+  chart-test:
+    name: helm chart tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+      - name: Set up Helm
+        env:
+          HELM_VERSION: 3.19.0
+          HELM_TARBALL_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+        run: |
+          set -euo pipefail
+          # Helm 3 is pinned by digest: the chart goldens under
+          # helm/libredev/tests/testdata are Helm 3 render output and Helm 4
+          # renders differently, so the chart tests must run against this
+          # exact binary.
+          curl --fail --silent --show-error --location \
+            "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" \
+            --output /tmp/helm.tgz
+          echo "${HELM_TARBALL_SHA256}  /tmp/helm.tgz" | sha256sum --check
+          tar --extract --gzip --file /tmp/helm.tgz --directory /tmp
+          echo "/tmp/linux-amd64" >>"${GITHUB_PATH}"
+          helm version --short
+      - name: Lint chart
+        run: helm lint helm/libredev
+      - name: Run chart render tests
+        working-directory: helm/libredev/tests
+        run: go test ./...

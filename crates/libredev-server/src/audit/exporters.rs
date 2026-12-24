@@ -45,6 +45,11 @@ pub enum AuditExportError {
 /// recorders.
 #[async_trait]
 pub trait Auditor: Send + Sync {
+    /// Machine-readable sink name for diagnostics and wiring assertions.
+    fn name(&self) -> &'static str {
+        "auditor"
+    }
+
     /// Export one committed event.
     ///
     /// # Errors
@@ -103,6 +108,9 @@ impl fmt::Debug for StdoutAuditor {
 
 #[async_trait]
 impl Auditor for StdoutAuditor {
+    fn name(&self) -> &'static str {
+        "stdout"
+    }
     async fn export(&self, event: &AuditEvent) -> Result<(), AuditExportError> {
         self.export_batch(std::slice::from_ref(event)).await
     }
@@ -333,6 +341,9 @@ pub type WebhookExporter = WebhookAuditor;
 
 #[async_trait]
 impl Auditor for WebhookAuditor {
+    fn name(&self) -> &'static str {
+        "webhook"
+    }
     async fn export(&self, event: &AuditEvent) -> Result<(), AuditExportError> {
         self.send_batch(std::slice::from_ref(event)).await
     }

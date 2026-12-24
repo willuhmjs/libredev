@@ -1,55 +1,217 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/stores';
+	import { untrack } from 'svelte';
 	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import type { HTMLFormAttributes } from 'svelte/elements';
 	import { ApiError } from '$lib/api/client';
 	import {
-		templateExamplesQueryOptions,
+		creationParameterOverrides,
+		describeParameter,
+		type ParameterDescriptor,
+	} from '$lib/api/parameters';
+	import { authorizationCheckQueryOptions, meQueryOptions } from '$lib/api/queries/auth';
+	import {
+		templateVersionParametersQueryOptions,
+		templateVersionPresetsQueryOptions,
 		templateVersionsQueryOptions,
 		templatesQueryOptions,
 	} from '$lib/api/queries/templates';
-	import { createWorkspaceMutationOptions, workspaceKeys } from '$lib/api/queries/workspaces';
+	import {
+		availableWorkspaceOwnersQueryOptions,
+		createWorkspaceForUserMutationOptions,
+		createWorkspaceMutationOptions,
+		workspaceKeys,
+	} from '$lib/api/queries/workspaces';
 	import { WORKSPACE_NAME_PATTERN } from '$lib/api/workspaces';
+	import type { CreateWorkspaceRequest } from '$lib/api/types.gen';
+	import {
+		createEvaluationTransport,
+		createParameterEvaluator,
+		pruneHiddenValues,
+		type EvaluationResult,
+		type ParameterEvaluator,
+	} from '$lib/parameter-evaluation';
 	import Button from '$lib/components/ui/button.svelte';
-	import Card from '$lib/components/ui/card.svelte';
 	import Input from '$lib/components/ui/input.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
+	import WorkspaceCreationParameters from '$lib/components/workspace-creation-parameters.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE } from '$lib/status';
+	import { initialTemplateSelection } from '$lib/template-starters';
+	import {
+		canPickTemplateVersion,
+		ownerForSubmit,
+		ownerPickerEntries,
+		workspaceVersionForSubmit,
+	} from '$lib/workspace-creation';
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
 	const templates = reactiveQuery(templatesQueryOptions);
-	const examples = reactiveQuery(templateExamplesQueryOptions);
 	const templateItems = $derived(templates.data?.items ?? []);
-	const exampleItems = $derived(examples.data?.examples ?? []);
 
 	const queryClient = useQueryClient();
 	const creation = createMutation(() => createWorkspaceMutationOptions());
+	const creationForUser = createMutation(() => createWorkspaceForUserMutationOptions());
+	// Delegated-create support: see the owner picker below; the query only
+	// answers for callers with user-read inside the template's org, and a
+	// failure simply keeps the form a plain self-service create.
+	const me = reactiveQuery(meQueryOptions);
 
 	let templateId = $state('');
 	let versionId = $state('');
 	let workspaceName = $state('');
+	let ownerUsername = $state('');
 	let submissionError = $state<string | null>(null);
 	let nameError = $state<string | null>(null);
+	let selectedPresetId = $state('');
+	let parameterValues = $state<Record<string, string>>({});
+
+	// `?template=<id>` (set when continuing here from the starter publish
+	// flow) preselects the template once the list confirms the id is usable;
+	// a stale or foreign id leaves the picker on its empty default.
+	const templateParam = $derived($page.url.searchParams.get('template') ?? '');
+	let preselectApplied = $state(false);
+
+	$effect(() => {
+		if (preselectApplied || templates.isPending || !templates.data) return;
+		preselectApplied = true;
+		templateId = initialTemplateSelection(templateParam, templates.data.items);
+	});
 
 	const selectedTemplate = $derived(templateItems.find((tpl) => tpl.id === templateId) ?? null);
+	const owners = reactiveQuery(() => availableWorkspaceOwnersQueryOptions(selectedTemplate?.id));
+	const ownerItems = $derived(ownerPickerEntries(owners.data?.owners ?? [], me.data?.username));
+	const delegating = $derived(Boolean(ownerForSubmit(ownerUsername, me.data?.username)));
 	const versions = reactiveQuery(() => templateVersionsQueryOptions(selectedTemplate?.id));
 	const versionItems = $derived(versions.data ?? []);
+	const templateAccess = reactiveQuery(() =>
+		authorizationCheckQueryOptions(
+			{
+				action: 'update',
+				resource: 'template',
+				resourceId: selectedTemplate?.id ?? '',
+			},
+			Boolean(selectedTemplate)
+		)
+	);
+	const canManageTemplate = $derived(canPickTemplateVersion(templateAccess.data?.allowed));
+	const activeVersion = $derived(
+		versionItems.find((version) => version.id === selectedTemplate?.active_version_id) ?? null
+	);
 
-	// Keep the picked version valid when the template changes: prefer the
-	// active version, else the newest import that already succeeded.
+	// Keep the picked version valid when the template changes. Non-managers
+	// always stay on the active version; managers may choose another succeeded import.
 	$effect(() => {
 		const active = selectedTemplate?.active_version_id ?? '';
-		if (!versionItems.some((version) => version.id === versionId)) {
+		if (!canManageTemplate) {
+			versionId = active;
+		} else if (!versionItems.some((version) => version.id === versionId)) {
 			versionId = active || versionItems.find((v) => v.job_status === 'succeeded')?.id || '';
 		}
 	});
 
-	const canSubmit = $derived(
-		Boolean(templateId && workspaceName.trim() && !nameError && !creation.isPending)
+	const submittedVersionId = $derived(
+		workspaceVersionForSubmit(versionId, selectedTemplate?.active_version_id, canManageTemplate)
 	);
+	// Presets belong to the version that gets built: the server only accepts
+	// a `preset_id` naming a preset of the built version. Enumerate the
+	// resolved build version's own presets — the active version for unpinned
+	// creates, the pinned version for pins — so every selectable succeeded
+	// version (older pins included) offers its own preset picker.
+	const buildVersionId = $derived(
+		submittedVersionId || (selectedTemplate?.active_version_id ?? '')
+	);
+
+	const presets = reactiveQuery(() =>
+		templateVersionPresetsQueryOptions(selectedTemplate?.id, buildVersionId)
+	);
+	const presetItems = $derived(presets.data ?? []);
+	const selectedPreset = $derived(
+		presetItems.find((preset) => preset.id === selectedPresetId) ?? null
+	);
+	const parameters = reactiveQuery(() =>
+		templateVersionParametersQueryOptions(selectedTemplate?.id, submittedVersionId)
+	);
+	const baseDescriptors = $derived((parameters.data ?? []).map(describeParameter));
+
+	// Dynamic evaluation: conditional defaults/visibility and owner-dependent
+	// values are recomputed on the server whenever an input changes (debounced
+	// WebSocket with a one-shot fallback). Evaluated descriptors replace the
+	// stored ones so prompts appear, disappear, and gain defaults/choices as
+	// the version's conditions dictate.
+	let evaluated = $state<EvaluationResult | null>(null);
+	let evaluating = $state(false);
+	let validationErrors = $state<Record<string, string>>({});
+	let evaluatorRef: ParameterEvaluator | undefined;
+	let evaluatorEpoch = $state(0);
+	const descriptors = $derived(evaluated?.descriptors ?? baseDescriptors);
+	const parameterErrors = $derived(
+		evaluated && Object.keys(evaluated.errors).length > 0 ? evaluated.errors : validationErrors
+	);
+	const canSubmit = $derived(
+		Boolean(
+			templateId &&
+			workspaceName.trim() &&
+			!nameError &&
+			!creation.isPending &&
+			!creationForUser.isPending
+		) && Object.keys(parameterErrors).length === 0
+	);
+
+	$effect(() => {
+		const template = templateId;
+		const version = submittedVersionId;
+		evaluated = null;
+		validationErrors = {};
+		evaluating = false;
+		evaluatorRef = undefined;
+		evaluatorEpoch += 1;
+		if (!template || !version) return;
+		const instance = createParameterEvaluator({
+			transport: createEvaluationTransport(template, version),
+			onPendingChange: (pending) => {
+				evaluating = pending;
+			},
+			onResult: (result) => {
+				evaluated = result;
+				validationErrors = {};
+				const pruned = pruneHiddenValues(parameterValues, result.descriptors);
+				if (Object.keys(pruned).length !== Object.keys(parameterValues).length) {
+					parameterValues = pruned;
+				}
+			},
+			onValidation: (fields) => {
+				validationErrors = fields;
+			},
+		});
+		evaluatorRef = instance;
+		evaluatorEpoch += 1;
+		return () => {
+			if (evaluatorRef === instance) {
+				evaluatorRef = undefined;
+				evaluatorEpoch += 1;
+			}
+			instance.dispose();
+		};
+	});
+
+	// Re-evaluate on every input/preset change. The descriptor read is
+	// untracked: an evaluation landing must not re-trigger evaluation (the
+	// prune above is what settles the loop).
+	$effect(() => {
+		void evaluatorEpoch;
+		const instance = evaluatorRef;
+		const values = parameterValues;
+		const preset = selectedPreset;
+		if (!instance) return;
+		untrack(() => {
+			const current: ParameterDescriptor[] = evaluated?.descriptors ?? baseDescriptors;
+			instance.submit(creationParameterOverrides(current, preset, values));
+		});
+	});
 
 	function validateName(value: string): string | null {
 		const trimmed = value.trim();
@@ -63,15 +225,33 @@
 	async function submit(event: FormSubmitEvent) {
 		event.preventDefault();
 		nameError = validateName(workspaceName);
-		if (nameError || !selectedTemplate || creation.isPending) return;
+		if (nameError || !selectedTemplate || creation.isPending || creationForUser.isPending) {
+			return;
+		}
 		submissionError = null;
+		const pinnedVersionId = workspaceVersionForSubmit(
+			versionId,
+			selectedTemplate.active_version_id,
+			canManageTemplate
+		);
+		// The picker lists exactly the presets of the built version, so the
+		// selection is valid for this create whatever version it pins.
+		const usePreset = selectedPreset;
+		const input: CreateWorkspaceRequest = {
+			name: workspaceName.trim(),
+			template_id: selectedTemplate.id,
+			...(pinnedVersionId ? { template_version_id: pinnedVersionId } : {}),
+			...(usePreset ? { preset_id: usePreset.id } : {}),
+			parameters: creationParameterOverrides(descriptors, usePreset, parameterValues),
+		};
+		// The owner never travels in the body: self-service posts
+		// `/workspaces`, a delegated create posts `/users/{user}/workspaces`
+		// with the identical document. The server re-checks both sides.
+		const targetOwner = ownerForSubmit(ownerUsername, me.data?.username);
 		try {
-			const workspace = await creation.mutateAsync({
-				name: workspaceName.trim(),
-				template_id: selectedTemplate.id,
-				...(versionId ? { template_version_id: versionId } : {}),
-				parameters: [],
-			});
+			const workspace = targetOwner
+				? await creationForUser.mutateAsync({ user: targetOwner, input })
+				: await creation.mutateAsync(input);
 			await queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
 			await goto(
 				resolve('/(app)/@[owner]/[workspace]', {
@@ -103,8 +283,7 @@
 <div class="mb-6">
 	<h1 class="text-content text-lg font-semibold">Create workspace</h1>
 	<p class="text-content-muted text-sm">
-		Pick a template and version, name the workspace, and the first start build enqueues
-		automatically.
+		Pick a template, name the workspace, and the first start build enqueues automatically.
 	</p>
 </div>
 
@@ -119,7 +298,7 @@
 	notFoundTitle={CONTROL_PLANE_TITLE}
 	notFoundDescription={CONTROL_PLANE_DESCRIPTION}
 	emptyTitle="No templates published yet"
-	emptyDescription="A first template is published with the templates push flow; starter previews are listed below."
+	emptyDescription="Publish a template from the templates page, optionally starting from its starter catalog, then return here."
 	actionHref="/templates"
 	actionLabel="Browse templates"
 >
@@ -132,6 +311,9 @@
 				bind:value={templateId}
 				onchange={() => {
 					versionId = '';
+					selectedPresetId = '';
+					parameterValues = {};
+					ownerUsername = '';
 				}}
 			>
 				<option value="">Choose a template…</option>
@@ -142,26 +324,55 @@
 		</label>
 
 		{#if selectedTemplate}
-			<label class="flex flex-col gap-1.5 text-sm">
-				<span class="text-content-muted">Version</span>
-				<select
-					class="border-line bg-surface text-content h-9 w-full rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-[var(--ld-focus-ring)] focus-visible:outline-none"
-					name="version"
-					bind:value={versionId}
-				>
-					<option value="">Template default (active version)</option>
-					{#each versionItems as version (version.id)}
-						<option value={version.id} disabled={version.job_status !== 'succeeded'}>
-							{version.name}{version.id === selectedTemplate.active_version_id ? ' (active)' : ''} - import
-							{version.job_status}{version.archived ? ' - archived' : ''}
-						</option>
-					{/each}
-				</select>
-				<span class="text-content-faint text-xs">
-					Versions whose import job has not succeeded cannot start a build; the server rejects them
-					with a conflict.
-				</span>
-			</label>
+			{#if canManageTemplate}
+				<label class="flex flex-col gap-1.5 text-sm">
+					<span class="text-content-muted">Version</span>
+					<select
+						class="border-line bg-surface text-content h-9 w-full rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-[var(--ld-focus-ring)] focus-visible:outline-none"
+						name="version"
+						bind:value={versionId}
+						onchange={() => {
+							parameterValues = {};
+							selectedPresetId = '';
+						}}
+					>
+						<option value="">Template default (active version)</option>
+						{#each versionItems as version (version.id)}
+							<option value={version.id} disabled={version.job_status !== 'succeeded'}>
+								{version.name}{version.id === selectedTemplate.active_version_id ? ' (active)' : ''} -
+								import
+								{version.job_status}{version.archived ? ' - archived' : ''}
+							</option>
+						{/each}
+					</select>
+					<span class="text-content-faint text-xs">
+						Versions whose import job has not succeeded cannot start a build; the server rejects
+						them with a conflict.
+					</span>
+				</label>
+			{:else}
+				<div class="flex flex-col gap-1.5 text-sm">
+					<span class="text-content-muted">Version</span>
+					<p class="text-content text-sm" data-testid="active-template-version">
+						{activeVersion?.name ?? selectedTemplate.active_version_id ?? 'No active version'}
+					</p>
+					<span class="text-content-faint text-xs">
+						Only the current active version is available for your account.
+					</span>
+				</div>
+			{/if}
+
+			<WorkspaceCreationParameters
+				presets={presetItems}
+				{descriptors}
+				showPresets={Boolean(buildVersionId)}
+				bind:presetId={selectedPresetId}
+				bind:values={parameterValues}
+				resetKey={`${templateId}:${buildVersionId}`}
+				parametersLoaded={parameters.isSuccess}
+				errors={parameterErrors}
+				{evaluating}
+			/>
 		{/if}
 
 		<label class="flex flex-col gap-1.5 text-sm">
@@ -185,6 +396,33 @@
 			{/if}
 		</label>
 
+		{#if ownerItems.length > 0}
+			<label class="flex flex-col gap-1.5 text-sm">
+				<span class="text-content-muted">Owner</span>
+				<select
+					class="border-line bg-surface text-content h-9 w-full rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-[var(--ld-focus-ring)] focus-visible:outline-none"
+					name="owner"
+					bind:value={ownerUsername}
+					data-testid="workspace-owner"
+				>
+					<option value="">
+						Yourself{me.data?.username ? ` (@${me.data.username})` : ''}
+					</option>
+					{#each ownerItems as owner (owner.username)}
+						<option value={owner.username}>{owner.name} (@{owner.username})</option>
+					{/each}
+				</select>
+				<span class="text-content-faint text-xs">
+					The workspace, its quota, and its notifications belong to the owner; the first build
+					records you as the creator.
+				</span>
+			</label>
+		{:else if owners.isError}
+			<p class="text-content-faint text-xs" data-testid="workspace-owner-unavailable">
+				Owner selection is not available for this template; the workspace will belong to you.
+			</p>
+		{/if}
+
 		{#if submissionError}
 			<p class="text-sm text-[var(--ld-danger)]" role="alert">{submissionError}</p>
 		{/if}
@@ -193,50 +431,13 @@
 			<Button variant="outline" onclick={() => void goto(resolve('/(app)/workspaces'))}>
 				Cancel
 			</Button>
-			<Button type="submit" loading={creation.isPending} disabled={!canSubmit}>
-				Create workspace
+			<Button
+				type="submit"
+				loading={creation.isPending || creationForUser.isPending}
+				disabled={!canSubmit}
+			>
+				{delegating ? 'Create for selected owner' : 'Create workspace'}
 			</Button>
 		</div>
 	</form>
 </QueryState>
-
-<section class="mt-10 max-w-2xl">
-	<h2 class="text-content text-sm font-semibold">Starter templates</h2>
-	<p class="text-content-muted mt-1 text-sm">
-		Embedded starters served by the delivered examples API. Publishing a starter as your first
-		template runs through the template publish flow (file upload or example push plus its import
-		job), which lands separately from this form.
-	</p>
-	<QueryState
-		pending={examples.isPending}
-		error={examples.error}
-		hasData={Boolean(examples.data)}
-		empty={exampleItems.length === 0}
-		loadingText="Loading starters…"
-		errorTitle="Starter catalog unavailable"
-		emptyTitle="No starters shipped"
-	>
-		<ul class="mt-3 space-y-3">
-			{#each exampleItems as example (example.id)}
-				<li>
-					<Card class="p-4">
-						<div class="flex flex-wrap items-center justify-between gap-2">
-							<span class="text-content text-sm font-medium">{example.name}</span>
-							<span class="font-code text-content-faint text-xs">{example.path}</span>
-						</div>
-						<p class="text-content-muted mt-1 text-sm">{example.description}</p>
-						<div class="mt-2 flex gap-1.5">
-							{#each example.tags as tag (tag)}
-								<span
-									class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs"
-								>
-									{tag}
-								</span>
-							{/each}
-						</div>
-					</Card>
-				</li>
-			{/each}
-		</ul>
-	</QueryState>
-</section>

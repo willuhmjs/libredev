@@ -12,12 +12,15 @@
 //! writes is consumed by the build projector sweeper (`boot.rs`) to finalize
 //! the build row.
 //!
-//! Auth is PSK-only today: the bearer must parse as
-//! `ldv_pr_<id12>_<secret32>` and match the configured `provisioner.psk` in
-//! constant time. Scoped provisioner keys and session tokens need a key
-//! lookup the server does not have yet (`provisioner_keys` has no token-id
-//! column), so everything else is denied; [`PskHostAuth::with_fallback`] is
-//! the seam for a future `AuthProvider` once that lane lands.
+//! Auth resolves in two tiers: a bearer exactly matching the configured
+//! `provisioner.psk` authenticates as the deployment-wide preshared key
+//! (constant-time in both id and secret), and every other well-formed
+//! `ldv_pr_<id12>_<secret43>` token is resolved against the
+//! `provisioner_keys` table by [`ScopedKeyAuth`] — org, key id, and fixed
+//! tag restrictions come from the row, and revocation is row deletion
+//! (re-checked per RPC and at claim time). Session tokens (`ldv_at_`) still
+//! have no durable resolver here; that lane owns its own lookup.
+//! [`PskHostAuth::with_fallback`] is the seam this wiring rides.
 //!
 //! Draining: [`DaemonPlane::stop_handle`] hands out a cheap stop switch that
 //! closes the listener and stops new RPCs; the serve task then waits for
@@ -29,11 +32,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use keys_auth::ScopedKeyAuth;
+
+mod keys_auth;
+
 use chrono::{DateTime, Utc};
 use libredev_proto::provisioner::v1::provisioner_daemon_server::ProvisionerDaemonServer;
 use libredev_provisionerd::auth::{AuthProvider, RawToken, TokenFlavor};
 use libredev_provisionerd::service::{DaemonService, ServiceConfig};
-use libredev_provisionerd::store::{DbStore, PgStore, StoreError};
+use libredev_provisionerd::store::{DbStore, JobTimeouts, PgStore, StoreError};
 use subtle::ConstantTimeEq as _;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -232,11 +239,58 @@ pub async fn spawn_daemon_plane<S: DbStore, A: AuthProvider>(
     auth: Arc<A>,
     config: ServiceConfig,
 ) -> Result<DaemonPlane, DaemonHostError> {
+    spawn_daemon_plane_with_external_auth(listener, store, auth, config, None).await
+}
+
+/// Variant that resolves external Git tokens immediately before job delivery.
+/// Existing embedders use [`spawn_daemon_plane`] and retain an empty resolver.
+///
+/// The job timeout detector keeps the built-in defaults
+/// ([`JobTimeouts::default()`]); hosts with operator-tuned thresholds (the
+/// server boot path maps `[provisioner]` config onto them) use
+/// [`spawn_daemon_plane_with_external_auth_and_job_timeouts`].
+pub async fn spawn_daemon_plane_with_external_auth<S: DbStore, A: AuthProvider>(
+    listener: TcpListener,
+    store: Arc<S>,
+    auth: Arc<A>,
+    config: ServiceConfig,
+    external_auth: Option<Arc<dyn libredev_provisionerd::ExternalAuthResolver>>,
+) -> Result<DaemonPlane, DaemonHostError> {
+    spawn_daemon_plane_with_external_auth_and_job_timeouts(
+        listener,
+        store,
+        auth,
+        config,
+        external_auth,
+        JobTimeouts::default(),
+    )
+    .await
+}
+
+/// Variant with an explicit [`JobTimeouts`] for the hung/daemonless job
+/// timeout detector (config-root handoff,
+/// `reports/provisioner-job-timeout-reaper.md`). The thresholds attach
+/// through [`DaemonService::with_job_timeouts`], so zeroed arms and a
+/// non-positive batch limit reach the detector unchanged and disable
+/// exactly the arms they document.
+pub async fn spawn_daemon_plane_with_external_auth_and_job_timeouts<S: DbStore, A: AuthProvider>(
+    listener: TcpListener,
+    store: Arc<S>,
+    auth: Arc<A>,
+    config: ServiceConfig,
+    external_auth: Option<Arc<dyn libredev_provisionerd::ExternalAuthResolver>>,
+    job_timeouts: JobTimeouts,
+) -> Result<DaemonPlane, DaemonHostError> {
     let local_addr = listener
         .local_addr()
         .map_err(|source| DaemonHostError::Bind { source })?;
     let shutdown = CancellationToken::new();
-    let service = DaemonService::new(store, auth, config).with_drain(shutdown.clone());
+    let service = DaemonService::new(store, auth, config)
+        .with_drain(shutdown.clone())
+        .with_job_timeouts(job_timeouts);
+    if let Some(resolver) = external_auth {
+        service.set_external_auth_resolver(resolver);
+    }
     let background = service.start_background();
     let serve_signal = shutdown.clone();
     let serve = tokio::spawn(async move {
@@ -274,10 +328,61 @@ pub async fn spawn_psk_plane(
     pool: sqlx::PgPool,
     psk: &str,
     config: ServiceConfig,
+    key_tokens: Arc<crate::authn::tokens::TokenHasher>,
 ) -> Result<DaemonPlane, DaemonHostError> {
+    spawn_psk_plane_with_external_auth(listener, pool, psk, config, None, key_tokens).await
+}
+
+/// PSK plane with claim-time external Git credential resolution.
+///
+/// `key_tokens` is the deployment's durable `token_hash` ring: the same
+/// hasher the auth service uses, so a secret hashed at key-mint time
+/// verifies here byte-for-byte.
+pub async fn spawn_psk_plane_with_external_auth(
+    listener: TcpListener,
+    pool: sqlx::PgPool,
+    psk: &str,
+    config: ServiceConfig,
+    external_auth: Option<Arc<dyn libredev_provisionerd::ExternalAuthResolver>>,
+    key_tokens: Arc<crate::authn::tokens::TokenHasher>,
+) -> Result<DaemonPlane, DaemonHostError> {
+    spawn_psk_plane_with_external_auth_and_job_timeouts(
+        listener,
+        pool,
+        psk,
+        config,
+        external_auth,
+        key_tokens,
+        JobTimeouts::default(),
+    )
+    .await
+}
+
+/// PSK plane with claim-time external Git credential resolution and an
+/// explicit [`JobTimeouts`] for the hung/daemonless job timeout detector
+/// (the server boot path maps `[provisioner]` config onto it;
+/// `reports/provisioner-job-timeout-reaper.md`).
+pub async fn spawn_psk_plane_with_external_auth_and_job_timeouts(
+    listener: TcpListener,
+    pool: sqlx::PgPool,
+    psk: &str,
+    config: ServiceConfig,
+    external_auth: Option<Arc<dyn libredev_provisionerd::ExternalAuthResolver>>,
+    key_tokens: Arc<crate::authn::tokens::TokenHasher>,
+    job_timeouts: JobTimeouts,
+) -> Result<DaemonPlane, DaemonHostError> {
+    let scoped = ScopedKeyAuth::new(pool.clone(), key_tokens);
     let store = Arc::new(PgStore::new(pool).await?);
-    let auth = Arc::new(PskHostAuth::new(psk)?);
-    spawn_daemon_plane(listener, store, auth, config).await
+    let auth = Arc::new(PskHostAuth::new(psk)?.with_fallback(scoped));
+    spawn_daemon_plane_with_external_auth_and_job_timeouts(
+        listener,
+        store,
+        auth,
+        config,
+        external_auth,
+        job_timeouts,
+    )
+    .await
 }
 
 /// `LPD01`: the registry is unreadable or no provisioner daemon has ever

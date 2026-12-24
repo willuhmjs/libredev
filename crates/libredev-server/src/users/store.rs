@@ -48,9 +48,13 @@ pub(crate) struct UserRow {
     pub status: String,
     /// `users.hashed_password`; the PHC string as UTF-8 bytes.
     pub hashed_password: Option<Vec<u8>>,
+    /// `users.login_type` (`password`, `oidc`, `none`, ...).
+    pub login_type: String,
+    /// `users.is_service_account`.
+    pub is_service_account: bool,
 }
 
-/// One member row of an organization listing.
+/// One member row of an organization read or listing.
 pub(crate) struct MemberRow {
     /// `organization_members.created_at`.
     pub joined_at: DateTime<Utc>,
@@ -84,7 +88,8 @@ pub(crate) async fn resolve_user_id(pool: &PgPool, raw: &str) -> Result<Uuid, Ap
 /// Load the profile columns of a live user.
 pub(crate) async fn fetch_user_row(pool: &PgPool, user_id: Uuid) -> Result<UserRow, ApiError> {
     let row = sqlx::query(
-        "SELECT username, email, name, avatar_url, status::text AS status, hashed_password
+        "SELECT username, email, name, avatar_url, status::text AS status, hashed_password,
+                login_type, is_service_account
          FROM users WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(user_id)
@@ -99,6 +104,8 @@ pub(crate) async fn fetch_user_row(pool: &PgPool, user_id: Uuid) -> Result<UserR
         avatar_url: row.get("avatar_url"),
         status: row.get("status"),
         hashed_password: row.get("hashed_password"),
+        login_type: row.get("login_type"),
+        is_service_account: row.get("is_service_account"),
     })
 }
 
@@ -152,16 +159,20 @@ pub(crate) async fn insert_user(
     name: &str,
     hashed_password: Option<&[u8]>,
     status: &str,
+    login_type: &str,
+    is_service_account: bool,
 ) -> Result<Uuid, ApiError> {
     let row = sqlx::query(
-        "INSERT INTO users (username, email, name, hashed_password, status) \
-         VALUES ($1, $2, $3, $4, $5::user_status) RETURNING id",
+        "INSERT INTO users (username, email, name, hashed_password, status, login_type, is_service_account) \
+         VALUES ($1, $2, $3, $4, $5::user_status, $6, $7) RETURNING id",
     )
     .bind(username)
     .bind(email)
     .bind(name)
     .bind(hashed_password)
     .bind(status)
+    .bind(login_type)
+    .bind(is_service_account)
     .fetch_one(&mut *conn)
     .await
     .map_err(|error| {
@@ -247,7 +258,7 @@ pub(crate) async fn set_password(
 ) -> Result<(), ApiError> {
     let updated = sqlx::query(
         "UPDATE users SET hashed_password = $2, updated_at = now() \
-         WHERE id = $1 AND deleted_at IS NULL",
+         WHERE id = $1 AND deleted_at IS NULL AND NOT is_service_account",
     )
     .bind(user_id)
     .bind(hashed_password)
@@ -605,6 +616,7 @@ pub(crate) async fn insert_organization(
     Ok(row.get("id"))
 }
 
+#[allow(clippy::too_many_arguments, clippy::option_option)]
 pub(crate) async fn update_organization(
     conn: &mut PgConnection,
     organization_id: Uuid,
@@ -612,11 +624,20 @@ pub(crate) async fn update_organization(
     display_name: Option<&str>,
     description: Option<&str>,
     icon: Option<&str>,
+    // `None` preserves the stored default-member-role set; `Some(list)`
+    // replaces it whole (`Some(vec![])` clears it). The presence flag is
+    // explicit because a SQL `COALESCE` cannot express "write the empty
+    // array" — same shape as the group credit allowance knob.
+    default_member_roles: Option<&[String]>,
 ) -> Result<(), ApiError> {
+    let defaults_present = default_member_roles.is_some();
+    let defaults_value = default_member_roles.unwrap_or_default().to_vec();
     let updated = sqlx::query(
         "UPDATE organizations SET name = COALESCE($2, name), \
          display_name = COALESCE($3, display_name), \
          description = COALESCE($4, description), icon = COALESCE($5, icon), \
+         default_member_roles = CASE WHEN $6::boolean THEN $7::text[] \
+         ELSE default_member_roles END, \
          updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(organization_id)
@@ -624,12 +645,46 @@ pub(crate) async fn update_organization(
     .bind(display_name)
     .bind(description)
     .bind(icon)
+    .bind(defaults_present)
+    .bind(defaults_value)
     .execute(&mut *conn)
     .await
     .map_err(|error| internal("update organization", &error))?
     .rows_affected();
     if updated == 0 {
         return Err(not_found());
+    }
+    Ok(())
+}
+
+/// Reject names that do not name a live role inside `organization_id`,
+/// reporting the failing entry under `field` (the PATCH wire vocabulary).
+/// Mirrors [`resolve_role_names`] matching: case-insensitive name, live
+/// row, organization scope only — site-scope roles never qualify.
+pub(crate) async fn require_org_role_names(
+    pool: &PgPool,
+    organization_id: Uuid,
+    names: &[String],
+    field: &str,
+) -> Result<(), ApiError> {
+    for name in names {
+        let row = sqlx::query(
+            "SELECT EXISTS (SELECT 1 FROM roles \
+             WHERE lower(name) = lower($1) AND deleted_at IS NULL \
+               AND organization_id = $2) AS live",
+        )
+        .bind(name)
+        .bind(organization_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| internal("check organization role", &error))?;
+        let live: bool = row.get("live");
+        if !live {
+            return Err(validation(
+                field,
+                format!("unknown organization role {:?}", name.as_str()),
+            ));
+        }
     }
     Ok(())
 }
@@ -727,6 +782,39 @@ pub(crate) async fn organization_has_member(
     Ok(row.get("present"))
 }
 
+/// One live organization member with their in-org role names. The
+/// organization and user predicates are both required so a user who belongs
+/// to another organization is indistinguishable from an unknown membership.
+pub(crate) async fn fetch_organization_member(
+    pool: &PgPool,
+    organization_id: Uuid,
+    user_id: Uuid,
+) -> Result<MemberRow, ApiError> {
+    let row = sqlx::query(
+        "SELECT om.user_id, om.created_at, \
+                COALESCE(\
+                    (SELECT array_agg(r.name ORDER BY r.name) \
+                     FROM role_assignments ra JOIN roles r ON r.id = ra.role_id \
+                     WHERE ra.user_id = om.user_id AND ra.organization_id = om.organization_id \
+                       AND r.organization_id = om.organization_id AND r.deleted_at IS NULL), \
+                    ARRAY[]::text[]) AS roles \
+         FROM organization_members om \
+         JOIN users u ON u.id = om.user_id AND u.deleted_at IS NULL \
+         WHERE om.organization_id = $1 AND om.user_id = $2",
+    )
+    .bind(organization_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| internal("fetch organization member", &error))?
+    .ok_or_else(not_found)?;
+    Ok(MemberRow {
+        joined_at: row.get("created_at"),
+        user_id: row.get("user_id"),
+        roles: row.get("roles"),
+    })
+}
+
 /// Members of one organization with their in-org role names, joined at the
 /// newest end. Only live users appear.
 pub(crate) async fn list_organization_members(
@@ -783,16 +871,20 @@ pub(crate) async fn insert_group(
     name: &str,
     display_name: &str,
     avatar_url: &str,
-    quota_allowance_ms: i64,
+    quota_allowance_credits: Option<i64>,
+    quota_allowance_ms: Option<i64>,
 ) -> Result<Uuid, ApiError> {
     let row = sqlx::query(
-        "INSERT INTO groups (organization_id, name, display_name, avatar_url, quota_allowance_ms) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO groups
+             (organization_id, name, display_name, avatar_url,
+              quota_allowance_credits, quota_allowance_ms)
+         VALUES ($1, $2, $3, $4, $5, COALESCE($6, 0)) RETURNING id",
     )
     .bind(organization_id)
     .bind(name)
     .bind(display_name)
     .bind(avatar_url)
+    .bind(quota_allowance_credits)
     .bind(quota_allowance_ms)
     .fetch_one(&mut *conn)
     .await
@@ -803,6 +895,7 @@ pub(crate) async fn insert_group(
     Ok(row.get("id"))
 }
 
+#[allow(clippy::option_option)]
 pub(crate) async fn update_group(
     conn: &mut PgConnection,
     group_id: Uuid,
@@ -810,10 +903,17 @@ pub(crate) async fn update_group(
     display_name: Option<&str>,
     avatar_url: Option<&str>,
     quota_allowance_ms: Option<i64>,
+    // Outer `None` preserves the stored credit allowance. `Some(None)`
+    // clears it; `Some(Some(value))` stores the supplied value, including 0.
+    quota_allowance_credits: Option<Option<i64>>,
 ) -> Result<(), ApiError> {
+    let credits_present = quota_allowance_credits.is_some();
+    let credits_value = quota_allowance_credits.flatten();
     let updated = sqlx::query(
         "UPDATE groups SET name = COALESCE($2, name), display_name = COALESCE($3, display_name), \
          avatar_url = COALESCE($4, avatar_url), quota_allowance_ms = COALESCE($5, quota_allowance_ms), \
+         quota_allowance_credits = CASE WHEN $6::boolean THEN $7::bigint \
+         ELSE quota_allowance_credits END, \
          updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(group_id)
@@ -821,6 +921,8 @@ pub(crate) async fn update_group(
     .bind(display_name)
     .bind(avatar_url)
     .bind(quota_allowance_ms)
+    .bind(credits_present)
+    .bind(credits_value)
     .execute(&mut *conn)
     .await
     .map_err(|error| internal("update group", &error))?
@@ -874,7 +976,8 @@ pub(crate) async fn list_groups(
 ) -> Result<Vec<super::model::GroupResponse>, ApiError> {
     let rows = sqlx::query(
         "SELECT g.id, g.name, g.display_name, g.avatar_url, g.organization_id, \
-                g.source::text AS source, g.quota_allowance_ms, g.created_at, g.updated_at, \
+                g.source::text AS source, g.quota_allowance_credits, g.quota_allowance_ms, \
+                g.created_at, g.updated_at, \
                 (SELECT count(*) FROM group_members gm \
                  JOIN users u ON u.id = gm.user_id AND u.deleted_at IS NULL \
                  WHERE gm.group_id = g.id) AS members_count \
@@ -895,6 +998,7 @@ pub(crate) async fn list_groups(
             avatar_url: row.get("avatar_url"),
             organization_id: row.get("organization_id"),
             source: row.get("source"),
+            quota_allowance_credits: row.get("quota_allowance_credits"),
             quota_allowance_ms: row.get("quota_allowance_ms"),
             members_count: row.get("members_count"),
             created_at: row.get("created_at"),

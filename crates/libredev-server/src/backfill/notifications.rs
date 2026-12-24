@@ -1,10 +1,20 @@
 //! Inbox notification endpoints: `GET /notifications`,
-//! `GET /notifications/inbox`, and `POST /notifications/read`.
+//! `GET /notifications/inbox`, `POST /notifications/read`,
+//! `PUT /notifications/inbox/read-all`, and
+//! `PUT /notifications/inbox/{id}/read`.
 //!
 //! Rows come from `inbox_notifications`, the table `libredev-notify`'s
 //! `InboxChannel` delivers to (migration 0007 shape: `title`, `content`,
 //! `template_name`, `read_at`, `archived_at`). Reads are scoped to the
-//! authenticated user; archived rows are excluded from the inbox.
+//! authenticated user; archived rows are excluded from the inbox. Every
+//! route enforces a credential-scope gate first: personal reads require
+//! the narrow `read_personal` literal and personal read-state writes
+//! require `update_personal`, so empty, generic-scope, and read-only
+//! credentials fail closed on inbox mutations. These endpoints have no
+//! foreign-target shape — every statement filters on the caller's own
+//! `user_id`, which is the owner-scoping the engine's
+//! [`crate::authorization::resolve::personal_self_service_floor`] provides
+//! for the engine-checked personal surfaces.
 //!
 //! Both list paths serve the same handler: spec 02 freezes
 //! `/notifications/inbox`, while the task brief names `/notifications`;
@@ -15,9 +25,10 @@
 //! (the frontend treats it as optional).
 
 use axum::{
-    Json,
-    extract::{Query, State, rejection::JsonRejection},
+    Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
+    routing::put,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -82,6 +93,35 @@ pub struct MarkReadResponse {
     pub updated: u64,
 }
 
+/// Body of `PUT /notifications/inbox/{id}/read`: the caller's desired
+/// per-row read state. `false` marks the row unread again.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetRowReadRequest {
+    /// Target read state for the row.
+    pub read: bool,
+}
+
+/// `PUT /notifications/inbox/{id}/read` response.
+#[derive(Debug, Serialize)]
+pub struct SetRowReadResponse {
+    /// `1` when the row transitioned, `0` when it already held `read`.
+    pub updated: u64,
+    /// The row's read state after this call (echoes the request; the row is
+    /// known to exist because non-owned rows answer `404`).
+    pub read: bool,
+}
+
+/// Owner-scoped inbox write surface, kept as a separate router so the route
+/// inventory can record its intentional OpenAPI-snapshot exclusion (handoff:
+/// the surface owner switches it to the API classification when
+/// regenerating the snapshot) without hiding it from the mounted API.
+pub fn inbox_write_routes() -> Router<AppState> {
+    Router::new()
+        .route("/notifications/inbox/read-all", put(mark_all_read))
+        .route("/notifications/inbox/{id}/read", put(set_row_read))
+}
+
 /// `GET /notifications` and `GET /notifications/inbox`: the caller's
 /// newest-first inbox, excluding archived rows.
 ///
@@ -94,6 +134,10 @@ pub async fn list_inbox(
     auth: AuthContext,
     Query(query): Query<InboxQuery>,
 ) -> ApiResult<Json<Page<InboxNotification>>> {
+    // Personal inbox read: full sessions carry `libredev:all`, personal
+    // read credentials carry `read_personal`, and empty-scope or
+    // generic-scope credentials fail closed.
+    auth.require_scope("read_personal")?;
     let pool = super::pool(&state)?;
     let limit = match query.limit.as_deref() {
         Some(raw) => {
@@ -195,6 +239,9 @@ pub async fn mark_read(
     auth: AuthContext,
     body: Result<Json<MarkReadRequest>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<MarkReadResponse>)> {
+    // Personal read-state write gate; empty, generic, and read-only
+    // credentials fail closed.
+    auth.require_scope("update_personal")?;
     let Json(request) = body.map_err(|_| {
         ApiError::from(
             libredev_common::Error::validation("Invalid mark-read payload.")
@@ -210,6 +257,112 @@ pub async fn mark_read(
     let pool = super::pool(&state)?;
     let updated = mark_rows_read(pool, auth.user.id, &request.ids).await?;
     Ok((StatusCode::OK, Json(MarkReadResponse { updated })))
+}
+
+/// `PUT /notifications/inbox/read-all`: set `read_at` on every unread,
+/// non-archived row the caller owns — the whole inbox, not just a loaded
+/// page. Idempotent: a second call updates zero rows.
+///
+/// # Errors
+///
+/// Returns `FORBIDDEN` for credentials without the personal-write scope and
+/// `UNAVAILABLE` without a database.
+pub async fn mark_all_read(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> ApiResult<(StatusCode, Json<MarkReadResponse>)> {
+    // Personal read-state write gate; empty, generic, and read-only
+    // credentials fail closed.
+    auth.require_scope("update_personal")?;
+    let pool = super::pool(&state)?;
+    let updated = mark_inbox_read_all(pool, auth.user.id).await?;
+    Ok((StatusCode::OK, Json(MarkReadResponse { updated })))
+}
+
+/// `PUT /notifications/inbox/{id}/read`: move one of the caller's inbox
+/// rows to the requested read state (both read and unread transitions are
+/// supported). Rows the caller does not own, archived rows, soft-deleted
+/// rows, and unknown ids all answer `404`, so a foreign id is
+/// indistinguishable from a missing one. Re-sending the row's current state
+/// succeeds idempotently with `updated: 0`.
+///
+/// # Errors
+///
+/// Returns `VALIDATION_FAILED` for a malformed body, `NOT_FOUND` for a row
+/// outside the caller's inbox, `FORBIDDEN` for credentials without the
+/// personal-write scope, and `UNAVAILABLE` without a database.
+pub async fn set_row_read(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<Uuid>,
+    body: Result<Json<SetRowReadRequest>, JsonRejection>,
+) -> ApiResult<(StatusCode, Json<SetRowReadResponse>)> {
+    // Personal read-state write gate; empty, generic, and read-only
+    // credentials fail closed.
+    auth.require_scope("update_personal")?;
+    let Json(request) = body.map_err(|_| {
+        ApiError::from(
+            libredev_common::Error::validation("Invalid notification read-state payload.")
+                .with_validation("body", "expected {\"read\": true|false}"),
+        )
+    })?;
+    let pool = super::pool(&state)?;
+    let target_read_at = request.read.then(Utc::now);
+    // `IS DISTINCT FROM` keeps both transitions exact: only rows whose
+    // `read_at` actually changes are written and counted.
+    let updated = sqlx::query(
+        "UPDATE inbox_notifications \
+            SET read_at = $3, updated_at = now() \
+          WHERE user_id = $1 AND id = $2 AND deleted_at IS NULL AND archived_at IS NULL \
+            AND read_at IS DISTINCT FROM $3",
+    )
+    .bind(auth.user.id)
+    .bind(id)
+    .bind(target_read_at)
+    .execute(pool)
+    .await
+    .map_err(|error| super::internal("set notification read state", &error))?
+    .rows_affected();
+    // The transition above skips rows already in the target state; confirm
+    // the row exists in the caller's inbox so foreign/missing ids still 404.
+    let present = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM inbox_notifications \
+          WHERE user_id = $1 AND id = $2 AND deleted_at IS NULL AND archived_at IS NULL)",
+    )
+    .bind(auth.user.id)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| super::internal("check inbox row", &error))?;
+    if !present {
+        return Err(ApiError::from(libredev_common::Error::not_found()));
+    }
+    Ok((
+        StatusCode::OK,
+        Json(SetRowReadResponse {
+            updated,
+            read: request.read,
+        }),
+    ))
+}
+
+/// Mark every unread inbox row of `user_id` read; returns the number of
+/// rows that transitioned. Exposed for dispatcher-facing lanes.
+///
+/// # Errors
+///
+/// Returns the [`crate::ApiError`] from the underlying statement.
+pub async fn mark_inbox_read_all(pool: &PgPool, user_id: Uuid) -> Result<u64, ApiError> {
+    let result = sqlx::query(
+        "UPDATE inbox_notifications \
+            SET read_at = now(), updated_at = now() \
+          WHERE user_id = $1 AND read_at IS NULL AND deleted_at IS NULL AND archived_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await
+    .map_err(|error| super::internal("mark all notifications read", &error))?;
+    Ok(result.rows_affected())
 }
 
 /// Mark the given rows of `user_id` read; returns the number of rows that

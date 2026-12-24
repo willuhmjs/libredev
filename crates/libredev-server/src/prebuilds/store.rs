@@ -5,11 +5,15 @@
 //! transaction. Pool CRUD helpers run inside the API handler's transaction so
 //! a pool write and its audit row commit together.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use libredev_crypto::envelope::Keyring;
 use libredev_types::builds::{BuildReason, Transition};
 use libredev_types::templates::BuildParameter;
 
@@ -50,10 +54,16 @@ pub(crate) struct PoolTarget {
     pub status: String,
     pub failure_count: i32,
     pub last_failure_at: Option<DateTime<Utc>>,
+    /// Pool row's last write (admin update or reconciler state flip); feeds
+    /// the gauge snapshot's last-updated projection.
+    pub updated_at: DateTime<Utc>,
     pub preset_name: String,
     pub preset_version_id: Uuid,
     /// `template_presets.invalidate_after_ms`; 0 means members never expire.
     pub invalidate_after_ms: i64,
+    /// `template_presets.invalidated_at`; members created before this stamp
+    /// drain on the next sweep (`None` = never invalidated).
+    pub preset_invalidated_at: Option<DateTime<Utc>>,
     pub template_name: String,
     pub provisioner: String,
     pub active_version_id: Option<Uuid>,
@@ -95,9 +105,9 @@ pub(crate) async fn list_pool_targets(
     sqlx::query_as::<_, PoolTarget>(
         "SELECT pp.id, pp.organization_id, pp.template_id, pp.preset_id,
                 pp.min_ready, pp.max_ready, pp.schedule_cron, pp.schedule_timezone,
-                pp.status, pp.failure_count, pp.last_failure_at,
+                pp.status, pp.failure_count, pp.last_failure_at, pp.updated_at,
                 tp.name AS preset_name, tp.template_version_id AS preset_version_id,
-                tp.invalidate_after_ms,
+                tp.invalidate_after_ms, tp.invalidated_at AS preset_invalidated_at,
                 t.name AS template_name, t.provisioner::text AS provisioner,
                 t.active_version_id,
                 gate.completed AS active_version_ready
@@ -156,14 +166,21 @@ pub(crate) async fn get_pool_by_id(
         .map_err(|error| db_err("load prebuild pool", error))
 }
 
-/// Everything a pool write needs about the target template, gated by the
-/// caller's manage right (the handler checks the role predicate; this only
-/// resolves the row).
+/// Everything a pool route needs about the target template: identity for the
+/// scoped template authorizer (owner + ACL columns feed the resource, the
+/// creator floor mirrors `templates::lifecycle::authorize_template`), plus
+/// the active-version fact pool writes check. Deliberately no lifecycle
+/// fields: deprecation refuses workspace create/claim (which load the full
+/// row), never pool administration — pools stay operable on a deprecated
+/// template so admins can always size them down.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct TemplateTarget {
     pub id: Uuid,
     pub organization_id: Uuid,
     pub active_version_id: Option<Uuid>,
+    pub created_by: Uuid,
+    pub user_acl: serde_json::Value,
+    pub group_acl: serde_json::Value,
 }
 
 pub(crate) async fn load_template(
@@ -171,13 +188,14 @@ pub(crate) async fn load_template(
     template_id: Uuid,
 ) -> Result<Option<TemplateTarget>, libredev_common::Error> {
     sqlx::query_as::<_, TemplateTarget>(
-        "SELECT id, organization_id, active_version_id
+        "SELECT id, organization_id, active_version_id, created_by,
+                user_acl, group_acl
          FROM templates WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(template_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| db_err("load template for pool write", error))
+    .map_err(|error| db_err("load template for pool route", error))
 }
 
 /// Ids of the active version's presets. Pool writes may only target these
@@ -235,7 +253,8 @@ pub(crate) struct PresetRecord {
 
 /// Presets of one version with their parameters, ordered by name (then id,
 /// though `UNIQUE (template_version_id, name)` makes the name total). Backs
-/// the user-facing preset enumeration on the template's active version.
+/// both preset enumeration routes: the user-facing enumeration on the
+/// template's active version and the version-scoped enumeration.
 pub(crate) async fn list_presets_for_version(
     pool: &PgPool,
     version_id: Uuid,
@@ -279,6 +298,27 @@ pub(crate) async fn list_presets_for_version(
         });
     }
     Ok(presets)
+}
+
+/// Proof that `version_id` is a version of `template_id`, for the
+/// version-scoped preset enumeration route. The pair is the key: a foreign
+/// version under a readable template is indistinguishable from an unknown
+/// one (both answers are the route's `404`), so the lookup never discloses
+/// which template owns the version. `template_versions` rows are immutable
+/// and never soft-deleted, so no lifecycle filter applies here; import
+/// state belongs to create preflights, not preset reads.
+pub(crate) async fn version_belongs_to_template(
+    pool: &PgPool,
+    version_id: Uuid,
+    template_id: Uuid,
+) -> Result<bool, libredev_common::Error> {
+    sqlx::query_scalar("SELECT id FROM template_versions WHERE id = $1 AND template_id = $2")
+        .bind(version_id)
+        .bind(template_id)
+        .fetch_optional(pool)
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| db_err("check version template binding", error))
 }
 
 /// Find the preset with `name` on `version_id`, if any (the reconciler's
@@ -373,6 +413,59 @@ pub(crate) async fn soft_delete_pool_tx(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Deployment reconciliation control (durable)
+// ---------------------------------------------------------------------------
+
+/// `settings` KV key holding the global reconciliation pause ("true"/"false").
+/// The sweep refuses its pool pass while set, so an operator can freeze the
+/// warm fleet during a storage outage or fleet maintenance without stopping
+/// the control plane or touching individual pools.
+pub const RECONCILIATION_PAUSE_KEY: &str = "prebuilds.reconciliation_paused";
+
+/// Current global pause state. A missing key is "not paused" (fresh
+/// deployments answer before any write).
+///
+/// A malformed stored value fails closed (paused): a control-plane read that
+/// cannot decide must not resume fleet-wide builds.
+pub(crate) async fn reconciliation_paused(pool: &PgPool) -> Result<bool, libredev_common::Error> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
+        .bind(RECONCILIATION_PAUSE_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| db_err("load prebuild reconciliation pause", error))?;
+    match raw.as_deref() {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => {
+            tracing::warn!(
+                value = %other,
+                "unrecognized prebuilds.reconciliation_paused value; treating reconciliation as paused"
+            );
+            Ok(true)
+        }
+    }
+}
+
+/// Persist the global pause state inside the caller's transaction (the
+/// toggle's audit row commits with it).
+pub(crate) async fn set_reconciliation_paused_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    paused: bool,
+) -> Result<(), libredev_common::Error> {
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at)
+         VALUES ($1, $2, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(RECONCILIATION_PAUSE_KEY)
+    .bind(if paused { "true" } else { "false" })
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(|error| db_err("store prebuild reconciliation pause", error))
+}
+
 /// Resolve a real [`PoolTarget`] for pool-deletion member teardown: the
 /// delete builds need the template's display name and provisioner, and the
 /// preset's version is the fallback pin for members whose builds vanished.
@@ -406,9 +499,11 @@ pub(crate) async fn pool_delete_target_tx(
         status: record.status.clone(),
         failure_count: record.failure_count,
         last_failure_at: record.last_failure_at,
+        updated_at: record.updated_at,
         preset_name: record.preset_name.clone(),
         preset_version_id: preset_version_id.unwrap_or_else(Uuid::nil),
         invalidate_after_ms: 0,
+        preset_invalidated_at: None,
         template_name: template.0,
         provisioner: template.1,
         active_version_id: None,
@@ -539,6 +634,9 @@ pub(crate) struct MemberRow {
     pub workspace_id: Uuid,
     /// `building | ready | claimed | discarded`.
     pub state: String,
+    /// Member-row creation time, compared against the preset's invalidation
+    /// stamp (`None` never matches).
+    pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     /// Latest build identity/status; `None` for a member whose first build
     /// somehow vanished (treated like a failed create).
@@ -557,7 +655,7 @@ pub(crate) async fn list_members_tx(
 ) -> Result<Vec<MemberRow>, libredev_common::Error> {
     sqlx::query_as::<_, MemberRow>(
         "SELECT pi.id AS member_id, pi.workspace_id, pi.state::text AS state,
-                pi.expires_at,
+                pi.created_at, pi.expires_at,
                 lb.build_id, lb.job_status,
                 (SELECT COUNT(*) FROM workspace_agents a
                    JOIN workspace_resources r ON r.id = a.resource_id
@@ -647,15 +745,16 @@ fn member_workspace_name(workspace_id: Uuid) -> String {
 
 /// Create one pool member: workspace row (`is_prebuild = true`, owned by the
 /// prebuilds system user), member row, and the first start build through the
-/// shared enqueue path. Quota is consulted exactly like a user create and
-/// reserves zero through the `is_prebuild` exemption, which is the pool's
-/// "creations charge nobody" proof point.
+/// shared enqueue path. Credit quota is consulted exactly like a user create
+/// and contributes zero through the `is_prebuild` exemption, which is the
+/// pool's "creations charge nobody" proof point.
 pub(crate) async fn create_member_tx(
     tx: &mut Transaction<'_, Postgres>,
     target: &PoolTarget,
     version_id: Uuid,
     parameters: &[BuildParameter],
     access_url: &str,
+    parameter_keyring: Option<Arc<Keyring>>,
 ) -> Result<EnqueuedBuild, libredev_common::Error> {
     let workspace_id = Uuid::now_v7();
     let name = member_workspace_name(workspace_id);
@@ -686,11 +785,11 @@ pub(crate) async fn create_member_tx(
     .execute(&mut **tx)
     .await
     .map_err(|error| db_err("insert prebuild member row", error))?;
-    // Ledger symmetry with user creates: the exemption returns 0 without
-    // touching any policy, so pool creations reserve nothing for anybody.
+    // Ledger symmetry with user creates: the exemption returns no forecast
+    // without touching any policy, so pool creations charge nobody.
     enforce_start_tx(tx, workspace_id, &name).await?;
     let tags = version_job_tags_tx(tx, version_id).await?;
-    let enqueued = enqueue::enqueue_build_tx(
+    let enqueued = enqueue::enqueue_build_tx_with_options(
         tx,
         &NewBuild {
             workspace_id,
@@ -710,10 +809,17 @@ pub(crate) async fn create_member_tx(
             parameters,
             access_url,
             complete_now: false,
+            // Pool members are built by the prebuilds system user: they own
+            // no secrets, and their (empty) rows must never carry across the
+            // ownership boundary to a claiming user.
+            secrets: &[],
+            carry_secrets: false,
         },
+        parameter_keyring,
+        None,
     )
     .await?;
-    stamp_reservation_tx(tx, enqueued.build_id, 0).await?;
+    stamp_reservation_tx(tx, enqueued.build_id, None).await?;
     stamp_automation_job_tx(tx, enqueued.job_id).await?;
     sqlx::query("UPDATE workspace_builds SET preset_id = $2 WHERE id = $1")
         .bind(enqueued.build_id)
@@ -733,6 +839,7 @@ pub(crate) async fn delete_member_workspace_tx(
     target: &PoolTarget,
     workspace_id: Uuid,
     access_url: &str,
+    parameter_keyring: Option<Arc<Keyring>>,
 ) -> Result<(), libredev_common::Error> {
     let workspace = lock_workspace_for_update(tx, workspace_id).await?;
     let Some(workspace) = workspace else {
@@ -761,7 +868,7 @@ pub(crate) async fn delete_member_workspace_tx(
         .await?
         .unwrap_or_else(|| (target.preset_version_id, Vec::new()));
     let tags = version_job_tags_tx(tx, version_id).await?;
-    let enqueued = enqueue::enqueue_build_tx(
+    let enqueued = enqueue::enqueue_build_tx_with_options(
         tx,
         &NewBuild {
             workspace_id,
@@ -781,7 +888,13 @@ pub(crate) async fn delete_member_workspace_tx(
             parameters: &[],
             access_url,
             complete_now: false,
+            // Pool eviction delete: pool members hold no user secrets, and
+            // the delete's rows (if any) clear with the member workspace.
+            secrets: &[],
+            carry_secrets: false,
         },
+        parameter_keyring,
+        None,
     )
     .await?;
     stamp_automation_job_tx(tx, enqueued.job_id).await
@@ -1005,13 +1118,31 @@ pub(crate) async fn name_taken_tx(
     .map_err(|error| db_err("check workspace name", error))
 }
 
-/// Template display fields for the claim build, read on the claim
-/// transaction (a soft-deleted template must not strand the claim; the
-/// member's rows already pin everything the build needs).
+/// Template facts the claim paths need: build identity fields plus the two
+/// decisive gate facts (organization for the membership check, deprecation
+/// for the refusal). Soft-deleted templates are invisible (404); a
+/// soft-deletion mid-claim does not strand an in-flight transaction, but a
+/// fresh claim never starts on a deleted template.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct ClaimTemplate {
     pub name: String,
     pub provisioner: String,
+    pub organization_id: Uuid,
+    pub deprecated_reason: String,
+}
+
+pub(crate) async fn load_claim_preflight(
+    pool: &PgPool,
+    template_id: Uuid,
+) -> Result<Option<ClaimTemplate>, libredev_common::Error> {
+    sqlx::query_as::<_, ClaimTemplate>(
+        "SELECT name, provisioner::text AS provisioner, organization_id, deprecated_reason
+         FROM templates WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(template_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| db_err("load claim preflight template", error))
 }
 
 pub(crate) async fn claim_template_tx(
@@ -1019,7 +1150,8 @@ pub(crate) async fn claim_template_tx(
     template_id: Uuid,
 ) -> Result<ClaimTemplate, libredev_common::Error> {
     sqlx::query_as::<_, ClaimTemplate>(
-        "SELECT name, provisioner::text AS provisioner FROM templates WHERE id = $1",
+        "SELECT name, provisioner::text AS provisioner, organization_id, deprecated_reason
+         FROM templates WHERE id = $1",
     )
     .bind(template_id)
     .fetch_optional(&mut **tx)
@@ -1045,7 +1177,11 @@ pub(crate) async fn enqueue_claim_build_tx(
     preset_id: Uuid,
     claimer_id: Uuid,
     claimer_username: &str,
+    parameters: &[BuildParameter],
+    variable_values: Option<&BTreeMap<String, String>>,
+    secrets: &[libredev_types::builds::WorkspaceSecretInput],
     access_url: &str,
+    parameter_keyring: Option<Arc<Keyring>>,
 ) -> Result<EnqueuedBuild, libredev_common::Error> {
     let (active, latest_number) = build_guard_state(tx, claimed.workspace_id).await?;
     if active {
@@ -1062,7 +1198,7 @@ pub(crate) async fn enqueue_claim_build_tx(
     // Quota for the claim, in this transaction, *after* the ownership
     // rewrite: see [`super`] for the ordering contract.
     let cost = enforce_start_tx(tx, claimed.workspace_id, &claimed.workspace_name).await?;
-    let enqueued = enqueue::enqueue_build_tx(
+    let enqueued = enqueue::enqueue_build_tx_with_options(
         tx,
         &NewBuild {
             workspace_id: claimed.workspace_id,
@@ -1079,10 +1215,17 @@ pub(crate) async fn enqueue_claim_build_tx(
             provisioner,
             tags,
             prior_state,
-            parameters: &[],
+            parameters,
             access_url,
             complete_now: false,
+            // The claim build applies the claimer's secret inputs (empty on
+            // the current claim endpoint) and never carries the pool
+            // member's history across the ownership boundary.
+            secrets,
+            carry_secrets: false,
         },
+        parameter_keyring,
+        variable_values,
     )
     .await?;
     stamp_reservation_tx(tx, enqueued.build_id, cost).await?;
@@ -1161,6 +1304,129 @@ pub(crate) fn pool_event(
     description.clone_into(&mut event.description);
     event.additional_fields = additional;
     event
+}
+
+/// Audit event for preset-level prebuild operations (invalidation), shaped
+/// like [`pool_event`] but naming the preset as the resource.
+pub(crate) fn preset_event(
+    action: AuditAction,
+    preset_id: Uuid,
+    organization_id: Uuid,
+    description: &str,
+    additional: serde_json::Value,
+) -> AuditEvent {
+    let resource = AuditResource::new(
+        AuditResourceType::Other("prebuild_preset".to_owned()),
+        preset_id.to_string(),
+    )
+    .in_organization(organization_id);
+    let mut event = AuditEvent::background(action, resource);
+    description.clone_into(&mut event.description);
+    event.additional_fields = additional;
+    event
+}
+
+/// Stamp a preset's durable invalidation (`template_presets.invalidated_at`
+/// = now) inside the caller's transaction, so the audit row commits with it.
+/// The preset must belong to a version of `template_id`; a preset of another
+/// (or deleted) template matches nothing and answers `None` (404 upstream).
+/// The next sweep drains members created before the returned stamp.
+pub(crate) async fn invalidate_preset_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    preset_id: Uuid,
+    template_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, libredev_common::Error> {
+    sqlx::query_scalar(
+        "UPDATE template_presets tp
+            SET invalidated_at = now()
+           FROM template_versions tv
+          WHERE tp.id = $1
+            AND tv.id = tp.template_version_id
+            AND tv.template_id = $2
+          RETURNING tp.invalidated_at",
+    )
+    .bind(preset_id)
+    .bind(template_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("stamp preset invalidation", error))
+}
+
+/// One preset row stamped by a bulk active-version invalidation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PresetStamp {
+    pub preset_id: Uuid,
+    pub invalidated_at: DateTime<Utc>,
+}
+
+/// Lock the template row for the bulk-invalidation transaction (the same
+/// row the templates lane takes when it moves `active_version_id`, so a
+/// republish can never slip between this transaction's eligibility read and
+/// its stamps). Deliberately taken *before* any preset is stamped: the lock
+/// orders concurrent invalidations and version publishes on one resource,
+/// and the returned active version is the only version the bulk statement
+/// may stamp. `None` on a missing or soft-deleted template (404 upstream).
+pub(crate) async fn lock_template_for_invalidation_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    template_id: Uuid,
+) -> Result<Option<TemplateTarget>, libredev_common::Error> {
+    sqlx::query_as::<_, TemplateTarget>(
+        "SELECT id, organization_id, active_version_id, created_by,
+                user_acl, group_acl
+         FROM templates WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(template_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("lock template for bulk invalidation", error))
+}
+
+/// Stamp every preset of one template version — the active version, as
+/// re-checked inside the statement: the `(template, version)` pair is joined
+/// per row, so a preset that is not of this template's active version (moved
+/// version, soft-deleted template, concurrent republish that already flipped
+/// the pointer away from `active_version_id`) matches nothing and is never
+/// stamped. The `UPDATE` itself takes the row locks, so concurrent per-preset
+/// invalidations serialize against this sweep row-by-row, and every matched
+/// row is re-stamped unconditionally: the operation is idempotent, and the
+/// level-triggered reconciler turns a re-stamp into at most a no-op drain.
+/// Stamps all preset rows with the caller-provided instant so the response
+/// can echo one durable stamp even for an empty set; returns the stamped
+/// rows ordered by name (then id), mirroring the enumeration routes.
+pub(crate) async fn bulk_invalidate_active_version_presets_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    template_id: Uuid,
+    active_version_id: Uuid,
+    invalidated_at: DateTime<Utc>,
+) -> Result<Vec<PresetStamp>, libredev_common::Error> {
+    let rows = sqlx::query(
+        "UPDATE template_presets tp
+            SET invalidated_at = $3
+           FROM template_versions tv
+          WHERE tp.template_version_id = tv.id
+            AND tv.id = $1
+            AND tv.template_id = $2
+          RETURNING tp.id, tp.invalidated_at
+          ORDER BY tp.name, tp.id",
+    )
+    .bind(active_version_id)
+    .bind(template_id)
+    .bind(invalidated_at)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| db_err("bulk stamp active version preset invalidation", error))?;
+    rows.iter()
+        .map(|row| {
+            Ok(PresetStamp {
+                preset_id: row
+                    .try_get("id")
+                    .map_err(|error| db_err("decode bulk preset stamp", error))?,
+                invalidated_at: row
+                    .try_get("invalidated_at")
+                    .map_err(|error| db_err("decode bulk preset stamp", error))?,
+            })
+        })
+        .collect::<Result<Vec<_>, libredev_common::Error>>()
 }
 
 /// Insert one background audit event on the caller's transaction (commits or

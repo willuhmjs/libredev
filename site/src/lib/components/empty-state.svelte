@@ -11,7 +11,7 @@
 </script>
 
 <div
-	class="border-line flex flex-col items-center justify-center rounded-lg border border-dashed px-6 py-16 text-center"
+	class="ld-fade-in border-line flex flex-col items-center justify-center rounded-lg border border-dashed px-6 py-16 text-center"
 >
 	<p class="text-content text-sm font-medium">{title}</p>
 	{#if description}

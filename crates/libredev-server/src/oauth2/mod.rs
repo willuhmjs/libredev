@@ -13,20 +13,38 @@
 //!   path is the spec-02 spec-fixed singular (audit G4).
 //! - `POST /oauth2/revoke`: RFC 7009, always 200.
 //! - `POST /oauth2/register`: RFC 7591 dynamic client registration,
-//!   public; clients land in the deployment's default organization
-//!   (see the handler docs for the gating decision).
-//! - `DELETE /oauth2/token`: removes the caller's provider tokens
-//!   (spec 10's DELETE /api/v1/oauth2/tokens; mounted under the
-//!   provider path so the CSRF-guarded session route matches the
-//!   other provider endpoints; see HANDOFFS). The plural
-//!   `DELETE /oauth2/tokens` stays mounted as a scheduled removal: the
-//!   catalog drops the duplicate in favor of `/oauth2/revoke`, and a
-//!   behavior deletion is scheduled, not silently kept.
+//!   public but gated on the `allow_dynamic_registration` deployment
+//!   switch (see [`settings`]; off by default, and the clients created
+//!   through it land in the deployment's default organization).
+//! - `DELETE /oauth2/token`: removes the caller's provider tokens for ONE
+//!   application — `client_id` is required and bounds the removal to that
+//!   app's codes/grants/backing api keys (spec 10's
+//!   DELETE /api/v1/oauth2/tokens; mounted under the provider path so the
+//!   CSRF-guarded session route matches the other provider endpoints; see
+//!   HANDOFFS). The plural `DELETE /oauth2/tokens` stays mounted as a
+//!   scheduled removal: the catalog drops the duplicate in favor of
+//!   `/oauth2/revoke`, and a behavior deletion is scheduled, not silently
+//!   kept. The explicit all-apps purge and the per-user authorized-
+//!   application listing live on the management tree
+//!   ([`oauth2_grants_router`]: `GET/DELETE /api/v1/oauth2/grants`,
+//!   `DELETE /api/v1/oauth2/grants/{client_id}`).
 //! - `GET /.well-known/oauth-authorization-server`: the RFC 8414
 //!   discovery document (grant types, PKCE methods, token expiry,
 //!   rotation policy), spec-fixed at the root; it supersedes the
 //!   former `GET /api/v1/oauth2/providers/config` stand-in, which was
-//!   removed rather than kept alongside (audit G4).
+//!   removed rather than kept alongside (audit G4). It advertises
+//!   `registration_endpoint` only while dynamic registration is enabled;
+//!   token exchange for existing clients never depends on that switch.
+//!
+//! ## Provider settings (enable + dynamic registration)
+//!
+//! Both switches default to off and live in the `settings` KV
+//! ([`settings`]). The protocol tree, the management tree, and the
+//! discovery document all hide behind a `404` while the provider is
+//! disabled; `POST /oauth2/register` additionally answers `403` while
+//! dynamic registration is disabled. The admin surface
+//! (`GET/PUT /api/v1/oauth2/settings`) is the only `oauth2` path that
+//! stays mounted regardless, so the switches can always be flipped.
 //!
 //! Design decisions the reviewer should know:
 //!
@@ -61,11 +79,11 @@
 //! ## Wiring (HANDOFFS; this module is not mounted yet)
 //!
 //! - `lib.rs`: add `pub mod oauth2;`
-//! - `router.rs`: nest `oauth2_provider_router(state.auth.clone())`
-//!   under `/oauth2`, merge `oauth2_wellknown_router()` at the listener
+//! - `router.rs`: nest `oauth2_provider_router(state, state.auth.clone())`
+//!   under `/oauth2`, merge `oauth2_wellknown_router(state, ...)` at the listener
 //!   root (the `/.well-known` document is spec-fixed outside `/api/v1`),
-//!   and merge `oauth2_api_router()` into `api_router_with_auth()`, all
-//!   behind `csrf_guard`.
+//!   and merge `oauth2_api_router()` plus `oauth2_grants_router()` into
+//!   `api_router_with_auth()`, all behind `csrf_guard`.
 //! - Auth middleware: accept kind `oauth_app` bearer tokens via
 //!   `PgAuthStore` (spec 35 durable-auth lane); the kind and the
 //!   query-transport prohibition already exist in
@@ -74,7 +92,11 @@
 mod error;
 mod handlers;
 mod service;
+mod settings;
 mod store;
 
-pub use handlers::{oauth2_api_router, oauth2_provider_router, oauth2_wellknown_router};
+pub use handlers::{
+    oauth2_api_router, oauth2_grants_router, oauth2_provider_router, oauth2_wellknown_router,
+};
 pub use service::OAuth2Provider;
+pub use settings::{OAuth2ProviderSettings, oauth2_settings_router};

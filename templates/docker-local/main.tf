@@ -59,6 +59,12 @@ data "libredev_parameter" "memory" {
   }
 }
 
+locals {
+  # Workspace IDs are UUIDs, so this container name is stable across renames
+  # and prebuild claims and remains DNS-safe (45 characters including prefix).
+  name = "libredev-${lower(data.libredev_workspace.me.id)}"
+}
+
 resource "docker_image" "workspace" {
   count = data.libredev_workspace.me.start_count
   name  = data.libredev_parameter.image.value
@@ -104,7 +110,7 @@ resource "libredev_agent" "main" {
 
 resource "docker_container" "workspace" {
   count  = data.libredev_workspace.me.start_count
-  name   = "libredev-${data.libredev_workspace_owner.me.name}-${lower(data.libredev_workspace.me.name)}"
+  name   = local.name
   image  = docker_image.workspace[0].image_id
   cpus   = data.libredev_parameter.cpus.value
   memory = data.libredev_parameter.memory.value
@@ -134,17 +140,11 @@ resource "docker_container" "workspace" {
     ip   = "host-gateway"
   }
 
-  labels {
-    label = "libredev.owner"
-    value = data.libredev_workspace_owner.me.name
-  }
+  # Docker container labels are ForceNew in the provider. Keep only the
+  # immutable ID here; human-readable names live in control-plane metadata.
   labels {
     label = "libredev.workspace_id"
     value = data.libredev_workspace.me.id
-  }
-  labels {
-    label = "libredev.workspace_name"
-    value = data.libredev_workspace.me.name
   }
 }
 

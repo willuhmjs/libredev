@@ -8,7 +8,8 @@
  */
 
 import { ApiError } from './api/client';
-import type { WorkspaceStatus } from './api/types.gen';
+import type { BuildView } from './api/builds';
+import type { WorkspaceAgent, WorkspaceStatus } from './api/types.gen';
 
 /** Tone buckets paired with the `ld-status--*` classes in tokens.css. */
 export type StatusTone = 'running' | 'starting' | 'stopped' | 'failed' | 'deleting' | 'neutral';
@@ -64,6 +65,21 @@ export function isWorkspaceStatusActive(status: string): boolean {
 	return ACTIVE_WORKSPACE_STATUSES.includes(status);
 }
 
+/**
+ * True only when this agent is a usable terminal target. This mirrors the
+ * server's agent health rollup: ready lifecycle plus a live connection.
+ */
+export function isTerminalTargetReady(
+	workspaceStatus: string | null | undefined,
+	agent: Pick<WorkspaceAgent, 'status' | 'lifecycle_state'> | null | undefined
+): boolean {
+	return (
+		workspaceStatus === 'running' &&
+		agent?.lifecycle_state === 'ready' &&
+		agent.status === 'connected'
+	);
+}
+
 /** True while a provisioner job can still emit logs. */
 export function isJobActive(status: string): boolean {
 	return ACTIVE_JOB_STATUSES.includes(status);
@@ -72,6 +88,159 @@ export function isJobActive(status: string): boolean {
 /** True once a provisioner job terminalized and its log stream closes. */
 export function isJobTerminal(status: string): boolean {
 	return TERMINAL_JOB_STATUSES.includes(status);
+}
+
+// ---------------------------------------------------------------------------
+// Workspace health rollup (surface-only; never fabricated).
+//
+// There is no stored health column anywhere in the delivered API. The only
+// real facts are the derived workspace status and the agents projected onto
+// the latest build (`latest_build.resources[].agents`, each carrying the
+// server's per-agent rollup). Anything missing from that data reads
+// `unknown`, never `healthy`.
+// ---------------------------------------------------------------------------
+
+export type WorkspaceHealthState =
+	'healthy' | 'unhealthy' | 'transitioning' | 'stopped' | 'unknown';
+
+export interface WorkspaceHealthView {
+	state: WorkspaceHealthState;
+	/** Human explanation derived from the same facts, never invented. */
+	reason: string;
+	/** Agents behind a non-healthy verdict (empty unless data-backed). */
+	failingAgentIds: string[];
+}
+
+/** Lifecycle states that mean an agent ended in failure. */
+const AGENT_FAILURE_LIFECYCLES: readonly string[] = [
+	'start_error',
+	'start_timeout',
+	'shutdown_error',
+	'shutdown_timeout',
+];
+
+/** Workspace statuses where a build is still moving the machine. */
+const TRANSITIONING_WORKSPACE_STATUSES: readonly string[] = [
+	'pending',
+	'starting',
+	'stopping',
+	'deleting',
+	'canceling',
+];
+
+/** Wire statuses where the workspace is settled and not serving. */
+const STOPPED_WORKSPACE_STATUSES: readonly string[] = ['stopped', 'deleted'];
+
+type HealthAgent = Pick<WorkspaceAgent, 'id' | 'name' | 'status' | 'lifecycle_state'> & {
+	health?: { healthy: boolean; reason?: string };
+};
+
+/**
+ * The server's agent health rollup mirrored for display: the projected
+ * `health.healthy` flag when served, otherwise (older payloads) the same
+ * rule the server applies — ready lifecycle plus a live connection.
+ */
+export function isAgentHealthy(agent: HealthAgent | null | undefined): boolean {
+	if (!agent) return false;
+	if (typeof agent.health?.healthy === 'boolean') return agent.health.healthy;
+	return agent.lifecycle_state === 'ready' && agent.status === 'connected';
+}
+
+/**
+ * Derive workspace health from real build data only. Rules, in order:
+ * a failed/canceled latest build is unhealthy; in-flight transitions and
+ * stopped workspaces make no health claim beyond their state; a running
+ * workspace is healthy only when its projected agents are all healthy,
+ * unhealthy when a projected agent failed, and honestly `unknown` while
+ * the projection is absent or still coming up.
+ */
+export function workspaceHealthView(
+	status: string | null | undefined,
+	latestBuild: Pick<BuildView, 'resources'> | null | undefined
+): WorkspaceHealthView {
+	if (status === 'failed') {
+		return { state: 'unhealthy', reason: 'The latest build failed.', failingAgentIds: [] };
+	}
+	if (status === 'canceled') {
+		return {
+			state: 'unhealthy',
+			reason: 'The latest build was canceled before it completed.',
+			failingAgentIds: [],
+		};
+	}
+	if (status && TRANSITIONING_WORKSPACE_STATUSES.includes(status)) {
+		return {
+			state: 'transitioning',
+			reason: `A build is in flight (${status}); health settles when it completes.`,
+			failingAgentIds: [],
+		};
+	}
+	if (status && STOPPED_WORKSPACE_STATUSES.includes(status)) {
+		return {
+			state: 'stopped',
+			reason: 'The workspace is not running; there is nothing to be healthy.',
+			failingAgentIds: [],
+		};
+	}
+	if (status !== 'running') {
+		return {
+			state: 'unknown',
+			reason: 'No workspace status was served; health cannot be claimed.',
+			failingAgentIds: [],
+		};
+	}
+	const resources = latestBuild?.resources;
+	if (latestBuild === null || latestBuild === undefined || resources === undefined) {
+		return {
+			state: 'unknown',
+			reason: 'Running, but the latest build has not projected its agents yet.',
+			failingAgentIds: [],
+		};
+	}
+	const agents = resources.flatMap((resource) => resource.agents ?? []) as HealthAgent[];
+	if (agents.length === 0) {
+		return {
+			state: 'unknown',
+			reason: 'Running, but the latest build projected no agents; nothing proves health.',
+			failingAgentIds: [],
+		};
+	}
+	if (agents.every((agent) => isAgentHealthy(agent))) {
+		return { state: 'healthy', reason: 'All agents are ready and connected.', failingAgentIds: [] };
+	}
+	const failed = agents.filter(
+		(agent) => !isAgentHealthy(agent) && AGENT_FAILURE_LIFECYCLES.includes(agent.lifecycle_state)
+	);
+	if (failed.length > 0) {
+		return {
+			state: 'unhealthy',
+			reason: failed
+				.map((agent) => agent.health?.reason || `agent ${agent.name} ${agent.lifecycle_state}`)
+				.join('; '),
+			failingAgentIds: failed.map((agent) => agent.id),
+		};
+	}
+	return {
+		state: 'transitioning',
+		reason: 'Running, but at least one agent is still starting or not connected yet.',
+		failingAgentIds: [],
+	};
+}
+
+/** Chip classes for a health state (mirrors the status tones). */
+export function healthChipClass(state: WorkspaceHealthState): string {
+	switch (state) {
+		case 'healthy':
+			return toneClass('running');
+		case 'unhealthy':
+			return toneClass('failed');
+		case 'transitioning':
+			return toneClass('starting');
+		case 'stopped':
+			return toneClass('stopped');
+		default:
+			return toneClass('neutral');
+	}
 }
 
 export interface ErrorPresentation {

@@ -51,10 +51,10 @@ pub use connect::{
 pub use coordinator::{ConnectionHandle, ConnectionId, Coordinator};
 pub use device::MeshDevice;
 pub use dial::{
-    ByteStream, DEFAULT_DIAL_REQUEST_TIMEOUT, DEFAULT_DIAL_TIMEOUT, DialAuthorizer, DialError,
-    DialErrorKind, DialGateway, DialHandler, DialHost, DialRejectCode, DialRequest, Dialer,
-    InProcessListener, InProcessMesh, IncomingDial, MeshStream, StreamConnector, StreamListener,
-    TERMINAL_SERVICE,
+    AllowAllDials, ByteStream, DEFAULT_DIAL_REQUEST_TIMEOUT, DEFAULT_DIAL_TIMEOUT, DenyAllDials,
+    DialAuthorizer, DialError, DialErrorKind, DialGateway, DialHandler, DialHost, DialRejectCode,
+    DialRequest, Dialer, InProcessListener, InProcessMesh, IncomingDial, MeshStream,
+    AGENT_LOCAL_API_SERVICE, StreamConnector, StreamListener, TERMINAL_SERVICE,
 };
 pub use error::{Error, Result};
 pub use identity::{KeyPair, Node, NodeIdentity, PublicKey};

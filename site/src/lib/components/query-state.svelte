@@ -4,6 +4,7 @@
 	import type { Snippet } from 'svelte';
 	import { ApiError } from '$lib/api/client';
 	import EmptyState from '$lib/components/empty-state.svelte';
+	import LoadingSkeleton from '$lib/components/loading-skeleton.svelte';
 	import Button from '$lib/components/ui/button.svelte';
 
 	interface Props {
@@ -13,6 +14,10 @@
 		empty?: boolean;
 		notFound?: boolean;
 		loadingText?: string;
+		loadingVariant?: 'card' | 'table' | 'form' | 'detail' | 'list';
+		loadingRows?: number;
+		retryLabel?: string;
+		onRetry?: () => void;
 		errorTitle?: string;
 		errorDescription?: string;
 		emptyTitle?: string;
@@ -31,6 +36,10 @@
 		empty = false,
 		notFound = false,
 		loadingText = 'Loading…',
+		loadingVariant = 'card',
+		loadingRows = 4,
+		retryLabel = 'Try again',
+		onRetry = undefined,
 		errorTitle = 'Could not load data',
 		errorDescription = 'The request failed. Try again.',
 		emptyTitle = 'No results',
@@ -44,12 +53,22 @@
 
 	const missing = $derived(error instanceof ApiError && error.status === 404);
 	const errorMessage = $derived(error instanceof Error ? error.message : undefined);
+
+	function followAction(): void {
+		if (actionHref) void goto(resolve(actionHref));
+	}
 </script>
 
 {#snippet action()}
-	{#if actionHref && actionLabel}
-		{@const href = resolve(actionHref)}
-		<Button variant="outline" onclick={() => void goto(href)}>{actionLabel}</Button>
+	{#if (actionHref && actionLabel) || onRetry}
+		<div class="flex flex-wrap items-center justify-center gap-2">
+			{#if actionHref && actionLabel}
+				<Button variant="outline" onclick={followAction}>{actionLabel}</Button>
+			{/if}
+			{#if onRetry}
+				<Button variant="outline" onclick={() => onRetry?.()}>{retryLabel}</Button>
+			{/if}
+		</div>
 	{/if}
 {/snippet}
 
@@ -63,7 +82,7 @@
 		{@render action()}
 	</EmptyState>
 {:else if pending && !hasData}
-	<p class="text-content-muted text-sm" role="status">{loadingText}</p>
+	<LoadingSkeleton variant={loadingVariant} rows={loadingRows} label={loadingText} />
 {:else if error && !hasData}
 	<div role="alert">
 		<EmptyState title={errorTitle} description={errorMessage ?? errorDescription}>
@@ -72,9 +91,17 @@
 	</div>
 {:else}
 	{#if error}
-		<div class="mb-4 rounded-md border border-[var(--ld-danger)] p-3" role="alert">
-			<p class="text-sm font-medium text-[var(--ld-danger)]">{errorTitle}</p>
-			<p class="text-content-muted mt-1 text-sm">{errorMessage ?? errorDescription}</p>
+		<div
+			class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-[var(--ld-danger)] p-3"
+			role="alert"
+		>
+			<div>
+				<p class="text-sm font-medium text-[var(--ld-danger)]">{errorTitle}</p>
+				<p class="text-content-muted mt-1 text-sm">{errorMessage ?? errorDescription}</p>
+			</div>
+			{#if onRetry}
+				<Button size="sm" variant="outline" onclick={() => onRetry?.()}>{retryLabel}</Button>
+			{/if}
 		</div>
 	{/if}
 	{#if empty}

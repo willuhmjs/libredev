@@ -1,0 +1,137 @@
+{
+  "items": [
+    {
+      "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f401",
+      "name": "dev",
+      "organization_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f402",
+      "owner": {
+        "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f403",
+        "username": "alice",
+        "name": "Alice Example",
+        "avatar_url": ""
+      },
+      "template_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f404",
+      "template_name": "base",
+      "last_used_at": "2026-01-02T03:04:05Z",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-02T03:04:05Z",
+      "is_prebuild": false,
+      "favorite": false,
+      "automatic_updates": "never",
+      "lock_updates": false,
+      "outdated": false,
+      "status": "running",
+      "latest_build": {
+        "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f405",
+        "workspace_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f401",
+        "workspace_name": "dev",
+        "template_version_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f406",
+        "template_version_name": "v1",
+        "build_number": 4,
+        "transition": "start",
+        "reason": "initiator",
+        "initiator_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f403",
+        "job": {
+          "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f407",
+          "status": "succeeded",
+          "created_at": "2026-01-02T03:00:00Z",
+          "started_at": "2026-01-02T03:01:00Z",
+          "completed_at": "2026-01-02T03:04:05Z"
+        },
+        "status": "running",
+        "daily_cost_credits": 0,
+        "daily_cost_ms": 0,
+        "created_at": "2026-01-02T03:00:00Z",
+        "updated_at": "2026-01-02T03:04:05Z",
+        "resources": [
+          {
+            "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f408",
+            "workspace_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f401",
+            "workspace_build_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f405",
+            "job_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f407",
+            "transition": "start",
+            "kind": "docker_container",
+            "name": "dev",
+            "hidden": false,
+            "icon": "",
+            "agents": [
+              {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f409",
+                "parent_id": null,
+                "name": "main",
+                "resource_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f408",
+                "instance_id": "",
+                "architecture": "x86_64",
+                "operating_system": "linux",
+                "directory": "/workspace",
+                "expanded_directory": "/workspace",
+                "version": "1",
+                "connection_timeout_seconds": 30,
+                "status": "connected",
+                "lifecycle_state": "ready",
+                "health": {
+                  "healthy": true,
+                  "reason": ""
+                },
+                "environment_variables": {},
+                "apps": [],
+                "log_sources": [],
+                "scripts": [],
+                "metadata": [],
+                "subsystems": [],
+                "display_apps": [],
+                "troubleshooting_url": "",
+                "logs_length": 0,
+                "logs_overflowed": false,
+                "created_at": "2026-01-02T03:02:00Z",
+                "updated_at": "2026-01-02T03:04:05Z"
+              },
+              {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40a",
+                "parent_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f409",
+                "name": "devcontainer",
+                "resource_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f408",
+                "instance_id": "",
+                "architecture": "x86_64",
+                "operating_system": "linux",
+                "directory": "/workspace",
+                "expanded_directory": "/workspace",
+                "version": "1",
+                "connection_timeout_seconds": 30,
+                "status": "connected",
+                "lifecycle_state": "ready",
+                "health": {
+                  "healthy": true,
+                  "reason": ""
+                },
+                "environment_variables": {},
+                "apps": [],
+                "log_sources": [],
+                "scripts": [],
+                "metadata": [],
+                "subsystems": [],
+                "display_apps": [],
+                "troubleshooting_url": "",
+                "logs_length": 0,
+                "logs_overflowed": false,
+                "created_at": "2026-01-02T03:02:00Z",
+                "updated_at": "2026-01-02T03:04:05Z"
+              }
+            ],
+            "metadata": [],
+            "daily_cost_credits": 0,
+            "daily_cost_ms": 0,
+            "created_at": "2026-01-02T03:01:00Z"
+          }
+        ],
+        "has_external_agent": false
+      },
+      "health": {
+        "healthy": true,
+        "failing_agents": []
+      },
+      "shared_with": []
+    }
+  ],
+  "next_cursor": null
+}

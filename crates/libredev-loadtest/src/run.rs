@@ -27,7 +27,10 @@ use crate::report::{
     CheckResult, Comparator, EnvironmentMetadata, RunReport, ScenarioOutcome, ThresholdCheck,
     blocked_check, direct_check, evaluate,
 };
-use crate::scenario::{byte_continuity, time_budget, victim_selection, watcher_assignment};
+use crate::scenario::{
+    LogFrame, cursor_continuity, payload_continuity, resume_is_clean, time_budget,
+    victim_selection, watcher_assignment,
+};
 use crate::setup::{CleanupQueue, CleanupReport, ResourceKind, ResourceRef, RunIdentity};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -201,12 +204,21 @@ fn created_check(count: u32) -> ThresholdCheck {
 // Stream followers (shared by log_stream, stream_fanout, replica_failure)
 // ---------------------------------------------------------------------------
 
-/// Outcome of one followed stream: frame capture for byte-continuity,
-/// resync (Dropped) counting, reconnect timing, delivery latency.
+/// Outcome of one followed stream: delivered rows for cursor- and
+/// payload-continuity, resync (Dropped) counting, reconnect timing,
+/// delivery latency.
 struct FollowerResult {
+    kind: StreamKind,
+    /// Set only after the driver returned a handle, which by the
+    /// [`crate::driver::LoadDriver::open_stream`] contract means the
+    /// server's response head already arrived and validated (2xx,
+    /// `text/event-stream`). A rejected request is never "connected".
     opened: bool,
     resume_failed: bool,
-    frames: Vec<(u64, usize)>,
+    frames: Vec<LogFrame>,
+    /// Reopens whose first row did not land strictly after the resume
+    /// cursor the follower sent.
+    resume_violations: u64,
     resyncs: u64,
     reconnect_secs: Vec<f64>,
     latencies: Vec<f64>,
@@ -220,19 +232,24 @@ async fn run_follower(
     kill_time: Arc<Mutex<Option<tokio::time::Instant>>>,
 ) -> FollowerResult {
     let mut out = FollowerResult {
+        kind,
         opened: false,
         resume_failed: false,
         frames: Vec::new(),
+        resume_violations: 0,
         resyncs: 0,
         reconnect_secs: Vec::new(),
         latencies: Vec::new(),
     };
+    // `Ok` here means the response head was awaited and validated; only
+    // now may this follower count as connected.
     let mut stream: StreamHandle = match driver.open_stream(kind, &resource_id, None).await {
         Ok(stream) => stream,
         Err(_) => return out,
     };
     out.opened = true;
     let mut last_id: Option<String> = None;
+    let mut resume_cursor: Option<u64> = None;
     let mut drops = 0u32;
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(50), stream.rx.recv()).await {
@@ -240,8 +257,17 @@ async fn run_follower(
                 if event.event.as_deref() == Some("resync") {
                     out.resyncs += 1;
                 }
-                if let Some(offset) = event.id.as_deref().and_then(|id| id.parse::<u64>().ok()) {
-                    out.frames.push((offset, event.payload.len()));
+                if let Some(row_id) = event.id.as_deref().and_then(|id| id.parse::<u64>().ok()) {
+                    if let Some(cursor) = resume_cursor.take()
+                        && !resume_is_clean(cursor, Some(row_id))
+                    {
+                        out.resume_violations += 1;
+                    }
+                    out.frames.push(LogFrame {
+                        row_id,
+                        seq: event.seq,
+                        payload_len: event.payload.len(),
+                    });
                     last_id.clone_from(&event.id);
                 }
                 if let Some(emitted) = event.emitted_at {
@@ -264,6 +290,9 @@ async fn run_follower(
                     out.resume_failed = true;
                     break;
                 };
+                // The next row delivered must land strictly after the
+                // cursor this reopen sent (row-id resume, not bytes).
+                resume_cursor = last_id.as_deref().and_then(|id| id.parse::<u64>().ok());
                 let killed = *kill_time
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -283,13 +312,12 @@ async fn run_follower(
 
 fn spawn_followers(
     ctx: &RunContext,
-    kind: StreamKind,
-    targets: Vec<String>,
+    targets: Vec<(StreamKind, String)>,
     deadline: tokio::time::Instant,
     kill_time: &Arc<Mutex<Option<tokio::time::Instant>>>,
 ) -> JoinSet<FollowerResult> {
     let mut set = JoinSet::new();
-    for target in targets {
+    for (kind, target) in targets {
         let driver = Arc::clone(&ctx.driver);
         let kill_time = Arc::clone(kill_time);
         set.spawn(run_follower(driver, kind, target, deadline, kill_time));
@@ -509,9 +537,19 @@ pub(crate) async fn reconnect_churn(
     draft
 }
 
-/// Spec 21 s.3 #4: N job/agent log SSE followers with `Last-Event-ID`
-/// resume across a rolling restart; byte-exact continuity is proven from
-/// the offset sequence, and the restart requires the chaos hook.
+/// Spec 21 s.3 #4: N log SSE followers with `Last-Event-ID` resume across
+/// a rolling restart, split across the two mounted log routes: agent
+/// startup logs (`/agents/{agentId}/startup-logs?follow=true`) and build
+/// logs (`/builds/{buildId}/logs`, keyed on the build id from the create
+/// response — job ids are never a route input).
+///
+/// Continuity is proven on two independent axes: row-id cursors must
+/// resume strictly-after, stay monotonic, and never replay a row; payload
+/// completeness comes from the per-source sequence the stream exposes
+/// (BLOCKED when no payload carries one). Row ids are database cursors,
+/// not byte offsets, so id steps are never read as byte loss. The restart
+/// requires the chaos hook.
+#[allow(clippy::too_many_lines)] // two continuity axes across two mounted routes
 pub(crate) async fn log_stream(params: &LogStreamParams, ctx: &RunContext) -> ScenarioDraft {
     let mut draft = ScenarioDraft::new(Vec::new());
     let (handles, _, _) = create_workspaces(ctx, 1, 1).await;
@@ -522,11 +560,30 @@ pub(crate) async fn log_stream(params: &LogStreamParams, ctx: &RunContext) -> Sc
         );
     };
 
+    // Map followers onto the mounted routes. Build-log followers carry
+    // the build id; without one the build-log half cannot be attempted.
+    let build_id = handles.first().and_then(|handle| handle.build_id.clone());
+    let (agent_followers, build_followers) = match &build_id {
+        Some(_) => {
+            let on_agent = params.followers.div_ceil(2).max(1);
+            (on_agent, params.followers - on_agent)
+        }
+        None => (params.followers, 0),
+    };
+    let mut targets: Vec<(StreamKind, String)> = Vec::new();
+    for _ in 0..agent_followers {
+        targets.push((StreamKind::AgentLogs, agent.id.clone()));
+    }
+    if let Some(build_id) = &build_id {
+        for _ in 0..build_followers {
+            targets.push((StreamKind::BuildLogs, build_id.clone()));
+        }
+    }
+
     let kill_time = no_kill();
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(params.duration_secs);
-    let targets = vec![agent.id.clone(); params.followers as usize];
-    let followers = spawn_followers(ctx, StreamKind::AgentLogs, targets, deadline, &kill_time);
+    let followers = spawn_followers(ctx, targets, deadline, &kill_time);
 
     // Trigger the rolling restart once mid-run. The kill timestamp is set
     // before the command so every reconnect is timed against it.
@@ -543,18 +600,40 @@ pub(crate) async fn log_stream(params: &LogStreamParams, ctx: &RunContext) -> Sc
 
     let results = collect_followers(followers, Duration::from_secs(30)).await;
     let opened = results.iter().filter(|result| result.opened).count();
-    let mut gaps = 0u64;
-    let mut overlaps = 0u64;
+    let opened_build_followers = results
+        .iter()
+        .filter(|result| result.opened && result.kind == StreamKind::BuildLogs)
+        .count();
+    let mut regressions = 0u64;
+    let mut duplicates = 0u64;
+    let mut resume_violations = 0u64;
+    let mut payload_gaps = 0u64;
+    let mut payload_evidence = false;
     let mut resyncs = 0u64;
     let mut reconnect_secs = Vec::new();
     let mut resume_failed = 0u32;
     for result in &results {
-        let continuity = byte_continuity(&result.frames);
-        gaps += continuity.gaps;
-        overlaps += continuity.overlaps;
+        let cursor = cursor_continuity(&result.frames);
+        regressions += cursor.regressions;
+        duplicates += cursor.duplicates;
         draft
             .metrics
-            .record("log_follower_bytes", continuity.bytes as f64);
+            .record("log_follower_rows", cursor.rows as f64);
+        draft
+            .metrics
+            .record("log_follower_payload_bytes", cursor.bytes as f64);
+        resume_violations += result.resume_violations;
+        // Payload completeness is judged only from the payloads' own
+        // per-source sequence; a stream without one yields no evidence.
+        if let Some(payload) = payload_continuity(&result.frames) {
+            payload_evidence = true;
+            payload_gaps += payload.gaps;
+            if payload.duplicates > 0 {
+                draft
+                    .metrics
+                    .record("log_payload_seq_duplicates", payload.duplicates as f64);
+            }
+        }
         resyncs += result.resyncs;
         reconnect_secs.extend(result.reconnect_secs.iter().copied());
         if result.resume_failed {
@@ -572,14 +651,56 @@ pub(crate) async fn log_stream(params: &LogStreamParams, ctx: &RunContext) -> Sc
         ),
         Some(opened as f64),
     ));
+    let build_followers_check = ThresholdCheck::measured(
+        "build_log_followers_connected",
+        Comparator::Gte,
+        f64::from(build_followers.max(1)),
+        "streams",
+    );
+    if build_followers > 0 {
+        draft
+            .checks
+            .push(evaluate(&build_followers_check, Some(opened_build_followers as f64)));
+    } else {
+        draft.checks.push(blocked_check(
+            &build_followers_check,
+            "no build-log follower could be spawned (no build id on the create response, or a single-follower config); the mounted /builds/{buildId}/logs route went untested",
+        ));
+    }
     draft.checks.push(evaluate(
-        &ThresholdCheck::measured("log_byte_gaps", Comparator::Eq, 0.0, "gaps"),
-        Some(gaps as f64),
+        &ThresholdCheck::measured(
+            "log_cursor_regressions",
+            Comparator::Eq,
+            0.0,
+            "rows",
+        ),
+        Some(regressions as f64),
     ));
     draft.checks.push(evaluate(
-        &ThresholdCheck::measured("log_byte_overlaps", Comparator::Eq, 0.0, "overlaps"),
-        Some(overlaps as f64),
+        &ThresholdCheck::measured("log_row_duplicates", Comparator::Eq, 0.0, "rows"),
+        Some(duplicates as f64),
     ));
+    draft.checks.push(evaluate(
+        &ThresholdCheck::measured(
+            "log_resume_violations",
+            Comparator::Eq,
+            0.0,
+            "reopens",
+        ),
+        Some(resume_violations as f64),
+    ));
+    let payload_check =
+        ThresholdCheck::measured("log_payload_gaps", Comparator::Eq, 0.0, "sequences");
+    if payload_evidence {
+        draft
+            .checks
+            .push(evaluate(&payload_check, Some(payload_gaps as f64)));
+    } else {
+        draft.checks.push(blocked_check(
+            &payload_check,
+            "no stream payload exposed a per-source sequence; payload completeness cannot be proven from row-id cursors, which are resume positions, not byte offsets",
+        ));
+    }
     draft.checks.push(evaluate(
         &ThresholdCheck::measured("resync_signals", Comparator::Eq, 0.0, "events"),
         Some(resyncs as f64),
@@ -645,14 +766,11 @@ pub(crate) async fn replica_failure(
         params.observe_window_secs
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(observe);
-    let targets: Vec<String> = handles.iter().map(|handle| handle.id.clone()).collect();
-    let followers = spawn_followers(
-        ctx,
-        StreamKind::WorkspaceEvents,
-        targets,
-        deadline,
-        &kill_time,
-    );
+    let targets: Vec<(StreamKind, String)> = handles
+        .iter()
+        .map(|handle| (StreamKind::WorkspaceEvents, handle.id.clone()))
+        .collect();
+    let followers = spawn_followers(ctx, targets, deadline, &kill_time);
 
     mark_kill(&kill_time);
     if let Err(err) = ctx
@@ -853,20 +971,14 @@ pub(crate) async fn stream_fanout(params: &StreamFanoutParams, ctx: &RunContext)
     }
 
     let assignment = watcher_assignment(params.watchers as usize, handles.len());
-    let targets: Vec<String> = assignment
+    let targets: Vec<(StreamKind, String)> = assignment
         .iter()
-        .map(|&workspace| handles[workspace].id.clone())
+        .map(|&workspace| (StreamKind::WorkspaceEvents, handles[workspace].id.clone()))
         .collect();
     let duration = Duration::from_secs(params.duration_secs);
     let deadline = tokio::time::Instant::now() + duration;
     let kill_time = no_kill();
-    let followers = spawn_followers(
-        ctx,
-        StreamKind::WorkspaceEvents,
-        targets,
-        deadline,
-        &kill_time,
-    );
+    let followers = spawn_followers(ctx, targets, deadline, &kill_time);
 
     // Drive transitions concurrently while the watchers drain.
     let transitions_check = ThresholdCheck::measured(
@@ -1257,24 +1369,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_stream_proves_resume_and_detects_lost_bytes() {
+    async fn log_stream_proves_cursor_resume_and_payload_completeness() {
         let base =
             "scenario = \"log_stream\"\nfollowers = 3\nduration_secs = 2\nrestart_at_secs = 1\n";
         let clean = run_with(FakeDriver::default(), &config_for(base)).await;
         let outcome = &clean.scenarios[0];
-        let gaps = outcome
-            .checks
-            .iter()
-            .find(|check| check.name == "log_byte_gaps")
-            .expect("gaps check");
-        assert_eq!(gaps.status, CheckStatus::Pass, "{outcome:?}");
-        let followers = outcome
-            .checks
-            .iter()
-            .find(|check| check.name == "followers_connected")
-            .expect("followers check");
-        assert_eq!(followers.status, CheckStatus::Pass);
+        for name in [
+            "followers_connected",
+            "build_log_followers_connected",
+            "log_cursor_regressions",
+            "log_row_duplicates",
+            "log_resume_violations",
+            "log_payload_gaps",
+        ] {
+            let check = outcome
+                .checks
+                .iter()
+                .find(|check| check.name == name)
+                .unwrap_or_else(|| panic!("{name} check present"));
+            assert_eq!(check.status, CheckStatus::Pass, "{name}: {outcome:?}");
+        }
+    }
 
+    #[tokio::test]
+    async fn log_stream_detects_lost_payload_without_misreading_row_ids() {
+        let base =
+            "scenario = \"log_stream\"\nfollowers = 3\nduration_secs = 2\nrestart_at_secs = 1\n";
         let options = FakeOptions {
             emit_gap: true,
             ..FakeOptions::default()
@@ -1282,6 +1402,92 @@ mod tests {
         let gappy = run_with(FakeDriver::new(options), &config_for(base)).await;
         assert_eq!(gappy.aggregate.status, CheckStatus::Fail);
         assert_eq!(gappy.aggregate.exit_code, 1);
+        let outcome = &gappy.scenarios[0];
+        // The payload axis sees the skipped sequence...
+        let payload = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "log_payload_gaps")
+            .expect("payload gaps check");
+        assert_eq!(payload.status, CheckStatus::Fail, "{outcome:?}");
+        // ...while the cursor axis stays clean: nonconsecutive row ids
+        // and a burned sequence slot are not byte loss.
+        for name in [
+            "log_cursor_regressions",
+            "log_row_duplicates",
+            "log_resume_violations",
+        ] {
+            let check = outcome
+                .checks
+                .iter()
+                .find(|check| check.name == name)
+                .expect("cursor check present");
+            assert_eq!(check.status, CheckStatus::Pass, "{name}: {outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn followers_never_connect_when_the_route_fails_http() {
+        // `open_stream` must fail when the response head rejects (the
+        // unmounted-path shape), and a failed open may never be counted
+        // in `followers_connected` / reported as connected.
+        let options = FakeOptions {
+            stream_http_fail: true,
+            ..FakeOptions::default()
+        };
+        let config = config_for(
+            "scenario = \"log_stream\"\nfollowers = 3\nduration_secs = 1\nrestart_at_secs = 0\n",
+        );
+        let report = run_with(FakeDriver::new(options), &config).await;
+        let outcome = &report.scenarios[0];
+        let followers = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "followers_connected")
+            .expect("followers check");
+        assert_eq!(followers.status, CheckStatus::Fail, "{outcome:?}");
+        assert_eq!(followers.observed, Some(0.0));
+        let build = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "build_log_followers_connected")
+            .expect("build followers check");
+        assert_eq!(build.status, CheckStatus::Fail);
+        assert_eq!(build.observed, Some(0.0));
+        assert_eq!(report.aggregate.status, CheckStatus::Fail);
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivery_after_resume_fails_the_cursor_checks() {
+        // At-least-once replays of the row AT the resume cursor violate
+        // strictly-after resume and duplicate-row delivery; byte-offset
+        // math could never see either.
+        let options = FakeOptions {
+            emit_duplicate: true,
+            ..FakeOptions::default()
+        };
+        let config = config_for(
+            "scenario = \"log_stream\"\nfollowers = 2\nduration_secs = 2\nrestart_at_secs = 1\n",
+        );
+        let report = run_with(FakeDriver::new(options), &config).await;
+        let outcome = &report.scenarios[0];
+        let duplicates = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "log_row_duplicates")
+            .expect("duplicates check");
+        assert_eq!(duplicates.status, CheckStatus::Fail, "{outcome:?}");
+        assert!(
+            duplicates.observed.unwrap_or_default() >= 1.0,
+            "the replayed cursor row must be counted"
+        );
+        let violations = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "log_resume_violations")
+            .expect("resume violations check");
+        assert_eq!(violations.status, CheckStatus::Fail, "{outcome:?}");
+        assert_eq!(report.aggregate.status, CheckStatus::Fail);
     }
 
     #[tokio::test]

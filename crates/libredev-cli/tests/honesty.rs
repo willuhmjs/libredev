@@ -11,6 +11,7 @@ use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const WORKSPACE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
+const ORG_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f301";
 const USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f304";
 const BUILD_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f310";
 
@@ -37,30 +38,38 @@ fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
 #[tokio::test]
 async fn roles_list_sends_a_real_request_and_surfaces_failures() {
     let server = MockServer::start().await;
+    // The mounted catalog is organization-scoped and includes the permission
+    // vocabulary alongside the role rows.
     Mock::given(method("GET"))
-        .and(path("/api/v1/roles"))
+        .and(path(format!(
+            "/api/v1/organizations/{ORG_ID}/members/roles"
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{"name": "admin", "built_in": true}],
-            "next_cursor": null
+            "roles": [{"name": "owner"}],
+            "permission_catalog": []
         })))
         .expect(1)
         .mount(&server)
         .await;
     let dir = tempfile::tempdir().unwrap();
-    let (code, out, err) = run(&["roles", "ls"], &remote_env(&server, dir.path())).await;
+    let env = remote_env(&server, dir.path()).with("LIBREDEV_ORGANIZATION", ORG_ID);
+    let (code, out, err) = run(&["roles", "ls"], &env).await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("admin"), "stdout: {out}");
+    assert!(out.contains("owner"), "stdout: {out}");
 
     // A deployment without the route fails; it never prints an empty success.
     let missing = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/v1/roles"))
+        .and(path(format!(
+            "/api/v1/organizations/{ORG_ID}/members/roles"
+        )))
         .respond_with(ResponseTemplate::new(404).set_body_json(json!({
             "message": "not found"
         })))
         .mount(&missing)
         .await;
-    let (code, out, err) = run(&["roles", "ls"], &remote_env(&missing, dir.path())).await;
+    let env = remote_env(&missing, dir.path()).with("LIBREDEV_ORGANIZATION", ORG_ID);
+    let (code, out, err) = run(&["roles", "ls"], &env).await;
     assert_eq!(code, 1);
     assert!(out.is_empty(), "stdout: {out}");
     assert!(err.contains("HTTP 404"), "stderr: {err}");
@@ -70,52 +79,137 @@ async fn roles_list_sends_a_real_request_and_surfaces_failures() {
 #[tokio::test]
 async fn permissions_check_posts_the_canonical_body() {
     let server = MockServer::start().await;
+    // The real engine is `POST /authorization/check` with the flat
+    // `{action, resource_type}` body, answering `{allow, reason}`.
     Mock::given(method("POST"))
-        .and(path("/api/v1/permissions/check"))
+        .and(path("/api/v1/authorization/check"))
         .and(body_json(json!({
-            "action": "createWorkspace",
-            "object": { "type": "workspace" }
+            "action": "create",
+            "resource_type": "workspace"
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"allowed": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "allow": true,
+            "reason": "owner"
+        })))
         .expect(1)
         .mount(&server)
         .await;
-    let dir = tempfile::tempdir().unwrap();
-    let (code, out, err) = run(
-        &["permissions", "check", "createWorkspace", "workspace"],
-        &remote_env(&server, dir.path()),
-    )
-    .await;
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("allowed"), "stdout: {out}");
-    server.verify().await;
-}
-
-#[tokio::test]
-async fn notifications_post_to_the_dispatch_endpoint() {
-    let server = MockServer::start().await;
+    // A denial is a 200 answer, reported honestly with a non-zero exit.
     Mock::given(method("POST"))
-        .and(path("/api/v1/notifications/dispatch"))
-        .and(body_json(json!({ "test": true, "method": "smtp" })))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/api/v1/notifications/dispatch"))
-        .and(body_json(json!({ "title": "hi", "body": "there" })))
-        .respond_with(ResponseTemplate::new(200))
+        .and(path("/api/v1/authorization/check"))
+        .and(body_json(json!({
+            "action": "update",
+            "resource_type": "user"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "allow": false,
+            "reason": "forbidden"
+        })))
         .expect(1)
         .mount(&server)
         .await;
     let dir = tempfile::tempdir().unwrap();
     let env = remote_env(&server, dir.path());
-    let (code, out, err) = run(&["notifications", "test", "--method", "smtp"], &env).await;
+    let (code, out, err) = run(&["permissions", "check", "create", "workspace"], &env).await;
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("test notification"), "stdout: {out}");
-    let (code, out, err) = run(&["notifications", "custom", "hi", "there"], &env).await;
-    assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("hi"), "stdout: {out}");
+    assert!(out.contains("allow"), "stdout: {out}");
+    let (code, out, err) = run(&["permissions", "check", "update", "user"], &env).await;
+    assert_eq!(code, 1, "a denial must exit non-zero: stdout {out}");
+    assert!(out.contains("deny"), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn notifications_verbs_use_durable_routes_and_report_queued_state() {
+    let server = MockServer::start().await;
+    for (route, body) in [
+        (
+            "/api/v1/notifications/settings",
+            json!({ "notifier_paused": true }),
+        ),
+        (
+            "/api/v1/notifications/settings",
+            json!({ "notifier_paused": false }),
+        ),
+        ("/api/v1/notifications/test", json!({ "method": "smtp" })),
+        ("/api/v1/notifications/test", json!({})),
+        (
+            "/api/v1/notifications/custom",
+            json!({ "content": { "title": "hi", "message": "there" } }),
+        ),
+    ] {
+        let expected_method = if route.ends_with("settings") {
+            "PUT"
+        } else {
+            "POST"
+        };
+        let response = if route.ends_with("settings") {
+            // The mounted settings handler returns the updated settings object.
+            ResponseTemplate::new(200).set_body_json(body.clone())
+        } else {
+            // Test/custom enqueue handlers return 204 No Content.
+            ResponseTemplate::new(204)
+        };
+        Mock::given(method(expected_method))
+            .and(path(route))
+            .and(body_json(body))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    for (argv, expected) in [
+        (vec!["notifications", "pause"], "paused"),
+        (vec!["notifications", "resume"], "resumed"),
+        (vec!["notifications", "test", "--method", "smtp"], "queued"),
+        (vec!["notifications", "test"], "queued"),
+        (vec!["notifications", "custom", "hi", "there"], "queued"),
+    ] {
+        let (code, out, err) = run(&argv, &env).await;
+        assert_eq!(code, 0, "argv {argv:?} failed: {err}");
+        assert!(out.contains(expected), "argv {argv:?} output: {out}");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn notifications_surface_server_errors_without_success_output() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/notifications/settings"))
+        .and(body_json(json!({ "notifier_paused": true })))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "message": "deployment administrator required"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/notifications/test"))
+        .and(body_json(json!({ "method": "carrier-pigeon" })))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "message": "invalid notification method"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    for (argv, status) in [
+        (vec!["notifications", "pause"], "403"),
+        (
+            vec!["notifications", "test", "--method", "carrier-pigeon"],
+            "400",
+        ),
+    ] {
+        let (code, out, err) = run(&argv, &env).await;
+        assert_eq!(code, 1, "argv {argv:?} unexpectedly succeeded: {out}");
+        assert!(out.is_empty(), "argv {argv:?} wrote success output: {out}");
+        assert!(err.contains(status), "argv {argv:?} stderr: {err}");
+    }
     server.verify().await;
 }
 
@@ -208,8 +302,8 @@ async fn workspace_state_pull_reads_the_latest_build_state() {
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/builds/{BUILD_ID}/state")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "version": 4,
-            "resources": [{"name": "instances[0]"}]
+            "build_id": BUILD_ID,
+            "state_base64": "eyJ2ZXJzaW9uIjo0LCJyZXNvdXJjZXMiOlt7Im5hbWUiOiJpbnN0YW5jZXNbMF0ifV19"
         })))
         .expect(1)
         .mount(&server)
@@ -218,16 +312,10 @@ async fn workspace_state_pull_reads_the_latest_build_state() {
     let (code, out, err) = run(&["ws", "state", "dev"], &remote_env(&server, dir.path())).await;
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("resources"), "stdout: {out}");
-
-    // Push stays an honest refusal even though pull works now.
-    let (code, out, err) = run(
-        &["ws", "state", "dev", "push"],
-        &remote_env(&server, dir.path()),
-    )
-    .await;
-    assert_eq!(code, 1);
-    assert!(out.is_empty(), "stdout: {out}");
-    assert!(err.contains("ws state push"), "stderr: {err}");
+    assert!(
+        !out.contains("state_base64"),
+        "stdout exposed the envelope: {out}"
+    );
     server.verify().await;
 }
 
@@ -314,14 +402,14 @@ async fn deferred_commands_fail_loudly_without_touching_the_wire() {
     let env = remote_env(&server, dir.path());
     // Commands whose API surface is implemented now run for real (with wire
     // mocks in cli.rs): ws restart/watch/open/update, `migrate from-coder`
-    // against captured bundles (migrate.rs), and `provisioner daemon`
-    // (cli.rs). The argv below still refuses, and each refusal must stay
+    // against captured bundles (migrate.rs), `provisioner daemon` (cli.rs),
+    // and the Ports surface (`ports list` plus TCP `port-forward`, see
+    // portforward.rs). `port-forward --udp` is not a deferred command but a
+    // removed flag: clap rejects the unknown argument (exit 2, also
+    // wire-free). The argv below still refuses, and each refusal must stay
     // loud, wire-free, and non-zero.
     let cases: Vec<Vec<&str>> = vec![
-        vec!["ports", "list", "dev"],
-        vec!["ws", "logs", "dev"],
         vec!["migrate", "from-coder"],
-        vec!["edge", "run", "--listen-address", "0.0.0.0:4444"],
         vec!["provisioner", "run", "--key", "ldv_pr_x", "--name", "tf"],
     ];
     for argv in cases {
@@ -337,22 +425,28 @@ async fn deferred_commands_fail_loudly_without_touching_the_wire() {
 }
 
 #[tokio::test]
+async fn port_forward_udp_flag_is_gone_without_a_wire_call() {
+    // Honest TCP-only posture: `--udp` does not parse (usage exit), so the
+    // CLI can never advertise UDP forwarding.
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    let (code, out, err) = run(&["port-forward", "dev", "--udp", "5353:5353"], &env).await;
+    assert_eq!(code, libredev_cli::EXIT_USAGE, "out: {out}");
+    assert!(out.is_empty(), "stdout: {out}");
+    assert!(err.contains("--udp"), "stderr: {err}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "the refused UDP parse must not send requests"
+    );
+}
+
+#[tokio::test]
 async fn kept_refusals_name_the_missing_capability() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let template_dir = dir.path().join("tpl");
-    std::fs::create_dir(&template_dir).unwrap();
-    std::fs::write(template_dir.join("main.tf"), "# x\n").unwrap();
     let env = remote_env(&server, dir.path());
     let cases = [
-        (
-            vec!["ws", "logs", "dev"],
-            "build logs are served only as an SSE stream",
-        ),
-        (vec!["netcheck"], "mesh connectivity report"),
-        (vec!["ping", "dev"], "mesh agent probes"),
-        (vec!["speedtest", "dev"], "mesh bandwidth probes"),
-        (vec!["edge", "run"], "edge proxy runtime"),
         (vec!["provisioner", "run"], "provisioner daemon runtime"),
         // The importer itself is real now (spec 24 bundles, see migrate.rs);
         // the kept refusal is the live source-deployment channel. An older
@@ -361,10 +455,6 @@ async fn kept_refusals_name_the_missing_capability() {
         (
             vec!["migrate", "from-coder"],
             "live source-deployment channel",
-        ),
-        (
-            vec!["templates", "plan", template_dir.to_str().unwrap()],
-            "OpenTofu plan dry-run",
         ),
     ];
     for (argv, capability) in cases {

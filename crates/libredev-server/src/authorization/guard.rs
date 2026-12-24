@@ -56,10 +56,20 @@ impl Authorizer {
     /// Returns a 500-shaped [`ApiError`] when the grant lookup fails; a
     /// lookup failure never authorizes.
     pub async fn from_context(state: &AppState, auth: &AuthContext) -> Result<Self, ApiError> {
-        let resolved = Authz::from_state(state)
+        let mut resolved = Authz::from_state(state)
             .resolve_user(auth.user.id, auth_is_deployment_owner(auth))
             .await
             .map_err(super::resolve::ResolveError::into_api_error)?;
+        // The credential's derived scope rides the actor so every
+        // `require`/`decision` intersects roles with the token scope. Since
+        // the plain-scope audit this covers every restricted credential,
+        // not only allow-listed ones: a PAT's plain scopes intersect the
+        // role decision (`read` never reaches a mutation, an empty scope
+        // list reaches nothing), a resource allow-list further pins
+        // concrete ids, and only a `libredev:all` credential with no
+        // allow-list (browser sessions, full-scope owner PATs) rides free
+        // with `None`.
+        resolved.actor.scope = auth.authorization_scope();
         Ok(Self {
             actor: resolved.actor,
             grants: resolved.grants,

@@ -20,6 +20,7 @@ hex = { workspace = true }
 # IpNet type and trusted_proxies needs one.
 ipnet = "2"
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Not seeded in [workspace.dependencies]; owned here (spec 11 chose TOML).
 toml = "1.1"
@@ -27,6 +28,9 @@ url = { workspace = true }
 # Not seeded in [workspace.dependencies]; owned here, matching the pattern in
 # libredev-crypto: secret key material must zeroize on drop.
 zeroize = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

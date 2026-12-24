@@ -15,6 +15,13 @@ pub enum PoolError {
 
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+
+    #[error(
+        "postgres.max_idle_conns ({max_idle}) exceeds postgres.max_open_conns \
+         ({max_connections}): the idle bound must not exceed the maximum number \
+         of open connections"
+    )]
+    InvalidIdleBound { max_idle: u32, max_connections: u32 },
 }
 
 /// Retry limits for the initial connection and connectivity probe.
@@ -50,6 +57,15 @@ pub struct PoolConfig {
     pub url: String,
     pub max_connections: u32,
     pub min_connections: u32,
+    /// Maximum pooled idle connections (`postgres.max_idle_conns`).
+    /// `None` (the default) preserves the pre-lane surface: SQLx's
+    /// `PoolOptions` has no maximum-idle setting (verified against sqlx
+    /// 0.9.1), so a `Some(bound)` is enforced by the bounded reaper in
+    /// [`crate::idle_reaper`], not by an option on the SQLx pool.
+    pub max_idle_connections: Option<u32>,
+    /// How often the idle reaper samples the pool and closes excess idle
+    /// connections. Only consulted when `max_idle_connections` is `Some`.
+    pub idle_reap_interval: Duration,
     /// How long a checkout waits for a free connection before failing.
     pub acquire_timeout: Duration,
     pub idle_timeout: Duration,
@@ -66,10 +82,43 @@ impl PoolConfig {
             url: url.into(),
             max_connections: 10,
             min_connections: 1,
+            max_idle_connections: None,
+            idle_reap_interval: Duration::from_secs(15),
             acquire_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(300),
             max_lifetime: Duration::from_mins(30),
             retry: PoolRetryConfig::default(),
+        }
+    }
+
+    /// Rejects an idle bound that cannot be honored: the idle ceiling must
+    /// never exceed the open ceiling. Checked by [`connect`] before any
+    /// network attempt and by server boot so an inverted deployment pair
+    /// (`postgres.max_idle_conns` > `postgres.max_open_conns`) refuses the
+    /// boot instead of silently degrading.
+    pub fn validate(&self) -> Result<(), PoolError> {
+        if let Some(max_idle) = self.max_idle_connections {
+            if max_idle > self.max_connections {
+                return Err(PoolError::InvalidIdleBound {
+                    max_idle,
+                    max_connections: self.max_connections,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The `min_connections` floor actually handed to SQLx. Clamped to the
+    /// idle bound when one is set: an unclamped floor above the bound would
+    /// make SQLx's maintenance task reconnect exactly what the idle reaper
+    /// closes, spinning on churn forever. This clamp is a consistency guard,
+    /// not a substitute for the bound — the bound itself is enforced by the
+    /// reaper.
+    #[must_use]
+    pub fn effective_min_connections(&self) -> u32 {
+        match self.max_idle_connections {
+            Some(max_idle) => self.min_connections.min(max_idle),
+            None => self.min_connections,
         }
     }
 }
@@ -83,7 +132,22 @@ pub async fn bootstrap_pool() -> Result<PgPool, PoolError> {
 /// Probes connectivity with a direct connection before constructing a lazy
 /// pool. One deadline covers every direct attempt, probe, and retry delay;
 /// configuration, authentication, and authorization errors return immediately.
+///
+/// The idle bound (`max_idle_connections`) fails fast through
+/// [`PoolConfig::validate`] before any socket is opened. SQLx has no
+/// maximum-idle option, so a configured bound is carried into the bounded
+/// idle reaper spawned on the finished pool.
 pub async fn connect(config: PoolConfig) -> Result<PgPool, PoolError> {
+    config.validate()?;
+    if let Some(max_idle) = config.max_idle_connections {
+        if config.min_connections > max_idle {
+            tracing::debug!(
+                min_connections = config.min_connections,
+                max_idle_connections = max_idle,
+                "clamping pool min_connections to the idle bound"
+            );
+        }
+    }
     let options = config.url.parse::<PgConnectOptions>()?;
     connect_with_retry_policy(&config, options).await
 }
@@ -106,14 +170,18 @@ async fn connect_with_retry_policy(
 
         match sqlx::__rt::timeout(remaining, probe_connection(&options)).await {
             Ok(Ok(())) => {
-                return Ok(PgPoolOptions::new()
+                let pool = PgPoolOptions::new()
                     .max_connections(config.max_connections)
-                    .min_connections(config.min_connections)
+                    .min_connections(config.effective_min_connections())
                     .acquire_timeout(config.acquire_timeout)
                     .idle_timeout(config.idle_timeout)
                     .max_lifetime(config.max_lifetime)
                     .test_before_acquire(true)
-                    .connect_lazy_with(options));
+                    .connect_lazy_with(options);
+                if let Some(max_idle) = config.max_idle_connections {
+                    crate::idle_reaper::spawn(pool.clone(), max_idle, config.idle_reap_interval);
+                }
+                return Ok(pool);
             }
             Ok(Err(err)) if !is_retryable(&err) || attempt == max_attempts => {
                 return Err(PoolError::Sqlx(err));
@@ -466,6 +534,86 @@ mod tests {
             retry,
             ..PoolConfig::new(url)
         }
+    }
+
+    #[test]
+    fn default_config_has_no_idle_bound() {
+        // Pre-lane surface: an unconfigured bound stays unenforced so the
+        // SQLx option set is byte-identical to before the reaper existed.
+        let config = PoolConfig::new("postgres://localhost/none");
+        assert_eq!(config.max_idle_connections, None);
+        assert_eq!(config.effective_min_connections(), config.min_connections);
+        assert_eq!(config.idle_reap_interval, Duration::from_secs(15));
+        config
+            .validate()
+            .expect("defaults are internally consistent");
+    }
+
+    #[test]
+    fn validate_rejects_idle_bound_above_max_open() {
+        let mut config = PoolConfig::new("postgres://localhost/none");
+        config.max_connections = 10;
+
+        config.max_idle_connections = Some(11);
+        assert!(matches!(
+            config.validate(),
+            Err(PoolError::InvalidIdleBound {
+                max_idle: 11,
+                max_connections: 10
+            })
+        ));
+
+        // Equal ceilings and any smaller bound are coherent.
+        for bound in [0, 1, 5, 10] {
+            config.max_idle_connections = Some(bound);
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("bound {bound}: {err}"));
+        }
+
+        // No bound: nothing to validate.
+        config.max_idle_connections = None;
+        config.validate().expect("unbounded idle set is valid");
+    }
+
+    #[test]
+    fn min_connections_clamps_to_the_idle_bound() {
+        // The clamp keeps SQLx's maintenance task from reconnecting what the
+        // reaper closes; without an idle bound the floor passes through.
+        let mut config = PoolConfig::new("postgres://localhost/none");
+        config.min_connections = 4;
+        assert_eq!(config.effective_min_connections(), 4);
+        config.max_idle_connections = Some(4);
+        assert_eq!(config.effective_min_connections(), 4);
+        config.max_idle_connections = Some(1);
+        assert_eq!(config.effective_min_connections(), 1);
+        config.max_idle_connections = Some(0);
+        assert_eq!(config.effective_min_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_invalid_idle_bound_before_any_io() {
+        // An inverted pair must fail as a configuration error even though
+        // the URL is unroutable and would otherwise burn retry budget, and
+        // the bound check precedes even URL parsing.
+        let mut config = pool_config(
+            "not a postgres URL".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 5,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        config.max_connections = 3;
+        config.max_idle_connections = Some(4);
+        let result = connect(config).await;
+        assert!(matches!(
+            result,
+            Err(PoolError::InvalidIdleBound {
+                max_idle: 4,
+                max_connections: 3
+            })
+        ));
     }
 
     #[tokio::test]

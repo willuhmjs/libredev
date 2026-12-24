@@ -1,6 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from './client';
-import { getUnreadCount, listInbox, markNotificationsRead } from './notifications';
+import {
+	getDispatchMethods,
+	getNotificationPreferences,
+	getNotificationSettings,
+	getUnreadCount,
+	listInbox,
+	listNotificationTemplates,
+	markAllInboxRead,
+	markNotificationsRead,
+	sendCustomNotification,
+	sendTestNotification,
+	setNotificationRead,
+	updateNotificationPreferences,
+	updateNotificationSettings,
+	updateNotificationTemplateMethod,
+} from './notifications';
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -129,5 +144,170 @@ describe('mark-read contract', () => {
 		vi.stubGlobal('fetch', fetchMock);
 
 		await expect(markNotificationsRead(['n1'])).resolves.toEqual({ updated: 0 });
+	});
+});
+
+describe('inbox-wide and per-row read-state contracts', () => {
+	it('marks the whole inbox server-side via PUT /notifications/inbox/read-all', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({ updated: 12 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(markAllInboxRead()).resolves.toEqual({ updated: 12 });
+
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/notifications/inbox/read-all');
+		const init = fetchMock.mock.calls[0][1];
+		expect(init?.method).toBe('PUT');
+		expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('proof');
+	});
+
+	it('marks one row read via PUT /notifications/inbox/{id}/read', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({ updated: 1, read: true }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(setNotificationRead('n 1', true)).resolves.toEqual({ updated: 1, read: true });
+
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/notifications/inbox/n%201/read');
+		const init = fetchMock.mock.calls[0][1];
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({ read: true });
+	});
+
+	it('marks one row unread again with the same verb (both directions)', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({ updated: 1, read: false }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(setNotificationRead('n2', false)).resolves.toEqual({ updated: 1, read: false });
+
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/notifications/inbox/n2/read');
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body ?? ''))).toEqual({ read: false });
+	});
+
+	it('surfaces 404 for foreign or unknown rows without retrying', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse({ message: 'Not found.', code: 'NOT_FOUND' }, 404)
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const error = await setNotificationRead('someone-elses-row', true).catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(ApiError);
+		expect((error as ApiError).status).toBe(404);
+	});
+});
+
+describe('notification preferences and deployment settings contracts', () => {
+	it('reads explicit preferences for the current user', async () => {
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse([{ id: 'template-1', disabled: true, updated_at: '2026-01-01T00:00:00Z' }])
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await getNotificationPreferences();
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users/me/notifications/preferences');
+	});
+
+	it('sends a sparse template_disabled_map with CSRF and returns saved rows', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse([{ id: 'template-1', disabled: true, updated_at: '2026-01-01T00:00:00Z' }])
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await updateNotificationPreferences('me', { 'template-1': true });
+		const init = fetchMock.mock.calls[0][1];
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users/me/notifications/preferences');
+		expect(init?.method).toBe('PUT');
+		expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('proof');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			template_disabled_map: { 'template-1': true },
+		});
+	});
+
+	it('loads template metadata and the persisted pause state', async () => {
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(jsonResponse([{ id: 'template-1', name: 'workspace-created' }]))
+			.mockResolvedValueOnce(jsonResponse({ notifier_paused: true }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await listNotificationTemplates();
+		await expect(getNotificationSettings()).resolves.toEqual({ notifier_paused: true });
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/notifications/templates');
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/notifications/settings');
+	});
+
+	it('saves global pause state through the admin endpoint', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({ notifier_paused: true }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(updateNotificationSettings({ notifier_paused: true })).resolves.toEqual({
+			notifier_paused: true,
+		});
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/notifications/settings');
+		expect(fetchMock.mock.calls[0][1]?.method).toBe('PUT');
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+			notifier_paused: true,
+		});
+	});
+});
+
+describe('notification event routing contract', () => {
+	it('updates a template method and treats 304 as a successful no-change', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const updated = {
+			id: 'template-1',
+			name: 'workspace-created',
+			group_name: 'Workspace Events',
+			enabled_by_default: true,
+			methods: ['smtp'],
+		};
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(jsonResponse(updated))
+			.mockResolvedValueOnce(new Response(null, { status: 304 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(updateNotificationTemplateMethod('template-1', 'smtp')).resolves.toEqual(updated);
+		await expect(updateNotificationTemplateMethod('template-1', 'smtp')).resolves.toBeNull();
+
+		for (const call of fetchMock.mock.calls) {
+			expect(call[0]).toBe('/api/v1/notifications/templates/template-1/method');
+			expect(call[1]?.method).toBe('PUT');
+			expect(JSON.parse(String(call[1]?.body))).toEqual({ method: 'smtp' });
+			expect(new Headers(call[1]?.headers).get('X-CSRF-Token')).toBe('proof');
+		}
+	});
+});
+
+describe('notification troubleshooting contracts', () => {
+	it('reads dispatch methods and queues test/custom notifications with CSRF', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(jsonResponse({ available: ['smtp'], default: 'smtp' }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(getDispatchMethods()).resolves.toEqual({
+			available: ['smtp'],
+			default: 'smtp',
+		});
+		await sendTestNotification('smtp');
+		await sendCustomNotification('Title', 'Message');
+
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/notifications/test');
+		expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ method: 'smtp' });
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/notifications/custom');
+		expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({
+			content: { title: 'Title', message: 'Message' },
+		});
+		for (const call of fetchMock.mock.calls.slice(1)) {
+			expect(new Headers(call[1]?.headers).get('X-CSRF-Token')).toBe('proof');
+		}
 	});
 });

@@ -78,14 +78,18 @@ pub enum FrameOutcome {
 }
 
 /// Authorization hook for tunnels and subscription changes.
+///
+/// Every method denies by default. Implementations must opt in to each
+/// operation they intend to authorize; a new or partially implemented policy
+/// therefore cannot accidentally become an allow-all production policy.
 #[async_trait]
 pub trait CoordinationPolicy: Send + Sync + 'static {
     async fn allow_subscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
-        Ok(true)
+        Ok(false)
     }
 
     async fn allow_unsubscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
-        Ok(true)
+        Ok(false)
     }
 
     async fn allow_ready_for_handshake(&self, source: Uuid, destination: Uuid) -> Result<bool> {
@@ -93,11 +97,21 @@ pub trait CoordinationPolicy: Send + Sync + 'static {
     }
 }
 
+/// Explicit opt-in for tests and trusted embedded topologies. Production
+/// deployments must install a principal-aware policy instead.
 #[derive(Debug, Default)]
 pub struct AllowAllPolicy;
 
 #[async_trait]
-impl CoordinationPolicy for AllowAllPolicy {}
+impl CoordinationPolicy for AllowAllPolicy {
+    async fn allow_subscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn allow_unsubscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
+        Ok(true)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct DenyAllPolicy;
@@ -105,6 +119,10 @@ pub struct DenyAllPolicy;
 #[async_trait]
 impl CoordinationPolicy for DenyAllPolicy {
     async fn allow_subscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn allow_unsubscribe(&self, _source: Uuid, _destination: Uuid) -> Result<bool> {
         Ok(false)
     }
 }
@@ -299,6 +317,9 @@ pub struct Coordinator {
 }
 
 impl Default for Coordinator {
+    /// In-memory coordinator with fail-closed subscription authorization.
+    /// Identity Hello/upsert remains available; tunnels require an explicit
+    /// policy that permits the authenticated source/destination pair.
     fn default() -> Self {
         Self::new(crate::store::InMemoryStore::new())
     }
@@ -319,7 +340,7 @@ impl Coordinator {
     {
         Ok(Self::with_parts(
             store,
-            AllowAllPolicy,
+            DenyAllPolicy,
             ResumeTokens::generate()?,
         ))
     }
@@ -329,7 +350,17 @@ impl Coordinator {
     where
         S: PeerStore,
     {
-        Self::with_parts(store, AllowAllPolicy, resume)
+        Self::with_parts(store, DenyAllPolicy, resume)
+    }
+
+    /// Construct a coordinator with an explicit authorization policy,
+    /// preserving the fallible entropy boundary of [`Self::try_new`].
+    pub fn try_with_policy<S, P>(store: S, policy: P) -> Result<Self>
+    where
+        S: PeerStore,
+        P: CoordinationPolicy,
+    {
+        Ok(Self::with_parts(store, policy, ResumeTokens::generate()?))
     }
 
     #[must_use]
@@ -564,6 +595,100 @@ impl Coordinator {
         {
             return Ok(FrameOutcome::ReauthRequired);
         }
+        // Every Hello is a new authorization decision, not a way to inherit
+        // previously granted access after RBAC changed. Validate a resumed
+        // identity and re-check both outgoing subscriptions and incoming
+        // destination tunnels before any journal data is replayed.
+        let resume_state = if resume_token.is_some() {
+            let candidate = {
+                let state = lock(&self.inner.state);
+                let old_connection = state.nodes.get(&node_id).map(|node| node.connection);
+                let previous_node = state.nodes.get(&node_id).map(|node| node.node.clone());
+                state.resumable.get(&node_id).cloned().or_else(|| {
+                    old_connection.and_then(|old_id| {
+                        let old = state.connections.get(&old_id)?;
+                        let node = previous_node?;
+                        Resumable::from_connection(old, node)
+                    })
+                })
+            };
+            let Some(candidate) = candidate else {
+                return Ok(FrameOutcome::ReauthRequired);
+            };
+            if candidate.identity_pub != identity_pub
+                || candidate.node.node_pub != node_pub
+                || hello.last_seq > candidate.seq
+            {
+                return Ok(FrameOutcome::ReauthRequired);
+            }
+            for destination in &candidate.subscriptions {
+                let allowed = match self
+                    .inner
+                    .policy
+                    .allow_subscribe(node_id, *destination)
+                    .await
+                {
+                    Ok(allowed) => allowed,
+                    Err(error) => {
+                        tracing::warn!(%error, %node_id, %destination, "resume subscription authorization failed; revoking access");
+                        false
+                    }
+                };
+                if !allowed {
+                    self.revoke_node_access(node_id);
+                    return Ok(FrameOutcome::ReauthRequired);
+                }
+            }
+            Some(candidate)
+        } else {
+            None
+        };
+        let existing_tunnels = {
+            let state = lock(&self.inner.state);
+            state
+                .tunnels
+                .iter()
+                .filter(|(source, destination)| {
+                    if resume_token.is_some() {
+                        *source == node_id || *destination == node_id
+                    } else {
+                        // Outgoing tunnels are cleared by a full Hello below;
+                        // incoming tunnels need an explicit preservation check.
+                        *destination == node_id
+                    }
+                })
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        for (source, destination) in existing_tunnels {
+            let decision = if source == node_id {
+                self.inner.policy.allow_subscribe(source, destination).await
+            } else {
+                self.inner
+                    .policy
+                    .allow_ready_for_handshake(source, destination)
+                    .await
+            };
+            let allowed = match decision {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    tracing::warn!(%error, %source, %destination, "resume tunnel authorization failed; revoking access");
+                    false
+                }
+            };
+            if !allowed {
+                if resume_token.is_some() {
+                    self.revoke_node_access(node_id);
+                    return Ok(FrameOutcome::ReauthRequired);
+                }
+                // A full Hello may preserve still-authorized incoming
+                // tunnels, but a revoked pair is removed before the new
+                // connection can receive source updates.
+                lock(&self.inner.state)
+                    .tunnels
+                    .remove(&(source, destination));
+            }
+        }
         let resume_message = match resume_token {
             Some(token) => match self.inner.resume.refresh(token, node_id, now) {
                 Ok(message) => message,
@@ -594,27 +719,6 @@ impl Coordinator {
 
             let old_connection = state.nodes.get(&node_id).map(|node| node.connection);
             let previous_node = state.nodes.get(&node_id).map(|node| node.node.clone());
-            let resume_state = if resume_token.is_some() {
-                let candidate = state.resumable.get(&node_id).cloned().or_else(|| {
-                    old_connection.and_then(|old_id| {
-                        let old = state.connections.get(&old_id)?;
-                        let node = previous_node.clone()?;
-                        Resumable::from_connection(old, node)
-                    })
-                });
-                let Some(candidate) = candidate else {
-                    return Ok(FrameOutcome::ReauthRequired);
-                };
-                if candidate.identity_pub != identity_pub
-                    || candidate.node.node_pub != node_pub
-                    || hello.last_seq > candidate.seq
-                {
-                    return Ok(FrameOutcome::ReauthRequired);
-                }
-                Some(candidate)
-            } else {
-                None
-            };
 
             if let Some(old_id) = old_connection
                 && old_id != id
@@ -751,6 +855,28 @@ impl Coordinator {
         })
         .await;
         Ok(FrameOutcome::Accepted)
+    }
+
+    /// Remove all live and resumable access for a node after a resumed
+    /// session fails reauthorization. Sequence numbers remain monotonic, but
+    /// old subscriptions and journal payloads cannot be replayed later.
+    fn revoke_node_access(&self, node_id: Uuid) {
+        let mut state = lock(&self.inner.state);
+        state
+            .tunnels
+            .retain(|(source, destination)| *source != node_id && *destination != node_id);
+        for connection in state
+            .connections
+            .values_mut()
+            .filter(|connection| connection.node_id == Some(node_id))
+        {
+            connection.subscriptions.clear();
+            connection.journal.clear();
+        }
+        if let Some(resumable) = state.resumable.get_mut(&node_id) {
+            resumable.subscriptions.clear();
+            resumable.journal.clear();
+        }
     }
 
     async fn upsert_self(&self, id: ConnectionId, mut node: pb::Node) -> Result<FrameOutcome> {
@@ -1267,6 +1393,31 @@ impl Coordinator {
             .connections
             .get(&id)
             .and_then(|connection| connection.node_id)
+    }
+
+    /// The session nonce of the node's *currently live* coordination
+    /// connection, or `None` when the node is unknown, lost, or its
+    /// connection is closed.
+    ///
+    /// This is a deliberate in-process-only exposure: the nonce is proof
+    /// material for the connection and is never placed on the wire, so only
+    /// code that holds the coordinator handle itself (the deployment's own
+    /// leader replica) can read it. The dial-mint path uses it to bind a
+    /// grant to the exact coordination session the agent is serving right
+    /// now, so a grant captured before first acceptance cannot be replayed
+    /// on a different session (spec 37 session binding).
+    #[must_use]
+    pub fn node_session_nonce(&self, node_id: Uuid) -> Option<[u8; 32]> {
+        let state = lock(&self.inner.state);
+        let node = state.nodes.get(&node_id)?;
+        if node.status != NodeStatus::Live {
+            return None;
+        }
+        state
+            .connections
+            .get(&node.connection)
+            .filter(|connection| !connection.closed)
+            .map(|connection| connection.session_nonce)
     }
 
     pub async fn node_snapshot(&self, node_id: Uuid) -> Option<pb::Node> {

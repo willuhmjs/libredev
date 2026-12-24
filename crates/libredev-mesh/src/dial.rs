@@ -47,15 +47,20 @@ use crate::proto::libredev::mesh::v1 as pb;
 
 /// Conventional service name for the server terminal host stream.
 pub const TERMINAL_SERVICE: &str = "terminal.v1";
+/// Service name for an authenticated stream to an agent's local Unix-socket
+/// API. The agent maps this fixed service to that socket; no host or port is
+/// accepted in the service name.
+pub const AGENT_LOCAL_API_SERVICE: &str = "agent-local.v1";
 /// Default end-to-end budget for one dial, coordination included.
 pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Default budget for one inbound dial request frame.
+/// Default budget for reading and authorizing one inbound dial request.
 pub const DEFAULT_DIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const DIAL_FRAME_VERSION: u8 = 1;
 const DIAL_FRAME_HEADER_LEN: usize = 6;
 const MAX_DIAL_FRAME_BYTES: usize = 16 * 1024;
 const MAX_SERVICE_LEN: usize = 128;
+const MAX_DIAL_GRANT_LEN: usize = 4096;
 const FRAME_REQUEST: u8 = 0x01;
 const FRAME_ACCEPT: u8 = 0x02;
 const FRAME_REJECT: u8 = 0x03;
@@ -353,16 +358,41 @@ impl AsyncWrite for ByteStream {
 
 /// One dial request announced by the source over a freshly connected
 /// byte stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialRequest {
     /// Source-chosen identifier echoed by the response for this stream.
     pub dial_id: u64,
-    /// Node performing the dial.
+    /// Source-chosen node identifier. [`DialHost`] does not independently
+    /// authenticate this claim on a raw stream; authorizers must verify a
+    /// service credential or a transport-provided identity instead.
     pub source: Uuid,
+    /// Authenticated end-user subject on whose behalf the dial is made. It
+    /// must match the signed grant subject; nil is rejected for granted dials.
+    #[serde(default, skip_serializing_if = "Uuid::is_nil")]
+    pub subject: Uuid,
     /// Node the stream must be terminating at.
     pub destination: Uuid,
     /// Service selector, for example [`TERMINAL_SERVICE`].
     pub service: String,
+    /// Optional service credential presented for authorization before the
+    /// host accepts the stream. Terminal dials carry their one-time dial
+    /// grant here; services without a wired credential flow must deny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+}
+
+impl std::fmt::Debug for DialRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DialRequest")
+            .field("dial_id", &self.dial_id)
+            .field("source", &self.source)
+            .field("subject", &self.subject)
+            .field("destination", &self.destination)
+            .field("service", &self.service)
+            .field("grant", &self.grant.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -422,6 +452,16 @@ fn decode_frame(kind: u8, payload: &[u8]) -> Result<DialFrame, DialError> {
                 .map_err(|e| DialError::protocol(format!("bad dial request: {e}")))?;
             if request.service.is_empty() || request.service.len() > MAX_SERVICE_LEN {
                 return Err(DialError::protocol("dial service name is invalid"));
+            }
+            if request
+                .grant
+                .as_deref()
+                .is_some_and(|grant| grant.is_empty() || grant.len() > MAX_DIAL_GRANT_LEN)
+            {
+                return Err(DialError::protocol("dial grant is invalid"));
+            }
+            if request.grant.is_some() && request.subject.is_nil() {
+                return Err(DialError::protocol("dial grant subject is missing"));
             }
             Ok(DialFrame::Request(request))
         }
@@ -1074,24 +1114,76 @@ impl Dialer {
         destination: Uuid,
         service: impl Into<String>,
     ) -> Result<MeshStream, DialError> {
-        let service = service.into();
-        if service.is_empty() || service.len() > MAX_SERVICE_LEN {
-            return Err(DialError::protocol("dial service name is invalid"));
-        }
-        tokio::time::timeout(self.timeout, self.dial_inner(destination, service))
+        self.dial_inner(destination, service.into(), Uuid::nil(), None)
             .await
-            .unwrap_or(Err(DialError::Timeout))
+    }
+
+    /// Dial with a service credential that the destination must verify
+    /// before accepting the stream. The credential is never logged.
+    pub async fn dial_with_grant(
+        &self,
+        destination: Uuid,
+        service: impl Into<String>,
+        subject: Uuid,
+        grant: impl Into<String>,
+    ) -> Result<MeshStream, DialError> {
+        self.dial_inner(destination, service.into(), subject, Some(grant.into()))
+            .await
     }
 
     /// Dial the conventional terminal host service on `agent_id`.
+    ///
+    /// This unauthenticated form is useful only to hosts that explicitly
+    /// install another authorizer. Production terminal hosts should use
+    /// [`Self::dial_terminal_with_grant`].
     pub async fn dial_terminal(&self, agent_id: Uuid) -> Result<MeshStream, DialError> {
         self.dial(agent_id, TERMINAL_SERVICE).await
+    }
+
+    /// Dial the terminal service with its one-time authorization grant.
+    pub async fn dial_terminal_with_grant(
+        &self,
+        agent_id: Uuid,
+        subject: Uuid,
+        grant: impl Into<String>,
+    ) -> Result<MeshStream, DialError> {
+        self.dial_with_grant(agent_id, TERMINAL_SERVICE, subject, grant)
+            .await
     }
 
     async fn dial_inner(
         &self,
         destination: Uuid,
         service: String,
+        subject: Uuid,
+        grant: Option<String>,
+    ) -> Result<MeshStream, DialError> {
+        if service.is_empty() || service.len() > MAX_SERVICE_LEN {
+            return Err(DialError::protocol("dial service name is invalid"));
+        }
+        if grant
+            .as_deref()
+            .is_some_and(|grant| grant.is_empty() || grant.len() > MAX_DIAL_GRANT_LEN)
+        {
+            return Err(DialError::protocol("dial grant is invalid"));
+        }
+        if grant.is_some() && subject.is_nil() {
+            return Err(DialError::protocol("dial grant subject is missing"));
+        }
+        tokio::time::timeout(
+            self.timeout,
+            self.dial_connected(destination, service, subject, grant),
+        )
+        .await
+        .unwrap_or(Err(DialError::Timeout))
+    }
+
+    async fn dial_connected(
+        &self,
+        destination: Uuid,
+        service: String,
+        subject: Uuid,
+        grant: Option<String>,
     ) -> Result<MeshStream, DialError> {
         let node = self.gateway.await_ready(destination).await?;
         let mut stream = self.connector.connect(destination, &node).await?;
@@ -1099,8 +1191,10 @@ impl Dialer {
         let request = DialRequest {
             dial_id,
             source: self.local_node_id(),
+            subject,
             destination,
             service: service.clone(),
+            grant,
         };
         write_frame(&mut stream, &DialFrame::Request(request)).await?;
         match read_frame(&mut stream).await {
@@ -1135,19 +1229,44 @@ impl Dialer {
 }
 
 /// Policy hook consulted by [`DialHost`] before accepting a dial. Denials
-/// should use [`DialError::Refused`] so the wire code stays meaningful.
+/// should use [`DialError::Refused`] so the wire code stays meaningful. The
+/// request's `source` UUID is only a claim on raw transports; production
+/// authorization must verify the service grant or an authenticated transport
+/// identity rather than trusting that UUID alone.
 #[async_trait]
 pub trait DialAuthorizer: Send + Sync + 'static {
-    /// Return `Ok(())` to accept, or a [`DialError`] to reject.
+    /// Legacy node/service authorization hook. The default denies; new
+    /// production authorizers should override [`Self::authorize_request`] so
+    /// they can verify the presented service credential.
     async fn authorize(
         &self,
-        service: &str,
-        source: Uuid,
-        destination: Uuid,
-    ) -> Result<(), DialError>;
+        _service: &str,
+        _source: Uuid,
+        _destination: Uuid,
+    ) -> Result<(), DialError> {
+        Err(DialError::refused(
+            DialRejectCode::NotPermitted,
+            "dial authorization is not configured",
+        ))
+    }
+
+    /// Authorize the complete request, including its optional grant. The
+    /// default preserves the legacy hook for explicit test/topology policies.
+    async fn authorize_request(&self, request: &DialRequest) -> Result<(), DialError> {
+        self.authorize(&request.service, request.source, request.destination)
+            .await
+    }
 }
 
-/// Authorizer that admits every dial whose service is handled.
+/// Fail-closed authorizer used by [`DialHost::new`].
+#[derive(Debug, Default)]
+pub struct DenyAllDials;
+
+#[async_trait]
+impl DialAuthorizer for DenyAllDials {}
+
+/// Explicit opt-in for tests and trusted embedded topologies. Never use this
+/// as the production agent authorizer: it admits every handled service.
 pub struct AllowAllDials;
 
 #[async_trait]
@@ -1166,7 +1285,9 @@ impl DialAuthorizer for AllowAllDials {
 pub struct IncomingDial {
     /// Dial identifier chosen by the source.
     pub dial_id: u64,
-    /// Authenticated source node of the dial.
+    /// Source identifier claimed by the dial request. This is not a
+    /// substitute for the credential/transport identity checked by the
+    /// authorizer before acceptance.
     pub source_node_id: Uuid,
     /// Requested service, guaranteed handled and authorized.
     pub service: String,
@@ -1197,25 +1318,28 @@ pub struct DialHost {
 }
 
 impl DialHost {
-    /// Build a host for `node_id` served by `handler`.
+    /// Build a host for `node_id` served by `handler`. Authorization denies
+    /// every dial until an explicit policy is installed with
+    /// [`Self::with_authorizer`].
     #[must_use]
     pub fn new(node_id: Uuid, handler: Arc<dyn DialHandler>) -> Self {
         Self {
             node_id,
-            authorizer: Arc::new(AllowAllDials),
+            authorizer: Arc::new(DenyAllDials),
             handler,
             request_timeout: DEFAULT_DIAL_REQUEST_TIMEOUT,
         }
     }
 
-    /// Override the accept-all default authorization.
+    /// Install an explicit authorization policy. The default denies every
+    /// dial; production hosts must verify a service-specific credential.
     #[must_use]
     pub fn with_authorizer(mut self, authorizer: Arc<dyn DialAuthorizer>) -> Self {
         self.authorizer = authorizer;
         self
     }
 
-    /// Override the budget for reading one inbound dial request.
+    /// Override the budget for reading and authorizing one inbound dial request.
     #[must_use]
     pub const fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -1293,11 +1417,15 @@ impl DialHost {
             .await;
             return;
         }
-        if let Err(error) = self
-            .authorizer
-            .authorize(&request.service, request.source, request.destination)
-            .await
-        {
+        let authorization = tokio::time::timeout(
+            self.request_timeout,
+            self.authorizer.authorize_request(&request),
+        )
+        .await;
+        if let Err(error) = match authorization {
+            Ok(result) => result,
+            Err(_) => Err(DialError::Timeout),
+        } {
             let code = match &error {
                 DialError::Refused { code, .. } => *code,
                 DialError::Timeout | DialError::Closed | DialError::Unavailable { .. } => {

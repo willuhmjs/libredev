@@ -388,3 +388,27 @@ async fn support_runs_offline_and_summarizes_in_table_mode() {
     assert!(out.contains("support bundle"), "out: {out}");
     assert!(out.contains("server: not configured"), "out: {out}");
 }
+
+#[tokio::test]
+async fn support_output_file_writes_a_bounded_zip_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("support.zip");
+    let env = Env::default().with("LIBREDEV_CONFIG_DIR", dir.path().to_str().unwrap());
+    let (code, out, err) = run(
+        &[
+            "support",
+            "--output-file",
+            output.to_str().unwrap(),
+            "-o",
+            "json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let summary: Value = serde_json::from_str(&out).expect("summary JSON");
+    assert_eq!(summary["output"], json!(output.display().to_string()));
+    let bytes = std::fs::read(output).expect("ZIP output");
+    assert!(bytes.starts_with(b"PK\x03\x04"), "not a ZIP archive");
+    assert!(bytes.len() <= 8 * 1024 * 1024, "archive exceeded its bound");
+}

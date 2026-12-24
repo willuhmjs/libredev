@@ -13,14 +13,18 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use libredev_crypto::ring::{FEATURE_TOKEN_HASH, KeyRing, decode_text};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use libredev_crypto::ring::{FEATURE_TOKEN_HASH, decode_text};
 use prometheus::{IntCounter, IntCounterVec, Opts, Registry};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::store::SELECT_TOKEN_HASH_SQL;
 use crate::authn::{
-    pg_store::{PgAuthStore, stored_sequence},
-    store::TokenRecord,
+    pg_store::{PgAuthStore, RehashOutcome, stored_sequence},
+    store::{AuthStore, NewToken, Role, StoreError, TokenRecord, UserRecord, UserStatus},
+    tokens::SharedTokenRing,
 };
 
 /// Successful durable re-hash writes: stale rows moved onto the signing
@@ -174,21 +178,79 @@ pub struct RotationMetricsSnapshot {
 pub struct MeteredAuthStore {
     inner: PgAuthStore,
     pool: PgPool,
-    ring: Arc<KeyRing>,
+    /// Live ring view for staleness decisions. Built from the boot ring
+    /// snapshot through [`Self::new`], or from the deployment's shared
+    /// handle through [`Self::new_shared`] so rotation/retirement move the
+    /// staleness baseline without a restart. Since the boot-compatibility
+    /// lane landed, the inner `PgAuthStore` is constructed through
+    /// [`PgAuthStore::new_shared`] on the SAME handle, so its verification
+    /// and sliding re-hash follow the live ring too (the boot/pg_store
+    /// handoff from `reports/token-key-rotation-security.md`, closed in
+    /// `reports/token-rotation-boot-compatibility.md`).
+    ring: Arc<SharedTokenRing>,
     metrics: Arc<RotationMetrics>,
 }
 
 impl MeteredAuthStore {
     /// Wrap the pool and ring the durable store would have been built with.
+    /// The staleness baseline is frozen at `ring` — assemblies that adopt
+    /// rotation live use [`Self::new_shared`] with the deployment
+    /// [`SharedTokenRing`] instead.
     #[must_use]
-    pub fn new(pool: PgPool, ring: Arc<KeyRing>, metrics: Arc<RotationMetrics>) -> Self {
-        let inner = PgAuthStore::new(pool.clone(), Arc::clone(&ring));
+    pub fn new(
+        pool: PgPool,
+        ring: Arc<libredev_crypto::ring::KeyRing>,
+        metrics: Arc<RotationMetrics>,
+    ) -> Self {
+        Self::from_shared(
+            pool,
+            SharedTokenRing::new(Arc::unwrap_or_clone(ring)),
+            metrics,
+        )
+    }
+
+    /// Live-ring construction: staleness is judged against the shared
+    /// handle on every verification, so the decorator's counters follow
+    /// rotation and retirement as they land.
+    #[must_use]
+    pub fn new_shared(
+        pool: PgPool,
+        ring: Arc<SharedTokenRing>,
+        metrics: Arc<RotationMetrics>,
+    ) -> Self {
+        Self::from_shared(pool, ring, metrics)
+    }
+
+    fn from_shared(
+        pool: PgPool,
+        ring: Arc<SharedTokenRing>,
+        metrics: Arc<RotationMetrics>,
+    ) -> Self {
+        // Live-ring inner store: verification and the sliding re-hash read
+        // through the SAME shared handle, so a rotated-in sequence verifies
+        // and a retired sequence stops verifying without reconstruction.
+        let inner = PgAuthStore::new_shared(pool.clone(), Arc::clone(&ring));
         Self {
             inner,
             pool,
             ring,
             metrics,
         }
+    }
+
+    /// Feed the inner store's verification outcomes to `observer` (boot
+    /// wires `RotationMetrics::observe`, spec 35 section 3.3): the session
+    /// middleware verifies through the concrete `PgAuthStore` reached via
+    /// [`AuthStore::as_any`], so this passthrough is what keeps the re-hash
+    /// counters flowing on the hot path through the decorator.
+    #[must_use]
+    pub fn with_rehash_observer(
+        mut self,
+        observer: impl Fn(RehashOutcome) + Send + Sync + 'static,
+    ) -> Self {
+        self.inner = PgAuthStore::new_shared(self.pool.clone(), Arc::clone(&self.ring))
+            .with_rehash_observer(observer);
+        self
     }
 
     /// The shared metrics handle, for installing into a
@@ -230,6 +292,7 @@ impl MeteredAuthStore {
             return false;
         };
         self.ring
+            .snapshot()
             .active_entry(FEATURE_TOKEN_HASH, now)
             .is_some_and(|entry| entry.sequence() != stored)
     }
@@ -261,6 +324,158 @@ impl std::ops::Deref for MeteredAuthStore {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+/// The decorator exposes the full [`AuthStore`] surface so boot can install
+/// it as the durable [`StoreHandle`](crate::authn::store::StoreHandle):
+/// every method rides the inner [`PgAuthStore`] unchanged — the decorator
+/// only adds ring observation at typed call sites.
+///
+/// [`Self::as_any`] deliberately forwards to the inner store (rather than
+/// returning `self`, the plain implementor rule): the session middleware's
+/// re-hash verification path
+/// ([`crate::authn::middleware::require_session`]) downcasts the store
+/// handle to `PgAuthStore`, and forwarding keeps sliding re-hash plus its
+/// re-hash observer firing through the decorator exactly as they did with
+/// the bare store.
+#[async_trait]
+#[allow(clippy::missing_errors_doc)]
+impl AuthStore for MeteredAuthStore {
+    fn as_any(&self) -> &dyn std::any::Any {
+        &self.inner
+    }
+
+    async fn count_users(&self) -> Result<u64, StoreError> {
+        AuthStore::count_users(&self.inner).await
+    }
+
+    async fn create_user(
+        &self,
+        email: &str,
+        username: &str,
+        hashed_password: &str,
+        role: Role,
+    ) -> Result<UserRecord, StoreError> {
+        AuthStore::create_user(&self.inner, email, username, hashed_password, role).await
+    }
+
+    async fn create_service_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        role: Role,
+        status: UserStatus,
+    ) -> Result<UserRecord, StoreError> {
+        AuthStore::create_service_account(&self.inner, id, username, role, status).await
+    }
+
+    async fn create_first_owner(
+        &self,
+        email: &str,
+        username: &str,
+        hashed_password: &str,
+    ) -> Result<UserRecord, StoreError> {
+        AuthStore::create_first_owner(&self.inner, email, username, hashed_password).await
+    }
+
+    async fn find_user_by_email(&self, email: &str) -> Result<Option<UserRecord>, StoreError> {
+        AuthStore::find_user_by_email(&self.inner, email).await
+    }
+
+    async fn find_user_by_id(&self, id: Uuid) -> Result<Option<UserRecord>, StoreError> {
+        AuthStore::find_user_by_id(&self.inner, id).await
+    }
+
+    async fn find_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserRecord>, StoreError> {
+        AuthStore::find_user_by_username(&self.inner, username).await
+    }
+
+    async fn reactivate_user(&self, user_id: Uuid) -> Result<(), StoreError> {
+        AuthStore::reactivate_user(&self.inner, user_id).await
+    }
+
+    async fn mark_user_seen(
+        &self,
+        user_id: Uuid,
+        seen_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        AuthStore::mark_user_seen(&self.inner, user_id, seen_at).await
+    }
+
+    async fn set_user_status(&self, user_id: Uuid, status: UserStatus) -> Result<(), StoreError> {
+        AuthStore::set_user_status(&self.inner, user_id, status).await
+    }
+
+    async fn delete_user(&self, user_id: Uuid) -> Result<(), StoreError> {
+        AuthStore::delete_user(&self.inner, user_id).await
+    }
+
+    async fn set_password(&self, user_id: Uuid, hashed_password: &str) -> Result<(), StoreError> {
+        AuthStore::set_password(&self.inner, user_id, hashed_password).await
+    }
+
+    async fn set_one_time_passcode(
+        &self,
+        user_id: Uuid,
+        hashed_otp: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        AuthStore::set_one_time_passcode(&self.inner, user_id, hashed_otp, expires_at).await
+    }
+
+    async fn consume_one_time_passcode(
+        &self,
+        user_id: Uuid,
+        expected_hashed_otp: &str,
+        hashed_password: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        AuthStore::consume_one_time_passcode(
+            &self.inner,
+            user_id,
+            expected_hashed_otp,
+            hashed_password,
+            now,
+        )
+        .await
+    }
+
+    async fn create_token(&self, id: &str, row: NewToken) -> Result<TokenRecord, StoreError> {
+        AuthStore::create_token(&self.inner, id, row).await
+    }
+
+    async fn find_token_by_id(&self, id: &str) -> Result<Option<TokenRecord>, StoreError> {
+        AuthStore::find_token_by_id(&self.inner, id).await
+    }
+
+    async fn touch_token(
+        &self,
+        id: &str,
+        last_used_at: Option<DateTime<Utc>>,
+        last_used_ip: Option<String>,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(), StoreError> {
+        AuthStore::touch_token(&self.inner, id, last_used_at, last_used_ip, expires_at).await
+    }
+
+    async fn revoke_token(&self, id: &str) -> Result<(), StoreError> {
+        AuthStore::revoke_token(&self.inner, id).await
+    }
+
+    async fn revoke_all_for_user(&self, user_id: Uuid) -> Result<u64, StoreError> {
+        AuthStore::revoke_all_for_user(&self.inner, user_id).await
+    }
+
+    async fn list_tokens_for_user(&self, user_id: Uuid) -> Result<Vec<TokenRecord>, StoreError> {
+        AuthStore::list_tokens_for_user(&self.inner, user_id).await
+    }
+
+    async fn list_all_tokens(&self) -> Result<Vec<TokenRecord>, StoreError> {
+        AuthStore::list_all_tokens(&self.inner).await
     }
 }
 

@@ -12,6 +12,8 @@
 //! prefixed cookies carry no `Domain=`. The double-submit CSRF guard is
 //! exercised at the mounted surface for the cookie-only and bearer paths.
 
+use std::time::Duration;
+
 use axum::{
     Router,
     body::Body,
@@ -42,6 +44,19 @@ fn app() -> Router {
     base_router(AppState::new(config))
 }
 
+fn app_with_hsts(lifetime: Duration, options: &[&str]) -> Router {
+    let mut config = libredev_config::Deployment::default();
+    config.tls = Some(libredev_config::TlsConfig {
+        strict_transport_security: lifetime,
+        strict_transport_security_options: options
+            .iter()
+            .map(|option| (*option).to_owned())
+            .collect(),
+        ..libredev_config::TlsConfig::default()
+    });
+    base_router(AppState::new(config))
+}
+
 async fn send(
     app: &Router,
     method: Method,
@@ -49,16 +64,44 @@ async fn send(
     body: Option<Value>,
     headers: &[(&str, String)],
 ) -> Response {
+    send_with_transport(app, method, uri, body, headers, false).await
+}
+
+async fn send_https(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, String)],
+) -> Response {
+    send_with_transport(app, method, uri, body, headers, true).await
+}
+
+async fn send_with_transport(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, String)],
+    https: bool,
+) -> Response {
     let mut builder = Request::builder().method(method).uri(uri);
     for (name, value) in headers {
         builder = builder.header(*name, value.as_str());
     }
-    let request = builder
+    let mut request = builder
         .body(match body {
             Some(value) => Body::from(value.to_string()),
             None => Body::empty(),
         })
         .expect("request");
+    if https {
+        // Stand in for the transport's post-handshake extension. This is not
+        // a request header and cannot be spoofed through the HTTP surface.
+        request
+            .extensions_mut()
+            .insert(security_headers::HttpsRequest);
+    }
     app.clone().oneshot(request).await.expect("response")
 }
 
@@ -113,6 +156,11 @@ fn assert_security_headers(response: &Response, context: &str) {
         "CORS must stay closed by default on {context} (spec 17 section 2.7)"
     );
     for owned in SECURITY_HEADERS {
+        // HSTS is conditional on both a nonzero policy and proven HTTPS; the
+        // dedicated cases below assert that gate explicitly.
+        if *owned == "strict-transport-security" {
+            continue;
+        }
         assert!(headers.contains_key(*owned), "{owned} missing on {context}");
     }
 }
@@ -329,18 +377,64 @@ fn redirect_shapes_would_carry_the_same_headers() {
 }
 
 #[tokio::test]
-async fn hsts_is_absent_until_a_tls_aware_flag_lands() {
-    // Characterization, not blessing. Spec 17 section 2.7 lists an opt-in
-    // `--strict-transport-security` flag; nothing in the tree renders it and
-    // the header middleware must not emit STS unconditionally (RFC 6797
-    // restricts it to HTTPS responses). FINDING(HSTS): wire an
-    // operator-configured, TLS-gated STS header in the serving layer.
-    let response = send(&app(), Method::GET, "/healthz", None, &[]).await;
+async fn hsts_zero_lifetime_disables_projection_even_with_options() {
+    let app = app_with_hsts(Duration::ZERO, &["includeSubDomains", "preload"]);
+    let response = send_https(&app, Method::GET, "/healthz", None, &[]).await;
     assert!(
-        !response.headers().contains_key("strict-transport-security"),
-        "STS must stay TLS-gated; unconditional emission would be wrong on \
-         plain HTTP and this test must be replaced by a conditional gate"
+        !response
+            .headers()
+            .contains_key(header::STRICT_TRANSPORT_SECURITY),
+        "options must not make HSTS active when lifetime is zero"
     );
+    assert_security_headers(&response, "zero-lifetime HTTPS response");
+}
+
+#[tokio::test]
+async fn hsts_nonzero_lifetime_is_https_only_and_coexists_with_fixed_headers() {
+    let app = app_with_hsts(
+        Duration::from_secs(31_536_000),
+        &["includeSubDomains", "preload"],
+    );
+    let https = send_https(&app, Method::GET, "/healthz", None, &[]).await;
+    assert_eq!(
+        https
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .and_then(|value| value.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains; preload")
+    );
+    assert_security_headers(&https, "nonzero-lifetime HTTPS response");
+
+    // A client-supplied proto header is not transport proof. The ordinary
+    // plain-HTTP request must not acquire HSTS, even with the same policy.
+    let plain = send(
+        &app,
+        Method::GET,
+        "/healthz",
+        None,
+        &[("x-forwarded-proto", "https".to_owned())],
+    )
+    .await;
+    assert!(
+        !plain
+            .headers()
+            .contains_key(header::STRICT_TRANSPORT_SECURITY),
+        "plain HTTP and spoofed proto headers must not emit HSTS"
+    );
+    assert_security_headers(&plain, "plain-HTTP response with spoofed proto");
+}
+
+#[tokio::test]
+async fn invalid_hsts_options_fail_closed_at_router_assembly() {
+    let app = app_with_hsts(Duration::from_secs(60), &["max-age=60"]);
+    let response = send_https(&app, Method::GET, "/healthz", None, &[]).await;
+    assert!(
+        !response
+            .headers()
+            .contains_key(header::STRICT_TRANSPORT_SECURITY),
+        "an unsupported option must not produce a partial HSTS policy"
+    );
+    assert_security_headers(&response, "invalid-HSTS HTTPS response");
 }
 
 /// Parse one `Set-Cookie` string into `(name/value, attribute set)`.

@@ -9,13 +9,90 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use libredev_agent_api::{
-    Ack, AppHealthRequest, CloseRequest, ConnectionEventsRequest, HeartbeatRequest,
-    HeartbeatResponse, HelloRequest, HelloResponse, LifecycleRequest, LifecycleResponse,
-    LogBatchRequest, LogBatchResponse, LogSource, LogSourcesResponse, Manifest, MetadataRequest,
-    ScriptTimingsRequest, SecretsAckRequest, StartupRequest, StatsRequest, StatsResponse,
+    Ack, AppHealthRequest, AppStatusRequest, CloseRequest, ConnectionEventsRequest,
+    DotfilesStateRequest, DotfilesStateResponse, FirewallLogsRequest, FirewallRulesResponse,
+    HeartbeatRequest, HeartbeatResponse, HelloRequest, HelloResponse, LifecycleRequest,
+    LifecycleResponse, ListeningPortsRequest, LogBatchRequest, LogBatchResponse, LogSource,
+    LogSourcesResponse, Manifest, MetadataRequest, ScriptTimingsRequest, SecretsAckRequest,
+    StartupRequest, StatsRequest, StatsResponse,
 };
+use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, ApiError>;
+
+/// Agent-scoped external Git credential result.
+///
+/// Exactly one of `access_token` and `login_url` is present. The login URL is
+/// a local, sanitized authorization path for the workspace owner; it is not a
+/// provider URL containing OAuth state. Debug output redacts both credential
+/// fields so diagnostics cannot accidentally print a token or a credential-
+/// bearing URL.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExternalAuthResponse {
+    pub provider_id: String,
+    pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub optional: bool,
+}
+
+impl Default for ExternalAuthResponse {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            authenticated: false,
+            access_token: None,
+            login_url: None,
+            expires_at: None,
+            optional: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for ExternalAuthResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExternalAuthResponse")
+            .field("provider_id", &self.provider_id)
+            .field("authenticated", &self.authenticated)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("login_url", &self.login_url.as_ref().map(|_| "<redacted>"))
+            .field("expires_at", &self.expires_at)
+            .field("optional", &self.optional)
+            .finish()
+    }
+}
+
+/// Agent-scoped Git SSH keypair. The private half is required on the wire for
+/// the agent-only route, but is redacted from every Debug representation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitSshKeyResponse {
+    pub public_key: String,
+    pub private_key: String,
+}
+
+impl std::fmt::Debug for GitSshKeyResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GitSshKeyResponse")
+            .field("public_key", &self.public_key)
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Descriptive aliases for callers that prefer agent-qualified DTO names.
+pub type AgentExternalAuthResponse = ExternalAuthResponse;
+pub type AgentGitSshKey = GitSshKeyResponse;
 
 /// Total budget for one HTTP request, including reading its response body.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,6 +143,73 @@ pub trait AgentApi: Send + Sync {
     async fn script_timings(&self, req: ScriptTimingsRequest) -> Result<Ack>;
     async fn metadata(&self, req: MetadataRequest) -> Result<Ack>;
     async fn app_health(&self, req: AppHealthRequest) -> Result<Ack>;
+    /// Report one app status transition (`POST /app-status`). The server
+    /// answers `204 No Content`; success is acknowledged with a synthetic
+    /// [`Ack`]. Defaulted so older test doubles stay compiling;
+    /// [`HttpAgentApi`] answers for real.
+    async fn app_status(&self, _req: AppStatusRequest) -> Result<Ack> {
+        Err(ApiError::Transport(
+            "agent API does not implement app status reports".to_owned(),
+        ))
+    }
+    /// Retrieve the workspace owner's credential for a provider declared by
+    /// this agent's exact build. The Git URL is only used for the server's
+    /// existing provider-host policy; the server derives owner and build from
+    /// the authenticated agent, never from this argument.
+    ///
+    /// The default keeps older test doubles source-compatible. Production
+    /// implementations must return an honest error rather than a fabricated
+    /// credential.
+    async fn external_auth(
+        &self,
+        _provider_id: &str,
+        _git_url: &str,
+    ) -> Result<ExternalAuthResponse> {
+        Err(ApiError::Transport(
+            "agent API does not implement external Git credentials".to_owned(),
+        ))
+    }
+    /// Retrieve the workspace owner's current Git SSH keypair through the
+    /// agent-only route. The default keeps older test doubles compiling.
+    async fn git_ssh_key(&self) -> Result<GitSshKeyResponse> {
+        Err(ApiError::Transport(
+            "agent API does not implement Git SSH credentials".to_owned(),
+        ))
+    }
+    /// Report this agent's scanned TCP loopback listener ports. Defaulted so
+    /// mocks stay compiling; [`HttpAgentApi`] answers for real.
+    async fn listening_ports(&self, _req: ListeningPortsRequest) -> Result<Ack> {
+        Err(ApiError::Transport(
+            "agent API does not implement listening-port reports".to_owned(),
+        ))
+    }
+    /// Project the workspace CLI's dotfiles lifecycle state file
+    /// (`POST /dotfiles-state`). The server derives the projected owner from
+    /// this agent's credential, never from the body. Defaulted so older test
+    /// doubles stay compiling; [`HttpAgentApi`] answers for real.
+    async fn report_dotfiles_state(
+        &self,
+        _req: DotfilesStateRequest,
+    ) -> Result<DotfilesStateResponse> {
+        Err(ApiError::Transport(
+            "agent API does not implement dotfiles state reports".to_owned(),
+        ))
+    }
+    /// Pull the organization's currently published firewall policy. The
+    /// default keeps older test doubles and API implementations compiling;
+    /// production implementations must answer or return an honest error.
+    async fn firewall_rules(&self) -> Result<FirewallRulesResponse> {
+        Err(ApiError::Transport(
+            "agent API does not implement firewall policy pulls".to_owned(),
+        ))
+    }
+    /// Report one bounded batch of firewall decisions. Unacknowledged batches
+    /// must be retried by the caller with the same per-session sequences.
+    async fn report_firewall_logs(&self, _req: FirewallLogsRequest) -> Result<Ack> {
+        Err(ApiError::Transport(
+            "agent API does not implement firewall decision reports".to_owned(),
+        ))
+    }
     async fn stats(&self, req: StatsRequest) -> Result<StatsResponse>;
     async fn connections(&self, req: ConnectionEventsRequest) -> Result<Ack>;
     async fn secrets_ack(&self, req: SecretsAckRequest) -> Result<Ack>;
@@ -141,6 +285,55 @@ impl HttpAgentApi {
         resp.json::<T>()
             .await
             .map_err(|e| ApiError::Decode(e.to_string()))
+    }
+
+    /// Credential responses need a stricter error boundary than ordinary
+    /// JSON reports. In particular, never include a response body or reqwest
+    /// URL in an error: a proxy can reflect request material, and repository
+    /// URLs are caller-controlled. The status is useful without any secret.
+    async fn send_credential_json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| ApiError::Transport("agent credential request failed".to_owned()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                message: "agent credential request failed".to_owned(),
+            });
+        }
+        let body = resp.bytes().await.map_err(|_| {
+            ApiError::Decode("agent credential response could not be read".to_owned())
+        })?;
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::Decode("agent credential response was invalid".to_owned()))
+    }
+
+    /// Success responses that carry no body (the app-status endpoint answers
+    /// `204 No Content`): any `2xx` acknowledges the report, so there is
+    /// nothing to decode. Epoch-conflict and error handling match
+    /// [`Self::send_json`] because the report travels on the same epoch.
+    async fn send_nocontent(&self, req: reqwest::RequestBuilder) -> Result<Ack> {
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            return Err(ApiError::StaleEpoch);
+        }
+        if !status.is_success() {
+            let message = resp.text().await.unwrap_or_default();
+            return Err(ApiError::Http {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        Ok(Ack::ok())
     }
 
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -231,6 +424,66 @@ impl AgentApi for HttpAgentApi {
         self.send_json(r).await
     }
 
+    async fn app_status(&self, req: AppStatusRequest) -> Result<Ack> {
+        let r = self
+            .auth(self.client.post(self.url("/api/v1/agent/app-status")))
+            .json(&req);
+        self.send_nocontent(r).await
+    }
+
+    async fn external_auth(
+        &self,
+        provider_id: &str,
+        git_url: &str,
+    ) -> Result<ExternalAuthResponse> {
+        if !valid_provider_id(provider_id) {
+            return Err(ApiError::Decode(
+                "invalid external Git provider id".to_owned(),
+            ));
+        }
+        // The URL travels in a JSON body, not a query string. This keeps
+        // repository credentials out of request URLs and proxy logs. The
+        // server rejects userinfo and enforces its provider host policy.
+        let body = serde_json::json!({ "url": git_url });
+        let path = format!("/api/v1/agent/external-auth/{provider_id}");
+        let r = self.auth(self.client.post(self.url(&path))).json(&body);
+        self.send_credential_json(r).await
+    }
+
+    async fn git_ssh_key(&self) -> Result<GitSshKeyResponse> {
+        let r = self.auth(self.client.get(self.url("/api/v1/agent/gitsshkey")));
+        self.send_credential_json(r).await
+    }
+
+    async fn listening_ports(&self, req: ListeningPortsRequest) -> Result<Ack> {
+        let r = self
+            .auth(self.client.post(self.url("/api/v1/agent/listening-ports")))
+            .json(&req);
+        self.send_json(r).await
+    }
+
+    async fn report_dotfiles_state(
+        &self,
+        req: DotfilesStateRequest,
+    ) -> Result<DotfilesStateResponse> {
+        let r = self
+            .auth(self.client.post(self.url("/api/v1/agent/dotfiles-state")))
+            .json(&req);
+        self.send_json(r).await
+    }
+
+    async fn firewall_rules(&self) -> Result<FirewallRulesResponse> {
+        let r = self.auth(self.client.get(self.url("/api/v1/agent/firewall/rules")));
+        self.send_json(r).await
+    }
+
+    async fn report_firewall_logs(&self, req: FirewallLogsRequest) -> Result<Ack> {
+        let r = self
+            .auth(self.client.post(self.url("/api/v1/agent/firewall/logs")))
+            .json(&req);
+        self.send_json(r).await
+    }
+
     async fn stats(&self, req: StatsRequest) -> Result<StatsResponse> {
         let r = self
             .auth(self.client.post(self.url("/api/v1/agent/stats")))
@@ -260,6 +513,16 @@ impl AgentApi for HttpAgentApi {
     }
 }
 
+fn valid_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +530,45 @@ mod tests {
 
     const OLD_TOKEN: &str = "ldv_ag_aaaaaaaaaaaa_q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s";
     const NEW_TOKEN: &str = "ldv_ag_cccccccccccc_zc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc0";
+
+    async fn one_response(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 2048];
+            loop {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0, "client closed before completing request");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= header_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (format!("http://{address}"), server)
+    }
 
     #[tokio::test]
     async fn replacement_token_is_used_by_the_next_http_request() {
@@ -319,5 +621,88 @@ mod tests {
         assert!(authorization[0].contains(OLD_TOKEN));
         assert!(authorization[1].contains(NEW_TOKEN));
         assert!(!authorization[1].contains(OLD_TOKEN));
+    }
+
+    #[tokio::test]
+    async fn external_auth_uses_a_json_body_and_redacts_the_response() {
+        let (base, server) = one_response(
+            "200 OK",
+            r#"{"provider_id":"github","authenticated":true,"access_token":"token-canary","optional":false}"#,
+        )
+        .await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let response = api
+            .external_auth("github", "https://github.com/owner/repo.git")
+            .await
+            .unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/v1/agent/external-auth/github "));
+        assert!(request.contains("\"url\":\"https://github.com/owner/repo.git\""));
+        assert!(!request.contains("owner_id"));
+        assert!(!format!("{response:?}").contains("token-canary"));
+    }
+
+    #[tokio::test]
+    async fn git_ssh_key_uses_the_existing_agent_route_and_redacts_the_key() {
+        let (base, server) = one_response(
+            "200 OK",
+            r#"{"public_key":"ssh-ed25519 public","private_key":"private-key-canary"}"#,
+        )
+        .await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let response = api.git_ssh_key().await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /api/v1/agent/gitsshkey "));
+        assert_eq!(response.private_key, "private-key-canary");
+        assert!(!format!("{response:?}").contains("private-key-canary"));
+    }
+
+    #[tokio::test]
+    async fn credential_errors_do_not_reflect_response_bodies() {
+        let (base, server) = one_response("401 Unauthorized", "token-canary").await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let error = api
+            .external_auth("github", "https://github.com/owner/repo.git")
+            .await
+            .unwrap_err();
+        let rendered = format!("{error:?} {error}");
+        assert!(!rendered.contains("token-canary"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_status_posts_transition_and_returns_synthetic_ack() {
+        let (base, server) = one_response("204 No Content", "").await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let ack = api
+            .app_status(libredev_agent_api::AppStatusRequest {
+                app_id: "0a9ebe6a-466d-4d6e-a9f8-3f0f2a6d1f2a".to_owned(),
+                state: libredev_agent_api::AppStatusState::Complete,
+                message: String::new(),
+                uri: None,
+            })
+            .await
+            .expect("acknowledged");
+        assert!(ack.ok);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/v1/agent/app-status "));
+        assert!(request.contains("\"state\":\"complete\""));
+    }
+
+    #[tokio::test]
+    async fn app_status_maps_conflict_to_stale_epoch() {
+        let (base, server) = one_response("409 Conflict", "stale_epoch").await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let error = api
+            .app_status(libredev_agent_api::AppStatusRequest {
+                app_id: "x".to_owned(),
+                state: libredev_agent_api::AppStatusState::Working,
+                message: String::new(),
+                uri: None,
+            })
+            .await
+            .expect_err("stale epoch");
+        assert!(error.is_stale_epoch());
+        server.await.unwrap();
     }
 }

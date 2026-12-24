@@ -2,33 +2,49 @@
 	import { createQuery } from '@tanstack/svelte-query';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/stores';
+	import type { User } from '$lib/api/types.gen';
 	import { meQueryOptions } from '$lib/api/queries/auth';
-	import { groupsQueryOptions } from '$lib/api/queries/directories';
+	import { groupMembersQueryOptions, groupsQueryOptions } from '$lib/api/queries/directories';
 	import Card from '$lib/components/ui/card.svelte';
 	import EmptyState from '$lib/components/empty-state.svelte';
+	import QueryState from '$lib/components/query-state.svelte';
+	import { useOrganizationContext } from '$lib/organization-context.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
-	import { formatDurationMs } from '$lib/status';
 
 	const me = createQuery(() => meQueryOptions());
-	const organizationId = $derived(me.data?.organization_ids[0]);
+	const context = useOrganizationContext(me.data);
+	const organizationId = $derived(context.organization?.id || context.organizationId || undefined);
 	const groups = reactiveQuery(() => groupsQueryOptions(organizationId));
 	const name = $derived($page.params.name ?? '');
 	const groupList = $derived(groups.data ?? []);
 	const group = $derived(
 		groupList.find((item) => item.name === name || item.display_name === name)
 	);
+	const members = reactiveQuery(() => groupMembersQueryOptions(group?.organization_id, group?.id));
+	const memberRows = $derived(members.data ?? []);
+
+	function userLabel(user: User): string {
+		return user.username || user.name || user.email || user.id;
+	}
 </script>
 
 {#if group}
 	<div class="mb-6 flex flex-wrap items-center justify-between gap-4">
-		<div>
-			<h1 class="text-content text-lg font-semibold">{group.display_name || group.name}</h1>
-			<p class="text-content-muted text-sm">Group details and membership</p>
+		<div class="flex items-center gap-3">
+			{#if group.avatar_url}
+				<img src={group.avatar_url} alt="" class="size-10 rounded-md object-cover" />
+			{/if}
+			<div>
+				<h1 class="text-content text-lg font-semibold">{group.display_name || group.name}</h1>
+				<p class="text-content-muted text-sm">Group details and membership</p>
+			</div>
 		</div>
 		<a
 			class="text-action text-sm hover:underline"
-			href={resolve('/(app)/groups/[name]/settings', { name: group.name })}>Group settings</a
+			href={resolve('/(app)/groups/[name]/settings', { name: group.name })}
 		>
+			Group settings
+		</a>
 	</div>
 	{#if groups.isError}
 		<p class="mb-4 text-sm text-[var(--ld-danger)]" role="alert">
@@ -42,25 +58,71 @@
 				<dd>{group.name}</dd>
 			</div>
 			<div class="flex justify-between gap-4">
+				<dt class="text-content-muted">Display name</dt>
+				<dd>{group.display_name || 'Not provided'}</dd>
+			</div>
+			<div class="flex justify-between gap-4">
 				<dt class="text-content-muted">Members</dt>
 				<dd>{group.members_count}</dd>
 			</div>
 			<div class="flex justify-between gap-4">
-				<dt class="text-content-muted">Quota allowance</dt>
-				<dd>{formatDurationMs(group.quota_allowance_ms) ?? 'None'}</dd>
+				<dt class="text-content-muted">Credit allowance/day</dt>
+				<dd>
+					{group.quota_allowance_credits === null
+						? 'Not configured'
+						: `${group.quota_allowance_credits} credits/day`}
+				</dd>
+			</div>
+			<div class="flex justify-between gap-4">
+				<dt class="text-content-muted">Source</dt>
+				<dd>{group.source}</dd>
 			</div>
 			<div class="flex justify-between gap-4">
 				<dt class="text-content-muted">Group id</dt>
-				<dd class="font-code max-w-64 truncate text-xs">{group.id}</dd>
+				<dd class="font-code max-w-64 truncate text-xs" title={group.id}>{group.id}</dd>
 			</div>
 		</dl>
 	</Card>
-	<div class="mt-5">
-		<EmptyState
-			title="Members unavailable"
-			description="A group-members query factory is required. Membership has not been changed."
-		/>
-	</div>
+
+	<section class="mt-5" aria-labelledby="group-members-heading">
+		<div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+			<div>
+				<h2 id="group-members-heading" class="text-content text-sm font-semibold">Members</h2>
+				<p class="text-content-muted text-xs">Live users in this group.</p>
+			</div>
+			<a
+				class="text-action text-sm hover:underline"
+				href={resolve('/(app)/groups/[name]/settings', { name: group.name })}
+			>
+				Manage members
+			</a>
+		</div>
+		<QueryState
+			pending={members.isPending}
+			error={members.error}
+			hasData={Boolean(members.data)}
+			empty={memberRows.length === 0}
+			loadingText="Loading members…"
+			errorTitle="Members unavailable"
+			errorDescription="Your role may not allow reading this group's members."
+			emptyTitle="No members"
+			emptyDescription="This group has no members yet. Add members from Group settings."
+		>
+			<ul class="divide-line border-line divide-y rounded-md border">
+				{#each memberRows as user (user.id)}
+					<li class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+						<div>
+							<p class="text-content text-sm font-medium">{userLabel(user)}</p>
+							{#if user.name || user.email}
+								<p class="text-content-muted text-xs">{user.name || user.email}</p>
+							{/if}
+						</div>
+						<span class="text-content-muted font-code text-xs">{user.id}</span>
+					</li>
+				{/each}
+			</ul>
+		</QueryState>
+	</section>
 {:else if me.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading account…</p>
 {:else if me.isError}
@@ -71,7 +133,7 @@
 {:else if !organizationId}
 	<EmptyState
 		title="No organization"
-		description="Your account does not report an organization for group lookup."
+		description="Your account does not belong to an organization you can read, and no readable organization could be resolved for group lookup."
 	/>
 {:else if groups.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading group…</p>
@@ -81,10 +143,13 @@
 		description={groups.error?.message ?? 'Could not load groups.'}
 	/>
 {:else if groupList.length === 0}
-	<EmptyState title="No groups" description="This organization has no groups." />
+	<EmptyState
+		title="No groups"
+		description="The selected organization has no groups. Use the organization switcher to view another organization."
+	/>
 {:else}
 	<EmptyState
 		title="Group not in loaded results"
-		description="No group in this organization matched this name. It may have been deleted, or your account may not have read access to it."
+		description="No group in the selected organization matched this name. It may have been deleted, live in another organization, or your account may not have read access to it."
 	/>
 {/if}

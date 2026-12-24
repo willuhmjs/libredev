@@ -57,10 +57,39 @@
             "agent_id": "ldv_ag_dev",
             "slug": "code",
             "display_name": "code-server",
-            "url": "http://127.0.0.1:19999",
+            "url": "http://127.0.0.1:19999/?folder=/home/coder",
             "external": false,
+            "subdomain": true,
             "share": "owner",
-            "order": 1
+            "order": 1,
+            "group": "editors",
+            "tooltip": "Open code-server",
+            "hidden": false,
+            "open_in": "slim-window",
+            "healthcheck": [
+              {
+                "interval": "30s",
+                "threshold": 3,
+                "path": "/healthz",
+                "http_headers": {
+                  "X-Health": "probe"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "address": "libredev_app.port_app",
+          "mode": "managed",
+          "type": "libredev_app",
+          "name": "port_app",
+          "provider_name": "registry.opentofu.org/libredev/libredev",
+          "values": {
+            "agent_id": "ldv_ag_dev",
+            "slug": "8080",
+            "url": "http://127.0.0.1:8080/api",
+            "subdomain": true,
+            "share": "authenticated"
           }
         },
         {
@@ -99,7 +128,7 @@
           "provider_name": "registry.opentofu.org/libredev/libredev",
           "values": {
             "resource_id": "docker_container.dev",
-            "daily_cost": 0.25,
+            "daily_cost": 1.0,
             "item": [
               {
                 "key": "cpu",

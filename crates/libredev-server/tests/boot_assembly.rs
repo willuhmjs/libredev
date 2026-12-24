@@ -4,6 +4,8 @@
 //! The mesh and MFA lane blockers recorded when this gate was written have
 //! landed; the boot wave re-verified it end to end.
 
+use std::time::Duration;
+
 use axum::{
     Router,
     body::Body,
@@ -54,10 +56,22 @@ async fn assemble_migrates_wires_services_and_serves_probes() {
     );
     assert!(state.mfa.is_some(), "the passkey/MFA surface is mounted");
 
-    // Spec 08 gate honored: mesh enabled means a wired coordinator.
+    // Spec 08 gate honored: mesh enabled means a wired coordinator. Under
+    // the HA boot shape the coordinator installs asynchronously when this
+    // replica wins the mesh-coordinator election (boot::build_mesh starts
+    // `MeshService::pending` and the leader task swaps it in), so wait for
+    // the election instead of asserting synchronously.
+    let mut wired = false;
+    for _ in 0..300 {
+        if state.mesh_service.is_wired() {
+            wired = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(
-        state.mesh_service.is_wired(),
-        "mesh.enable=true must connect the coordinator"
+        wired,
+        "mesh.enable=true must connect the coordinator (via the mesh-coordinator election)"
     );
 
     // Spec 35 determinism: a second boot with the same root key verifies the
@@ -118,8 +132,52 @@ async fn assemble_migrates_wires_services_and_serves_probes() {
     drop(db);
 }
 
+#[tokio::test]
+async fn audit_retention_registration_follows_configuration() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (db, pool) = fresh_db(&pg, "bootassembly_retention").await;
+    let mut enabled = Deployment {
+        secret_key: Some(SecretKey::parse(&"ab".repeat(32)).expect("root key")),
+        ..Deployment::default()
+    };
+    enabled.postgres.url = Some(SecretString::new(db.url.clone()));
+    let mut disabled = enabled.clone();
+    disabled.retention.audit_logs = Duration::ZERO;
+    disabled.retention.connection_logs = Duration::ZERO;
+
+    let mut enabled_assembly = boot::assemble(enabled, pool.clone())
+        .await
+        .expect("assemble with audit retention");
+    let enabled_count = enabled_assembly.sweeper_count();
+    enabled_assembly.abort_sweepers();
+
+    let mut disabled_assembly = boot::assemble(disabled, pool.clone())
+        .await
+        .expect("assemble with retention disabled");
+    let disabled_count = disabled_assembly.sweeper_count();
+    disabled_assembly.abort_sweepers();
+
+    assert_eq!(
+        enabled_count,
+        disabled_count + 1,
+        "only the enabled retention configuration registers AuditPurger"
+    );
+
+    drop(db);
+}
+
 async fn fresh_db(pg: &TestPg, tag: &str) -> (FreshDb, sqlx::PgPool) {
     let db = pg.fresh_db(tag).await.expect("fresh database");
-    let pool = db.pool().await.expect("pool for fresh database");
+    // A booted assembly keeps its pg LISTEN connections (realtime hub,
+    // role-cache epoch, shared peer store, dial-key rotation) for its whole
+    // lifetime, and the mesh-coordinator election detaches one dedicated
+    // lock backend. `FreshDb::pool`'s 5 connections cannot host even one
+    // assembly, let alone the two a test may boot side by side, so the boot
+    // gate builds its own generously sized pool.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(24)
+        .connect(&db.url)
+        .await
+        .expect("pool for fresh database");
     (db, pool)
 }

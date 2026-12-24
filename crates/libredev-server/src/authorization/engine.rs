@@ -12,7 +12,11 @@
 //!   org-scoped grants, in that org); User-level grants fire only for owned
 //!   resources. ACL entries behave like an OrgMember-level Allow.
 //! - The final Allow is intersected with the actor's token scope when one is
-//!   attached. Absence of a decision is unauthorized (deny by default).
+//!   attached. The scope's id side answers against [`Resource::scope_address`]
+//!   (row id, else pinned organization, else the pure type-set question), so
+//!   a resource-id allow-list constrains wildcard and type-set grants
+//!   instead of ignoring them. Absence of a decision is unauthorized (deny
+//!   by default).
 
 use crate::authorization::model::{Action, Actor, ActorKind, Effect, Grant, Level, Resource};
 
@@ -187,8 +191,16 @@ fn acl_fires(actor: &Actor, action: Action, resource: &Resource) -> bool {
 
 fn intersect_scope(actor: &Actor, action: Action, resource: &Resource) -> Decision {
     if let Some(scope) = &actor.scope
-        && !scope.permits(&resource.resource_type, action, resource.id)
+        && !scope.permits(&resource.resource_type, action, resource.scope_address())
     {
+        // The address is the row id when the handler attached one, else the
+        // pinned organization (a listed org is the pinning model's
+        // organization-wide grant), else the pure type-set question, which
+        // only an unpinned scope answers. A handler that evaluates a
+        // concrete row through an ORGANIZATION-level resource asks the
+        // organization question: a row-pinned credential must address the
+        // row itself (attach `with_id`), mirroring the workspace and
+        // connection surfaces.
         return Decision::Deny(DenialReason::scope_denied(format!(
             "role grant for {action} on {} outside token scope {}",
             resource.resource_type, scope.name
@@ -285,6 +297,74 @@ mod tests {
     }
 
     #[test]
+    fn allowlist_addresses_rows_orgs_and_type_sets_exactly() {
+        let owner = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let stranger_org = Uuid::new_v4();
+        let grants = vec![
+            Grant::allow(Level::Org, "*", "*", Some(org)),
+            // Stranger-org grant too, so denials there answer the scope
+            // question, not RBAC.
+            Grant::allow(Level::Org, "*", "*", Some(stranger_org)),
+        ];
+        let row = Uuid::new_v4();
+        let mut actor = user_actor(owner);
+        actor.memberships.push(org);
+        actor.memberships.push(stranger_org);
+        let inside = Resource::new(resources::WORKSPACE)
+            .with_id(row)
+            .with_owner(owner)
+            .in_org(org);
+        let org_level = Resource::new(resources::WORKSPACE).in_org(org);
+        let outside = Resource::new(resources::WORKSPACE)
+            .with_id(Uuid::new_v4())
+            .with_owner(owner)
+            .in_org(stranger_org);
+        // Organization-pinned credential: the pinning model's
+        // organization-wide grant answers organization-addressed checks
+        // (collection checks inside the org), never a specific foreign row
+        // id, and nothing outside the listed org.
+        actor.scope = Some(Scope {
+            name: "org-pinned".to_owned(),
+            allow: vec![(resources::WORKSPACE.into(), "read".into())],
+            resources: vec![org],
+            any_resource: false,
+        });
+        assert!(evaluate(&actor, &grants, Action::Read, &org_level).is_allow());
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Read, &inside).reason_code(),
+            "scope_denied"
+        );
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Read, &outside).reason_code(),
+            "scope_denied"
+        );
+        // Row-pinned credential: only the addressed row passes; an
+        // organization-addressed check is a different question and fails
+        // closed (a handler checking a concrete row must attach `with_id`).
+        actor.scope = Some(Scope {
+            name: "row-pinned".to_owned(),
+            allow: vec![(resources::WORKSPACE.into(), "read".into())],
+            resources: vec![row],
+            any_resource: false,
+        });
+        assert!(evaluate(&actor, &grants, Action::Read, &inside).is_allow());
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Read, &org_level).reason_code(),
+            "scope_denied"
+        );
+        // Unpinned wildcard scope: every address of a permitted pair.
+        actor.scope = Some(Scope {
+            name: "unpinned".to_owned(),
+            allow: vec![(resources::WORKSPACE.into(), "*".into())],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &grants, Action::Read, &inside).is_allow());
+        assert!(evaluate(&actor, &grants, Action::Read, &org_level).is_allow());
+    }
+
+    #[test]
     fn scope_intersects_role_allow() {
         let owner = Uuid::new_v4();
         let org = Uuid::new_v4();
@@ -300,5 +380,367 @@ mod tests {
         assert!(evaluate(&actor, &grants, Action::Read, &workspace).is_allow());
         let denied = evaluate(&actor, &grants, Action::Delete, &workspace);
         assert_eq!(denied.reason_code(), "scope_denied");
+    }
+
+    fn self_service_actor() -> Actor {
+        let mut actor = Actor::user(Uuid::new_v4());
+        actor.memberships.push(Uuid::new_v4());
+        actor
+    }
+
+    fn personal_scope(allow: &[(&str, &str)], resources: Vec<Uuid>) -> Scope {
+        let any_resource = resources.is_empty();
+        Scope {
+            name: "pat".to_owned(),
+            allow: allow
+                .iter()
+                .map(|(kind, action)| ((*kind).to_owned(), (*action).to_owned()))
+                .collect(),
+            resources,
+            any_resource,
+        }
+    }
+
+    #[test]
+    fn personal_floor_allows_the_owner_and_only_the_owner() {
+        use super::super::resolve::{PERSONAL_SELF_SERVICE_RESOURCES, personal_self_service_floor};
+        let floor = personal_self_service_floor();
+        let actor = self_service_actor();
+        let other = Uuid::new_v4();
+        for resource_type in PERSONAL_SELF_SERVICE_RESOURCES.iter().copied() {
+            for action in [Action::ReadPersonal, Action::UpdatePersonal] {
+                // An ordinary member (no seeded role grants at all) reaches
+                // their own personal row through the floor...
+                let own = Resource::new(resource_type).with_owner(actor.id);
+                assert!(
+                    evaluate(&actor, &floor, action, &own).is_allow(),
+                    "member self-service on {resource_type}"
+                );
+                // ...with the concrete row attached too (gitssh's shape).
+                let own_row = Resource::new(resource_type)
+                    .with_id(Uuid::new_v4())
+                    .with_owner(actor.id);
+                assert!(evaluate(&actor, &floor, action, &own_row).is_allow());
+                // Another user's row never fires: User-level grants require
+                // the owner match, so cross-user isolation holds by engine
+                // semantics, not by the absence of grants.
+                let foreign = Resource::new(resource_type).with_owner(other);
+                assert!(
+                    evaluate(&actor, &floor, action, &foreign).is_deny(),
+                    "cross-user {action} on {resource_type}"
+                );
+                // A resource without any owner facts (admin-shaped checks)
+                // is not covered either.
+                assert!(
+                    !evaluate(&actor, &floor, action, &Resource::new(resource_type)).is_allow()
+                );
+            }
+            // Admin boundary: the floor's verbs are distinct actions — an
+            // ordinary read/update/delete/admin check is not widened by it,
+            // even against the actor's own row.
+            let own = Resource::new(resource_type).with_owner(actor.id);
+            for admin in [Action::Read, Action::Update, Action::Delete] {
+                assert!(
+                    evaluate(&actor, &floor, admin, &own).is_deny(),
+                    "floor must not widen {admin} on {resource_type}"
+                );
+            }
+        }
+        // Deployment administration is untouched: nothing in the floor
+        // covers the site pseudo-resource or any org-scoped type.
+        assert!(evaluate(&actor, &floor, Action::Update, &Resource::new("deployment")).is_deny());
+        assert!(
+            evaluate(
+                &actor,
+                &floor,
+                Action::Create,
+                &Resource::new(resources::ORGANIZATION)
+            )
+            .is_deny()
+        );
+    }
+
+    #[test]
+    fn personal_floor_yields_to_explicit_denies() {
+        use super::super::resolve::personal_self_service_floor;
+        let floor = personal_self_service_floor();
+        let actor = self_service_actor();
+        let org = actor.memberships[0];
+        let own = Resource::new("webpush_subscription")
+            .with_owner(actor.id)
+            .in_org(org);
+        // An org-level deny outranks the floor through the level ladder.
+        let grants: Vec<Grant> = floor
+            .iter()
+            .cloned()
+            .chain(std::iter::once(Grant::deny(
+                Level::Org,
+                "webpush_subscription",
+                "*",
+                Some(org),
+            )))
+            .collect();
+        assert_eq!(
+            evaluate(&actor, &grants, Action::UpdatePersonal, &own).reason_code(),
+            "explicit_deny"
+        );
+        // A site-level deny too.
+        let grants: Vec<Grant> = floor
+            .iter()
+            .cloned()
+            .chain(std::iter::once(Grant::deny(Level::Site, "*", "*", None)))
+            .collect();
+        assert_eq!(
+            evaluate(&actor, &grants, Action::ReadPersonal, &own).reason_code(),
+            "explicit_deny"
+        );
+        // Even a User-level deny on the same pair beats the floor allow.
+        let grants: Vec<Grant> = floor
+            .iter()
+            .cloned()
+            .chain(std::iter::once(Grant::deny(
+                Level::User,
+                "webpush_subscription",
+                "read_personal",
+                None,
+            )))
+            .collect();
+        assert_eq!(
+            evaluate(&actor, &grants, Action::ReadPersonal, &own).reason_code(),
+            "explicit_deny"
+        );
+    }
+
+    #[test]
+    fn personal_floor_still_intersects_pat_scopes() {
+        use super::super::resolve::personal_self_service_floor;
+        let floor = personal_self_service_floor();
+        let mut actor = self_service_actor();
+        let row = Uuid::new_v4();
+        let own = Resource::new(resources::USER)
+            .with_id(row)
+            .with_owner(actor.id);
+
+        // A `read`-only PAT never reaches a personal verb (and vice versa):
+        // the credential tiers the personal lanes pin survive the floor.
+        actor.scope = Some(personal_scope(&[("*", "read")], vec![]));
+        assert_eq!(
+            evaluate(&actor, &floor, Action::ReadPersonal, &own).reason_code(),
+            "scope_denied"
+        );
+        // The matching personal names allow the owner's own row...
+        actor.scope = Some(personal_scope(&[("*", "read_personal")], vec![]));
+        assert!(evaluate(&actor, &floor, Action::ReadPersonal, &own).is_allow());
+        assert_eq!(
+            evaluate(&actor, &floor, Action::UpdatePersonal, &own).reason_code(),
+            "scope_denied"
+        );
+        actor.scope = Some(personal_scope(&[("*", "update_personal")], vec![]));
+        assert!(evaluate(&actor, &floor, Action::UpdatePersonal, &own).is_allow());
+        // An empty scope list fails closed against the floor.
+        actor.scope = Some(personal_scope(&[], vec![]));
+        assert_eq!(
+            evaluate(&actor, &floor, Action::ReadPersonal, &own).reason_code(),
+            "scope_denied"
+        );
+        // `libredev:all` (unpinned) covers the personal verbs.
+        actor.scope = Some(personal_scope(&[("*", "*")], vec![]));
+        assert!(evaluate(&actor, &floor, Action::UpdatePersonal, &own).is_allow());
+        // A resource-allow-listed credential stays pinned: its own row id
+        // must be listed (the engine answers the check at the row address),
+        // and an unrelated allow-list denies fail-closed.
+        actor.scope = Some(personal_scope(&[("*", "*")], vec![Uuid::new_v4()]));
+        assert_eq!(
+            evaluate(&actor, &floor, Action::UpdatePersonal, &own).reason_code(),
+            "scope_denied"
+        );
+        actor.scope = Some(personal_scope(&[("*", "*")], vec![row]));
+        assert!(evaluate(&actor, &floor, Action::UpdatePersonal, &own).is_allow());
+    }
+
+    #[test]
+    fn coder_agents_floor_binds_owners_denies_and_scopes_exactly() {
+        use super::super::resolve::{
+            CODER_AGENTS_RESOURCES, coder_agents_owner_floor, personal_self_service_floor,
+        };
+        let floor = coder_agents_owner_floor();
+        let actor = self_service_actor();
+        let org = actor.memberships[0];
+        let other = Uuid::new_v4();
+        for resource_type in CODER_AGENTS_RESOURCES.iter().copied() {
+            let row = Uuid::new_v4();
+            // The owner reaches every verb on their OWN row (the lane's
+            // floor is a User-level wildcard, like the workspace floor)...
+            let own = Resource::new(resource_type)
+                .with_id(row)
+                .with_owner(actor.id)
+                .in_org(org);
+            for action in [
+                Action::Read,
+                Action::Update,
+                Action::Delete,
+                Action::Share,
+                Action::Run,
+                Action::ReadSecret,
+            ] {
+                assert!(
+                    evaluate(&actor, &floor, action, &own).is_allow(),
+                    "owner {action} on {resource_type}"
+                );
+            }
+            // ...and nothing else: a peer's row never fires (User-level
+            // grants need the owner match)...
+            let foreign = Resource::new(resource_type)
+                .with_id(Uuid::new_v4())
+                .with_owner(other)
+                .in_org(org);
+            for action in [Action::Read, Action::Run, Action::ReadSecret] {
+                assert!(
+                    evaluate(&actor, &floor, action, &foreign).is_deny(),
+                    "floor must not widen {action} on a foreign {resource_type}"
+                );
+            }
+            // ...and an unowned type-set question (create gating) is NOT
+            // answered by the floor: create needs a role or site grant.
+            assert!(
+                evaluate(
+                    &actor,
+                    &floor,
+                    Action::Create,
+                    &Resource::new(resource_type).in_org(org)
+                )
+                .is_deny(),
+                "floor must not answer create on {resource_type}"
+            );
+            // The personal floor stays out of the vertical: neither the
+            // ordinary read nor the personal verbs on a coder-agents row
+            // are covered by the seeded personal wildcards (and the
+            // personal self-service resource list deliberately does not
+            // gain any coder-agents type).
+            let own_row = Resource::new(resource_type).with_owner(actor.id);
+            assert!(
+                evaluate(
+                    &actor,
+                    &personal_self_service_floor(),
+                    Action::Read,
+                    &own_row
+                )
+                .is_deny(),
+                "personal floor must not widen read on {resource_type}"
+            );
+            assert!(
+                evaluate(
+                    &actor,
+                    &personal_self_service_floor(),
+                    Action::UpdatePersonal,
+                    &own_row
+                )
+                .is_deny(),
+                "personal floor must not widen update_personal on {resource_type}"
+            );
+        }
+
+        // Explicit denies outrank the floor through the level ladder...
+        let grants: Vec<Grant> = floor
+            .iter()
+            .cloned()
+            .chain(std::iter::once(Grant::deny(
+                Level::Org,
+                resources::CODER_CHAT,
+                "*",
+                Some(org),
+            )))
+            .collect();
+        let own_chat = Resource::new(resources::CODER_CHAT)
+            .with_id(Uuid::new_v4())
+            .with_owner(actor.id)
+            .in_org(org);
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Run, &own_chat).reason_code(),
+            "explicit_deny"
+        );
+
+        // ...and the credential ceiling always wins. A `coder_agents:run`
+        // credential (plan pair (coder_chat, run)) allows run at the row
+        // address, denies read/update (the action side is narrow), and an
+        // allow-list-pinned credential is exactly pinned to its row id:
+        // other rows and organization-addressed checks fail closed.
+        let mut scoped = actor.clone();
+        scoped.scope = Some(personal_scope(&[("coder_chat", "run")], vec![]));
+        assert!(evaluate(&scoped, &floor, Action::Run, &own_chat).is_allow());
+        assert_eq!(
+            evaluate(&scoped, &floor, Action::Read, &own_chat).reason_code(),
+            "scope_denied"
+        );
+        assert_eq!(
+            evaluate(&scoped, &floor, Action::ReadSecret, &own_chat).reason_code(),
+            "scope_denied"
+        );
+        scoped.scope = Some(personal_scope(
+            &[("coder_chat", "run")],
+            vec![own_chat.id.expect("row id")],
+        ));
+        assert!(evaluate(&scoped, &floor, Action::Run, &own_chat).is_allow());
+        assert_eq!(
+            evaluate(
+                &scoped,
+                &floor,
+                Action::Run,
+                &Resource::new(resources::CODER_CHAT)
+                    .with_id(Uuid::new_v4())
+                    .with_owner(actor.id)
+                    .in_org(org),
+            )
+            .reason_code(),
+            "scope_denied"
+        );
+        assert_eq!(
+            evaluate(
+                &scoped,
+                &floor,
+                Action::Run,
+                &Resource::new(resources::CODER_CHAT)
+                    .with_owner(actor.id)
+                    .in_org(org),
+            )
+            .reason_code(),
+            "scope_denied"
+        );
+    }
+
+    #[test]
+    fn coder_acl_entries_answer_only_their_stored_verbs() {
+        // ACL shares vote at OrgMember level for the named principals, but
+        // a stored `read` never answers `run`, and a stored `run` never
+        // answers `read_secret` (secret metadata stays role/owner-only).
+        let org = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let group = Uuid::new_v4();
+        let mut actor = user_actor(peer);
+        actor.memberships.push(org);
+        let chat = Resource::new(resources::CODER_CHAT)
+            .with_id(Uuid::new_v4())
+            .with_owner(Uuid::new_v4())
+            .in_org(org)
+            .with_acl(Acl::from_columns(
+                &serde_json::json!({ peer.to_string(): ["read"] }),
+                &serde_json::json!({ group.to_string(): ["run"] }),
+            ));
+        assert!(evaluate(&actor, &[], Action::Read, &chat).is_allow());
+        assert_eq!(
+            evaluate(&actor, &[], Action::Run, &chat).reason_code(),
+            "not_permitted"
+        );
+        assert_eq!(
+            evaluate(&actor, &[], Action::Update, &chat).reason_code(),
+            "not_permitted"
+        );
+        // Through the group entry the run verb fires, still nothing wider.
+        let mut group_actor = user_actor(Uuid::new_v4());
+        group_actor.memberships.push(org);
+        group_actor.groups.push(group);
+        assert!(evaluate(&group_actor, &[], Action::Run, &chat).is_allow());
+        assert!(evaluate(&group_actor, &[], Action::ReadSecret, &chat).is_deny());
+        assert!(evaluate(&group_actor, &[], Action::Share, &chat).is_deny());
     }
 }

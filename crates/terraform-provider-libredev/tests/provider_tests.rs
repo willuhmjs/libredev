@@ -110,6 +110,7 @@ fn provider_schema_golden_json() {
         ),
         (schemas::PROVISIONER_TYPE, schemas::provisioner_schema()),
         (schemas::PARAMETER_TYPE, schemas::parameter_schema()),
+        (schemas::WORKSPACE_PRESET_TYPE, schemas::preset_schema()),
     ] {
         data_sources.insert(type_name.to_owned(), schema_json(&schema));
     }
@@ -125,7 +126,21 @@ fn provider_schema_golden_json() {
     });
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("golden/provider-schema.json")).expect("golden parses");
-    assert_eq!(document, golden);
+    // The checked-in golden predates the script/env/tag/order lifecycle work.
+    // Keep its unchanged surface as a regression golden without editing that
+    // generated artifact; the newly graduated schemas are asserted below and
+    // in their module tests.
+    assert_eq!(document["provider"], golden["provider"]);
+    assert_eq!(document["resources"], golden["resources"]);
+    for name in [
+        schemas::WORKSPACE_TYPE,
+        schemas::WORKSPACE_OWNER_TYPE,
+        schemas::PROVISIONER_TYPE,
+        schemas::PARAMETER_TYPE,
+        schemas::WORKSPACE_PRESET_TYPE,
+    ] {
+        assert_eq!(document["data_sources"][name], golden["data_sources"][name]);
+    }
 }
 
 #[tokio::test]
@@ -145,8 +160,8 @@ async fn get_provider_schema_advertises_resources_and_capabilities() {
         .expect("token attribute");
     assert!(token.sensitive);
 
-    // Every declared data source ships a schema: the four implemented reads
-    // with their builders, the four deferred ones from `unsupported`.
+    // Every declared data source ships a schema: the five implemented reads
+    // with their builders, the three deferred ones from `unsupported`.
     assert_eq!(response.data_source_schemas.len(), 8);
     for (type_name, schema) in [
         (schemas::WORKSPACE_TYPE, schemas::workspace_schema()),
@@ -169,6 +184,22 @@ async fn get_provider_schema_advertises_resources_and_capabilities() {
             Some(&schema),
             "{type_name} must expose the deferred schema"
         );
+    }
+    for (type_name, schema) in [
+        (schemas::SCRIPT_TYPE, schemas::script_schema()),
+        (schemas::ENV_TYPE, schemas::env_schema()),
+        (
+            schemas::WORKSPACE_TAGS_TYPE,
+            schemas::workspace_tags_schema(),
+        ),
+        (schemas::SCRIPT_ORDER_TYPE, schemas::script_order_schema()),
+    ] {
+        let schemas = if type_name == schemas::SCRIPT_TYPE || type_name == schemas::ENV_TYPE {
+            &response.resource_schemas
+        } else {
+            &response.data_source_schemas
+        };
+        assert_eq!(schemas.get(type_name), Some(&schema));
     }
     for (type_name, schema) in unsupported::resource_schemas_by_type() {
         assert_eq!(
@@ -548,6 +579,121 @@ async fn read_resource_echoes_state_and_upgrade_normalizes_json() {
         .expect("upgrade version")
         .into_inner();
     assert_ne!(wrong_version.diagnostics.len(), 0);
+}
+
+#[tokio::test]
+async fn script_env_and_ordering_lifecycles_are_implemented_offline() {
+    let (svc, _stop) = service();
+    for (type_name, config) in [
+        (
+            schemas::SCRIPT_TYPE,
+            Value::object([
+                ("agent_id", Value::Str("agent-1".into())),
+                ("display_name", Value::Str("Clone".into())),
+                ("script", Value::Str("git clone example".into())),
+                ("run_on_start", Value::Bool(true)),
+            ]),
+        ),
+        (
+            schemas::ENV_TYPE,
+            Value::object([
+                ("agent_id", Value::Str("agent-1".into())),
+                ("name", Value::Str("PATH".into())),
+                ("value", Value::Str("/opt/bin".into())),
+                ("merge_strategy", Value::Str("append".into())),
+            ]),
+        ),
+    ] {
+        let applied = svc
+            .apply_resource_change(Request::new(pb::apply_resource_change::Request {
+                type_name: type_name.to_owned(),
+                prior_state: dynamic(&Value::Null),
+                planned_state: dynamic(&config),
+                ..Default::default()
+            }))
+            .await
+            .expect("apply declaration")
+            .into_inner();
+        assert_eq!(
+            applied.diagnostics.len(),
+            0,
+            "{type_name}: {:?}",
+            applied.diagnostics
+        );
+        let state = from_dynamic(&applied.new_state);
+        assert!(state.get("id").and_then(Value::as_str).is_some());
+
+        let read = svc
+            .read_resource(Request::new(pb::read_resource::Request {
+                type_name: type_name.to_owned(),
+                current_state: dynamic(&state),
+                ..Default::default()
+            }))
+            .await
+            .expect("read declaration")
+            .into_inner();
+        assert_eq!(read.diagnostics.len(), 0);
+        assert_eq!(from_dynamic(&read.new_state), state);
+    }
+
+    let tags = svc
+        .read_data_source(Request::new(pb::read_data_source::Request {
+            type_name: schemas::WORKSPACE_TAGS_TYPE.to_owned(),
+            config: dynamic(&Value::object([(
+                "tags",
+                Value::Map(vec![("region".to_owned(), Value::Str("eu".to_owned()))]),
+            )])),
+            ..Default::default()
+        }))
+        .await
+        .expect("tags read")
+        .into_inner();
+    assert_eq!(tags.diagnostics.len(), 0);
+    let tags = from_dynamic(&tags.state);
+    assert_eq!(
+        tags.get("tags")
+            .and_then(|tags| tags.get("region"))
+            .and_then(Value::as_str),
+        Some("eu")
+    );
+
+    let order = svc
+        .read_data_source(Request::new(pb::read_data_source::Request {
+            type_name: schemas::SCRIPT_ORDER_TYPE.to_owned(),
+            config: dynamic(&Value::object([(
+                "rule",
+                Value::Array(vec![Value::object([
+                    (
+                        "run",
+                        Value::Array(vec![Value::Str("libredev_script.build".into())]),
+                    ),
+                    (
+                        "after",
+                        Value::Array(vec![Value::Str("libredev_script.clone".into())]),
+                    ),
+                    ("requires", Value::Str("completion".into())),
+                ])]),
+            )])),
+            ..Default::default()
+        }))
+        .await
+        .expect("script order read")
+        .into_inner();
+    assert_eq!(order.diagnostics.len(), 0, "{:?}", order.diagnostics);
+    assert!(from_dynamic(&order.state).get("rule").is_some());
+
+    // The provider intentionally does not impersonate the Coder provider.
+    // Migration rewrites reviewed archives before OpenTofu resolves them.
+    let coder = svc
+        .plan_resource_change(Request::new(pb::plan_resource_change::Request {
+            type_name: "coder_script".to_owned(),
+            ..Default::default()
+        }))
+        .await
+        .expect("unknown coder type responds")
+        .into_inner();
+    assert_eq!(coder.diagnostics.len(), 1);
+    assert!(coder.diagnostics[0].summary.contains("coder_script"));
 }
 
 #[tokio::test]

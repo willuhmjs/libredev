@@ -21,6 +21,12 @@ pub(crate) struct WorkspaceRow {
     pub name: String,
     pub autostart_cron: Option<String>,
     pub auto_stop_ttl_ms: Option<i64>,
+    pub update_policy: String,
+    pub lock_autostart: bool,
+    pub lock_autostop: bool,
+    pub lock_updates: bool,
+    pub user_acl: serde_json::Value,
+    pub group_acl: serde_json::Value,
     pub last_used_at: DateTime<Utc>,
     pub next_start_at: Option<DateTime<Utc>>,
     pub dormant_at: Option<DateTime<Utc>>,
@@ -28,19 +34,34 @@ pub(crate) struct WorkspaceRow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub is_prebuild: bool,
+    pub favorite: bool,
     pub owner_username: String,
     pub owner_name: String,
     pub owner_avatar_url: String,
     pub template_name: String,
+    /// The template's current active version, joined so views can answer the
+    /// honest `outdated` flag without a per-row template fetch.
+    pub template_active_version_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TemplateRow {
     pub id: Uuid,
     pub organization_id: Uuid,
+    pub created_by: Uuid,
+    pub user_acl: serde_json::Value,
+    pub group_acl: serde_json::Value,
     pub name: String,
     pub provisioner: String,
     pub active_version_id: Option<Uuid>,
+    pub default_ttl_ms: i64,
+    pub allow_user_autostart: bool,
+    pub allow_user_autostop: bool,
+    pub allow_renames: bool,
+    /// Lifecycle deprecation marker: empty while the template is current.
+    /// New workspace creation (direct, preset-backed, or claim-backed)
+    /// refuses a deprecated template; existing workspaces keep running.
+    pub deprecated_reason: String,
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +74,13 @@ pub(crate) struct VersionRow {
 
 const WORKSPACE_COLUMNS: &str = "
     w.id, w.organization_id, w.owner_id, w.template_id, w.name,
-    w.autostart_cron, w.auto_stop_ttl_ms, w.last_used_at, w.next_start_at,
-    w.dormant_at, w.deleting_at, w.created_at, w.updated_at, w.is_prebuild,
+    w.autostart_cron, w.auto_stop_ttl_ms, w.update_policy::text AS update_policy,
+    w.lock_autostart, w.lock_autostop, w.lock_updates, w.user_acl, w.group_acl,
+    w.last_used_at, w.next_start_at, w.dormant_at, w.deleting_at,
+    w.created_at, w.updated_at, w.is_prebuild, w.favorite,
     u.username AS owner_username, u.name AS owner_name,
-    u.avatar_url AS owner_avatar_url, t.name AS template_name";
+    u.avatar_url AS owner_avatar_url, t.name AS template_name,
+    t.active_version_id AS template_active_version_id";
 
 fn workspace_from_row(row: &PgRow) -> Result<WorkspaceRow, sqlx::Error> {
     Ok(WorkspaceRow {
@@ -67,6 +91,12 @@ fn workspace_from_row(row: &PgRow) -> Result<WorkspaceRow, sqlx::Error> {
         name: row.try_get("name")?,
         autostart_cron: row.try_get("autostart_cron")?,
         auto_stop_ttl_ms: row.try_get("auto_stop_ttl_ms")?,
+        update_policy: row.try_get("update_policy")?,
+        lock_autostart: row.try_get("lock_autostart")?,
+        lock_autostop: row.try_get("lock_autostop")?,
+        lock_updates: row.try_get("lock_updates")?,
+        user_acl: row.try_get("user_acl")?,
+        group_acl: row.try_get("group_acl")?,
         last_used_at: row.try_get("last_used_at")?,
         next_start_at: row.try_get("next_start_at")?,
         dormant_at: row.try_get("dormant_at")?,
@@ -74,10 +104,12 @@ fn workspace_from_row(row: &PgRow) -> Result<WorkspaceRow, sqlx::Error> {
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
         is_prebuild: row.try_get("is_prebuild")?,
+        favorite: row.try_get("favorite")?,
         owner_username: row.try_get("owner_username")?,
         owner_name: row.try_get("owner_name")?,
         owner_avatar_url: row.try_get("owner_avatar_url")?,
         template_name: row.try_get("template_name")?,
+        template_active_version_id: row.try_get("template_active_version_id")?,
     })
 }
 
@@ -161,25 +193,22 @@ impl WorkspaceCursor {
     }
 }
 
-/// One page of the workspace list plus the cursor pointing at its last row.
-pub(crate) struct WorkspaceListPage {
-    pub workspaces: Vec<WorkspaceRow>,
-    pub next_cursor: Option<WorkspaceCursor>,
-}
-
-/// Cursor page over one owner's live workspaces in list order
-/// (`lower(w.name)`, id tie-break; sharing/ACL visibility is deferred with
-/// the spec 05 sharing tables, so `owner_id` stays the visibility scope).
-/// `owner_username` and `name` are exact-match narrowings applied inside the
-/// scoped query, and `after` is the keyset predicate on the same order.
-pub(crate) async fn list_workspaces_page(
+/// One bounded candidate batch in workspace list order (`lower(w.name)`, id
+/// tie-break). This query deliberately does not choose the visibility scope:
+/// the service evaluates owner, organization, role, and ACL facts for every
+/// row before paginating. `owner_username` and `name` only narrow candidates;
+/// `favorites_only` keeps only the caller's own favorited rows; `viewer_id`
+/// makes that scope explicit in SQL rather than relying on the later view
+/// projection. `after` is the keyset predicate on the same order.
+pub(crate) async fn list_workspaces_batch(
     pool: &PgPool,
-    owner_id: Uuid,
+    viewer_id: Uuid,
     owner_username: Option<&str>,
     name: Option<&str>,
+    favorites_only: bool,
     after: Option<WorkspaceCursor>,
     limit: i64,
-) -> Result<WorkspaceListPage, libredev_common::Error> {
+) -> Result<Vec<WorkspaceRow>, libredev_common::Error> {
     use std::fmt::Write as _;
 
     let mut sql = format!(
@@ -187,15 +216,19 @@ pub(crate) async fn list_workspaces_page(
          FROM workspaces w
          JOIN users u ON u.id = w.owner_id
          JOIN templates t ON t.id = w.template_id
-         WHERE w.owner_id = $1 AND w.deleted_at IS NULL"
+         WHERE w.deleted_at IS NULL"
     );
-    let mut index = 2usize;
+    let mut index = 1usize;
     if owner_username.is_some() {
         let _ = write!(sql, " AND lower(u.username) = lower(${index})");
         index += 1;
     }
     if name.is_some() {
         let _ = write!(sql, " AND lower(w.name) = lower(${index})");
+        index += 1;
+    }
+    if favorites_only {
+        let _ = write!(sql, " AND w.owner_id = ${index} AND w.favorite");
         index += 1;
     }
     if after.is_some() {
@@ -208,44 +241,28 @@ pub(crate) async fn list_workspaces_page(
     }
     let _ = write!(sql, " ORDER BY lower(w.name), w.id LIMIT ${index}");
 
-    let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(owner_id);
+    let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql));
     if let Some(owner_username) = owner_username {
         statement = statement.bind(owner_username.to_owned());
     }
     if let Some(name) = name {
         statement = statement.bind(name.to_owned());
     }
+    if favorites_only {
+        statement = statement.bind(viewer_id);
+    }
     if let Some(cursor) = &after {
         statement = statement.bind(cursor.name_key.clone()).bind(cursor.id);
     }
-    // Fetching one extra row is the has-more probe; it never leaks into the
-    // page, and the cursor is the last returned row.
-    statement = statement.bind(limit + 1);
     let rows = statement
+        .bind(limit)
         .fetch_all(pool)
         .await
-        .map_err(|error| db_err("list workspaces page", error))?;
-
-    let take = usize::try_from(limit).unwrap_or(rows.len()).min(rows.len());
-    let workspaces = rows
-        .iter()
-        .take(take)
+        .map_err(|error| db_err("list workspaces batch", error))?;
+    rows.iter()
         .map(workspace_from_row)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| db_err("decode workspaces", error))?;
-    let has_more = i64::try_from(rows.len()).unwrap_or(i64::MAX) > limit;
-    let next_cursor = has_more
-        .then(|| {
-            workspaces.last().map(|row| WorkspaceCursor {
-                name_key: row.name.to_lowercase(),
-                id: row.id,
-            })
-        })
-        .flatten();
-    Ok(WorkspaceListPage {
-        workspaces,
-        next_cursor,
-    })
+        .map_err(|error| db_err("decode workspaces", error))
 }
 
 /// Locks the workspace for a build enqueue and rejects soft-deleted rows.
@@ -272,13 +289,102 @@ pub(crate) async fn lock_workspace_for_update(
         .map_err(|error| db_err("decode workspace", error))
 }
 
+/// Mark or clear dormancy in the caller's transaction. `false` means the row
+/// was deleted, became a prebuild, was already dormant on a mark, or no longer
+/// exists.
+///
+/// Marking leaves `last_used_at` untouched and recomputes `deleting_at` from
+/// the template's current auto-delete window. Clearing is an explicit wake:
+/// it clears both dormancy and its deletion schedule and records activity.
+/// `next_start_at` is intentionally left for the scheduler's existing cursor
+/// maintenance; marking always suppresses it while dormant.
+///
+/// The `is_prebuild` predicate is a backstop for callers that do not perform
+/// the HTTP prebuild guard.
+///
+/// # Errors
+///
+/// Returns a storage error when the transition cannot be executed.
+pub(crate) async fn update_workspace_dormancy_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    dormant: bool,
+    now: DateTime<Utc>,
+) -> Result<bool, libredev_common::Error> {
+    let row = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE workspaces w
+         SET dormant_at = CASE WHEN $2 THEN $3 ELSE NULL END,
+             last_used_at = CASE WHEN $2 THEN w.last_used_at ELSE $3 END,
+             next_start_at = CASE WHEN $2 THEN NULL ELSE w.next_start_at END,
+             deleting_at = CASE
+                 WHEN $2 AND t.auto_delete_when_dormant_ms > 0
+                 THEN $3 + t.auto_delete_when_dormant_ms * interval '1 millisecond'
+                 ELSE NULL
+             END,
+             updated_at = now()
+         FROM templates t
+         WHERE w.id = $1
+           AND t.id = w.template_id
+           AND w.deleted_at IS NULL
+           AND w.is_prebuild = false
+           AND (NOT $2 OR w.dormant_at IS NULL)
+         RETURNING w.id",
+    )
+    .bind(workspace_id)
+    .bind(dormant)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("update workspace dormancy", error))?;
+    Ok(row.is_some())
+}
+
+/// Whether the latest build is a delete build. A dormancy auto-delete schedule
+/// is not itself a delete build and can therefore still be cancelled by an
+/// explicit clear; an actual delete request cannot be revoked here.
+///
+/// # Errors
+///
+/// Returns a storage error when the latest build cannot be inspected.
+pub(crate) async fn workspace_delete_in_progress_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+) -> Result<bool, libredev_common::Error> {
+    let deleting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM workspace_builds b
+             WHERE b.workspace_id = $1
+               AND b.transition::text = 'delete'
+               AND b.build_number = (
+                   SELECT max(latest.build_number)
+                   FROM workspace_builds latest
+                   WHERE latest.workspace_id = b.workspace_id
+               )
+         )",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| db_err("check workspace deletion", error))?;
+    Ok(deleting)
+}
+
 fn template_from_row(row: &PgRow) -> Result<TemplateRow, sqlx::Error> {
     Ok(TemplateRow {
         id: row.try_get("id")?,
         organization_id: row.try_get("organization_id")?,
+        created_by: row.try_get("created_by")?,
+        user_acl: row.try_get("user_acl")?,
+        group_acl: row.try_get("group_acl")?,
         name: row.try_get("name")?,
         provisioner: row.try_get("provisioner")?,
         active_version_id: row.try_get("active_version_id")?,
+        default_ttl_ms: row.try_get("default_ttl_ms")?,
+        allow_user_autostart: row.try_get("allow_user_autostart")?,
+        allow_user_autostop: row.try_get("allow_user_autostop")?,
+        allow_renames: row.try_get("allow_renames")?,
+        deprecated_reason: row.try_get("deprecated_reason")?,
     })
 }
 
@@ -287,7 +393,10 @@ pub(crate) async fn fetch_template(
     template_id: Uuid,
 ) -> Result<Option<TemplateRow>, libredev_common::Error> {
     let row = sqlx::query(
-        "SELECT id, organization_id, name, provisioner::text AS provisioner, active_version_id
+        "SELECT id, organization_id, created_by, user_acl, group_acl, name,
+                provisioner::text AS provisioner, active_version_id, default_ttl_ms,
+                allow_user_autostart, allow_user_autostop, allow_renames,
+                deprecated_reason
          FROM templates WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(template_id)
@@ -307,6 +416,163 @@ fn version_from_row(row: &PgRow) -> Result<VersionRow, sqlx::Error> {
         name: row.try_get("name")?,
         import_job_id: row.try_get("import_job_id")?,
     })
+}
+
+/// Live template named `name` inside exactly one organization.
+///
+/// Names are only unique per `(organization_id, lower(name))`
+/// (`templates_org_name_active` in the baseline), so a name alone can match
+/// rows in several organizations and must never resolve across them. The
+/// organization-qualified name match stays case-insensitive (the shared
+/// `{param}` resolution idiom), and the probe reads at most two rows: the
+/// unique index should make a second row impossible, but if the data ever
+/// contradicts it the fetch fails honestly instead of letting a
+/// single-row `fetch_optional` silently pick a winner.
+pub(crate) async fn fetch_template_by_org_and_name(
+    pool: &PgPool,
+    organization_id: Uuid,
+    name: &str,
+) -> Result<Option<TemplateRow>, libredev_common::Error> {
+    let rows = sqlx::query(
+        "SELECT id, organization_id, created_by, user_acl, group_acl, name,
+                provisioner::text AS provisioner, active_version_id, default_ttl_ms,
+                allow_user_autostart, allow_user_autostop, allow_renames,
+                deprecated_reason
+         FROM templates
+         WHERE organization_id = $1 AND lower(name) = lower($2) AND deleted_at IS NULL
+         LIMIT 2",
+    )
+    .bind(organization_id)
+    .bind(name)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| db_err("fetch template by organization and name", error))?;
+    let mut rows = decode_template_rows("organization-qualified template name", rows)?;
+    match rows.len() {
+        0 => Ok(None),
+        1 => Ok(rows.pop()),
+        _ => Err(duplicate_template_in_organization()),
+    }
+}
+
+/// Live templates named `name` whose organizations the available-owners
+/// disclosure gate can already see: every organization for a deployment
+/// owner, member organizations only for everyone else (the same predicate
+/// the handler applies after resolution). At most two rows come back — one
+/// to serve, a second only to prove the unscoped name ambiguous. A name that
+/// exists solely in foreign organizations returns no rows, so the caller
+/// keeps answering the plain 404 that hides those organizations entirely.
+pub(crate) async fn fetch_visible_templates_by_name(
+    pool: &PgPool,
+    name: &str,
+    caller_id: Uuid,
+    all_organizations: bool,
+) -> Result<Vec<TemplateRow>, libredev_common::Error> {
+    let rows = sqlx::query(
+        "SELECT id, organization_id, created_by, user_acl, group_acl, name,
+                provisioner::text AS provisioner, active_version_id, default_ttl_ms,
+                allow_user_autostart, allow_user_autostop, allow_renames,
+                deprecated_reason
+         FROM templates t
+         WHERE lower(t.name) = lower($1) AND t.deleted_at IS NULL
+           AND ($2 OR EXISTS (SELECT 1 FROM organization_members om
+                              WHERE om.organization_id = t.organization_id
+                                AND om.user_id = $3))
+         ORDER BY t.created_at, t.id
+         LIMIT 2",
+    )
+    .bind(name)
+    .bind(all_organizations)
+    .bind(caller_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| db_err("list visible templates by name", error))?;
+    decode_template_rows("visible template name candidates", rows)
+}
+
+fn decode_template_rows(
+    context: &'static str,
+    rows: Vec<PgRow>,
+) -> Result<Vec<TemplateRow>, libredev_common::Error> {
+    rows.iter()
+        .map(template_from_row)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| db_err(context, error))
+}
+
+/// Honest refusal for same-organization duplicate rows: unreachable while
+/// `templates_org_name_active` holds, but a duplicate must never be resolved
+/// by silently picking one of the rows.
+fn duplicate_template_in_organization() -> libredev_common::Error {
+    libredev_common::Error::conflict(
+        "The organization holds more than one live template with this name.",
+    )
+    .with_detail("address the template by its id")
+}
+
+/// A compact active-user row for the available-owners listing: exactly the
+/// `UserRef` display fields, no email/hashed-password exposure.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnerRow {
+    pub id: Uuid,
+    pub username: String,
+    pub name: String,
+    pub avatar_url: String,
+}
+
+/// Active users that may own a new workspace in `organization` (`None` asks
+/// deployment-wide, which only the site-owner branch of the handler uses).
+/// Suspended and dormant accounts are excluded: a create handed to them
+/// could not be used. Ordering is username so pagination-free listings stay
+/// stable.
+pub(crate) async fn available_owner_rows(
+    pool: &PgPool,
+    organization: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<OwnerRow>, libredev_common::Error> {
+    let rows = if let Some(organization_id) = organization {
+        sqlx::query(
+            "SELECT u.id, u.username, u.name, u.avatar_url
+             FROM users u
+             JOIN organization_members om ON om.user_id = u.id
+             WHERE om.organization_id = $1 AND u.status = 'active' AND u.deleted_at IS NULL
+             ORDER BY lower(u.username) LIMIT $2",
+        )
+        .bind(organization_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| db_err("list organization owner candidates", error))?
+    } else {
+        sqlx::query(
+            "SELECT id, username, name, avatar_url
+             FROM users
+             WHERE status = 'active' AND deleted_at IS NULL
+             ORDER BY lower(username) LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| db_err("list deployment owner candidates", error))?
+    };
+    rows.iter()
+        .map(|row| {
+            Ok(OwnerRow {
+                id: row
+                    .try_get("id")
+                    .map_err(|error| db_err("decode owner candidate id", error))?,
+                username: row
+                    .try_get("username")
+                    .map_err(|error| db_err("decode owner candidate username", error))?,
+                name: row
+                    .try_get("name")
+                    .map_err(|error| db_err("decode owner candidate name", error))?,
+                avatar_url: row
+                    .try_get("avatar_url")
+                    .map_err(|error| db_err("decode owner candidate avatar", error))?,
+            })
+        })
+        .collect()
 }
 
 pub(crate) async fn fetch_version(
@@ -387,6 +653,28 @@ pub(crate) async fn is_org_member(
     Ok(member)
 }
 
+/// Transaction-bound twin of [`is_org_member`], for decisive membership
+/// re-checks that must observe the same snapshot as the rows they authorize
+/// (the prebuild claim re-checks this before the ownership rewrite so a
+/// membership revoked between the candidate filter and the transaction
+/// rolls the claim back instead of landing the workspace).
+pub(crate) async fn is_org_member_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    organization_id: Uuid,
+) -> Result<bool, libredev_common::Error> {
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM organization_members
+         WHERE user_id = $1 AND organization_id = $2)",
+    )
+    .bind(user_id)
+    .bind(organization_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| libredev_common::Error::from_source("org membership (tx)", Box::new(error)))?;
+    Ok(member)
+}
+
 pub(crate) async fn workspace_name_taken(
     pool: &PgPool,
     owner_id: Uuid,
@@ -406,6 +694,36 @@ pub(crate) async fn workspace_name_taken(
     Ok(taken)
 }
 
+/// Records the workspace's favorite flag on the workspace row (the baseline
+/// `workspaces.favorite` column) and wakes the owner's realtime watchers,
+/// same transaction discipline as the other workspace mutations.
+pub(crate) async fn set_favorite_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    favorite: bool,
+) -> Result<(), libredev_common::Error> {
+    let row = sqlx::query(
+        "UPDATE workspaces
+         SET favorite = $2, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL
+         RETURNING owner_id",
+    )
+    .bind(workspace_id)
+    .bind(favorite)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("set workspace favorite", error))?;
+    if let Some(row) = row {
+        crate::realtime::wake::workspace_in_tx(
+            tx,
+            row.get("owner_id"),
+            &crate::realtime::wake::workspace_status(workspace_id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_workspace_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -415,14 +733,15 @@ pub(crate) async fn insert_workspace_tx(
     template_id: Uuid,
     name: &str,
     autostart_cron: Option<&str>,
+    next_start_at: Option<DateTime<Utc>>,
     auto_stop_ttl_ms: Option<i64>,
     preset_id: Option<Uuid>,
 ) -> Result<(), libredev_common::Error> {
     sqlx::query(
         "INSERT INTO workspaces (
              id, organization_id, owner_id, template_id, name,
-             autostart_cron, auto_stop_ttl_ms, preset_id
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             autostart_cron, next_start_at, auto_stop_ttl_ms, preset_id
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(workspace_id)
     .bind(organization_id)
@@ -430,6 +749,7 @@ pub(crate) async fn insert_workspace_tx(
     .bind(template_id)
     .bind(name)
     .bind(autostart_cron)
+    .bind(next_start_at)
     .bind(auto_stop_ttl_ms)
     .bind(preset_id)
     .execute(&mut **tx)
@@ -451,18 +771,43 @@ pub(crate) async fn insert_workspace_tx(
 }
 
 /// Starting a dormant workspace clears `dormant_at` atomically with the build
-/// insert (spec 05); every start also bumps `last_used_at`.
+/// insert (spec 05); every start also bumps `last_used_at` and advances the
+/// cron cursor so a later manual stop cannot reuse an already-consumed start.
 pub(crate) async fn mark_workspace_started_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
 ) -> Result<(), libredev_common::Error> {
+    let (autostart_cron, autostart_block_days): (Option<String>, i16) = sqlx::query_as(
+        "SELECT w.autostart_cron, t.autostart_block_days_of_week
+         FROM workspaces w JOIN templates t ON t.id = w.template_id
+         WHERE w.id = $1 AND w.deleted_at IS NULL",
+    )
+    .bind(workspace_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| {
+        libredev_common::Error::from_source("load workspace autostart", Box::new(error))
+    })?;
+    let now = Utc::now();
+    let next_start_at = autostart_cron.as_deref().and_then(|cron| {
+        match super::schedule_policy::next_start_after(cron, now, autostart_block_days as u8) {
+            Ok(next) => Some(next),
+            Err(error) => {
+                // Legacy malformed rows must not make a manual start fail.
+                tracing::warn!(%workspace_id, %error, "ignoring invalid workspace autostart cron");
+                None
+            }
+        }
+    });
     let row = sqlx::query(
         "UPDATE workspaces
-         SET dormant_at = NULL, last_used_at = now(), updated_at = now()
+         SET dormant_at = NULL, last_used_at = $2, next_start_at = $3, updated_at = now()
          WHERE id = $1
          RETURNING owner_id",
     )
     .bind(workspace_id)
+    .bind(now)
+    .bind(next_start_at)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| {

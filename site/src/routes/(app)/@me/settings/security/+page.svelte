@@ -4,7 +4,10 @@
 	import { resolve } from '$app/paths';
 	import type { HTMLFormAttributes } from 'svelte/elements';
 	import { authMethodsQueryOptions } from '$lib/api/queries/auth';
-	import { changePassword } from '$lib/api/authn';
+	import { myOidcClaimsQueryOptions } from '$lib/api/queries/oidc-claims';
+	import { formatOidcClaims } from '$lib/api/oidc-claims';
+	import { beginGithubConversion, beginOidcConversion, changePassword } from '$lib/api/authn';
+	import { showGithubSignIn } from '$lib/github-signin';
 	import {
 		beginPasskeyRegistration,
 		deletePasskey,
@@ -40,6 +43,9 @@
 		...passkeysQueryOptions(),
 		enabled: mfaEnabled,
 	}));
+	const oidcClaims = createQuery(() => ({
+		...myOidcClaimsQueryOptions(methods.data?.oidc === true),
+	}));
 
 	function refreshSecurity() {
 		void queryClient.invalidateQueries({ queryKey: mfaKeys.all });
@@ -54,6 +60,27 @@
 		const parsed = new Date(value);
 		return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 	}
+
+	type OidcClaimsErrorState = 'not-linked' | 'forbidden' | 'error';
+
+	function getOidcClaimsErrorState(error: unknown): OidcClaimsErrorState {
+		if (error instanceof ApiError) {
+			if (error.status === 400) return 'not-linked';
+			if (error.status === 403) return 'forbidden';
+		}
+		return 'error';
+	}
+
+	const claimsErrorState = $derived(getOidcClaimsErrorState(oidcClaims.error));
+	const claimsErrorStatus = $derived(
+		oidcClaims.error instanceof ApiError ? oidcClaims.error.status : null
+	);
+	const claimsEmpty = $derived(
+		oidcClaims.data !== undefined && Object.keys(oidcClaims.data).length === 0
+	);
+	const formattedClaims = $derived(
+		oidcClaims.data === undefined ? null : formatOidcClaims(oidcClaims.data)
+	);
 
 	// --- Change password -------------------------------------------------------
 
@@ -85,6 +112,55 @@
 			}
 		} finally {
 			busy = false;
+		}
+	}
+
+	// --- OIDC account linking --------------------------------------------------
+
+	let oidcPassword = $state('');
+	let oidcBusy = $state(false);
+	let oidcError = $state<string | null>(null);
+
+	async function startOidcConversion(event: FormSubmitEvent) {
+		event.preventDefault();
+		if (oidcBusy || !oidcPassword) return;
+		oidcBusy = true;
+		oidcError = null;
+		try {
+			const response = await beginOidcConversion(oidcPassword, window.location.pathname);
+			oidcPassword = '';
+			// This is a full navigation, not an API fetch: the IdP must receive
+			// the conversion state and the browser must retain the HttpOnly
+			// conversion cookie through the callback.
+			window.location.assign(response.login_url);
+		} catch (err) {
+			oidcError = apiMessage(err, 'Could not start single sign-on linking.');
+		} finally {
+			oidcBusy = false;
+		}
+	}
+
+	// --- GitHub account linking ------------------------------------------------
+
+	let githubPassword = $state('');
+	let githubBusy = $state(false);
+	let githubError = $state<string | null>(null);
+
+	async function startGithubConversion(event: FormSubmitEvent) {
+		event.preventDefault();
+		if (githubBusy || !githubPassword) return;
+		githubBusy = true;
+		githubError = null;
+		try {
+			const response = await beginGithubConversion(githubPassword, window.location.pathname);
+			githubPassword = '';
+			// Keep both HttpOnly cookies in the browser across the GitHub
+			// authorization redirect and the server callback.
+			window.location.assign(response.login_url);
+		} catch (err) {
+			githubError = apiMessage(err, 'Could not start GitHub linking.');
+		} finally {
+			githubBusy = false;
 		}
 	}
 
@@ -199,7 +275,12 @@
 		if (deleteBusyId) return;
 		deleteBusyId = id;
 		try {
-			await deletePasskey(id);
+			// Passkey removal steps up like enrollment and TOTP disable
+			// (handlers.rs `delete_passkey` demands the same fresh primary
+			// proof), so a stale session answers 428 and the delete replays
+			// through the central modal once the factor is proven. The
+			// refused attempt never touched the row.
+			await withStepUpRetry(() => deletePasskey(id));
 			refreshSecurity();
 		} catch (err) {
 			toast.error(apiMessage(err, 'Could not remove the passkey.'));
@@ -249,6 +330,143 @@
 			</p>
 		</Card>
 
+		{#if methods.data?.oidc}
+			<Card class="p-5">
+				<h2 class="text-content text-sm font-semibold">Link single sign-on</h2>
+				<p class="text-content-muted mt-2 text-sm">
+					Prove your current password, then sign in with your identity provider. The link is
+					completed only after the provider verifies an email matching this account.
+				</p>
+				<form class="mt-4 flex flex-col gap-4" onsubmit={startOidcConversion}>
+					<label class="flex flex-col gap-1.5 text-sm">
+						<span class="text-content-muted">Current password</span>
+						<Input
+							type="password"
+							name="oidc-current"
+							bind:value={oidcPassword}
+							autocomplete="current-password"
+							required
+						/>
+					</label>
+					{#if oidcError}
+						<p class="text-sm text-[var(--ld-danger)]" role="alert">{oidcError}</p>
+					{/if}
+					<div>
+						<Button type="submit" loading={oidcBusy} disabled={!oidcPassword}>
+							Continue to identity provider
+						</Button>
+					</div>
+				</form>
+				<p class="text-content-faint mt-3 text-xs">
+					The secure linking window lasts five minutes. Your existing sessions are replaced after a
+					successful link.
+				</p>
+			</Card>
+		{/if}
+
+		{#if showGithubSignIn(methods.data)}
+			<Card class="p-5">
+				<h2 class="text-content text-sm font-semibold">Link GitHub</h2>
+				<p class="text-content-muted mt-2 text-sm">
+					Prove your current password, then authorize GitHub. The link completes only when GitHub
+					verifies the primary email matching this account.
+				</p>
+				<form class="mt-4 flex flex-col gap-4" onsubmit={startGithubConversion}>
+					<label class="flex flex-col gap-1.5 text-sm">
+						<span class="text-content-muted">Current password</span>
+						<Input
+							type="password"
+							name="github-current"
+							bind:value={githubPassword}
+							autocomplete="current-password"
+							required
+						/>
+					</label>
+					{#if githubError}
+						<p class="text-sm text-[var(--ld-danger)]" role="alert">{githubError}</p>
+					{/if}
+					<div>
+						<Button type="submit" loading={githubBusy} disabled={!githubPassword}>
+							Continue to GitHub
+						</Button>
+					</div>
+				</form>
+				<p class="text-content-faint mt-3 text-xs">
+					The secure linking window lasts five minutes. Your existing interactive sessions are
+					replaced after a successful link.
+				</p>
+			</Card>
+		{/if}
+
+		{#if methods.data?.oidc}
+			<Card class="p-5" aria-labelledby="oidc-claims-title">
+				<div class="flex items-center justify-between gap-3">
+					<h2 id="oidc-claims-title" class="text-content text-sm font-semibold">
+						OIDC claims troubleshooting
+					</h2>
+					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs">
+						read-only
+					</span>
+				</div>
+				<p id="oidc-claims-help" class="text-content-muted mt-2 text-sm">
+					These merged claims are used for group, role, and organization mapping. They are read-only
+					troubleshooting data, not editable configuration.
+				</p>
+				<p class="text-content-faint mt-2 text-xs">
+					Access tokens, refresh tokens, client secrets, and credential fields are omitted.
+				</p>
+
+				{#if oidcClaims.isPending}
+					<p class="text-content-muted mt-4 text-sm" role="status">Loading OIDC claims…</p>
+				{:else if oidcClaims.isError}
+					{#if claimsErrorState === 'not-linked'}
+						<div role="alert">
+							<p class="text-sm font-medium text-[var(--ld-danger)]">No linked OIDC identity</p>
+							<p class="text-content-muted mt-1 text-sm">
+								This account does not have linked single sign-on claims. Use
+								<strong>Link single sign-on</strong> above to create the identity link.
+							</p>
+						</div>
+					{:else if claimsErrorState === 'forbidden'}
+						<div role="alert">
+							<p class="text-sm font-medium text-[var(--ld-danger)]">Claims access is forbidden</p>
+							<p class="text-content-muted mt-1 text-sm">
+								You do not have permission to read your personal OIDC claims. Contact an
+								administrator if you expected access.
+							</p>
+						</div>
+					{:else}
+						<div role="alert">
+							<p class="text-sm font-medium text-[var(--ld-danger)]">Could not load OIDC claims</p>
+							<p class="text-content-muted mt-1 text-sm">
+								The claims request failed{claimsErrorStatus === null
+									? ''
+									: ` (HTTP ${claimsErrorStatus})`}. Try again.
+							</p>
+							<div class="mt-3">
+								<Button variant="outline" size="sm" onclick={() => void oidcClaims.refetch()}>
+									Try again
+								</Button>
+							</div>
+						</div>
+					{/if}
+				{:else if claimsEmpty}
+					<div role="status">
+						<p class="text-content text-sm font-medium">No OIDC claims stored</p>
+						<p class="text-content-muted mt-1 text-sm">
+							The linked identity returned an empty claims object: <code>{'{}'}</code>.
+						</p>
+					</div>
+				{:else if oidcClaims.data}
+					<pre
+						id="oidc-claims-output"
+						aria-label="Merged OIDC claims"
+						aria-describedby="oidc-claims-help"
+						class="border-line bg-canvas text-content font-code mt-4 max-h-96 overflow-auto rounded-md border p-4 text-xs break-words whitespace-pre-wrap">{formattedClaims}</pre>
+				{/if}
+			</Card>
+		{/if}
+
 		{#if issuedCodes && issuedCodes.length > 0}
 			<Card class="p-5">
 				<h2 class="text-content text-sm font-semibold">Recovery codes</h2>
@@ -278,16 +496,12 @@
 				<h2 class="text-content text-sm font-semibold">Authenticator app (TOTP)</h2>
 				{#if mfaEnabled}
 					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs">
-						{status.data?.totp_enabled
-							? 'on'
-							: status.data?.totp_staged
-								? 'awaiting setup'
-								: 'off'}
+						{status.data?.totp_enabled ? 'on' : status.data?.totp_staged ? 'awaiting setup' : 'off'}
 					</span>
 				{:else}
-					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs"
-						>off</span
-					>
+					<span class="border-line text-content-muted rounded-full border px-2 py-0.5 text-xs">
+						off
+					</span>
 				{/if}
 			</div>
 

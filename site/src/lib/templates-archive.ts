@@ -40,7 +40,9 @@ function writeString(target: Uint8Array, offset: number, length: number, value: 
 }
 
 function writeOctal(target: Uint8Array, offset: number, length: number, value: number): void {
-	const digits = Math.max(0, Math.floor(value)).toString(8).padStart(length - 1, '0');
+	const digits = Math.max(0, Math.floor(value))
+		.toString(8)
+		.padStart(length - 1, '0');
 	writeString(target, offset, length, `${digits}\0`);
 }
 
@@ -57,17 +59,35 @@ function splitLongPath(path: string): [string, string] {
 	throw new Error(`archive entry name is too long to encode: ${path}`);
 }
 
+/** Normalize a relative archive path using the server's safety rules. */
+export function normalizeArchiveEntryPath(path: string): string {
+	const unified = path.replaceAll('\\', '/');
+	if (!unified || unified.startsWith('/')) throw new Error(`unsafe archive path: ${path}`);
+	const segments: string[] = [];
+	for (const segment of unified.split('/')) {
+		if (!segment || segment === '.') continue;
+		if (segment === '..' || segment.includes(':')) {
+			throw new Error(`unsafe archive path: ${path}`);
+		}
+		segments.push(segment);
+	}
+	if (segments.length === 0) throw new Error(`unsafe archive path: ${path}`);
+	return segments.join('/');
+}
+
 /** Encode entries as an uncompressed ustar archive. */
 export function buildTar(entries: readonly ArchiveEntry[]): Uint8Array<ArrayBuffer> {
 	const blocks: Uint8Array[] = [];
+	const paths = new Set<string>();
 	const mtime = Math.floor(Date.now() / 1000);
 	for (const entry of entries) {
-		const segments = entry.path.split('/');
-		if (!entry.path || entry.path.startsWith('/') || segments.includes('..')) {
-			throw new Error(`unsafe archive path: ${entry.path}`);
+		const normalizedPath = normalizeArchiveEntryPath(entry.path);
+		if (paths.has(normalizedPath)) {
+			throw new Error(`duplicate archive path: ${normalizedPath}`);
 		}
+		paths.add(normalizedPath);
 		const header = new Uint8Array(BLOCK);
-		let name = entry.path;
+		let name = normalizedPath;
 		if (name.length > 100) {
 			const [prefix, short] = splitLongPath(name);
 			name = short;

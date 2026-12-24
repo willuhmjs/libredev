@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildTar, normalizeArchivePaths, type ArchiveEntry } from './templates-archive';
+import {
+	buildTar,
+	normalizeArchiveEntryPath,
+	normalizeArchivePaths,
+	type ArchiveEntry,
+} from './templates-archive';
 
 interface DecodedEntry {
 	name: string;
@@ -17,7 +22,8 @@ function decodeTar(bytes: Uint8Array): DecodedEntry[] {
 	while (offset + 512 <= bytes.length) {
 		const header = bytes.subarray(offset, offset + 512);
 		if (header.every((byte) => byte === 0)) break;
-		const field = (start: number, end: number) => decoder.decode(header.subarray(start, end)).split('\0')[0];
+		const field = (start: number, end: number) =>
+			decoder.decode(header.subarray(start, end)).split('\0')[0];
 		const size = parseInt(field(124, 136), 8);
 		const checksum = parseInt(field(148, 156).trim(), 8);
 		const blanked = header.slice();
@@ -73,12 +79,34 @@ describe('buildTar', () => {
 		expect(() => buildTar([{ path: 'a/../../etc/passwd', data: encode('x') }])).toThrow(/unsafe/);
 	});
 
+	it('rejects paths that normalize to the same entry', () => {
+		expect(() =>
+			buildTar([
+				{ path: 'main.tf', data: encode('first') },
+				{ path: './main.tf', data: encode('second') },
+			])
+		).toThrow(/duplicate archive path/);
+	});
+
 	it('encodes over-long names through the ustar prefix field', () => {
 		const path = `a/b/${'deep/'.repeat(24)}main.tf`;
 		const archive = buildTar([{ path, data: encode('x') }]);
 		const decoded = decodeTar(archive);
 		expect(`${decoded[0].prefix}/${decoded[0].name}`).toBe(path);
 		expect(decoded[0].checksumValid).toBe(true);
+	});
+});
+
+describe('normalizeArchiveEntryPath', () => {
+	it('collapses separators and dot segments like the server', () => {
+		expect(normalizeArchiveEntryPath('modules//net/./main.tf')).toBe('modules/net/main.tf');
+		expect(normalizeArchiveEntryPath('modules\\net\\main.tf')).toBe('modules/net/main.tf');
+	});
+
+	it('rejects traversal, absolute paths, and drive or scheme prefixes', () => {
+		for (const path of ['../main.tf', '/main.tf', 'C:/main.tf', 'https://example.com/main.tf']) {
+			expect(() => normalizeArchiveEntryPath(path)).toThrow(/unsafe archive path/);
+		}
 	});
 });
 
@@ -104,10 +132,7 @@ describe('normalizeArchivePaths', () => {
 	});
 
 	it('keeps names when the picks span different roots', () => {
-		const files = [
-			fileLike('main.tf', 'alpha/main.tf'),
-			fileLike('main.tf', 'beta/main.tf'),
-		];
+		const files = [fileLike('main.tf', 'alpha/main.tf'), fileLike('main.tf', 'beta/main.tf')];
 		expect(normalizeArchivePaths(files)).toEqual(['alpha/main.tf', 'beta/main.tf']);
 	});
 });

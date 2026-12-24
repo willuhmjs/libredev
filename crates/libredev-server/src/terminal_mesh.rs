@@ -1,11 +1,12 @@
 //! Mesh transport adapter for the terminal dial boundary.
 //!
 //! [`MeshPtyDial`] implements [`crate::terminal::PtyDial`] over the mesh dial
-//! substrate in `libredev_mesh::dial`: each dial opens
-//! [`libredev_mesh::dial::TERMINAL_SERVICE`] on the agent, presents a
-//! one-time dial grant from [`DialGrantSource`] inside the `HELLO` frame
-//! (spec 37, Option A: the grant is a server-minted, ~10s, single-use JWT
-//! verified by the agent against the server JWKS), and then relays
+//! substrate in `libredev_mesh::dial`: each user-authorized dial mints a
+//! one-time grant from [`DialGrantSource`], presents it in the outer dial
+//! request so the agent can refuse unauthorized streams before `Accept`, and
+//! presents it again inside `HELLO` so the agent atomically consumes the
+//! `jti` before attaching a PTY (spec 37, Option A: a server-minted, ~10s,
+//! single-use JWT verified against the server JWKS). It then relays
 //! [`PtyCommand`] and [`PtyEvent`] values across the resulting
 //! [`libredev_mesh::dial::MeshStream`].
 //!
@@ -28,7 +29,7 @@
 //! Failure posture:
 //!
 //! - Credential material never reaches logs or error text. Grant JWTs are
-//!   presented once during the handshake; `HELLO_NACK` reasons are
+//!   redacted from dial-request debug output; `HELLO_NACK` reasons are
 //!   sanitized (grant echoes dropped, control characters stripped,
 //!   length-bounded) before they appear in a [`PtyDialError`].
 //! - Backend failures keep their [`libredev_mesh::dial::DialErrorKind`]
@@ -46,7 +47,9 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use libredev_agent_api::{Ack, TerminalControl, decode_terminal_init};
-use libredev_mesh::dial::{DialError, DialErrorKind, Dialer, MeshStream, TERMINAL_SERVICE};
+use libredev_mesh::dial::{
+    DialError, DialErrorKind, DialRejectCode, Dialer, MeshStream, TERMINAL_SERVICE,
+};
 use libredev_mesh_proto as wire;
 use libredev_mesh_proto::dial::HelloDial;
 use serde::Deserialize;
@@ -57,6 +60,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::ApiError;
+use crate::authn::store::UserRecord;
 use crate::terminal::{PtyCommand, PtyConnection, PtyDial, PtyDialError, PtyEvent};
 
 /// The frame-type constants and [`MAX_FRAME_BYTES`] are re-exported from
@@ -80,13 +84,16 @@ const EXIT_NOTICE_TIMEOUT: Duration = Duration::from_secs(1);
 type Reader = ReadHalf<MeshStream>;
 type Writer = WriteHalf<MeshStream>;
 
-/// One minted dial grant: the compact JWT to present in `HELLO` and the
-/// instant it stops being acceptable (≤10s after mint, spec 37).
+/// One minted dial grant: the compact JWT to present in the outer dial
+/// request and `HELLO`, plus the instant it stops being acceptable (≤10s
+/// after mint, spec 37).
 #[derive(Debug, Clone)]
 pub struct DialTicket {
     /// Compact ES256 JWS with the [`libredev_mesh_proto::dial::DialClaims`]
     /// claim set. Secret material: never log it.
     pub jwt: String,
+    /// Authenticated end-user subject bound into the grant and dial request.
+    pub subject: Uuid,
     /// Expiry the mint stamped into `exp`.
     pub expires_at: DateTime<Utc>,
 }
@@ -167,6 +174,23 @@ pub trait DialGrantSource: Send + Sync + 'static {
     /// [`DialMintError`] when no grant may be minted (denied, agent gone,
     /// or store failure). Never returns a JWT on error.
     async fn grant_for(&self, agent_id: Uuid) -> Result<DialTicket, DialMintError>;
+
+    /// Mint for an authenticated end user. `token_scope` carries the
+    /// caller's bearer-token resource allow-list (when any) so the mint
+    /// enforces the same ceiling the route-level authorization applied.
+    /// Production implementations must override this to evaluate workspace
+    /// RBAC. The default denies rather than silently falling back to a
+    /// user-less grant.
+    async fn grant_for_user(
+        &self,
+        _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
+        _agent_id: Uuid,
+    ) -> Result<DialTicket, DialMintError> {
+        Err(DialMintError::forbidden(
+            "Terminal grant source does not support user-scoped workspace authorization.",
+        ))
+    }
 }
 
 /// Object-safe seam onto the mesh dial substrate.
@@ -184,12 +208,37 @@ pub trait TerminalDialBackend: Send + Sync + 'static {
     ///
     /// Propagates the mesh dial failure unchanged for the adapter to map.
     async fn dial_terminal(&self, agent_id: Uuid) -> Result<MeshStream, DialError>;
+
+    /// Open a terminal stream and present `grant` in the outer dial request
+    /// so the agent can authorize it before accepting the stream. Backends
+    /// that cannot carry the credential must fail closed rather than silently
+    /// dropping it and falling back to an unauthenticated dial.
+    async fn dial_terminal_with_grant(
+        &self,
+        _agent_id: Uuid,
+        _subject: Uuid,
+        _grant: &str,
+    ) -> Result<MeshStream, DialError> {
+        Err(DialError::refused(
+            DialRejectCode::NotPermitted,
+            "terminal backend does not support grant-authenticated dials",
+        ))
+    }
 }
 
 #[async_trait]
 impl TerminalDialBackend for Dialer {
     async fn dial_terminal(&self, agent_id: Uuid) -> Result<MeshStream, DialError> {
         self.dial(agent_id, TERMINAL_SERVICE).await
+    }
+
+    async fn dial_terminal_with_grant(
+        &self,
+        agent_id: Uuid,
+        subject: Uuid,
+        grant: &str,
+    ) -> Result<MeshStream, DialError> {
+        Dialer::dial_terminal_with_grant(self, agent_id, subject, grant).await
     }
 }
 
@@ -235,27 +284,23 @@ impl MeshPtyDial {
         self.handshake_timeout = timeout;
         self
     }
-}
 
-#[async_trait]
-impl PtyDial for MeshPtyDial {
-    async fn dial(&self, agent_id: Uuid) -> Result<PtyConnection, PtyDialError> {
+    async fn dial_with_ticket(
+        &self,
+        agent_id: Uuid,
+        ticket: DialTicket,
+    ) -> Result<PtyConnection, PtyDialError> {
         let stream = self
             .backend
-            .dial_terminal(agent_id)
+            .dial_terminal_with_grant(agent_id, ticket.subject, &ticket.jwt)
             .await
             .map_err(|error| dial_failure(&error))?;
-        // Mint as late as possible: the grant lives ~10s, so minting after
-        // the stream exists spends none of that budget on connection setup.
-        let ticket =
-            self.grants.grant_for(agent_id).await.map_err(|error| {
-                PtyDialError::new(format!("terminal mesh dial denied: {error}"))
-            })?;
         let presented = ticket.jwt.clone();
         let hello = encode_frame(
             FRAME_HELLO,
             &serde_json::to_vec(&HelloDial {
                 agent_id,
+                subject: ticket.subject,
                 jwt: ticket.jwt,
             })
             .map_err(|error| {
@@ -294,6 +339,31 @@ impl PtyDial for MeshPtyDial {
         let (event_tx, events) = mpsc::channel(CHANNEL_QUEUE);
         tokio::spawn(run_stream(reader, writer, command_rx, event_tx));
         Ok(PtyConnection { commands, events })
+    }
+}
+
+#[async_trait]
+impl PtyDial for MeshPtyDial {
+    async fn dial(&self, agent_id: Uuid) -> Result<PtyConnection, PtyDialError> {
+        let ticket =
+            self.grants.grant_for(agent_id).await.map_err(|error| {
+                PtyDialError::new(format!("terminal mesh dial denied: {error}"))
+            })?;
+        self.dial_with_ticket(agent_id, ticket).await
+    }
+
+    async fn dial_for_user(
+        &self,
+        user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
+        agent_id: Uuid,
+    ) -> Result<PtyConnection, PtyDialError> {
+        let ticket = self
+            .grants
+            .grant_for_user(user, token_scope, agent_id)
+            .await
+            .map_err(|error| PtyDialError::new(format!("terminal mesh dial denied: {error}")))?;
+        self.dial_with_ticket(agent_id, ticket).await
     }
 }
 

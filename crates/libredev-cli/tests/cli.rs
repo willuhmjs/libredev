@@ -23,6 +23,7 @@ const OTHER_USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f306";
 const NEW_USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f307";
 const BUILD_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f310";
 const STOP_BUILD_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f311";
+const START_BUILD_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f314";
 const ACTIVE_VERSION_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f312";
 const OLD_VERSION_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f313";
 
@@ -54,6 +55,21 @@ async fn run_stringy(argv: &[String], env: &Env) -> (i32, String, String) {
     )
 }
 
+async fn run_with_stdin(argv: &[&str], env: &Env, stdin: &str) -> (i32, String, String) {
+    let mut full = vec!["libredev".to_string()];
+    full.extend(argv.iter().map(|argument| (*argument).to_string()));
+    let mut input = std::io::Cursor::new(stdin.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code =
+        libredev_cli::execute_with_input(full, env, &mut input, false, &mut out, &mut err).await;
+    (
+        code,
+        String::from_utf8(out).expect("stdout is UTF-8"),
+        String::from_utf8(err).expect("stderr is UTF-8"),
+    )
+}
+
 fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
     Env::default()
         .with("LIBREDEV_URL", server.uri())
@@ -64,6 +80,34 @@ fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
 
 fn parse(argv: &[&str]) -> Cli {
     Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"))
+}
+
+/// Mount the two terminal status reads and the final log page used by the
+/// lifecycle wait-and-drain path.
+async fn mount_build_completion(
+    server: &MockServer,
+    build_id: &str,
+    status: &str,
+    error: Option<&str>,
+    logs: Value,
+) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/builds/{build_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": build_id,
+            "job": { "status": status, "error": error }
+        })))
+        .expect(2)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/builds/{build_id}/logs")))
+        .and(query_param("follow", "false"))
+        .and(query_param("after", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(logs))
+        .expect(1)
+        .mount(server)
+        .await;
 }
 
 #[test]
@@ -94,13 +138,19 @@ fn parse_goldens_cover_every_group() {
         vec!["ws", "watch", "dev"],
         vec!["ws", "watch", "dev", "--interval", "5"],
         vec!["ws", "rename", "dev", "dev2"],
+        vec!["ws", "autoupdate", "dev", "always"],
+        vec!["ws", "autoupdate", "dev", "--always"],
+        vec!["ws", "autoupdate", "dev", "--never"],
         vec!["ws", "open", "dev", "--editor", "vscode"],
         vec!["ws", "logs", "dev", "--follow"],
         vec!["ws", "show", "dev", "-o", "json"],
         vec!["ws", "state", "dev"],
         vec!["ws", "schedule", "dev", "--hours", "12"],
+        vec!["ws", "schedule", "dev", "--extend", "90m"],
         vec!["ws", "favorite", "dev"],
         vec!["ws", "unfavorite", "dev"],
+        vec!["ws", "ls", "--favorites"],
+        vec!["ws", "ls", "--favorites", "-o", "json"],
         vec!["ws", "share", "dev", "--user", "bob"],
         vec!["templates", "init", "./tpl"],
         vec!["templates", "create", "base", "--directory", "./tpl"],
@@ -109,7 +159,8 @@ fn parse_goldens_cover_every_group() {
         vec!["templates", "plan", "./tpl"],
         vec!["templates", "pull", "base", "./out"],
         vec!["templates", "delete", "base", "-y"],
-        vec!["templates", "presets"],
+        vec!["templates", "presets", "base"],
+        vec!["templates", "presets", "base", "--template-version", "v2"],
         vec!["templates", "versions", "ls", "base"],
         vec!["templates", "versions", "promote", "base", "v3"],
         vec!["templates", "modify", "base", "--description", "d"],
@@ -120,8 +171,10 @@ fn parse_goldens_cover_every_group() {
             "dev",
             "--tcp",
             "8080:8080",
-            "--udp",
-            "5353:53",
+            "--tcp",
+            "[::1]:5353:9999",
+            "--agent",
+            "main",
         ],
         vec!["pf", "dev", "--tcp", "1:2"],
         vec![
@@ -153,6 +206,8 @@ fn parse_goldens_cover_every_group() {
         vec!["netcheck"],
         vec!["tokens", "ls", "--all"],
         vec!["tokens", "ls", "--json", "--column", "name"],
+        vec!["tokens", "scopes"],
+        vec!["tokens", "scopes", "--json"],
         vec![
             "tokens",
             "create",
@@ -162,10 +217,34 @@ fn parse_goldens_cover_every_group() {
             "--scope",
             "application",
         ],
+        vec![
+            "tokens",
+            "ls",
+            "--all",
+            "--kind",
+            "pat",
+            "--hide-expired",
+            "--hide-revoked",
+        ],
         vec!["tokens", "view", "ci"],
         vec!["tokens", "revoke", "ci"],
+        vec![
+            "tokens",
+            "create",
+            "ci",
+            "--allowed-resource",
+            "22222222-2222-4222-8222-222222222222",
+            "--allowed-resource",
+            "33333333-3333-4333-8333-333333333333",
+            "--user",
+            "ada",
+        ],
+        vec!["tokens", "revoke", "ci", "--user", "ada"],
+        vec!["tokens", "revoke", "--all", "--user", "ada"],
         vec!["users", "ls"],
+        vec!["users", "ls", "--service-account"],
         vec!["users", "create", "bob", "--email", "b@e.dev"],
+        vec!["users", "create", "ci", "--service-account"],
         vec!["users", "show", "bob"],
         vec!["users", "edit", "bob", "--role", "auditor"],
         vec!["users", "edit-roles", "bob", "--role", "member:acme"],
@@ -173,21 +252,63 @@ fn parse_goldens_cover_every_group() {
         vec!["users", "suspend", "bob"],
         vec!["groups", "ls"],
         vec!["groups", "create", "platform"],
+        vec!["groups", "update", "platform", "--display-name", "Platform"],
         vec!["groups", "members", "add", "platform", "--user", "bob"],
-        vec!["permissions", "check", "createWorkspace", "workspace"],
+        vec!["permissions", "check", "create", "workspace"],
         vec!["organizations", "list"],
         vec!["organizations", "members", "ls", "acme"],
         vec!["roles", "ls"],
+        vec![
+            "roles",
+            "create",
+            "reader",
+            "--grant",
+            "allow:template:read",
+        ],
+        vec![
+            "roles",
+            "update",
+            "reader",
+            "--display-name",
+            "Reader",
+            "--clear-grants",
+        ],
+        vec!["roles", "delete", "reader"],
         vec!["policies", "create", "p1", "--action", "readWorkspace"],
         vec!["secrets", "ls"],
-        vec!["secrets", "create", "gh_token", "--value", "x"],
+        vec!["secrets", "create", "gh_token", "--value-stdin"],
+        vec!["notifications", "pause"],
+        vec!["notifications", "resume"],
         vec!["notifications", "test"],
         vec!["notifications", "custom", "hi", "there"],
         vec!["audit", "ls", "-o", "json"],
         vec!["insights", "ls"],
         vec!["edge", "run", "--listen-address", "0.0.0.0:4444"],
+        vec![
+            "workspace-proxies",
+            "update",
+            "eu-west",
+            "--display-name",
+            "West",
+        ],
+        vec!["workspace-proxies", "rotate-token", "eu-west"],
         vec!["provisioner", "run", "--key", "ldv_pr_x", "--name", "tf"],
         vec!["provisioner", "ls"],
+        vec![
+            "provisioner",
+            "jobs",
+            "--kind",
+            "workspace_build",
+            "--status",
+            "pending",
+            "-o",
+            "json",
+        ],
+        vec![
+            "provisioner",
+            "cancel",
+            "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ],
         vec![
             "provisioner",
             "daemon",
@@ -343,6 +464,8 @@ async fn usage_errors_exit_two() {
         vec!["definitely-not-a-command"],
         vec!["ws", "not-a-verb"],
         vec!["tokens", "create", "--lifetime"],
+        vec!["tokens", "ls", "--kind", "bogus"],
+        vec!["tokens", "revoke", "--all"],
         vec![],
     ] {
         let (code, out, err) = run(&argv, &Env::default()).await;
@@ -772,7 +895,7 @@ async fn templates_plan_requires_template_dir() {
     )
     .await;
     assert_eq!(code, 1);
-    assert!(err.contains("not implemented"), "stderr: {err}");
+    assert!(err.contains("control plane unreachable"), "stderr: {err}");
 }
 
 #[tokio::test]
@@ -814,6 +937,13 @@ async fn login_token_stores_session_and_whoami_reads_it() {
             "organization": "acme"
         })))
         .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/auth/session"))
+        .and(header("authorization", "Bearer ldv_pat_testtoken"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
         .mount(&server)
         .await;
 
@@ -866,6 +996,7 @@ async fn login_token_stores_session_and_whoami_reads_it() {
     let (code, _, _) = run(&["--global-config", gc, "logout"], &env).await;
     assert_eq!(code, 0);
     assert!(store.load().unwrap().token.is_none());
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -1096,7 +1227,6 @@ async fn workspace_start_resolves_owner_name_and_sends_build_transition() {
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
             "transition": "start",
-            "rich_parameter_values": [],
             "dry_run": false,
             "orphan": false
         })))
@@ -1332,9 +1462,15 @@ async fn user_mutations_send_typed_bodies() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .and(path(format!("/api/v1/users/{USER_ID}/status")))
-        .and(body_json(json!({"status": "suspended"})))
+    // The real status transitions are bodyless PUTs on the verb routes.
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/v1/users/{USER_ID}/status/suspend")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": USER_ID})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/api/v1/users/{USER_ID}/status/activate")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": USER_ID})))
         .expect(1)
         .mount(&server)
@@ -1374,6 +1510,55 @@ async fn user_mutations_send_typed_bodies() {
 
     let (code, _, err) = run(&["users", "suspend", USER_ID], &env).await;
     assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = run(&["users", "activate", USER_ID], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn service_account_create_and_list_are_explicit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/users"))
+        .and(body_json(json!({
+            "username": "ci",
+            "organization_ids": [ORG_ID],
+            "service_account": true,
+            "login_type": "none",
+            "status": "active"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": NEW_USER_ID,
+            "username": "ci",
+            "is_service_account": true,
+            "login_type": "none"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users"))
+        .and(query_param("service_account", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": NEW_USER_ID,
+                "username": "ci",
+                "is_service_account": true,
+                "login_type": "none"
+            }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    let (code, _, err) = run(&["users", "create", "ci", "--service-account"], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, err) = run(&["users", "ls", "--service-account"], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("service account"), "stdout: {out}");
     server.verify().await;
 }
 
@@ -1386,7 +1571,7 @@ async fn group_create_and_membership_send_typed_bodies() {
             "name": "platform",
             "display_name": "",
             "avatar_url": "",
-            "quota_allowance_ms": 0
+            "quota_allowance_credits": 0
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": GROUP_ID})))
         .expect(1)
@@ -1403,10 +1588,9 @@ async fn group_create_and_membership_send_typed_bodies() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/api/v1/groups/{GROUP_ID}")))
+        .and(path(format!("/api/v1/groups/{GROUP_ID}/members")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": GROUP_ID,
-            "members": [{"id": OTHER_USER_ID, "username": "alice"}]
+            "users": [{"id": OTHER_USER_ID, "username": "alice"}]
         })))
         .expect(1)
         .mount(&server)
@@ -1423,7 +1607,7 @@ async fn group_create_and_membership_send_typed_bodies() {
         .await;
     Mock::given(method("PUT"))
         .and(path(format!("/api/v1/groups/{GROUP_ID}/members")))
-        .and(body_json(json!({"user_ids": [OTHER_USER_ID, USER_ID]})))
+        .and(body_json(json!({"users": [OTHER_USER_ID, USER_ID]})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": GROUP_ID})))
         .expect(1)
         .mount(&server)
@@ -1475,15 +1659,23 @@ async fn unsupported_inputs_are_never_silently_ignored() {
         );
     }
 
-    let env = env.with("LIBREDEV_HEADER_COMMAND", "echo tok");
-    let (code, out, err) = run(&["whoami"], &env).await;
-    assert_eq!(code, 1, "stderr: {err}");
-    assert!(out.is_empty(), "stdout: {out}");
-    assert!(
-        err.contains("--header-command") && err.contains("not implemented"),
-        "stderr: {err}"
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .and(header("x-dynamic", "from-command"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "username": "alice"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let env = env.with(
+        "LIBREDEV_HEADER_COMMAND",
+        "printf 'x-dynamic: from-command\\n'",
     );
-    assert!(server.received_requests().await.unwrap().is_empty());
+    let (code, out, err) = run(&["whoami"], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("username: alice"), "stdout: {out}");
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -1494,8 +1686,7 @@ async fn local_errors_never_send_requests_or_print_success() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["templates", "create", "base", "--directory", "./tpl"],
         vec!["templates", "push", "base", "--var", "k=v"],
-        vec!["ws", "share", "dev", "--user", "bob"],
-        vec!["tokens", "ls", "--all"],
+        vec!["ws", "share", "dev"],
         vec!["ws", "delete", "dev"],
         vec!["templates", "delete", "base"],
         vec!["users", "edit", "bob"],
@@ -1709,7 +1900,6 @@ async fn workspace_restart_stops_waits_then_starts() {
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
             "transition": "stop",
-            "rich_parameter_values": [],
             "dry_run": false,
             "orphan": false
         })))
@@ -1717,35 +1907,25 @@ async fn workspace_restart_stops_waits_then_starts() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/v1/builds/{STOP_BUILD_ID}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": STOP_BUILD_ID,
-            "job": { "status": "succeeded" }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
+    mount_build_completion(&server, STOP_BUILD_ID, "succeeded", None, json!([])).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
             "transition": "start",
-            "rich_parameter_values": [],
+            "rich_parameter_values": [{"name": "region", "value": "override"}],
             "dry_run": false,
             "orphan": false
         })))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"id": "01890a5c-45d7-7e89-8f3a-bcf4c924f314"})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": START_BUILD_ID})))
         .expect(1)
         .mount(&server)
         .await;
+    mount_build_completion(&server, START_BUILD_ID, "succeeded", None, json!([])).await;
 
     let dir = tempfile::tempdir().unwrap();
     // The workspace id skips name resolution, pinning the stop-wait-start order.
     let (code, out, err) = run(
-        &["ws", "restart", WORKSPACE_ID],
+        &["ws", "restart", WORKSPACE_ID, "--var", "region=override"],
         &remote_env(&server, dir.path()),
     )
     .await;
@@ -1765,9 +1945,14 @@ async fn workspace_restart_stops_waits_then_starts() {
             format!("GET /api/v1/workspaces/{WORKSPACE_ID}"),
             format!("POST /api/v1/workspaces/{WORKSPACE_ID}/builds"),
             format!("GET /api/v1/builds/{STOP_BUILD_ID}"),
+            format!("GET /api/v1/builds/{STOP_BUILD_ID}/logs"),
+            format!("GET /api/v1/builds/{STOP_BUILD_ID}"),
             format!("POST /api/v1/workspaces/{WORKSPACE_ID}/builds"),
+            format!("GET /api/v1/builds/{START_BUILD_ID}"),
+            format!("GET /api/v1/builds/{START_BUILD_ID}/logs"),
+            format!("GET /api/v1/builds/{START_BUILD_ID}"),
         ],
-        "stop must complete before the start build is submitted"
+        "stop must complete and drain before the start build is submitted"
     );
     server.verify().await;
 }
@@ -1789,14 +1974,14 @@ async fn workspace_restart_from_stopped_only_starts() {
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
             "transition": "start",
-            "rich_parameter_values": [],
             "dry_run": false,
             "orphan": false
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": BUILD_ID})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": START_BUILD_ID})))
         .expect(1)
         .mount(&server)
         .await;
+    mount_build_completion(&server, START_BUILD_ID, "succeeded", None, json!([])).await;
 
     let dir = tempfile::tempdir().unwrap();
     let (code, out, err) = run(
@@ -1830,15 +2015,14 @@ async fn workspace_restart_aborts_when_the_stop_build_fails() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/v1/builds/{STOP_BUILD_ID}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": STOP_BUILD_ID,
-            "job": { "status": "failed", "error": "instance still draining" }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
+    mount_build_completion(
+        &server,
+        STOP_BUILD_ID,
+        "failed",
+        Some("instance still draining"),
+        json!([{"id": 1, "output": "stop failed"}]),
+    )
+    .await;
 
     let dir = tempfile::tempdir().unwrap();
     let (code, out, err) = run(
@@ -1879,21 +2063,12 @@ async fn workspace_update_pins_the_template_active_version() {
             "id": WORKSPACE_ID,
             "name": "dev",
             "template_id": TEMPLATE_ID,
+            "template_active_version_id": ACTIVE_VERSION_ID,
             "latest_build": {
                 "id": BUILD_ID,
                 "transition": "start",
                 "template_version_id": OLD_VERSION_ID
             }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": TEMPLATE_ID,
-            "name": "base",
-            "active_version_id": ACTIVE_VERSION_ID
         })))
         .expect(1)
         .mount(&server)
@@ -1905,28 +2080,20 @@ async fn workspace_update_pins_the_template_active_version() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/v1/builds/{STOP_BUILD_ID}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": STOP_BUILD_ID,
-            "job": { "status": "succeeded" }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
+    mount_build_completion(&server, STOP_BUILD_ID, "succeeded", None, json!([])).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
             "transition": "start",
             "template_version_id": ACTIVE_VERSION_ID,
-            "rich_parameter_values": [],
             "dry_run": false,
             "orphan": false
         })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": BUILD_ID})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": START_BUILD_ID})))
         .expect(1)
         .mount(&server)
         .await;
+    mount_build_completion(&server, START_BUILD_ID, "succeeded", None, json!([])).await;
 
     let dir = tempfile::tempdir().unwrap();
     let (code, out, err) = run(
@@ -1948,22 +2115,13 @@ async fn workspace_update_reports_an_already_current_workspace() {
             "id": WORKSPACE_ID,
             "name": "dev",
             "template_id": TEMPLATE_ID,
+            "template_active_version_id": ACTIVE_VERSION_ID,
             "latest_build": {
                 "id": BUILD_ID,
                 "transition": "start",
                 "template_version_id": ACTIVE_VERSION_ID,
                 "template_version_name": "v4"
             }
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": TEMPLATE_ID,
-            "name": "base",
-            "active_version_id": ACTIVE_VERSION_ID
         })))
         .expect(1)
         .mount(&server)
@@ -2177,6 +2335,449 @@ async fn templates_delete_resolves_the_name_and_deletes() {
         out.contains(&format!("ok: DELETE /api/v1/templates/{TEMPLATE_ID}")),
         "stdout: {out}"
     );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_delete_force_appends_the_force_query() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .and(query_param("force", "true"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &["templates", "delete", "base", "--yes", "--force"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        out.contains(&format!(
+            "ok: DELETE /api/v1/templates/{TEMPLATE_ID}?force=true"
+        )),
+        "stdout: {out}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_delete_surfaces_the_workspace_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "template base has 2 active workspaces (alpha, beta); delete them first or repeat with force",
+            "code": "CONFLICT"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["templates", "delete", "base", "--yes"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("2 active workspaces"), "stderr: {err}");
+    assert!(err.contains("force"), "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_delete_prompt_requires_the_exact_name() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    // A mismatched answer aborts before any request goes out.
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = std::io::Cursor::new(b"nope\n".to_vec());
+    let code = libredev_cli::execute_with_input(
+        ["libredev", "templates", "delete", "base"],
+        &env,
+        &mut input,
+        true,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_ne!(code, 0);
+    let prompt = String::from_utf8(out).expect("stdout");
+    assert!(
+        prompt.contains("Type the template name to confirm"),
+        "{prompt}"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "a mismatched confirmation must not hit the wire"
+    );
+
+    // The matching answer proceeds to the real delete.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut input = std::io::Cursor::new(b"base\n".to_vec());
+    let code = libredev_cli::execute_with_input(
+        ["libredev", "templates", "delete", "base"],
+        &env,
+        &mut input,
+        true,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let stdout = String::from_utf8(out).expect("stdout");
+    assert!(
+        stdout.contains(&format!("ok: DELETE /api/v1/templates/{TEMPLATE_ID}")),
+        "stdout mismatch"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_modify_sends_the_requested_metadata_patch() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .and(body_json(json!({
+            "display_name": "Docker CE",
+            "icon": "/icon/docker.svg",
+            "deprecation_message": "use kubernetes instead"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TEMPLATE_ID,
+            "name": "base",
+            "display_name": "Docker CE",
+            "icon": "/icon/docker.svg",
+            "deprecated_reason": "use kubernetes instead"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &[
+            "templates",
+            "modify",
+            "base",
+            "--display-name",
+            "Docker CE",
+            "--icon",
+            "/icon/docker.svg",
+            "--deprecate",
+            "use kubernetes instead",
+        ],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Docker CE"), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_modify_without_changes_refuses_locally() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["templates", "modify", "base"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("no requested changes"), "stderr: {err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn templates_versions_promote_updates_the_active_version() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/versions")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [version_record("succeeded")],
+            "total": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/v1/templates/{TEMPLATE_ID}/versions/active"
+        )))
+        .and(body_json(json!({ "version_id": VERSION_ID })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": TEMPLATE_ID,
+            "name": "base",
+            "active_version_id": VERSION_ID
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &["templates", "versions", "promote", "base", "auto-2"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains(VERSION_ID), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_presets_lists_the_active_version_presets() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/presets")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": VERSION_ID,
+                "template_version_id": VERSION_ID,
+                "name": "medium",
+                "description": "balanced",
+                "icon": "",
+                "is_default": true,
+                "default_values": [{ "name": "size", "value": "m" }],
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &["templates", "presets", "base"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("medium"), "stdout: {out}");
+    assert!(out.contains("balanced"), "stdout: {out}");
+    server.verify().await;
+}
+
+/// `--template-version` resolves the version (by name) and enumerates the
+/// version-scoped route; the active-version route must never be hit.
+#[tokio::test]
+async fn templates_presets_template_version_targets_the_version_route() {
+    let server = MockServer::start().await;
+    // `resolve_template_id` runs once for the template and once again inside
+    // `resolve_version_id`.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/versions")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                { "id": "018f6d7f-0000-7000-8000-000000000001", "name": "v1" },
+                { "id": VERSION_ID, "name": "v2" }
+            ],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v1/templates/{TEMPLATE_ID}/versions/{VERSION_ID}/presets"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": "018f6d7f-0000-7000-8000-000000000002",
+                "template_version_id": VERSION_ID,
+                "name": "v2-only",
+                "description": "pinned",
+                "icon": "",
+                "is_default": false,
+                "default_values": [{ "name": "region", "value": "eu" }],
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &["templates", "presets", "base", "--template-version", "v2"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("v2-only"), "stdout: {out}");
+    assert!(out.contains("pinned"), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn templates_versions_archive_and_unarchive_patch_the_flag() {
+    for (verb, archived) in [("archive", true), ("unarchive", false)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/templates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+                "next_cursor": null
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/versions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [version_record("succeeded")],
+                "total": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(format!(
+                "/api/v1/templates/{TEMPLATE_ID}/versions/{VERSION_ID}"
+            )))
+            .and(body_json(json!({ "archived": archived })))
+            .respond_with(ResponseTemplate::new(200).set_body_json({
+                let mut record = version_record("succeeded");
+                record["archived"] = json!(archived);
+                record
+            }))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (code, out, err) = run(
+            &["templates", "versions", verb, "base", "auto-2"],
+            &remote_env(&server, dir.path()),
+        )
+        .await;
+        assert_eq!(code, 0, "{verb} stderr: {err}");
+        assert!(
+            out.contains(&format!("\"archived\": {archived}")),
+            "{verb} stdout: {out}"
+        );
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn templates_versions_archive_surfaces_the_active_version_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "next_cursor": null
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/versions")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [version_record("succeeded")],
+            "total": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}/versions/{VERSION_ID}")))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "version auto-2 is the active version of template base; promote another version before archiving it",
+            "code": "CONFLICT"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["templates", "versions", "archive", "base", "auto-2"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("active version"), "stderr: {err}");
+    assert!(err.contains("promote"), "stderr: {err}");
     server.verify().await;
 }
 
@@ -2468,6 +3069,297 @@ async fn templates_push_refuses_symlinks_without_contacting_the_server() {
 }
 
 #[tokio::test]
+async fn provisioner_jobs_sends_filters_and_prints_the_queue() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/provisioner-jobs"))
+        .and(query_param("kind", "workspace_build"))
+        .and(query_param("status", "pending"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+                "organization_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+                "initiator_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b0000",
+                "kind": "workspace_build",
+                "status": "pending",
+                "error": null,
+                "error_code": null,
+                "created_at": "2026-01-01T00:00:00Z",
+                "started_at": null,
+                "completed_at": null,
+                "canceled_at": null,
+                "file_id": "00000000-0000-0000-0000-000000000000",
+                "tags": {},
+                "queue_position": 1,
+                "queue_size": 2,
+                "input": {},
+                "available_worker_ids": [],
+                "logs_overflowed": false
+            }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "jobs",
+            "--kind",
+            "workspace_build",
+            "--status",
+            "pending",
+            "-o",
+            "json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let body = serde_json::from_str::<Value>(&out).unwrap();
+    assert_eq!(body["items"][0]["status"], "pending");
+    assert_eq!(body["items"][0]["queue_position"], 1);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn provisioner_jobs_without_filters_fetches_the_plain_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/provisioner-jobs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"items": [], "next_cursor": null})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(&["provisioner", "jobs", "-o", "json"], &env).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"items\""), "stdout: {out}");
+    let requests = server.received_requests().await.unwrap();
+    let query = requests[0].url.query().unwrap_or_default();
+    assert!(
+        !query.contains("kind"),
+        "unset filters must not be sent: {query}"
+    );
+}
+
+#[tokio::test]
+async fn provisioner_cancel_posts_the_cancel_route_and_prints_the_job() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/provisioner-jobs/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55/cancel",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+            "status": "canceled"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "cancel",
+            "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"canceled\""), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn provisioner_cancel_surfaces_a_terminal_conflict() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/provisioner-jobs/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55/cancel",
+        ))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "message": "The job has already completed.",
+            "code": "CONFLICT"
+        })))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "cancel",
+            "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 1, "stdout: {out}");
+    assert!(out.is_empty(), "stdout: {out}");
+    assert!(err.contains("already completed"), "stderr: {err}");
+}
+
+#[tokio::test]
+async fn provisioner_key_create_posts_to_the_org_scoped_route_and_prints_the_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/provisioners/keys"))
+        .and(query_param(
+            "organization_id",
+            "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+        ))
+        .and(body_json(
+            json!({"name": "tf-prod", "tags": {"env": "prod"}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": {
+                "id": "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+                "organization_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+                "name": "tf-prod",
+                "tags": {"env": "prod"},
+                "created_at": "2026-01-01T00:00:00Z"
+            },
+            "token": "ldv_pr_0196e2c0abcd_q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "key",
+            "create",
+            "--organization",
+            "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+            "--name",
+            "tf-prod",
+            "--tags",
+            "env=prod",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(
+        out.contains("ldv_pr_0196e2c0abcd"),
+        "the one-time token must be printed: {out}"
+    );
+    assert!(
+        err.contains("shown once"),
+        "stderr must warn about one-time display: {err}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn provisioner_key_create_without_an_organization_fails_before_any_request() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    // The guard fires only when neither --organization nor the ambient
+    // context organization exists, so this probe needs a bare env: the
+    // shared remote_env seeds LIBREDEV_ORGANIZATION, whose fallback is
+    // itself correct behavior (pinned by the org-scoped route test).
+    let env = Env::default()
+        .with("LIBREDEV_URL", server.uri())
+        .with("LIBREDEV_SESSION_TOKEN", "test-token")
+        .with("LIBREDEV_CONFIG_DIR", dir.path().to_str().unwrap());
+
+    let (code, out, err) = run(&["provisioner", "key", "create", "--name", "orphan"], &env).await;
+    assert_eq!(code, 1, "stdout: {out}");
+    assert!(out.is_empty(), "stdout: {out}");
+    assert!(err.contains("organization is required"), "stderr: {err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provisioner_key_list_and_delete_use_the_key_routes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/provisioners/keys"))
+        .and(query_param(
+            "organization_id",
+            "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+        ))
+        .and(query_param("limit", "5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+                "organization_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+                "name": "tf",
+                "tags": {},
+                "created_at": "2026-01-01T00:00:00Z"
+            }],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/api/v1/provisioners/keys/018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+            "organization_id": "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+            "name": "tf",
+            "tags": {},
+            "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "key",
+            "list",
+            "--organization",
+            "018f6d7f-0000-7f2e-8a71-8f4d0e7b1a00",
+            "--limit",
+            "5",
+            "-o",
+            "json",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"tf\""), "stdout: {out}");
+
+    let (code, out, err) = run(
+        &[
+            "provisioner",
+            "key",
+            "delete",
+            "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55",
+        ],
+        &env,
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("\"tf\""), "stdout: {out}");
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn provisioner_daemon_requires_a_server_url_and_a_stdin_token() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2624,5 +3516,379 @@ async fn provisioner_daemon_rejects_a_blank_organization_before_serving() {
         err.contains("--organization") && err.contains("LIBREDEV_ORGANIZATION"),
         "the refusal must name both honored channels: {err}"
     );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn secrets_create_reads_stdin_and_never_prints_the_value() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    Mock::given(method("POST"))
+        .and(path("/api/v1/users/me/secrets"))
+        .and(query_param("organization", ORG_ID))
+        .and(body_json(json!({
+            "name": "API_KEY",
+            "description": "from stdin",
+            "value": "stdin-plaintext",
+            "env_name": "API_KEY",
+            "file_path": "",
+            "enabled": true
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": USER_ID,
+            "name": "API_KEY",
+            "description": "from stdin",
+            "env_name": "API_KEY",
+            "file_path": "",
+            "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (code, out, err) = run_with_stdin(
+        &[
+            "secrets",
+            "create",
+            "API_KEY",
+            "--description",
+            "from stdin",
+            "--value-stdin",
+        ],
+        &env,
+        "stdin-plaintext\r\n",
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("stdin-plaintext"), "stdout leaked: {out}");
+    assert!(!err.contains("stdin-plaintext"), "stderr leaked: {err}");
+}
+
+#[tokio::test]
+async fn secrets_update_supports_stdin_values_and_metadata_only_disable() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    Mock::given(method("PATCH"))
+        .and(path(format!("/api/v1/users/me/secrets/{USER_ID}")))
+        .and(query_param("organization", ORG_ID))
+        .and(body_json(
+            json!({"value": "replacement-plaintext", "enabled": true}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": USER_ID,
+            "name": "API_KEY",
+            "enabled": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/api/v1/users/me/secrets/{USER_ID}")))
+        .and(query_param("organization", ORG_ID))
+        .and(body_json(json!({"enabled": false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": USER_ID,
+            "name": "API_KEY",
+            "enabled": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (code, out, err) = run_with_stdin(
+        &["secrets", "update", USER_ID, "--enable", "--value-stdin"],
+        &env,
+        "replacement-plaintext\n",
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(!out.contains("replacement-plaintext"));
+    assert!(!err.contains("replacement-plaintext"));
+
+    // No stdin is needed for a metadata-only transition.
+    let (code, _, err) = run_with_stdin(
+        &["secrets", "update", USER_ID, "--disable"],
+        &env,
+        "this-must-not-be-read",
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+}
+
+#[test]
+fn secrets_reject_value_on_the_command_line() {
+    let error = Cli::try_parse_from([
+        "libredev",
+        "secrets",
+        "create",
+        "API_KEY",
+        "--value",
+        "argv-plaintext",
+    ])
+    .expect_err("--value must not exist");
+    let rendered = error.to_string();
+    assert!(rendered.contains("--value"));
+    assert!(!rendered.contains("argv-plaintext"));
+}
+
+#[tokio::test]
+async fn secrets_create_rejects_empty_stdin_before_sending() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let env = remote_env(&server, dir.path());
+    let (code, out, err) = run_with_stdin(
+        &["secrets", "create", "API_KEY", "--value-stdin"],
+        &env,
+        "\r\n",
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("secret value is required"), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tokens_list_all_uses_the_fleet_route_and_shares_owner_column() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me/tokens"))
+        .and(query_param("include_all", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "id": "abcdef123456",
+                "user_id": USER_ID,
+                "name": "ci",
+                "kind": "pat",
+                "scopes": ["read"],
+                "allowed_resources": ["22222222-2222-4222-8222-222222222222"],
+                "username": "ada",
+                "created_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2027-01-01T00:00:00Z",
+                "last_used_at": null,
+                "revoked_at": null
+            }
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &["tokens", "ls", "--all", "--json"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let rows = serde_json::from_str::<Value>(&out).unwrap();
+    assert_eq!(rows[0]["username"], "ada");
+    assert_eq!(
+        rows[0]["allowed_resources"],
+        json!(["22222222-2222-4222-8222-222222222222"])
+    );
+    assert!(!out.contains(USER_ID));
+    assert!(!out.contains("abcdef123456"));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn tokens_scopes_lists_the_public_catalog_with_stable_output() {
+    let server = MockServer::start().await;
+    let catalog = json!({
+        "scopes": [
+            {"name": "read", "description": "Read-side verb: passes every read gate."},
+            {"name": "libredev:all", "description": "Everything scope."},
+            {"name": "workspace:create", "description": "Create workspaces."}
+        ]
+    });
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/scopes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(catalog.clone()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Table output: stable NAME/DESCRIPTION columns in server catalog order.
+    let (code, out, err) = run(&["tokens", "scopes"], &remote_env(&server, dir.path())).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.starts_with("NAME"), "stdout: {out}");
+    assert!(out.contains("DESCRIPTION"), "stdout: {out}");
+    let positions = ["read", "libredev:all", "workspace:create"]
+        .iter()
+        .map(|name| {
+            out.find(name)
+                .unwrap_or_else(|| panic!("`{name}` missing: {out}"))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "stdout: {out}"
+    );
+    assert!(out.contains("Read-side verb"), "stdout: {out}");
+    assert!(out.contains("Create workspaces."), "stdout: {out}");
+
+    // JSON output: the server projection, byte-for-byte.
+    let (code, out, err) = run(
+        &["tokens", "scopes", "--json"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        out.trim(),
+        serde_json::to_string_pretty(&catalog).expect("pretty")
+    );
+    server.verify().await;
+
+    // A deployment without the route fails loudly; it never prints a fake
+    // empty catalog.
+    let missing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/auth/scopes"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "not found"})))
+        .expect(1)
+        .mount(&missing)
+        .await;
+    let (code, out, err) = run(&["tokens", "scopes"], &remote_env(&missing, dir.path())).await;
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "stdout: {out}");
+    assert!(err.contains("HTTP 404"), "stderr: {err}");
+}
+
+#[tokio::test]
+async fn tokens_list_filters_encode_expiry_revocation_and_kind() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me/tokens"))
+        .and(query_param("kind", "pat"))
+        .and(query_param("include_expired", "false"))
+        .and(query_param("include_revoked", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run(
+        &[
+            "tokens",
+            "ls",
+            "--kind",
+            "pat",
+            "--hide-expired",
+            "--hide-revoked",
+            "--json",
+        ],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn token_create_for_another_user_sends_the_allow_list() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/users/ada/tokens"))
+        .and(body_json(json!({
+            "name": "ops",
+            "scopes": ["application"],
+            "allowed_resources": [
+                "22222222-2222-4222-8222-222222222222",
+                "33333333-3333-4333-8333-333333333333"
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "token": "ldv_pat_new" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(
+        &[
+            "tokens",
+            "create",
+            "ops",
+            "--scope",
+            "application",
+            "--allowed-resource",
+            "22222222-2222-4222-8222-222222222222",
+            "--allowed-resource",
+            "33333333-3333-4333-8333-333333333333",
+            "--user",
+            "ada",
+        ],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["token"],
+        "ldv_pat_new"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn token_revoke_in_another_users_scope_resolves_names() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/ada/tokens"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": "abcdef123456",
+            "name": "ci",
+            "scopes": ["application"],
+            "expires_at": "2027-01-01T00:00:00Z",
+            "last_used_at": null
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/users/ada/tokens/abcdef123456"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run(
+        &["tokens", "revoke", "ci", "--user", "ada"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn token_revoke_all_sweeps_the_target_user() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/users/ada/tokens"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run(
+        &["tokens", "revoke", "--all", "--user", "ada"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn token_revoke_without_a_reference_is_a_local_error() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, out, err) = run(&["tokens", "revoke"], &remote_env(&server, dir.path())).await;
+    assert_eq!(code, 1, "stderr: {err}");
+    assert!(out.is_empty(), "stdout: {out}");
+    assert!(err.contains("token name or ID"), "stderr: {err}");
     assert!(server.received_requests().await.unwrap().is_empty());
 }

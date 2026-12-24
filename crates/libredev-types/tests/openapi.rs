@@ -61,6 +61,84 @@ fn shared_document_has_server_security_and_build_schema() {
     );
 }
 
+/// The health mute settings document must live in the shared catalog: the
+/// `/debug/health/settings` surface rows `$ref` it, and a missing schema
+/// would ship a dangling reference in the generated snapshot.
+#[test]
+fn shared_document_carries_health_settings_schema() {
+    let value = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI");
+    let schemas = &value["components"]["schemas"];
+    assert!(schemas.get("HealthSettings").is_some());
+    assert!(schemas.get("HealthReport").is_some());
+    let dismissed = &schemas["HealthSettings"]["properties"]["dismissed_sections"];
+    assert_eq!(dismissed["type"], "array");
+    assert!(
+        dismissed["items"]["$ref"]
+            .as_str()
+            .is_some_and(|r#ref| r#ref.ends_with("/HealthSection"))
+    );
+}
+
+/// The mounted user projection always emits nullable fields, including when
+/// their value is `null`. Pin both requiredness and the nested enum/array
+/// references so the surface rows cannot silently fall back to free-form JSON.
+#[test]
+fn shared_user_schema_pins_mounted_nullable_fields() {
+    let value = serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI");
+    let schemas = &value["components"]["schemas"];
+    let user = &schemas["User"];
+    assert_eq!(
+        user["properties"]["last_seen_at"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(
+        user["required"]
+            .as_array()
+            .expect("User required fields")
+            .iter()
+            .any(|field| field.as_str() == Some("last_seen_at"))
+    );
+    assert_eq!(
+        user["properties"]["status"]["$ref"],
+        "#/components/schemas/UserStatus"
+    );
+    assert_eq!(
+        user["properties"]["login_type"]["$ref"],
+        "#/components/schemas/LoginType"
+    );
+    assert_eq!(user["properties"]["is_service_account"]["type"], "boolean");
+    assert_eq!(user["properties"]["organization_ids"]["type"], "array");
+    assert_eq!(
+        user["properties"]["roles"]["items"]["$ref"],
+        "#/components/schemas/SlimRole"
+    );
+
+    let role = &schemas["SlimRole"];
+    assert_eq!(
+        role["properties"]["organization_id"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(
+        role["required"]
+            .as_array()
+            .expect("SlimRole required fields")
+            .iter()
+            .any(|field| field.as_str() == Some("organization_id"))
+    );
+
+    let login_types = schemas["LoginType"]["enum"]
+        .as_array()
+        .expect("LoginType enum");
+    assert!(login_types.contains(&serde_json::json!("none")));
+    assert!(login_types.contains(&serde_json::json!("unknown")));
+    let statuses = schemas["UserStatus"]["enum"]
+        .as_array()
+        .expect("UserStatus enum");
+    for status in ["active", "dormant", "suspended"] {
+        assert!(statuses.contains(&serde_json::json!(status)));
+    }
+}
+
 #[test]
 fn page_params_generate_limit_and_after_query_parameters() {
     let value = serde_json::to_value(PageDoc::openapi()).expect("serialize OpenAPI");

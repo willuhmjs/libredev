@@ -11,15 +11,15 @@ use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use libredev_agent_api::{TerminalControl, TerminalInit, encode_terminal_init};
-use libredev_mesh::coordinator::ConnectionHandle;
+use libredev_mesh::coordinator::{AllowAllPolicy, ConnectionHandle};
 use libredev_mesh::dial::{
-    ByteStream, DialError, DialHandler, DialHost, DialRejectCode, IncomingDial, MeshStream,
-    StreamListener, TERMINAL_SERVICE,
+    AllowAllDials, ByteStream, DialError, DialHandler, DialHost, DialRejectCode, IncomingDial,
+    MeshStream, StreamListener, TERMINAL_SERVICE,
 };
 use libredev_mesh::protocol as pb;
 use libredev_mesh::{Coordinator, DialGateway, Dialer, InMemoryStore, InProcessMesh, Node};
 use libredev_mesh_proto::dial::{
-    DIAL_TTL_MAX, DialExpectations, DialSigningKey, HelloDial, verify_dial_jwt,
+    DIAL_TTL_MAX, DialExpectations, DialScope, DialSigningKey, HelloDial, verify_dial_jwt,
 };
 use libredev_server::terminal::{PtyCommand, PtyConnection, PtyDial, PtyDialError, PtyEvent};
 use libredev_server::terminal_mesh::{
@@ -34,6 +34,14 @@ use tokio::{
 use uuid::Uuid;
 
 const MAX_TICK: Duration = Duration::from_secs(10);
+
+fn test_subject() -> Uuid {
+    Uuid::parse_str("af6e8f0c-0000-4000-8000-000000000001").expect("test subject")
+}
+
+fn test_workspace() -> Uuid {
+    Uuid::parse_str("af6e8f0c-0000-4000-8000-000000000002").expect("test workspace")
+}
 
 /// Grants minted with a fresh ephemeral key, mirroring the production
 /// `terminal_auth` minter. The last minted JWT is recorded so denial tests
@@ -60,7 +68,8 @@ impl DialGrantSource for TestGrants {
             .key
             .sign_dial(
                 "https://terminal.test",
-                agent_id,
+                test_subject(),
+                DialScope::terminal(agent_id, test_workspace()),
                 "test-nonce",
                 Uuid::new_v4(),
                 now,
@@ -70,6 +79,7 @@ impl DialGrantSource for TestGrants {
         *self.last.lock().expect("grant lock") = Some(jwt.clone());
         Ok(DialTicket {
             jwt,
+            subject: test_subject(),
             expires_at: now + DIAL_TTL_MAX,
         })
     }
@@ -109,18 +119,26 @@ where
 fn expect_valid_hello(payload: &[u8], agent_id: Uuid, grants: &TestGrants) -> HelloDial {
     let hello: HelloDial = serde_json::from_slice(payload).expect("hello json");
     assert_eq!(hello.agent_id, agent_id, "hello names the dial target");
+    assert_eq!(
+        hello.subject,
+        test_subject(),
+        "hello names the authenticated user"
+    );
     let claims = verify_dial_jwt(
         &hello.jwt,
         &grants.key.jwks(),
         &DialExpectations {
             issuer: Some("https://terminal.test".to_owned()),
-            subject: agent_id,
+            subject: test_subject(),
+            scope: DialScope::terminal(agent_id, test_workspace()),
             nonce: Some("test-nonce".to_owned()),
         },
         chrono::Utc::now(),
     )
     .expect("HELLO carries a grant that verifies against the published keys");
-    assert_eq!(claims.sub, agent_id);
+    assert_eq!(claims.sub, test_subject());
+    assert_eq!(claims.scope.agent_id, agent_id);
+    assert_eq!(claims.scope.workspace_id, test_workspace());
     hello
 }
 
@@ -130,6 +148,7 @@ struct FakeBackend {
     failure: Option<DialError>,
     responder: Mutex<Option<Responder>>,
     sessions: Mutex<Vec<JoinHandle<()>>>,
+    presented_grants: Mutex<Vec<String>>,
 }
 
 impl FakeBackend {
@@ -142,6 +161,7 @@ impl FakeBackend {
             failure: None,
             responder: Mutex::new(Some(Box::new(responder))),
             sessions: Mutex::new(Vec::new()),
+            presented_grants: Mutex::new(Vec::new()),
         }
     }
 
@@ -150,6 +170,7 @@ impl FakeBackend {
             failure: Some(error),
             responder: Mutex::new(None),
             sessions: Mutex::new(Vec::new()),
+            presented_grants: Mutex::new(Vec::new()),
         }
     }
 
@@ -185,6 +206,20 @@ impl TerminalDialBackend for FakeBackend {
             TERMINAL_SERVICE,
             1,
         ))
+    }
+
+    async fn dial_terminal_with_grant(
+        &self,
+        agent_id: Uuid,
+        subject: Uuid,
+        grant: &str,
+    ) -> Result<MeshStream, DialError> {
+        assert_eq!(subject, test_subject());
+        self.presented_grants
+            .lock()
+            .expect("presented grant lock")
+            .push(grant.to_owned());
+        self.dial_terminal(agent_id).await
     }
 }
 
@@ -259,9 +294,24 @@ async fn ready_output_exit_flow_with_real_wire() {
     )));
     let dial = MeshPtyDial::new(
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
-        grants as std::sync::Arc<dyn DialGrantSource>,
+        std::sync::Arc::clone(&grants) as std::sync::Arc<dyn DialGrantSource>,
     );
     let mut connection = dial.dial(agent_id).await.expect("dial succeeds");
+    assert_eq!(
+        *backend
+            .presented_grants
+            .lock()
+            .expect("presented grant lock"),
+        vec![
+            grants
+                .last
+                .lock()
+                .expect("grant lock")
+                .clone()
+                .expect("minted grant")
+        ],
+        "the same verified grant is presented in the outer dial request"
+    );
 
     let init = TerminalInit::new(session, 80, 24);
     let init_frame = encode_terminal_init(&init).expect("init encodes");
@@ -333,7 +383,7 @@ async fn hello_nack_refuses_with_a_sanitized_reason() {
     )));
     let dial = MeshPtyDial::new(
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
-        grants as std::sync::Arc<dyn DialGrantSource>,
+        std::sync::Arc::clone(&grants) as std::sync::Arc<dyn DialGrantSource>,
     );
     let error = dial
         .dial(agent_id)
@@ -371,7 +421,7 @@ async fn hello_nack_never_launders_the_grant_into_the_error() {
     )));
     let dial = MeshPtyDial::new(
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
-        grants as std::sync::Arc<dyn DialGrantSource>,
+        std::sync::Arc::clone(&grants) as std::sync::Arc<dyn DialGrantSource>,
     );
     let error = dial.dial(agent_id).await.err().expect("refusal");
     assert!(
@@ -398,7 +448,7 @@ async fn silent_agent_times_out_within_the_deadline() {
     let backend = std::sync::Arc::new(FakeBackend::responding(silent_agent()));
     let dial = MeshPtyDial::new(
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
-        grants as std::sync::Arc<dyn DialGrantSource>,
+        std::sync::Arc::clone(&grants) as std::sync::Arc<dyn DialGrantSource>,
     )
     .with_handshake_timeout(Duration::from_millis(250));
     let error = dial
@@ -425,14 +475,13 @@ impl DialGrantSource for DeniedGrants {
 
 #[tokio::test]
 async fn mint_denial_refuses_the_dial_with_its_reason() {
-    // The product dials the mesh stream before minting (late-mint keeps
-    // the ~10s grant budget free of connection setup), so exercising the
-    // mint-denial path needs a backend that SUCCEEDS the stream.
+    // Authorization and minting happen before subscription/stream setup, so
+    // a denied caller creates no coordinator tunnel and no dial credential.
     let backend = std::sync::Arc::new(FakeBackend::responding(|_stream| {
         Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>
     }));
     let dial = MeshPtyDial::new(
-        backend as std::sync::Arc<dyn TerminalDialBackend>,
+        std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
         std::sync::Arc::new(DeniedGrants) as std::sync::Arc<dyn DialGrantSource>,
     );
     let error = dial
@@ -445,6 +494,14 @@ async fn mint_denial_refuses_the_dial_with_its_reason() {
     assert!(
         message.contains("connect permission"),
         "the mint reason surfaces: {message}"
+    );
+    assert!(
+        backend
+            .presented_grants
+            .lock()
+            .expect("presented grant lock")
+            .is_empty(),
+        "a denied caller never reaches the backend"
     );
 }
 
@@ -523,6 +580,7 @@ fn frame_constants_match_the_documented_wire() {
     // documented `type:u8 | length:u32be | payload` layout.
     let payload = serde_json::to_vec(&HelloDial {
         agent_id: Uuid::nil(),
+        subject: Uuid::nil(),
         jwt: "a.b.c".to_owned(),
     })
     .expect("hello encodes");
@@ -579,7 +637,7 @@ async fn peer_close_after_ready_surfaces_an_exit_without_a_code() {
     )));
     let dial = MeshPtyDial::new(
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn TerminalDialBackend>,
-        grants as std::sync::Arc<dyn DialGrantSource>,
+        std::sync::Arc::clone(&grants) as std::sync::Arc<dyn DialGrantSource>,
     );
     let mut connection = dial.dial(agent_id).await.expect("dial succeeds");
     connection
@@ -687,7 +745,7 @@ impl DialHandler for ScriptedTerminalHost {
 
 #[tokio::test]
 async fn mesh_mount_dials_through_the_real_gateway_and_connector() {
-    let coordinator = Coordinator::try_new(InMemoryStore::new()).expect("coordinator");
+    let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
 
     // The agent's mesh node: a registered destination that acknowledges
     // subscriptions and answers accepted terminal dials.
@@ -705,14 +763,17 @@ async fn mesh_mount_dials_through_the_real_gateway_and_connector() {
     let grants = std::sync::Arc::new(TestGrants::new());
     let mesh = InProcessMesh::new();
     let listener = mesh.register(agent_id).expect("register terminal endpoint");
-    let host = std::sync::Arc::new(DialHost::new(
-        agent_id,
-        std::sync::Arc::new(ScriptedTerminalHost {
+    let host = std::sync::Arc::new(
+        DialHost::new(
             agent_id,
-            session,
-            grants: std::sync::Arc::clone(&grants),
-        }) as std::sync::Arc<dyn DialHandler>,
-    ));
+            std::sync::Arc::new(ScriptedTerminalHost {
+                agent_id,
+                session,
+                grants: std::sync::Arc::clone(&grants),
+            }) as std::sync::Arc<dyn DialHandler>,
+        )
+        .with_authorizer(std::sync::Arc::new(AllowAllDials)),
+    );
     let _serve = host
         .clone()
         .spawn(std::sync::Arc::new(listener) as std::sync::Arc<dyn StreamListener>);

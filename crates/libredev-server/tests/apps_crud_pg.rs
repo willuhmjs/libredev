@@ -131,6 +131,21 @@ impl Fixture {
         .await;
 
         // One live agent: workspace -> latest build -> resource -> agent.
+        // Port-share fixtures opt into the broadest cap so their existing
+        // sharing scenarios remain independent of the new default-owner cap.
+        let template_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO templates
+                 (id, organization_id, name, provisioner, created_by, max_port_sharing_level)
+             VALUES ($1, $2, $3, 'terraform'::provisioner_type, $4, 'public')",
+        )
+        .bind(template_id)
+        .bind(organization_id)
+        .bind(format!("template-{tag}"))
+        .bind(alice.id)
+        .execute(&pool)
+        .await
+        .expect("seed template");
         let workspace_id = Uuid::now_v7();
         let resource_id = Uuid::now_v7();
         let agent_id = Uuid::now_v7();
@@ -142,7 +157,7 @@ impl Fixture {
         .bind(workspace_id)
         .bind(organization_id)
         .bind(alice.id)
-        .bind(Uuid::now_v7())
+        .bind(template_id)
         .execute(&pool)
         .await
         .expect("seed workspace");
@@ -409,6 +424,55 @@ impl Fixture {
 /// The sharing fixture: one app per level, registered by alice. Registration
 /// itself always lands at `owner` (the agent cannot pick sharing), so the
 /// wider levels are applied with PATCH, as the dashboard does.
+async fn set_port_cap(fx: &Fixture, level: &str) {
+    let template_id: Uuid = sqlx::query_scalar("SELECT template_id FROM workspaces WHERE id = $1")
+        .bind(fx.workspace_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("workspace template");
+    sqlx::query(
+        "UPDATE templates SET max_port_sharing_level = $2::app_sharing_level WHERE id = $1",
+    )
+    .bind(template_id)
+    .bind(level)
+    .execute(&fx.pool)
+    .await
+    .expect("set port cap");
+}
+
+async fn grant_site_connect(fx: &Fixture, user_id: Uuid) {
+    let role_id = Uuid::now_v7();
+    let name = format!("site-connect-{role_id}");
+    sqlx::query(
+        "INSERT INTO roles (id, organization_id, name, display_name, is_system)
+         VALUES ($1, NULL, $2, $2, TRUE)",
+    )
+    .bind(role_id)
+    .bind(&name)
+    .execute(&fx.pool)
+    .await
+    .expect("site role");
+    sqlx::query(
+        "INSERT INTO role_grants (role_id, level, effect, resource_type, action)
+         VALUES ($1, 'site', 'allow', 'workspace', 'connect')",
+    )
+    .bind(role_id)
+    .execute(&fx.pool)
+    .await
+    .expect("site connect grant");
+    sqlx::query(
+        "INSERT INTO role_assignments (role_id, user_id, organization_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(role_id)
+    .bind(user_id)
+    .bind(Uuid::nil())
+    .execute(&fx.pool)
+    .await
+    .expect("site role assignment");
+    libredev_server::authorization::invalidate_role_cache();
+}
+
 async fn seed_apps(fx: &Fixture) {
     for (slug, level) in [
         ("hub", "public"),
@@ -446,6 +510,7 @@ async fn app_crud_lifecycle() {
             Some(json!({
                 "icon": "/icon.svg",
                 "healthcheck": { "url": "/healthz", "interval_ms": 30000, "threshold": 5 },
+                "headers": { "Authorization": "Basic probe-secret-do-not-echo" },
             })),
         )
         .await;
@@ -457,6 +522,23 @@ async fn app_crud_lifecycle() {
     assert_eq!(app["healthcheck"]["url"], "/healthz");
     assert_eq!(app["healthcheck"]["interval_ms"], 30000);
     assert_eq!(app["healthcheck"]["threshold"], 5);
+    // Probe header values are credentials: they reach the agent manifest
+    // but never any dashboard response (the wire DTO has no headers field).
+    let stored_headers: Value = sqlx::query_scalar(
+        "SELECT headers FROM workspace_apps WHERE agent_id = $1 AND slug = 'devtool'",
+    )
+    .bind(&fx.agent_id)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("stored headers");
+    assert_eq!(
+        stored_headers["Authorization"],
+        json!("Basic probe-secret-do-not-echo")
+    );
+    assert!(
+        !app.to_string().contains("probe-secret-do-not-echo"),
+        "registration must not echo probe header values: {app}"
+    );
 
     // Re-registration (the agent heartbeat re-declares the same slug) is an
     // upsert over the same row, not a duplicate.
@@ -473,6 +555,10 @@ async fn app_crud_lifecycle() {
         )
         .await;
     assert_eq!(listed["apps"].as_array().expect("array").len(), 1);
+    assert!(
+        !listed.to_string().contains("probe-secret-do-not-echo"),
+        "the app list must not echo probe header values: {listed}"
+    );
 
     // PATCH owns the user-managed fields, including the sharing level the
     // registration path deliberately does not accept.
@@ -634,15 +720,23 @@ async fn host_token_enforces_the_sharing_gates() {
     let token = value["host_token"].as_str().expect("token");
     assert_eq!(token.split('.').count(), 3, "host token is a compact JWS");
 
-    // Public admits any authenticated caller, org member or not...
-    for actor in [&fx.bob, &fx.carol, &fx.dan] {
+    // Deliberate sharing restriction (spec 37 scoped dial grants): the
+    // broker mints proxy grants only for viewers who could actually dial,
+    // and every mesh dial requires workspace `connect`. Public shares
+    // still admit visibility, but bob (org-level `connect`) is the only
+    // non-owner here holding it: carol (org read only) and dan (outsider)
+    // get an honest 403 instead of a cookie that could never dial.
+    let (status, value) = fx.host_token(&fx.bob, &fx.host("hub")).await;
+    assert_eq!(status, StatusCode::OK, "public hub with connect: {value}");
+    for actor in [&fx.carol, &fx.dan] {
         let (status, value) = fx.host_token(actor, &fx.host("hub")).await;
-        assert_eq!(status, StatusCode::OK, "public hub: {value}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "public hub: {value}");
     }
-    // ...and `authenticated` means "signed in to this deployment", not
-    // "member of this organization" (spec 09 "Access control").
+    // `authenticated` means "signed in to this deployment" for visibility,
+    // but the dial gate still demands `connect` (spec 09 "Access control"
+    // restricted by spec 37).
     let (status, _) = fx.host_token(&fx.dan, &fx.host("staff")).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     // `organization` stops at organization membership.
     let (status, _) = fx.host_token(&fx.bob, &fx.host("team")).await;
     assert_eq!(status, StatusCode::OK);
@@ -826,11 +920,21 @@ async fn port_share_crud_and_foreign_agent_guard() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // A public port share opens its port host to everyone...
+    // A public port share keeps its port host resolvable to everyone, but
+    // the broker mints only for dials that can actually happen: workspace
+    // `connect` decides (deliberate sharing restriction, spec 37).
+    let (status, _) = fx
+        .host_token(&fx.bob, &format!("5500--main--devbox--alice.{ZONE}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "public port share with connect");
     let (status, _) = fx
         .host_token(&fx.dan, &format!("5500--main--devbox--alice.{ZONE}"))
         .await;
-    assert_eq!(status, StatusCode::OK, "public port share");
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "public port share without connect"
+    );
     // The PORT-share API rejects `owner`: a share delegates access the
     // caller already controls, so the delegable levels start at
     // `authenticated` (coder parity). App-level owner sharing is
@@ -899,9 +1003,24 @@ async fn port_share_crud_and_foreign_agent_guard() {
         StatusCode::FORBIDDEN,
         "no connect grant on owner share"
     );
-    // An unshared port resolves to nothing.
+    // An unshared port on a real agent resolves as implicit owner. The
+    // workspace owner with connect can mint a grant, while a caller without
+    // connect still cannot. An unknown agent remains a true not-found case.
+    let implicit = format!("5599--main--devbox--alice.{ZONE}");
+    let (status, _) = fx.host_token(&fx.alice, &implicit).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "implicit owner with connect: {status}"
+    );
+    let (status, _) = fx.host_token(&fx.carol, &implicit).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "implicit owner still requires connect"
+    );
     let (status, _) = fx
-        .host_token(&fx.alice, &format!("5599--main--devbox--alice.{ZONE}"))
+        .host_token(&fx.alice, &format!("5599--ghost--devbox--alice.{ZONE}"))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -1097,5 +1216,186 @@ async fn jwks_is_public_and_never_cacheable() {
         assert_eq!(key["crv"], "P-256");
         assert!(key["kid"].as_str().is_some_and(|kid| !kid.is_empty()));
     }
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn port_share_cap_covers_mutation_and_every_host_token_open() {
+    let Some(fx) = Fixture::start("apps-port-share-cap").await else {
+        return;
+    };
+    let shares = format!("/api/v1/workspaces/{}/port-shares", fx.workspace_id);
+    async fn post(fx: &Fixture, shares: &str, port: i32, level: &str) -> (StatusCode, Value) {
+        fx.call(
+            Some(&fx.alice),
+            reqwest::Method::POST,
+            shares,
+            Some(json!({ "agent_name": "main", "port": port, "share_level": level })),
+        )
+        .await
+    }
+
+    // Owner is the secure default: no delegated level can be written, while
+    // an unshared port still resolves as implicit owner for connect holders.
+    set_port_cap(&fx, "owner").await;
+    for level in ["owner", "organization", "authenticated", "public"] {
+        let (status, value) = post(&fx, &shares, 5600, level).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{level}: {value}");
+    }
+    let implicit = format!("5699--main--devbox--alice.{ZONE}");
+    assert_eq!(fx.host_token(&fx.alice, &implicit).await.0, StatusCode::OK);
+    assert_eq!(fx.host_token(&fx.bob, &implicit).await.0, StatusCode::OK);
+    assert_eq!(
+        fx.host_token(&fx.carol, &implicit).await.0,
+        StatusCode::FORBIDDEN,
+        "implicit owner still requires connect"
+    );
+    assert_eq!(
+        fx.host_token(&fx.dan, &implicit).await.0,
+        StatusCode::FORBIDDEN
+    );
+    grant_site_connect(&fx, fx.dan.id).await;
+
+    // Organization permits only that delegation. Bob has both membership and
+    // connect; Carol has membership but no connect, and Dan is outside the org.
+    set_port_cap(&fx, "organization").await;
+    assert_eq!(
+        post(&fx, &shares, 5601, "organization").await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post(&fx, &shares, 5602, "authenticated").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(&fx, &shares, 5603, "public").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let organization_host = format!("5601--main--devbox--alice.{ZONE}");
+    assert_eq!(
+        fx.host_token(&fx.bob, &organization_host).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.host_token(&fx.carol, &organization_host).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fx.host_token(&fx.dan, &organization_host).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // A row written before a cap change is still re-checked on every open;
+    // it is never reinterpreted as an implicit owner share.
+    sqlx::query(
+        "INSERT INTO workspace_agent_port_shares
+             (workspace_id, agent_name, port, share_level, protocol)
+         VALUES ($1, 'main', 5604, 'public', 'http')",
+    )
+    .bind(fx.workspace_id)
+    .execute(&fx.pool)
+    .await
+    .expect("seed stale public share");
+    let stale_public = format!("5604--main--devbox--alice.{ZONE}");
+    assert_eq!(
+        fx.host_token(&fx.bob, &stale_public).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    set_port_cap(&fx, "authenticated").await;
+    assert_eq!(
+        post(&fx, &shares, 5605, "authenticated").await.0,
+        StatusCode::CREATED
+    );
+    let authenticated_host = format!("5605--main--devbox--alice.{ZONE}");
+    assert_eq!(
+        fx.host_token(&fx.dan, &authenticated_host).await.0,
+        StatusCode::OK,
+        "an outsider with connect can use authenticated sharing"
+    );
+    assert_eq!(
+        post(&fx, &shares, 5606, "public").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        fx.host_token(&fx.bob, &stale_public).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    set_port_cap(&fx, "public").await;
+    assert_eq!(
+        post(&fx, &shares, 5607, "public").await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        fx.host_token(&fx.bob, &stale_public).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fx.host_token(&fx.dan, &stale_public).await.0,
+        StatusCode::OK,
+        "public sharing admits an outsider with connect"
+    );
+    // Implicit owner remains available at every cap, with connect still gated.
+    assert_eq!(fx.host_token(&fx.alice, &implicit).await.0, StatusCode::OK);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn app_share_cap_covers_patch_and_proxy_open() {
+    let Some(fx) = Fixture::start("apps-app-share-cap").await else {
+        return;
+    };
+    let (status, value) = fx.register(&fx.alice, "app", None).await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let path = fx.app_path("app");
+    async fn patch(fx: &Fixture, path: &str, level: &str) -> (StatusCode, Value) {
+        fx.call(
+            Some(&fx.alice),
+            reqwest::Method::PATCH,
+            path,
+            Some(json!({ "share_level": level })),
+        )
+        .await
+    }
+
+    set_port_cap(&fx, "owner").await;
+    for level in ["organization", "authenticated", "public"] {
+        assert_eq!(
+            patch(&fx, &path, level).await.0,
+            StatusCode::BAD_REQUEST,
+            "{level}"
+        );
+    }
+    assert_eq!(patch(&fx, &path, "owner").await.0, StatusCode::OK);
+
+    set_port_cap(&fx, "organization").await;
+    assert_eq!(patch(&fx, &path, "organization").await.0, StatusCode::OK);
+    assert_eq!(
+        patch(&fx, &path, "authenticated").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(patch(&fx, &path, "public").await.0, StatusCode::BAD_REQUEST);
+
+    set_port_cap(&fx, "authenticated").await;
+    assert_eq!(patch(&fx, &path, "authenticated").await.0, StatusCode::OK);
+    assert_eq!(patch(&fx, &path, "public").await.0, StatusCode::BAD_REQUEST);
+
+    set_port_cap(&fx, "public").await;
+    assert_eq!(patch(&fx, &path, "public").await.0, StatusCode::OK);
+    let host = fx.host("app");
+    assert_eq!(fx.host_token(&fx.alice, &host).await.0, StatusCode::OK);
+
+    // Changing the cap directly simulates a legacy row or a missed
+    // reconciliation. The next open is denied rather than using the old share.
+    set_port_cap(&fx, "owner").await;
+    assert_eq!(
+        fx.host_token(&fx.alice, &host).await.0,
+        StatusCode::FORBIDDEN
+    );
+    set_port_cap(&fx, "public").await;
+    assert_eq!(fx.host_token(&fx.alice, &host).await.0, StatusCode::OK);
+
     fx.finish().await;
 }

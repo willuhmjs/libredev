@@ -1,0 +1,58 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const page = readFileSync(new URL('./+page.svelte', import.meta.url), 'utf8');
+
+/**
+ * Source-level contracts for the lifecycle-policy card on the template
+ * settings page. The editor writes the five policy keys through the same
+ * sparse PATCH contract as the general form but on its own mutation; the
+ * card's job is honest state reporting (loading/error/empty on the schedule
+ * contract read), zero-means-disabled help, and cache invalidation — pinned
+ * here exactly as the prebuilds route lane pins its page.
+ */
+describe('template lifecycle-policy editor', () => {
+	it('runs on its own mutation over the shared PATCH options, guarded once per click', () => {
+		expect(page).toContain('const savePolicies = createMutation');
+		expect(page).toContain('updateTemplateMutationOptions(templateId)');
+		expect(page).toContain('buildTemplatePoliciesUpdate(policyForm, record)');
+		expect(page).toContain('await savePolicies.mutateAsync(patch)');
+		expect(page).toContain('loading={savePolicies.isPending}');
+	});
+
+	it('reads the schedule contract and renders loading, error, and empty states', () => {
+		expect(page).toContain('templateScheduleQueryOptions(templateId)');
+		expect(page).toContain('policyStatusFromSchedule(schedule.data)');
+		expect(page).toContain('{:else if schedule.isPending}');
+		expect(page).toContain('Loading current values…');
+		expect(page).toContain('{:else if schedule.isError}');
+		expect(page).toContain('Current values unavailable');
+		expect(page).toContain('predates the lifecycle-policy columns');
+	});
+
+	it('refuses to send an empty or malformed merge document', () => {
+		expect(page).toContain("'No changes to save.'");
+		// Build errors (negative/decimal input) surface inline before any I/O.
+		expect(page).toContain('policyError = error instanceof Error ? error.message');
+		expect(page).toContain('disabled={!canSavePolicies}');
+	});
+
+	it('explains zero as the explicit disabled value per field', () => {
+		expect(page).toContain("policyForm[field].trim() === '0'");
+		expect(page).toContain('POLICY_FIELD_META[field].disabledLabel');
+		expect(page).toContain('POLICY_FIELD_META[field].help');
+	});
+
+	it('invalidates the shared template cache (row and schedule) after a save', () => {
+		// The schedule key lives under templateKeys.all, so this one
+		// invalidation refreshes both the row and the schedule view.
+		expect(page).toContain(
+			'await queryClient.invalidateQueries({ queryKey: templateKeys.all })'
+		);
+		expect(page).toContain('policyForm = templatePoliciesForm(updated)');
+	});
+
+	it('states the honest propagation semantics after a successful save', () => {
+		expect(page).toContain('policiesSavedNotice()');
+	});
+});

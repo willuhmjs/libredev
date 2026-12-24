@@ -31,16 +31,21 @@
 //!
 //! - *Dormancy warning window*: spec 05 speccs an autostop reminder
 //!   (`time_til_autostop_notify`) but no dormancy-notify column, and the DDL
-//!   carries neither a `dormant_notify` gate nor the spec-05 data-model
-//!   column `notified_autostop_deadline`. `TemplateSchedule::dormant_warn_lead`
+//!   carries no `dormant_notify` gate. `TemplateSchedule::dormant_warn_lead`
 //!   is therefore a constructor knob (lead time subtracted from
-//!   `dormant_after`), not a template column.
+//!   `dormant_after`), not a template column. The autostop reminder IS
+//!   column-backed: the lead is `templates.autostop_warn_ms` and the
+//!   per-deadline at-most-once ledger is
+//!   `workspace_builds.notified_autostop_deadline` (migration 0010).
 //! - *Failure-cleanup reason*: spec 05 says the failed-cleanup stop build
 //!   uses `reason=autostop`; the DDL enum and spec 26 P4 keep a dedicated
 //!   `failed_stop` value, so the executor enqueues this action
 //!   ([`StopReason::FailedCleanup`]) with `build_reason = 'failed_stop'`.
-//! - *Suspended-owner immediate autostop* (spec 05 open question 3) is not
-//!   implemented: only `deadline_at` expiry stops a started workspace.
+//! - *Suspended-owner immediate autostop*: a succeeded start whose owner is
+//!   suspended is stopped at the autostop priority without waiting for
+//!   `deadline_at`. This is a security override of `lock_autostop`; the lock
+//!   still suppresses ordinary deadline stops and reminders. Coder has the
+//!   same unconditional suspended-owner rule and no corresponding lock gate.
 
 use chrono::{DateTime, Duration, Utc};
 use libredev_types::builds::Transition;
@@ -57,7 +62,8 @@ pub fn auto_delete_retry_after() -> Duration {
 /// Why a `Stop` is due; maps to the `build_reason` enum at enqueue time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
-    /// `deadline_at` passed (spec 05: "Stop fires when tick >= deadline").
+    /// `deadline_at` passed, or the owner became suspended (spec 05: "Stop
+    /// fires when tick >= deadline"; suspension is the security override).
     Autostop,
     /// Latest start-or-stop build failed and `failure_ttl_ms` elapsed
     /// (spec 05 "Failure cleanup"). Enqueued with reason `failed_stop`.
@@ -70,10 +76,18 @@ pub enum StopReason {
 /// currently started").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScheduledAction {
-    Stop { reason: StopReason },
+    Stop {
+        reason: StopReason,
+    },
     Start,
     Dormant,
     WarnDormant,
+    /// Autostop reminder: the started workspace's effective deadline is in
+    /// the future but inside `autostop_warn_lead`, and this exact deadline
+    /// value has not been reminded yet (per-build ledger column
+    /// `workspace_builds.notified_autostop_deadline`, spec 05
+    /// `time_til_autostop_notify`).
+    WarnAutostop,
     Delete,
 }
 
@@ -91,6 +105,7 @@ impl ScheduledAction {
             Self::Start => "autostart",
             Self::Dormant => "dormant",
             Self::WarnDormant => "warn-dormant",
+            Self::WarnAutostop => "warn-autostop",
             Self::Delete => "autodelete",
         }
     }
@@ -104,12 +119,18 @@ pub struct TemplateSchedule {
     /// `templates.allow_user_autostart`: autostart skips workspaces on
     /// templates that disallow it (spec 05 autostart eligibility).
     pub allow_user_autostart: bool,
+    /// Bitmap of weekdays on which automatic starts are blocked (Monday=0).
+    pub autostart_block_days_of_week: u8,
     /// `templates.dormant_after_ms > 0`.
     pub dormant_after: Option<Duration>,
     /// Lead time before dormancy at which `WarnDormant` fires. `None` (or a
     /// value >= `dormant_after`) disables the warning. Constructor knob,
     /// not a template column; see the module docs.
     pub dormant_warn_lead: Option<Duration>,
+    /// `templates.autostop_warn_ms > 0` (clamped through the deployment
+    /// default lead by the runner): lead time before an autostop deadline at
+    /// which `WarnAutostop` fires once per deadline value.
+    pub autostop_warn_lead: Option<Duration>,
     /// `templates.auto_delete_when_dormant_ms > 0`.
     pub auto_delete_when_dormant: Option<Duration>,
     /// `templates.failure_ttl_ms > 0`.
@@ -137,6 +158,11 @@ pub struct LatestBuild {
     pub status: JobStatus,
     pub completed_at: Option<DateTime<Utc>>,
     pub deadline_at: Option<DateTime<Utc>>,
+    pub max_deadline_at: Option<DateTime<Utc>>,
+    /// `workspace_builds.notified_autostop_deadline`: the deadline value the
+    /// autostop reminder was already sent for (per-build at-most-once ledger;
+    /// `None` = never reminded for this build).
+    pub autostop_deadline_notified: Option<DateTime<Utc>>,
 }
 
 impl LatestBuild {
@@ -163,11 +189,19 @@ pub struct WorkspaceScheduleRow {
     pub name: String,
     pub owner_username: String,
     /// `users.status = 'active'` (spec 05: autostart requires an active
-    /// owner). Suspended-owner immediate stop is *not* implemented; see the
-    /// module docs.
+    /// owner).
     pub owner_active: bool,
+    /// `users.status = 'suspended'`. A suspended owner's succeeded start is
+    /// stopped immediately as a security measure, even when `lock_autostop`
+    /// is set; see the autostop arm below.
+    pub owner_suspended: bool,
     /// `autostart_cron IS NOT NULL`.
     pub autostart_enabled: bool,
+    /// The current candidate is on a template-blocked weekday in the
+    /// workspace schedule's timezone. Computed by the runner before planning.
+    pub autostart_blocked: bool,
+    /// Raw UTC cron used to initialize or advance the durable cursor.
+    pub autostart_cron: Option<String>,
     pub next_start_at: Option<DateTime<Utc>>,
     pub last_used_at: DateTime<Utc>,
     pub dormant_at: Option<DateTime<Utc>>,
@@ -183,7 +217,7 @@ pub struct WorkspaceScheduleRow {
 
 impl WorkspaceScheduleRow {
     /// Currently started: latest build is a succeeded `start` (the only
-    /// state a deadline stop or a dormancy stop applies to).
+    /// state a deadline, suspension, or dormancy stop applies to).
     #[must_use]
     pub fn is_started(&self) -> bool {
         self.latest_build.is_some_and(|build| {
@@ -218,16 +252,41 @@ pub fn plan(row: &WorkspaceScheduleRow, now: DateTime<Utc>) -> Vec<ScheduledActi
     }
 
     // 1. Autostop (spec 05: tick >= deadline; dormant workspaces are
-    //    excluded from autostart/autostop; lock_autostop skips, "locked =>
-    //    skip autostart/autostop with that reason").
-    if !row.is_dormant()
-        && !row.lock_autostop
-        && row.is_started()
-        && latest.deadline_at.is_some_and(|deadline| now >= deadline)
-    {
+    //    excluded from autostart/autostop; lock_autostop skips ordinary
+    //    deadline stops, "locked => skip autostart/autostop with that
+    //    reason"). Suspension is deliberately different: it is a security
+    //    override and stops a succeeded start before any deadline. Coder's
+    //    suspended-owner rule is likewise unconditional; Libredev's lock is
+    //    retained for ordinary deadline stops and reminders.
+    if !row.is_dormant() && row.owner_suspended && row.is_started() {
         return vec![ScheduledAction::Stop {
             reason: StopReason::Autostop,
         }];
+    }
+
+    // Ordinary autostop deadline and its reminder
+    //    (spec 05 `time_til_autostop_notify`): inside the lead window of a
+    //    still-future effective deadline, once per deadline value — the
+    //    per-build ledger suppresses repeats, and an activity bump that moves
+    //    the deadline both suppresses the reminder (outside the window) and
+    //    re-arms it for the new value.
+    if !row.is_dormant() && !row.lock_autostop && row.is_started() {
+        if let Some(deadline) = latest.deadline_at {
+            let effective = latest
+                .max_deadline_at
+                .map_or(deadline, |maximum| deadline.min(maximum));
+            if now >= effective {
+                return vec![ScheduledAction::Stop {
+                    reason: StopReason::Autostop,
+                }];
+            }
+            if let Some(lead) = row.template.autostop_warn_lead
+                && now >= effective - lead
+                && latest.autostop_deadline_notified != Some(effective)
+            {
+                return vec![ScheduledAction::WarnAutostop];
+            }
+        }
     }
 
     // 2. Autostart (spec 05 eligibility: owner active; latest job not
@@ -236,6 +295,7 @@ pub fn plan(row: &WorkspaceScheduleRow, now: DateTime<Utc>) -> Vec<ScheduledActi
     //    failed" is implied by requiring a succeeded stop build.
     if !row.is_dormant()
         && !row.lock_autostart
+        && !row.autostart_blocked
         && row.autostart_enabled
         && row.template.allow_user_autostart
         && row.owner_active
@@ -327,7 +387,10 @@ mod tests {
             name: "dev".to_owned(),
             owner_username: "ada".to_owned(),
             owner_active: true,
+            owner_suspended: false,
             autostart_enabled: true,
+            autostart_blocked: false,
+            autostart_cron: Some("0 9 * * *".to_owned()),
             next_start_at: None,
             last_used_at: utc(0),
             dormant_at: None,
@@ -337,8 +400,10 @@ mod tests {
             is_prebuild: false,
             template: TemplateSchedule {
                 allow_user_autostart: true,
+                autostart_block_days_of_week: 0,
                 dormant_after: None,
                 dormant_warn_lead: None,
+                autostop_warn_lead: None,
                 auto_delete_when_dormant: None,
                 failure_ttl: None,
             },
@@ -347,6 +412,8 @@ mod tests {
                 status: JobStatus::Succeeded,
                 completed_at: Some(utc(-120)),
                 deadline_at: None,
+                max_deadline_at: None,
+                autostop_deadline_notified: None,
             }),
         }
     }
@@ -369,6 +436,8 @@ mod tests {
             status: JobStatus::Succeeded,
             completed_at: Some(utc(-120)),
             deadline_at: None,
+            max_deadline_at: None,
+            autostop_deadline_notified: None,
         });
     }
 
@@ -414,6 +483,82 @@ mod tests {
         );
         row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(1));
         assert_eq!(plan(&row, utc(0)), Vec::new());
+    }
+
+    #[test]
+    fn suspended_owner_stops_succeeded_start_before_deadline() {
+        let mut row = base_row();
+        row.owner_active = false;
+        row.owner_suspended = true;
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(60));
+        assert_eq!(
+            plan(&row, utc(0)),
+            vec![ScheduledAction::Stop {
+                reason: StopReason::Autostop
+            }],
+            "suspension does not wait for the ordinary deadline"
+        );
+    }
+
+    #[test]
+    fn suspension_is_an_explicit_lock_autostop_security_override() {
+        let mut row = base_row();
+        row.owner_active = false;
+        row.owner_suspended = true;
+        row.lock_autostop = true;
+        assert_eq!(
+            plan(&row, utc(0)),
+            vec![ScheduledAction::Stop {
+                reason: StopReason::Autostop
+            }],
+            "a suspended owner cannot keep compute running behind the lock"
+        );
+
+        row.owner_suspended = false;
+        row.owner_active = true;
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(-1));
+        assert_eq!(
+            plan(&row, utc(0)),
+            Vec::new(),
+            "the lock still suppresses an ordinary deadline stop"
+        );
+    }
+
+    #[test]
+    fn suspended_owner_preserves_started_and_dormant_exclusions() {
+        let mut row = base_row();
+        row.owner_active = false;
+        row.owner_suspended = true;
+
+        row.latest_build.as_mut().expect("latest").status = JobStatus::Failed;
+        assert_eq!(plan(&row, utc(0)), Vec::new(), "failed start is not running");
+        row.template.failure_ttl = Some(minutes(60));
+        assert_eq!(
+            plan(&row, utc(0)),
+            vec![ScheduledAction::Stop {
+                reason: StopReason::FailedCleanup
+            }],
+            "suspension does not replace the existing failed-job cleanup"
+        );
+        row.template.failure_ttl = None;
+
+        row.latest_build.as_mut().expect("latest").status = JobStatus::Running;
+        assert_eq!(plan(&row, utc(0)), Vec::new(), "active job blocks stacking");
+
+        row.latest_build.as_mut().expect("latest").status = JobStatus::Succeeded;
+        stop_succeeded(&mut row);
+        assert_eq!(plan(&row, utc(0)), Vec::new(), "stopped workspace is excluded");
+
+        row.latest_build = Some(LatestBuild {
+            transition: Transition::Start,
+            status: JobStatus::Succeeded,
+            completed_at: Some(utc(-120)),
+            deadline_at: None,
+            max_deadline_at: None,
+            autostop_deadline_notified: None,
+        });
+        row.dormant_at = Some(utc(-1));
+        assert_eq!(plan(&row, utc(0)), Vec::new(), "dormant workspace is excluded");
     }
 
     #[test]
@@ -501,6 +646,8 @@ mod tests {
             status: JobStatus::Failed,
             completed_at: Some(utc(-200)),
             deadline_at: None,
+            max_deadline_at: None,
+            autostop_deadline_notified: None,
         });
         row.template.failure_ttl = Some(minutes(60));
         assert_eq!(plan(&row, utc(0)), Vec::new());
@@ -595,6 +742,8 @@ mod tests {
             status: JobStatus::Succeeded,
             completed_at: Some(utc(-121)),
             deadline_at: None,
+            max_deadline_at: None,
+            autostop_deadline_notified: None,
         });
         row.template.auto_delete_when_dormant = Some(minutes(120));
         assert_eq!(plan(&row, utc(0)), vec![ScheduledAction::Delete]);
@@ -622,6 +771,8 @@ mod tests {
             status: JobStatus::Failed,
             completed_at: Some(utc(-23 * 60)),
             deadline_at: None,
+            max_deadline_at: None,
+            autostop_deadline_notified: None,
         });
         // 23h after the failed delete: suppressed.
         assert_eq!(plan(&row, utc(0)), Vec::new());
@@ -654,6 +805,119 @@ mod tests {
     }
 
     #[test]
+    fn autostop_reminder_fires_inside_lead_window() {
+        let mut row = base_row();
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), vec![ScheduledAction::WarnAutostop]);
+        // Outside the lead window: quiet.
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(16));
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // Lead disabled (0 / no knob): the window never exists.
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = None;
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // At the deadline itself the stop supersedes the reminder.
+        row.template.autostop_warn_lead = Some(minutes(15));
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(0));
+        assert_eq!(
+            plan(&row, utc(0)),
+            vec![ScheduledAction::Stop {
+                reason: StopReason::Autostop
+            }]
+        );
+    }
+
+    #[test]
+    fn autostop_reminder_is_per_deadline_value() {
+        // The ledger stamps the effective deadline it was sent for: the same
+        // deadline never repeats, a bump re-arms, activity that moved the
+        // deadline out of the window suppresses until it comes back.
+        let mut row = base_row();
+        let deadline = utc(10);
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(deadline);
+        row.latest_build
+            .as_mut()
+            .expect("latest")
+            .autostop_deadline_notified = Some(deadline);
+        row.template.autostop_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), Vec::new(), "already reminded");
+        // Deadline bump (activity or extension) re-arms the reminder.
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(12));
+        assert_eq!(plan(&row, utc(0)), vec![ScheduledAction::WarnAutostop]);
+        // A bump past the window is quiet until the window approaches again.
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(30));
+        row.latest_build
+            .as_mut()
+            .expect("latest")
+            .autostop_deadline_notified = None;
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // The cap (`max_deadline_at`) is the effective deadline the ledger
+        // must match: reminded-for-cap suppresses even when the raw deadline
+        // sits further out.
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.latest_build.as_mut().expect("latest").max_deadline_at = Some(utc(5));
+        row.latest_build
+            .as_mut()
+            .expect("latest")
+            .autostop_deadline_notified = Some(utc(5));
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+    }
+
+    #[test]
+    fn autostop_reminder_guards() {
+        // lock_autostop suppresses the reminder exactly like the stop.
+        let mut row = base_row();
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        row.lock_autostop = true;
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // Dormant workspaces never get a stop reminder.
+        let mut row = base_row();
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        row.dormant_at = Some(utc(-5));
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // An active job blocks everything (checked before the arms).
+        let mut row = base_row();
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.latest_build.as_mut().expect("latest").status = JobStatus::Running;
+        row.template.autostop_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+        // A not-started workspace (succeeded stop) is not reminded.
+        let mut row = base_row();
+        stop_succeeded(&mut row);
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), Vec::new());
+    }
+
+    #[test]
+    fn autostop_reminder_defers_to_due_autostart_and_failure_cleanup() {
+        // Reminder requires a started workspace, so a due autostart on a
+        // stopped workspace wins trivially.
+        let mut row = base_row();
+        stop_succeeded(&mut row);
+        row.next_start_at = Some(utc(-1));
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), vec![ScheduledAction::Start]);
+    }
+
+    #[test]
+    fn autostop_reminder_beats_dormancy_warning() {
+        // A started workspace inside both the autostop reminder window and
+        // the dormancy warning window gets the stop reminder first.
+        let mut row = base_row();
+        row.latest_build.as_mut().expect("latest").deadline_at = Some(utc(10));
+        row.template.autostop_warn_lead = Some(minutes(15));
+        row.last_used_at = utc(-50);
+        row.template.dormant_after = Some(minutes(60));
+        row.template.dormant_warn_lead = Some(minutes(15));
+        assert_eq!(plan(&row, utc(0)), vec![ScheduledAction::WarnAutostop]);
+    }
+
+    #[test]
     fn labels_are_stable() {
         assert_eq!(
             ScheduledAction::Stop {
@@ -663,5 +927,6 @@ mod tests {
             "stop-autostop"
         );
         assert_eq!(ScheduledAction::Delete.label(), "autodelete");
+        assert_eq!(ScheduledAction::WarnAutostop.label(), "warn-autostop");
     }
 }

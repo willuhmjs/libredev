@@ -1,9 +1,15 @@
-//! Fixed security headers on every response (spec 17 section 2.7 CSP row).
+//! Security headers on every response (spec 17 section 2.7 CSP row).
 //!
 //! The CSP is deliberately strict (`script-src 'self'`, no inline or remote
 //! scripts): the `SvelteKit` bundle is same-origin, and relaxing the policy is
 //! a security review, not a config knob. App-scoped relaxations for proxied
 //! workspace apps require a separate route and security review.
+//!
+//! HSTS is the one conditional member of this module's owned header set. It is
+//! projected only after the transport has marked the request as HTTPS; request
+//! headers and absolute-form URIs are not transport proof.
+
+use std::time::Duration;
 
 use axum::{
     extract::Request,
@@ -34,6 +40,120 @@ pub const CSP_REPORT_PATH: &str = "/api/v1/csp-report";
 /// CSRF-exempt (it is the browser's `report-uri` target), so the lenient
 /// parse must never see an unbounded body; real CSP reports are small.
 pub const CSP_REPORT_MAX_BYTES: usize = 64 * 1024;
+
+/// Largest `max-age` accepted by the HSTS projection.
+///
+/// This is a structural bound, not a recommendation: it keeps a hand-built
+/// `Duration` from producing an unbounded decimal field while leaving room for
+/// the multi-year lifetimes used by HSTS preload deployments.
+pub const HSTS_MAX_AGE_CAP_SECS: u64 = u32::MAX as u64;
+
+/// A validated Strict-Transport-Security projection.
+///
+/// The value is constructed once, at router assembly, so request handling only
+/// clones an already validated header value. Options are rendered in a stable
+/// order and duplicates are idempotent.
+#[derive(Clone, Debug)]
+pub struct HstsPolicy {
+    value: HeaderValue,
+}
+
+/// Why an HSTS configuration cannot be projected.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HstsError {
+    /// The lifetime is outside the representable `max-age` range.
+    #[error(
+        "tls.strict_transport_security must be zero or between 1 and {HSTS_MAX_AGE_CAP_SECS} seconds"
+    )]
+    InvalidLifetime,
+    /// An option outside the closed HSTS directive set was supplied.
+    #[error("unsupported tls.strict_transport_security_options entry {index}: {option:?}")]
+    UnsupportedOption {
+        /// Position in the configured option list.
+        index: usize,
+        /// Offending configured value.
+        option: String,
+    },
+    /// The validated decimal/directive projection could not become a header.
+    #[error("strict-transport-security value could not be constructed")]
+    InvalidValue,
+}
+
+impl HstsPolicy {
+    /// Project `tls.strict_transport_security` and its options.
+    ///
+    /// Zero lifetime returns `Ok(None)` and makes supported options
+    /// ineffective; option syntax is still validated before that early return.
+    /// Positive sub-second lifetimes round up to one second because HSTS
+    /// `max-age` is expressed in whole seconds. Lifetimes above
+    /// [`HSTS_MAX_AGE_CAP_SECS`] are rejected rather than silently clamped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HstsError`] for an out-of-range lifetime, an unsupported
+    /// option, or a header value that cannot be represented.
+    pub fn new(lifetime: Duration, options: &[String]) -> Result<Option<Self>, HstsError> {
+        let mut include_sub_domains = false;
+        let mut preload = false;
+        for (index, option) in options.iter().enumerate() {
+            match option.trim() {
+                "includeSubDomains" => include_sub_domains = true,
+                "preload" => preload = true,
+                _ => {
+                    return Err(HstsError::UnsupportedOption {
+                        index,
+                        option: option.clone(),
+                    });
+                }
+            }
+        }
+
+        if lifetime.is_zero() {
+            return Ok(None);
+        }
+        if lifetime > Duration::from_secs(HSTS_MAX_AGE_CAP_SECS) {
+            return Err(HstsError::InvalidLifetime);
+        }
+
+        let max_age = lifetime.as_secs().max(1);
+        let mut projection = format!("max-age={max_age}");
+        if include_sub_domains {
+            projection.push_str("; includeSubDomains");
+        }
+        if preload {
+            projection.push_str("; preload");
+        }
+        let value = HeaderValue::from_str(&projection).map_err(|_| HstsError::InvalidValue)?;
+        Ok(Some(Self { value }))
+    }
+
+    /// Project the HSTS fields from a TLS configuration section.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`HstsPolicy::new`].
+    pub fn from_tls_config(config: &libredev_config::TlsConfig) -> Result<Option<Self>, HstsError> {
+        Self::new(
+            config.strict_transport_security,
+            &config.strict_transport_security_options,
+        )
+    }
+
+    /// The validated header value to emit on an HTTPS response.
+    #[must_use]
+    pub fn header_value(&self) -> &HeaderValue {
+        &self.value
+    }
+}
+
+/// Server-only marker for a request whose socket completed a TLS handshake.
+///
+/// The transport inserts this extension after accepting a TLS connection. It
+/// is deliberately not inferred from `Forwarded`, `X-Forwarded-Proto`, or a
+/// request URI: those are client-controlled and cannot prove transport
+/// security. Test middleware may insert it to exercise the HTTPS branch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HttpsRequest;
 
 /// Set the fixed header set on `headers`. These values are non-negotiable
 /// defaults (spec 17 section 2.7); routes needing different framing rules
@@ -77,20 +197,41 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
         .extensions()
         .get::<crate::embedded::SiteCsp>()
         .and_then(|csp| HeaderValue::from_str(&csp.0).ok());
+    let hsts = request.extensions().get::<HstsPolicy>().cloned();
+    let https = request.extensions().get::<HttpsRequest>().is_some();
     let mut response = next.run(request).await;
     match csp {
         Some(csp) => apply_with_csp(response.headers_mut(), csp),
         None => apply(response.headers_mut()),
     }
+    // This module owns HSTS as well as the fixed headers. Remove any value
+    // supplied by a downstream route, then add only our validated projection
+    // when the transport proved HTTPS. Plain HTTP never retains HSTS.
+    response
+        .headers_mut()
+        .remove(header::STRICT_TRANSPORT_SECURITY);
+    if https {
+        if let Some(policy) = hsts {
+            set(
+                response.headers_mut(),
+                header::STRICT_TRANSPORT_SECURITY,
+                policy.header_value().clone(),
+            );
+        }
+    }
     response
 }
 
 /// Header names this module owns; used by tests and docs tooling.
+///
+/// HSTS is conditional: it is present only for a nonzero policy on an HTTPS
+/// response, unlike the fixed headers in this inventory.
 pub const SECURITY_HEADERS: &[&str] = &[
     "content-security-policy",
     "x-content-type-options",
     "x-frame-options",
     "referrer-policy",
+    "strict-transport-security",
 ];
 
 /// `POST /api/v1/csp-report`: the [`CSP_REPORT_PATH`] handler for spec 18
@@ -214,5 +355,167 @@ mod tests {
         let scrubbed =
             libredev_common::redact::scrub_tokens("token ldv_at_0123456789ab_deadbeef tail");
         assert_eq!(clip(&scrubbed, 512), "token ldv_at_[redacted] tail");
+    }
+
+    #[test]
+    fn hsts_zero_lifetime_makes_supported_options_ineffective() {
+        let options = vec!["includeSubDomains".to_owned(), "preload".to_owned()];
+        assert!(
+            HstsPolicy::new(Duration::ZERO, &options)
+                .expect("supported options validate")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hsts_projection_supports_and_canonicalizes_supported_options() {
+        let options = vec![
+            "preload".to_owned(),
+            "includeSubDomains".to_owned(),
+            "preload".to_owned(),
+        ];
+        let policy = HstsPolicy::new(Duration::from_secs(60), &options)
+            .expect("supported options validate")
+            .expect("nonzero lifetime projects");
+        assert_eq!(
+            policy.header_value().to_str().expect("visible header"),
+            "max-age=60; includeSubDomains; preload"
+        );
+    }
+
+    #[test]
+    fn hsts_projection_rejects_unsupported_options() {
+        let error = HstsPolicy::new(
+            Duration::from_secs(60),
+            &["includeSubDomains".to_owned(), "max-age=60".to_owned()],
+        )
+        .expect_err("an option outside the closed set must be rejected");
+        assert!(matches!(
+            error,
+            HstsError::UnsupportedOption { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn hsts_projection_bounds_max_age() {
+        let at_cap = HstsPolicy::new(Duration::from_secs(HSTS_MAX_AGE_CAP_SECS), &[])
+            .expect("the cap is representable")
+            .expect("nonzero lifetime projects");
+        assert_eq!(
+            at_cap.header_value().to_str().expect("visible header"),
+            format!("max-age={HSTS_MAX_AGE_CAP_SECS}")
+        );
+        assert!(matches!(
+            HstsPolicy::new(Duration::from_secs(HSTS_MAX_AGE_CAP_SECS + 1), &[]),
+            Err(HstsError::InvalidLifetime)
+        ));
+
+        // A positive hand-built duration must not collapse to max-age=0.
+        let subsecond = HstsPolicy::new(Duration::from_millis(1), &[])
+            .expect("positive lifetime validates")
+            .expect("positive lifetime projects");
+        assert_eq!(
+            subsecond.header_value().to_str().expect("visible header"),
+            "max-age=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn hsts_covers_static_site_and_coexists_with_fixed_headers() {
+        use axum::{Router, body::Body, middleware::from_fn};
+        use tower::{ServiceExt, service_fn};
+        use tower_http::services::ServeDir;
+
+        let bundle = tempfile::tempdir().expect("tempdir");
+        std::fs::write(bundle.path().join("index.html"), "<html>site</html>").expect("index");
+        let files = ServeDir::new(bundle.path().to_path_buf());
+        let policy = HstsPolicy::new(
+            Duration::from_secs(60),
+            &["includeSubDomains".to_owned(), "preload".to_owned()],
+        )
+        .expect("valid policy")
+        .expect("nonzero policy");
+        let make_site_app = |https: bool| {
+            let files = files.clone();
+            let site = service_fn(move |request: Request| {
+                let files = files.clone();
+                async move {
+                    match files.oneshot(request).await {
+                        Ok(response) => Ok::<_, std::convert::Infallible>(response.map(Body::new)),
+                        Err(_) => Ok(axum::http::Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Body::empty())
+                            .expect("error response")),
+                    }
+                }
+            });
+            let app = Router::new()
+                .fallback_service(site)
+                .layer(from_fn(security_headers))
+                .layer(axum::Extension(policy.clone()));
+            if https {
+                app.layer(axum::Extension(HttpsRequest))
+            } else {
+                app
+            }
+        };
+        let request = || {
+            Request::builder()
+                .uri("/index.html")
+                .body(Body::empty())
+                .expect("request")
+        };
+
+        let https = make_site_app(true)
+            .oneshot(request())
+            .await
+            .expect("HTTPS site response");
+        assert_eq!(https.status(), StatusCode::OK);
+        assert_eq!(
+            https
+                .headers()
+                .get(header::STRICT_TRANSPORT_SECURITY)
+                .and_then(|value| value.to_str().ok()),
+            Some("max-age=60; includeSubDomains; preload")
+        );
+
+        let plain = make_site_app(false)
+            .oneshot(request())
+            .await
+            .expect("plain site response");
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(
+            !plain
+                .headers()
+                .contains_key(header::STRICT_TRANSPORT_SECURITY)
+        );
+
+        for response in [&https, &plain] {
+            let headers = response.headers();
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                Some(CSP)
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                headers
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("SAMEORIGIN")
+            );
+            assert_eq!(
+                headers
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|value| value.to_str().ok()),
+                Some("strict-origin-when-cross-origin")
+            );
+        }
     }
 }

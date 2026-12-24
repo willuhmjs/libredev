@@ -20,6 +20,7 @@ use libredev_server::apps::{
     AppTokenError, AppTokenSigner, parse_app_host, parse_audience, verify_app_grant,
     verify_app_signin,
 };
+use libredev_server::authn::middleware::QUERY_TOKEN_ROUTES;
 use libredev_server::authn::tokens::{
     self as authn_tokens, TOKEN_TYPES, TokenError as AuthnTokenError, TokenHasher,
 };
@@ -68,7 +69,12 @@ static SEC_FETCH_SITES: [Option<&str>; 8] = [
     Some("cross-site "),
 ];
 
-static SERVER_TOKEN_TYPES: [&str; 6] = TOKEN_TYPES;
+/// The registered parser domain, pinned by assignment to `TOKEN_TYPES` so a
+/// new credential type fails to compile until this harness acknowledges it.
+/// As of the workspace-proxy lane the seventh entry is `px`, the
+/// registration-plane credential; the parser property below must enumerate
+/// it, and the fixed cases at the bottom of the file pin its scoping.
+static SERVER_TOKEN_TYPES: [&str; 7] = TOKEN_TYPES;
 
 /// Spec 10 rules 1-4 restated as an executable reference: safe methods and
 /// cookie-less requests are exempt; a bearer credential or a session-token
@@ -668,4 +674,76 @@ proptest! {
             Err(AuthnTokenError::Malformed)
         ));
     }
+}
+
+// ---------------------------------------------------------------------
+// `px`: the workspace-proxy registration credential's scoping decisions
+// ---------------------------------------------------------------------
+
+/// `px` is a registered parser type (it must round-trip like every other
+/// credential so the plane's own extractor can split it), and the pinned
+/// fixture really does enumerate it — the property above only widens its
+/// domain if this set does.
+#[test]
+fn proxy_credential_type_is_registered_and_pinned() {
+    assert!(
+        SERVER_TOKEN_TYPES.contains(&"px"),
+        "the plane's type left the fixture"
+    );
+    assert_eq!(
+        &SERVER_TOKEN_TYPES[..],
+        &TOKEN_TYPES[..],
+        "fixture must track the parser"
+    );
+    let parts =
+        authn_tokens::parse("ldv_px_aaaaaaaaaaaa_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .expect("canonical px spelling parses");
+    assert_eq!(parts.kind, "px");
+    assert_eq!(parts.id, "aaaaaaaaaaaa");
+    // Registered types are excluded from the UnknownType property above,
+    // so pin the exclusion for exactly this one: a stray `px` segment is
+    // grammar, never an unknown type.
+    assert!(TOKEN_TYPES.contains(&"px"));
+}
+
+/// The plane's requests arrive as bearer-only POSTs with no session cookie
+/// ever attached (a proxy never has one). Under the spec-10 reference and
+/// the implementation alike, the bearer/no-cookie exemptions fire before any
+/// `cross-site` marker can demand a CSRF header the daemon could not
+/// provide, and both sides must agree on Exempt for every method.
+#[test]
+fn proxy_plane_bearer_calls_are_csrf_inert() {
+    for method in METHODS.iter() {
+        let reference = reference_decision(method, false, true, false, Some("cross-site"));
+        let actual = csrf::decide(method, false, true, false, Some("cross-site"));
+        assert_eq!(
+            actual, reference,
+            "reference and implementation diverge on {method}"
+        );
+        assert_eq!(
+            actual,
+            Decision::Exempt,
+            "bearer-only px call gated on {method}"
+        );
+    }
+}
+
+/// The mirror-image decision: `px` authenticates only through its own
+/// bearer header, so no `/workspaceproxies` route may join the query-token
+/// table — a credential that can ride a URL is a credential that leaks
+/// through logs, referrers, and history. The two pre-existing ambient
+/// routes stay exactly as pinned.
+#[test]
+fn proxy_plane_stays_closed_to_the_query_transport() {
+    assert!(
+        QUERY_TOKEN_ROUTES
+            .iter()
+            .all(|route| !route.starts_with("/api/v1/workspaceproxies")),
+        "the registration plane must never accept query-string credentials"
+    );
+    assert_eq!(
+        QUERY_TOKEN_ROUTES,
+        ["/api/v1/mesh/coordinate", "/api/v1/relay/ws"].as_slice(),
+        "the ambient-route set is closed: px joined the token types, not the transports"
+    );
 }

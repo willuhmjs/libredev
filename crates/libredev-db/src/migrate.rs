@@ -24,6 +24,92 @@ const REQUIRED_BUNDLED_MIGRATIONS: &[&str] = &[
     "0003_provisionerd",
 ];
 
+/// A one-time file-stem rename and the exact content allowed on either side of
+/// it. Both hashes are pinned: accepting a legacy row must not make an arbitrary
+/// edit to the renamed file look like a successful upgrade.
+#[derive(Debug, Clone, Copy)]
+struct LegacyMigrationAlias {
+    legacy: &'static str,
+    current: &'static str,
+    legacy_checksum: &'static str,
+    current_checksum: &'static str,
+}
+
+const LEGACY_MIGRATION_ALIASES: &[LegacyMigrationAlias] = &[
+    LegacyMigrationAlias {
+        legacy: "0027_pat_resource_allowlist",
+        current: "0028_pat_resource_allowlist",
+        legacy_checksum: "d1454b9fef936c2da75366315572a4f1a273e7007b26590c3a9fd73214c7e9c1",
+        current_checksum: "a89e2560e7da0eb769ef34bb5b4d76981bc4a608900cde33728b810f5b598060",
+    },
+    LegacyMigrationAlias {
+        legacy: "0027_user_appearance",
+        current: "0029_user_appearance",
+        legacy_checksum: "72f2aee4736fb25663f5c0c95ffcf4f566c4badb9a19ab0982281bc232a95d36",
+        current_checksum: "72f2aee4736fb25663f5c0c95ffcf4f566c4badb9a19ab0982281bc232a95d36",
+    },
+    LegacyMigrationAlias {
+        legacy: "0028_custom_organization_roles",
+        current: "0031_custom_organization_roles",
+        legacy_checksum: "28733fe13963b476b5ee9335ecec77a51449b1cb2e6855e592789fec6e090e1a",
+        current_checksum: "857135a3f7d7a97bcf5d4c2a1f2f95245a1a7bfe1fcef7ce589d8f2744ace26e",
+    },
+    LegacyMigrationAlias {
+        legacy: "0029_agent_firewall_policy",
+        current: "0032_agent_firewall_policy",
+        legacy_checksum: "710208beac62df31b29ab07e2254236069a950f3b62f5b869101fb5bd27b2b77",
+        current_checksum: "710208beac62df31b29ab07e2254236069a950f3b62f5b869101fb5bd27b2b77",
+    },
+    LegacyMigrationAlias {
+        legacy: "0029_external_agents",
+        current: "0033_external_agents",
+        legacy_checksum: "dab4680a62db05a2220d20186d5839fc8e4a8ec25a229e899e153de245b4ba3e",
+        current_checksum: "e1bbc41cd8c629598366fe1b02e67bf677ac04553dc62bd5c3c823746c384a74",
+    },
+    LegacyMigrationAlias {
+        legacy: "0031_agent_instance_identity",
+        current: "0034_agent_instance_identity",
+        legacy_checksum: "b1dc7b24c2589de417a0a4e9e9fdf20213be08deeedb548fcb68b490319adf12",
+        current_checksum: "b1dc7b24c2589de417a0a4e9e9fdf20213be08deeedb548fcb68b490319adf12",
+    },
+    LegacyMigrationAlias {
+        legacy: "0099_notification_preferences_and_pause",
+        current: "0035_notification_preferences_and_pause",
+        legacy_checksum: "71a0d4a7cbbfa37af591d3c3d68133905a455f41c6299090c6cc84dfa2b9d544",
+        current_checksum: "fd4be4123c2074af89813e597396b32733cc2a256647272d4c0468289fbf6734",
+    },
+    LegacyMigrationAlias {
+        legacy: "0100_webpush",
+        current: "0036_webpush",
+        legacy_checksum: "0ffe108a98c7076d7c3da52ab891b60c1c0558af83cc9832590174c33b4d8dca",
+        current_checksum: "bd09c6530881746cfc5733ef0e75e5f4fc1ecd35c798540585d3c524e6148743",
+    },
+    LegacyMigrationAlias {
+        legacy: "0101_workspace_dormant_notification",
+        current: "0037_workspace_dormant_notification",
+        legacy_checksum: "a88fd05e69f9bf955bfed32edc8d7a6aae5a1ea7f03b9f93d1902b48594b778d",
+        current_checksum: "a88fd05e69f9bf955bfed32edc8d7a6aae5a1ea7f03b9f93d1902b48594b778d",
+    },
+    LegacyMigrationAlias {
+        legacy: "0102_build_timings",
+        current: "0038_build_timings",
+        legacy_checksum: "2c3ef849d7e31efde49c6e820298902e08f0891160de509befba4478bc25ec65",
+        current_checksum: "b25a518fdf18e9db310ea06718f404815c492475c72134846cae80c528ee6a95",
+    },
+    LegacyMigrationAlias {
+        legacy: "0039_scim_provisioning",
+        current: "0045_scim_provisioning",
+        legacy_checksum: "d4f613a6b2fc76dcb0afa5c568cd4c371d0b9b171d23613f8b2188d8a336efa1",
+        current_checksum: "1afbaa36a0b614bd3cbd387cae45509ad7abbffdc3225a37271e1c8bed670628",
+    },
+    LegacyMigrationAlias {
+        legacy: "0046_agent_log_source_attribution",
+        current: "0047_agent_log_source_attribution",
+        legacy_checksum: "5ce4143dde93f584b8e5f32979fe9bea5b44ba43bd91ab1034296c4d8724b284",
+        current_checksum: "6bcd3b4567dce0ac4179408327e3b242bd215343bf417284532e4eb5f84595db",
+    },
+];
+
 /// A single SQL migration file, either loaded from disk or built explicitly
 /// inline, such as an isolated migration-runner fixture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +418,172 @@ fn detect_drift(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyAliasAction {
+    Rename {
+        legacy: &'static str,
+        current: &'static str,
+        checksum: String,
+    },
+    DropLegacy {
+        legacy: &'static str,
+    },
+}
+
+struct LegacyAliasResolution {
+    applied: BTreeMap<String, (String, chrono::DateTime<chrono::Utc>)>,
+    actions: Vec<LegacyAliasAction>,
+    drift: BTreeSet<String>,
+}
+
+/// Resolves legacy stems without executing any migration SQL. Strict callers
+/// use the returned actions to persist the aliases in a transaction; status
+/// uses the lenient form to report the same view without writing to Postgres.
+fn resolve_legacy_aliases(
+    migrations: &[Migration],
+    applied: &BTreeMap<String, (String, chrono::DateTime<chrono::Utc>)>,
+    strict: bool,
+) -> Result<LegacyAliasResolution, MigrateError> {
+    let mut resolved = applied.clone();
+    let mut actions = Vec::new();
+    let mut drift = BTreeSet::new();
+
+    for alias in LEGACY_MIGRATION_ALIASES {
+        let Some(current) = migrations
+            .iter()
+            .find(|migration| migration.version == alias.current)
+        else {
+            continue;
+        };
+        let Some((legacy_stored, legacy_applied_at)) = applied.get(alias.legacy) else {
+            continue;
+        };
+        let current_checksum = current.checksum_hex();
+        // A previous partial upgrade may already have stored the new content
+        // under the old stem. Both exact known states are safe; anything else
+        // is drift, not something the alias mechanism should normalize away.
+        let legacy_matches = legacy_stored.as_str() == alias.legacy_checksum
+            || legacy_stored.as_str() == alias.current_checksum;
+        let current_matches = current_checksum == alias.current_checksum;
+        let current_row = applied.get(alias.current);
+        let current_row_matches =
+            current_row.is_none_or(|(stored, _)| stored.as_str() == current_checksum.as_str());
+
+        if !legacy_matches || !current_matches || !current_row_matches {
+            if strict {
+                let stored = if !legacy_matches {
+                    legacy_stored.clone()
+                } else if !current_matches {
+                    alias.current_checksum.to_owned()
+                } else if let Some((stored, _)) = current_row {
+                    stored.clone()
+                } else {
+                    legacy_stored.clone()
+                };
+                return Err(MigrateError::Drift {
+                    version: alias.current.to_owned(),
+                    stored,
+                    found: current_checksum,
+                });
+            }
+            drift.insert(alias.current.to_owned());
+        }
+
+        if current_row.is_some() {
+            // Both stems are present (for example, after a manually repaired
+            // database). Keep the valid current row and remove only the legacy
+            // alias; never execute either migration's SQL here.
+            actions.push(LegacyAliasAction::DropLegacy {
+                legacy: alias.legacy,
+            });
+            resolved.remove(alias.legacy);
+        } else {
+            actions.push(LegacyAliasAction::Rename {
+                legacy: alias.legacy,
+                current: alias.current,
+                checksum: current_checksum.clone(),
+            });
+            resolved.remove(alias.legacy);
+            resolved.insert(
+                alias.current.to_owned(),
+                (current_checksum, *legacy_applied_at),
+            );
+        }
+    }
+
+    Ok(LegacyAliasResolution {
+        applied: resolved,
+        actions,
+        drift,
+    })
+}
+
+async fn apply_legacy_alias_actions(
+    tx: &mut Transaction<'_, Postgres>,
+    actions: &[LegacyAliasAction],
+) -> Result<(), MigrateError> {
+    for action in actions {
+        match action {
+            LegacyAliasAction::Rename {
+                legacy,
+                current,
+                checksum,
+            } => {
+                sqlx::query(
+                    "UPDATE schema_migrations
+                     SET version = $1, checksum = $2
+                     WHERE version = $3",
+                )
+                .bind(*current)
+                .bind(checksum)
+                .bind(*legacy)
+                .execute(&mut **tx)
+                .await
+                .map_err(|source| MigrateError::Apply {
+                    version: (*current).to_owned(),
+                    source,
+                })?;
+            }
+            LegacyAliasAction::DropLegacy { legacy } => {
+                sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+                    .bind(*legacy)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|source| MigrateError::Apply {
+                        version: (*legacy).to_owned(),
+                        source,
+                    })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn alias_legacy_migrations_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    migrations: &[Migration],
+) -> Result<(), MigrateError> {
+    ensure_state_table(tx).await?;
+    let applied = fetch_applied(tx).await?;
+    let resolution = resolve_legacy_aliases(migrations, &applied, true)?;
+    apply_legacy_alias_actions(tx, &resolution.actions).await?;
+    let applied = fetch_applied(tx).await?;
+    detect_drift(migrations, &applied)
+}
+
+async fn alias_legacy_migrations(
+    conn: &mut PgConnection,
+    migrations: &[Migration],
+) -> Result<(), MigrateError> {
+    let mut tx = conn.begin().await?;
+    if let Err(err) = alias_legacy_migrations_tx(&mut tx, migrations).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 fn validate_migrations(migrations: &[Migration]) -> Result<(), MigrateError> {
     if migrations.is_empty() {
         return Err(MigrateError::EmptyMigrationList);
@@ -390,6 +642,8 @@ pub async fn migrate_status(
     let mut conn = pool.acquire().await?;
     ensure_state_table(&mut conn).await?;
     let applied = fetch_applied(&mut conn).await?;
+    let LegacyAliasResolution { applied, drift, .. } =
+        resolve_legacy_aliases(migrations, &applied, false)?;
 
     let mut statuses = Vec::new();
     let mut seen = Vec::with_capacity(migrations.len());
@@ -398,7 +652,7 @@ pub async fn migrate_status(
         let state = match applied.get(&m.version) {
             Some((checksum, applied_at)) => MigrationState::Applied {
                 applied_at: *applied_at,
-                checksum_matches: checksum == &m.checksum_hex(),
+                checksum_matches: !drift.contains(&m.version) && checksum == &m.checksum_hex(),
             },
             None => MigrationState::Pending,
         };
@@ -432,10 +686,11 @@ pub async fn migrate_dry_run(
     let mut conn = pool.acquire().await?;
     ensure_state_table(&mut conn).await?;
     let applied = fetch_applied(&mut conn).await?;
-    detect_drift(migrations, &applied)?;
+    let resolution = resolve_legacy_aliases(migrations, &applied, true)?;
+    detect_drift(migrations, &resolution.applied)?;
     Ok(migrations
         .iter()
-        .filter(|m| !applied.contains_key(&m.version))
+        .filter(|m| !resolution.applied.contains_key(&m.version))
         .map(|m| m.version.clone())
         .collect())
 }
@@ -480,6 +735,11 @@ async fn migrate_up_inner(
     conn: &mut PgConnection,
     migrations: &[Migration],
 ) -> Result<MigrateOutcome, MigrateError> {
+    // Alias every known legacy stem before considering any pending SQL. The
+    // separate transaction makes the state rename atomic with drift checks;
+    // a failure leaves both the old stems and schema untouched.
+    alias_legacy_migrations(conn, migrations).await?;
+
     let mut outcome = MigrateOutcome::default();
 
     for migration in migrations {
@@ -550,6 +810,10 @@ async fn migrate_down_to_zero(
     migrations: &[Migration],
 ) -> Result<MigrateOutcome, MigrateError> {
     let mut tx = conn.begin().await?;
+    if let Err(err) = alias_legacy_migrations_tx(&mut tx, migrations).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
     let result = revert_all_locked(&mut tx, migrations).await;
     match result {
         Ok(outcome) => {

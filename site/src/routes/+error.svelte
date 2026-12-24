@@ -22,9 +22,9 @@
 			<p class="font-code text-content-faint mt-2 text-xs">request id {requestId}</p>
 		{/if}
 		<div class="mt-6">
-			<a href={resolve('/(app)/workspaces')}
-				><Button variant="outline">Back to workspaces</Button></a
-			>
+			<a href={resolve('/(app)/workspaces')}>
+				<Button variant="outline">Back to workspaces</Button>
+			</a>
 		</div>
 	</Card>
 </div>

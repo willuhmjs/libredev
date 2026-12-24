@@ -4,10 +4,12 @@
 //! `Authorization: Bearer ldv_ag_<id12>_<secret43>` parses through
 //! `libredev-agent-token` and resolves the agent by exact hash lookup: the
 //! ring's live sequences each produce a candidate `seq || HMAC` value, and
-//! `workspace_agents.auth_token_hash` is matched against them. Soft-deleted
-//! agents (revoked tokens) and tokens whose sequence was retired are
-//! uniformly 401; nothing distinguishes a wrong token from a revoked one,
-//! so credential state never leaks.
+//! `workspace_agents.auth_token_hash` is matched against them, and the row
+//! must also be live on its `auth_token_expires_at` clock (the
+//! `agent.token_ttl` expiry, migration 0060). Soft-deleted agents (revoked
+//! tokens), tokens whose sequence was retired, and tokens past their expiry
+//! are uniformly 401; nothing distinguishes a wrong token from a revoked or
+//! expired one, so credential state never leaks.
 
 use axum::{
     extract::FromRequestParts,
@@ -62,6 +64,18 @@ impl AuthenticatedAgent {
     }
 }
 
+/// The credential lookup every agent request runs: exact-hash match across
+/// the ring's live sequences, soft-deletion excluded, and the mint-time
+/// `auth_token_expires_at` expiry honored (the `agent.token_ttl` contract,
+/// migration 0060). `$1` carries the candidate `seq || HMAC` hashes; the
+/// expiry clock runs on the database (server) time, never a client hint.
+/// Exported so the agent-credential gate can pin the predicate against
+/// real rows without duplicating the statement text.
+pub const AGENT_TOKEN_LOOKUP_SQL: &str =
+    "SELECT id, auth_token_hash FROM workspace_agents
+      WHERE auth_token_hash = ANY($1::bytea[]) AND deleted_at IS NULL
+        AND (auth_token_expires_at IS NULL OR auth_token_expires_at > now())";
+
 impl FromRequestParts<AppState> for AuthenticatedAgent {
     type Rejection = ApiError;
 
@@ -90,12 +104,14 @@ impl FromRequestParts<AppState> for AuthenticatedAgent {
 
         // Exact-hash lookup across live keyring sequences: no row scan, and
         // retired sequences contribute no candidate (spec 35 section 3.2).
+        // `auth_token_expires_at` is the `agent.token_ttl` expiry stamped at
+        // mint time (migration 0060): an expired credential misses the
+        // lookup like any other bad credential, so expiry state never leaks
+        // through the 401. NULL rows (pre-migration material, bootstrap-
+        // reserved child rows) keep verifying until their next mint.
         let candidates = service.keyring.lookup_hashes(&token).map_err(internal)?;
         let hashes: Vec<Vec<u8>> = candidates.iter().map(|(_, hash)| hash.clone()).collect();
-        let rows = sqlx::query(
-            "SELECT id, auth_token_hash FROM workspace_agents
-              WHERE auth_token_hash = ANY($1::bytea[]) AND deleted_at IS NULL",
-        )
+        let rows = sqlx::query(AGENT_TOKEN_LOOKUP_SQL)
         .bind(&hashes)
         .fetch_all(pool)
         .await

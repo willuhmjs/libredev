@@ -1,77 +1,49 @@
-//! Build-time quota enforcement (C04: uptime milliseconds, spec 33 R3.2).
+//! Atomic generic-credit quota enforcement (quota schema v2).
 //!
-//! One budget per `(owner_id, organization_id)` in `quota_policies`; the
-//! budget boundary is `consumed_ms + cost_ms <= allowance_ms`, so spending
-//! exactly the allowance passes and one millisecond more fails. A missing
-//! policy row resolves to the group default budget: the sum of
-//! `groups.quota_allowance_ms` over the owner's live group memberships in
-//! the organization (deployment parity: group-summed allowances, recomputed
-//! at check time until a consumption or an admin `PUT` materializes the
-//! row).
+//! Credits are whole, reusable units per day; they are not USD, GPUs, or
+//! uptime. The deprecated `*_ms` columns never participate in these checks.
 //!
-//! # Transition effects
+//! # Ledger and admission
 //!
-//! - `start` (initiator API, workspace-create's first build, scheduler
-//!   autostart): settle the workspace's previous run, then reserve this
-//!   build's cost inside the build transaction. The reservation cost is the
-//!   last provisioned start build's `daily_cost_ms` (the version the new
-//!   build pins re-provisions the same resources). Unknown cost (the
-//!   workspace has never had a start build) never blocks: the start is
-//!   admitted with an in-transaction audit warning.
-//! - `stop` / `delete` (any path, including scheduler autostop, dormancy,
-//!   autodelete, and orphan deletes): never rejected, never reserve. The
-//!   active reservation is settled to actual uptime: the owner is charged
-//!   `uptime_ms` (time from the successful start build's completion to now)
-//!   in place of the reserved amount, clamped so `consumed_ms` never goes
-//!   below zero.
+//! Each build has three distinct credit values:
 //!
-//! # Concurrency and lock order
+//! * `daily_cost_credits`: the declared forecast/actual cost (`NULL` is unknown,
+//!   not zero), used for later forecasts and API display;
+//! * `reserved_cost_credits`: the immutable admission forecast; and
+//! * `quota_consumed_credits`: its **current** contribution to consumption.
 //!
-//! Every enforcement point runs on the caller's transaction, which already
-//! holds the `workspaces` row lock (`FOR UPDATE` or a fresh insert). The
-//! fixed lock order is therefore **workspace row, then `quota_policies`
-//! row**, and it is never taken in reverse: nothing in the quota API locks
-//! a workspace. Within that order, two concurrent builds racing for one
-//! remaining budget serialize on the policy row: the winner's consumption
-//! commits first, the loser re-reads under the lock and sees the exhausted
-//! budget. `fence_version` (the R3.1 optimistic-concurrency token) is
-//! bumped on every consumption write and checked in the update's `WHERE`
-//! clause, so a lost-update race (two first-ever charges with no row to
-//! lock) is a retryable `UNAVAILABLE` verdict rather than a
-//! silently doubled spend.
+//! Only the latest build of each live, non-prebuild workspace contributes.
+//! Consequently old build history never accumulates. A start replaces its
+//! workspace's previous contribution, stop/delete releases it, and a failed
+//! start releases it. Successful completion changes only that build's declared
+//! and current costs in the same transaction as the quota check. Other
+//! workspaces' reservations are read under the same owner lock and are never
+//! overwritten with a stale absolute total.
 //!
-//! The policy-row lock is taken under a bounded transaction-local
-//! `lock_timeout` (parity with coder's bounded quota-lock wait: 120 seconds
-//! by default, restored immediately after acquisition). A lock-timeout is
-//! reported as `UNAVAILABLE`: the budget could not be read, which is not a
-//! quota verdict. The timeout is injectable via [`set_lock_timeout_ms`] so
-//! contention behavior is testable without sleeps.
-//!
-//! Deferred by contract: `CommitQuota` stays unactivated (spec 06 paid-tier
-//! boundary), so the completion projector does not re-charge actual costs;
-//! the reservation stamped at start stands until the stop/delete settle
-//! replaces it with actual uptime. Pool members (`workspaces.is_prebuild`)
-//! are exempt end to end; the prebuild claim lane (R4.1) owns moving a
-//! claimed instance's consumption to its new owner.
+//! The caller holds the workspace row lock before calling these functions.
+//! Credit operations then take an owner/organization advisory lock and the
+//! `quota_policies` row lock. This serializes first-ever charges as well as
+//! existing-row charges, so concurrent starts cannot both spend the last
+//! credits. The lock wait is bounded and reported as `UNAVAILABLE`, not as a
+//! quota verdict. Prebuild pool members contribute zero; claim reattributes the
+//! workspace before calling [`enforce_start_tx`], which admits the warm build's
+//! declared cost to the claimer in the claim transaction.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
 use serde_json::json;
-use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
 use crate::audit::event::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
 use crate::audit::store::SqlAuditStore;
 
-/// Coder-parity default bound on waiting for the per-owner quota row
-/// (spec 15 section 3: a build waits, then fails; it never queues forever).
+/// Coder-parity default bound on waiting for the per-owner quota lock.
 pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 120_000;
 
 static LOCK_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_LOCK_TIMEOUT_MS);
 
-/// The current bounded wait for the `quota_policies` row lock.
+/// The current bounded wait for the owner quota locks.
 #[must_use]
 pub fn lock_timeout_ms() -> u64 {
     LOCK_TIMEOUT_MS.load(Ordering::Relaxed)
@@ -86,36 +58,30 @@ fn db_err(context: &'static str, error: sqlx::Error) -> libredev_common::Error {
     libredev_common::Error::from_source(context, Box::new(error))
 }
 
-/// One locked `quota_policies` row.
+fn internal(message: String) -> libredev_common::Error {
+    libredev_common::Error::internal("Credit quota ledger is inconsistent.").with_detail(message)
+}
+
+#[derive(Debug, Clone, Copy)]
 struct PolicyRow {
-    allowance_ms: i64,
-    consumed_ms: i64,
+    /// Explicit per-user credit override; `None` sums group allowances.
+    allowance_credits: Option<i64>,
     fence_version: i64,
 }
 
-/// The active reservation of a workspace: the newest build when that build
-/// is a `start`, plus its job completion facts used to derive uptime.
-struct Reservation {
-    /// Milliseconds charged to the owner when this start was enqueued
-    /// (the projector may since have rewritten it with the actual cost;
-    /// completion re-charging is the unactivated `CommitQuota` seam).
-    reserved_ms: i64,
-    /// Actual uptime since the successful start completed; zero when the
-    /// start did not succeed (a failed start consumed nothing).
-    uptime_ms: i64,
+#[derive(Debug, Clone, Copy)]
+struct BuildLedgerRow {
+    id: Uuid,
+    quota_consumed_credits: i64,
 }
 
-/// Lock the owner's policy row under the bounded lock timeout. `None` means
-/// no explicit policy exists yet and the group default governs.
-///
-/// The caller must already hold the workspace row lock (the fixed order
-/// documented in the module header); the policy lock is always the second
-/// lock in the transaction.
+/// Take the owner credit locks under the configured bounded wait. The caller
+/// must already hold the workspace row lock (workspace -> owner -> policy).
 async fn policy_for_update(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     organization_id: Uuid,
-) -> Result<Option<PolicyRow>, libredev_common::Error> {
+) -> Result<PolicyRow, libredev_common::Error> {
     let timeout = format!("{}ms", lock_timeout_ms());
     let previous: String = sqlx::query_scalar("SELECT current_setting('lock_timeout', true)")
         .fetch_one(&mut **tx)
@@ -126,60 +92,90 @@ async fn policy_for_update(
         .execute(&mut **tx)
         .await
         .map_err(|error| db_err("set quota lock timeout", error))?;
-    let locked = sqlx::query(
-        "SELECT allowance_ms, consumed_ms, fence_version
-         FROM quota_policies
-         WHERE owner_id = $1 AND organization_id = $2
-         FOR UPDATE",
-    )
-    .bind(owner_id)
-    .bind(organization_id)
-    .fetch_optional(&mut **tx)
+
+    let result = async {
+        // The advisory lock closes the first-row race: two transactions cannot
+        // both derive consumption before either one's policy row exists.
+        let lock_key = format!("libredev-credit-quota:{owner_id}:{organization_id}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock_key)
+            .execute(&mut **tx)
+            .await
+            .map_err(|error| db_err("lock owner credit quota", error))?;
+        sqlx::query(
+            "INSERT INTO quota_policies (owner_id, organization_id, allowance_ms)
+             SELECT $1, $2, COALESCE((
+                 SELECT SUM(g.quota_allowance_ms)::bigint
+                 FROM group_members gm
+                 JOIN groups g ON g.id = gm.group_id
+                 WHERE gm.user_id = $1 AND g.organization_id = $2
+                   AND g.deleted_at IS NULL
+             ), 0)
+             WHERE TRUE
+             ON CONFLICT (owner_id, organization_id) DO NOTHING",
+        )
+        .bind(owner_id)
+        .bind(organization_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| db_err("initialize credit policy", error))?;
+        sqlx::query(
+            "SELECT allowance_credits, fence_version
+             FROM quota_policies
+             WHERE owner_id = $1 AND organization_id = $2
+             FOR UPDATE",
+        )
+        .bind(owner_id)
+        .bind(organization_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| db_err("lock quota policy", error))
+    }
     .await;
-    // Restore the session's lock_timeout only while the transaction is
-    // still usable; after a timeout the abort ends the transaction anyway.
-    let row = match locked {
+
+    let row = match result {
         Ok(row) => row,
-        Err(error)
-            if error
-                .as_database_error()
-                .is_some_and(|db| db.code().as_deref() == Some("55P03")) =>
-        {
-            return Err(libredev_common::Error::unavailable(
-                "The quota budget is busy with another build; retry this request.",
-            ));
+        Err(error) => {
+            if let libredev_common::Error::Internal {
+                source: Some(source),
+                ..
+            } = &error
+                && let Some(sqlx_error) = source.downcast_ref::<sqlx::Error>()
+                && sqlx_error
+                    .as_database_error()
+                    .is_some_and(|db| db.code().as_deref() == Some("55P03"))
+            {
+                return Err(libredev_common::Error::unavailable(
+                    "The credit quota budget is busy with another build; retry this request.",
+                ));
+            }
+            return Err(error);
         }
-        Err(error) => return Err(db_err("lock quota policy", error)),
     };
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(if previous.is_empty() { "0" } else { &previous })
         .execute(&mut **tx)
         .await
         .map_err(|error| db_err("restore lock_timeout", error))?;
-    let Some(row) = row else { return Ok(None) };
-    Ok(Some(
-        row_to_policy(&row).map_err(|error| db_err("decode quota policy", error))?,
-    ))
-}
-
-fn row_to_policy(row: &PgRow) -> Result<PolicyRow, sqlx::Error> {
     Ok(PolicyRow {
-        allowance_ms: row.try_get("allowance_ms")?,
-        consumed_ms: row.try_get("consumed_ms")?,
-        fence_version: row.try_get("fence_version")?,
+        allowance_credits: row
+            .try_get("allowance_credits")
+            .map_err(|error| db_err("decode credit allowance", error))?,
+        fence_version: row
+            .try_get("fence_version")
+            .map_err(|error| db_err("decode credit fence", error))?,
     })
 }
 
-/// Group default budget: the summed `quota_allowance_ms` of the owner's
-/// live groups in the organization (parity with coder's group-summed
-/// allowance). Absent memberships sum to zero.
+/// Sum live group credit allowances. NULL legacy/unconfigured values add zero;
+/// millisecond allowances are deliberately absent from this expression.
 async fn group_default_allowance(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     organization_id: Uuid,
 ) -> Result<i64, libredev_common::Error> {
     let sum: Option<i64> = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(g.quota_allowance_ms)::bigint, 0)
+        "SELECT COALESCE(SUM(COALESCE(g.quota_allowance_credits, 0))::bigint, 0)
          FROM group_members gm
          JOIN groups g ON g.id = gm.group_id
          WHERE gm.user_id = $1 AND g.organization_id = $2 AND g.deleted_at IS NULL",
@@ -188,20 +184,56 @@ async fn group_default_allowance(
     .bind(organization_id)
     .fetch_one(&mut **tx)
     .await
-    .map_err(|error| db_err("sum group allowances", error))?;
+    .map_err(|error| db_err("sum group credit allowances", error))?;
     Ok(sum.unwrap_or_default())
 }
 
-/// The workspace's newest build with its job facts, if any.
-async fn latest_reservation(
+async fn effective_allowance(
+    tx: &mut Transaction<'_, Postgres>,
+    policy: PolicyRow,
+    owner_id: Uuid,
+    organization_id: Uuid,
+) -> Result<i64, libredev_common::Error> {
+    match policy.allowance_credits {
+        Some(allowance) => Ok(allowance),
+        None => group_default_allowance(tx, owner_id, organization_id).await,
+    }
+}
+
+/// Latest-build-only consumption for one owner and organization.
+async fn consumed_credits(
+    tx: &mut Transaction<'_, Postgres>,
+    owner_id: Uuid,
+    organization_id: Uuid,
+) -> Result<i64, libredev_common::Error> {
+    let consumed: Option<i64> = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(COALESCE(lb.quota_consumed_credits, 0))::bigint, 0)
+         FROM workspaces w
+         LEFT JOIN LATERAL (
+             SELECT b.quota_consumed_credits
+             FROM workspace_builds b
+             WHERE b.workspace_id = w.id
+             ORDER BY b.build_number DESC
+             LIMIT 1
+         ) lb ON TRUE
+         WHERE w.owner_id = $1 AND w.organization_id = $2
+           AND w.deleted_at IS NULL AND w.is_prebuild = false",
+    )
+    .bind(owner_id)
+    .bind(organization_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| db_err("sum latest-build credit consumption", error))?;
+    Ok(consumed.unwrap_or_default())
+}
+
+async fn latest_build_ledger(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
-) -> Result<Option<Reservation>, libredev_common::Error> {
+) -> Result<Option<BuildLedgerRow>, libredev_common::Error> {
     let row = sqlx::query(
-        "SELECT b.transition::text AS transition, b.daily_cost_ms, b.created_at,
-                j.status::text AS job_status, j.completed_at
+        "SELECT b.id, b.quota_consumed_credits
          FROM workspace_builds b
-         JOIN provisioner_jobs j ON j.id = b.job_id
          WHERE b.workspace_id = $1
          ORDER BY b.build_number DESC
          LIMIT 1",
@@ -209,54 +241,42 @@ async fn latest_reservation(
     .bind(workspace_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|error| db_err("read reservation", error))?;
-    let Some(row) = row else { return Ok(None) };
-    let transition: String = row
-        .try_get("transition")
-        .map_err(|error| db_err("decode reservation", error))?;
-    if transition != "start" {
-        return Ok(None); // nothing reserved: stopped, deleted, or never built
-    }
-    let reserved_ms = i64::from(
-        row.try_get::<i32, _>("daily_cost_ms")
-            .map_err(|error| db_err("decode reservation", error))?,
-    );
-    let status: String = row
-        .try_get("job_status")
-        .map_err(|error| db_err("decode reservation", error))?;
-    let completed_at: Option<DateTime<Utc>> = row
-        .try_get("completed_at")
-        .map_err(|error| db_err("decode reservation", error))?;
-    let uptime_ms = if status == "succeeded" {
-        let started_at = completed_at
-            .unwrap_or_else(|| row.try_get("created_at").unwrap_or_else(|_| Utc::now()));
-        (Utc::now() - started_at).num_milliseconds().max(0)
-    } else {
-        0 // a failed or canceled start consumed no uptime
-    };
-    Ok(Some(Reservation {
-        reserved_ms,
-        uptime_ms,
-    }))
+    .map_err(|error| db_err("read latest credit build", error))?;
+    row.as_ref()
+        .map(|row| {
+            Ok(BuildLedgerRow {
+                id: row
+                    .try_get("id")
+                    .map_err(|error| db_err("decode credit build id", error))?,
+                quota_consumed_credits: row
+                    .try_get("quota_consumed_credits")
+                    .map_err(|error| db_err("decode credit contribution", error))?,
+            })
+        })
+        .transpose()
 }
 
-/// The reservation cost for a new start: the last provisioned start build's
-/// `daily_cost_ms`. `None` (never a start build) means the cost is unknown
-/// and enforcement must not block on it.
+/// Last successfully completed start with a known declared cost. This is the
+/// forecast for a restart or prebuild claim. Unknown and failed starts are not
+/// treated as zero-cost forecasts.
 async fn forecast_cost(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
 ) -> Result<Option<i64>, libredev_common::Error> {
-    let cost: Option<i32> = sqlx::query_scalar(
-        "SELECT daily_cost_ms FROM workspace_builds
-         WHERE workspace_id = $1 AND transition = 'start'
-         ORDER BY build_number DESC LIMIT 1",
+    let cost: Option<i64> = sqlx::query_scalar(
+        "SELECT b.daily_cost_credits
+         FROM workspace_builds b
+         JOIN provisioner_jobs j ON j.id = b.job_id
+         WHERE b.workspace_id = $1 AND b.transition = 'start'
+           AND b.daily_cost_credits IS NOT NULL AND j.status = 'succeeded'
+         ORDER BY b.build_number DESC
+         LIMIT 1",
     )
     .bind(workspace_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|error| db_err("forecast build cost", error))?;
-    Ok(cost.map(i64::from))
+    .map_err(|error| db_err("forecast credit build cost", error))?;
+    Ok(cost)
 }
 
 /// Owner, organization, and pool-membership facts of the workspace. The
@@ -265,12 +285,14 @@ async fn workspace_quota_subject(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
 ) -> Result<Option<(Uuid, Uuid, bool)>, libredev_common::Error> {
-    let row =
-        sqlx::query("SELECT owner_id, organization_id, is_prebuild FROM workspaces WHERE id = $1")
-            .bind(workspace_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|error| db_err("read quota subject", error))?;
+    let row = sqlx::query(
+        "SELECT owner_id, organization_id, is_prebuild
+         FROM workspaces WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("read quota subject", error))?;
     let Some(row) = row else { return Ok(None) };
     Ok(Some((
         row.try_get("owner_id")
@@ -282,50 +304,33 @@ async fn workspace_quota_subject(
     )))
 }
 
-/// Write consumption through a `fence_version` compare-and-set and return
-/// the row as stored afterwards. `allowance_ms` seeds a materialized policy
-/// only when no explicit row existed yet.
-async fn write_consumption_tx(
+/// Bump the policy fence without touching either unit family's allowance or
+/// any other workspace's reservation.
+async fn touch_policy_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     organization_id: Uuid,
-    allowance_ms: i64,
-    consumed_ms: i64,
     expected_fence: i64,
-) -> Result<PolicyRow, libredev_common::Error> {
-    let row = sqlx::query(
-        "INSERT INTO quota_policies
-             (owner_id, organization_id, allowance_ms, consumed_ms, fence_version)
-         VALUES ($1, $2, $3, $4, 1)
-         ON CONFLICT (owner_id, organization_id) DO UPDATE
-             SET consumed_ms = EXCLUDED.consumed_ms,
-                 fence_version = quota_policies.fence_version + 1,
-                 updated_at = now()
-             WHERE quota_policies.fence_version = $5
-         RETURNING allowance_ms, consumed_ms, fence_version",
+) -> Result<i64, libredev_common::Error> {
+    let fence: Option<i64> = sqlx::query_scalar(
+        "UPDATE quota_policies
+         SET fence_version = fence_version + 1, updated_at = now()
+         WHERE owner_id = $1 AND organization_id = $2 AND fence_version = $3
+         RETURNING fence_version",
     )
     .bind(owner_id)
     .bind(organization_id)
-    .bind(allowance_ms)
-    .bind(consumed_ms)
     .bind(expected_fence)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|error| db_err("write quota consumption", error))?;
-    let Some(row) = row else {
-        // The locked-row path makes this unreachable; it fires only for two
-        // first-ever charges that raced with no row to lock. The loser's
-        // `WHERE fence_version = $n` matched nothing, so no spend doubled:
-        // report a retryable verdict instead.
-        return Err(libredev_common::Error::unavailable(
-            "The quota budget was updated by a concurrent build; retry this request.",
-        ));
-    };
-    row_to_policy(&row).map_err(|error| db_err("decode quota policy", error))
+    .map_err(|error| db_err("fence credit quota", error))?;
+    fence.ok_or_else(|| {
+        libredev_common::Error::unavailable(
+            "The credit quota budget was updated by a concurrent build; retry this request.",
+        )
+    })
 }
 
-/// In-transaction audit trail for one quota mutation (spec 33 R3.2: the
-/// audit record commits or rolls back with the build it describes).
 async fn audit_tx(
     tx: &mut Transaction<'_, Postgres>,
     event: &AuditEvent,
@@ -354,53 +359,39 @@ fn quota_event(
     event
 }
 
-/// Enforce and reserve for a `start` build about to be enqueued.
+/// Admit a start and return its known forecast. `Ok(None)` means either a
+/// prebuild exemption or an unknown first cost; [`stamp_reservation_tx`]
+/// preserves that distinction as NULL. A known zero returns `Ok(Some(0))`.
 ///
-/// The caller must hold the workspace row lock and pass the workspace's
-/// name (for the audit trail). Returns the reservation cost to stamp onto
-/// the new build row via [`stamp_reservation_tx`]; zero when nothing was
-/// reserved (pool member, unknown cost, or a pure settle).
-///
-/// # Errors
-///
-/// `QUOTA_EXCEEDED` (429) when the budget cannot admit the build;
-/// `UNAVAILABLE` (503) when the quota row lock times out; storage failures
-/// otherwise. Any error rolls the caller's transaction back with it, so a
-/// rejection leaves no build, no audit row, and no consumption.
+/// The reservation itself is stamped onto the new build by the caller in the
+/// same transaction. Any error rolls back the build, release, fence, and audit.
 pub async fn enforce_start_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
     workspace_name: &str,
-) -> Result<i64, libredev_common::Error> {
+) -> Result<Option<i64>, libredev_common::Error> {
     let Some((owner_id, organization_id, is_prebuild)) =
         workspace_quota_subject(tx, workspace_id).await?
     else {
         return Err(libredev_common::Error::not_found());
     };
     if is_prebuild {
-        // Pool members carry no owner budget (R4.1's claim transfer owns
-        // moving consumption to a claiming user).
-        return Ok(0);
+        return Ok(None);
     }
+
     let policy = policy_for_update(tx, owner_id, organization_id).await?;
-    let allowance = match &policy {
-        Some(row) => row.allowance_ms,
-        None => group_default_allowance(tx, owner_id, organization_id).await?,
-    };
-    let consumed = policy.as_ref().map_or(0, |row| row.consumed_ms);
-    let fence = policy.as_ref().map_or(0, |row| row.fence_version);
+    let allowance = effective_allowance(tx, policy, owner_id, organization_id).await?;
+    let consumed = consumed_credits(tx, owner_id, organization_id).await?;
+    let previous = latest_build_ledger(tx, workspace_id).await?;
+    let previous_consumption = previous.map_or(0, |build| build.quota_consumed_credits);
+    let settled = consumed.checked_sub(previous_consumption).ok_or_else(|| {
+        internal(format!(
+            "workspace {workspace_id} contribution {previous_consumption} exceeds owner consumption {consumed}"
+        ))
+    })?;
+    let cost = forecast_cost(tx, workspace_id).await?;
 
-    // Settle the previous run of this workspace before reserving a new one:
-    // a start replaces its own reservation (rebuild/reset), so only the
-    // actual uptime survives.
-    let settled = match latest_reservation(tx, workspace_id).await? {
-        Some(reservation) => (consumed - reservation.reserved_ms + reservation.uptime_ms).max(0),
-        None => consumed,
-    };
-
-    let Some(cost) = forecast_cost(tx, workspace_id).await? else {
-        // Unknown resource cost never blocks (C04): admit with an audit
-        // warning so the operator sees the unbudgeted spend.
+    let Some(cost) = cost else {
         audit_tx(
             tx,
             &quota_event(
@@ -409,34 +400,32 @@ pub async fn enforce_start_tx(
                 workspace_name,
                 organization_id,
                 owner_id,
-                "workspace start admitted with an unknown resource cost",
-                json!({ "kind": "quota_cost_unknown" }),
+                "workspace start admitted with an unknown credit cost",
+                json!({
+                    "kind": "quota_cost_unknown",
+                    "consumed_credits": settled,
+                    "allowance_credits": allowance,
+                }),
             ),
         )
         .await?;
-        if settled != consumed {
-            write_consumption_tx(tx, owner_id, organization_id, allowance, settled, fence).await?;
-        }
-        return Ok(0);
+        let fence = touch_policy_tx(tx, owner_id, organization_id, policy.fence_version).await?;
+        let _ = fence;
+        return Ok(None);
     };
 
-    if settled + cost > allowance {
+    let admitted = settled
+        .checked_add(cost)
+        .ok_or_else(|| internal(format!("credit consumption overflow: {settled} + {cost}")))?;
+    if admitted > allowance {
         return Err(libredev_common::Error::quota_exceeded(format!(
-            "Workspace start exceeds the quota budget: this build reserves {cost} ms \
-             and {settled} ms would be spent against an allowance of {allowance} ms \
-             in this organization."
+            "Workspace start exceeds the credit quota: this build reserves {cost} credits/day \
+             and {settled} credits/day would be spent against an allowance of {allowance} \
+             credits/day in this organization."
         )));
     }
 
-    let stored = write_consumption_tx(
-        tx,
-        owner_id,
-        organization_id,
-        allowance,
-        settled + cost,
-        fence,
-    )
-    .await?;
+    let fence = touch_policy_tx(tx, owner_id, organization_id, policy.fence_version).await?;
     audit_tx(
         tx,
         &quota_event(
@@ -445,31 +434,23 @@ pub async fn enforce_start_tx(
             workspace_name,
             organization_id,
             owner_id,
-            "quota reserved for a workspace start",
+            "credit quota reserved for a workspace start",
             json!({
                 "kind": "quota_reserved",
-                "reserved_ms": cost,
-                "consumed_ms": stored.consumed_ms,
-                "allowance_ms": stored.allowance_ms,
-                "fence_version": stored.fence_version,
+                "reserved_credits": cost,
+                "consumed_credits": admitted,
+                "allowance_credits": allowance,
+                "fence_version": fence,
             }),
         ),
     )
     .await?;
-    Ok(cost)
+    Ok(Some(cost))
 }
 
-/// Settle the active reservation to actual uptime for a `stop` or `delete`
-/// build about to be enqueued. These transitions are never rejected: a
-/// quota-exhausted owner must always be able to stop spending.
-///
-/// The caller must hold the workspace row lock.
-///
-/// # Errors
-///
-/// Propagates storage failures (a settle failure never blocks a stop in the
-/// sense of a budget verdict, but a broken transaction must not commit a
-/// half-applied state either).
+/// Release the latest build's current contribution for stop/delete. Declared
+/// and reserved costs remain as history and as the next start's forecast.
+/// Stop/delete are never budget-rejected.
 pub async fn settle_stop_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
@@ -478,30 +459,31 @@ pub async fn settle_stop_tx(
     let Some((owner_id, organization_id, is_prebuild)) =
         workspace_quota_subject(tx, workspace_id).await?
     else {
-        return Ok(()); // already gone: nothing to settle
+        return Ok(());
     };
     if is_prebuild {
         return Ok(());
     }
-    let Some(reservation) = latest_reservation(tx, workspace_id).await? else {
-        return Ok(()); // not running: no reservation exists
+    let Some(latest) = latest_build_ledger(tx, workspace_id).await? else {
+        return Ok(());
     };
-    let Some(policy) = policy_for_update(tx, owner_id, organization_id).await? else {
-        return Ok(()); // nothing was ever charged to this owner
-    };
-    let settled = (policy.consumed_ms - reservation.reserved_ms + reservation.uptime_ms).max(0);
-    if settled == policy.consumed_ms {
+    if latest.quota_consumed_credits == 0 {
         return Ok(());
     }
-    let stored = write_consumption_tx(
-        tx,
-        owner_id,
-        organization_id,
-        policy.allowance_ms,
-        settled,
-        policy.fence_version,
+    let policy = policy_for_update(tx, owner_id, organization_id).await?;
+    let released = latest.quota_consumed_credits;
+    sqlx::query(
+        "UPDATE workspace_builds
+         SET quota_consumed_credits = 0
+         WHERE id = $1 AND quota_consumed_credits = $2",
     )
-    .await?;
+    .bind(latest.id)
+    .bind(released)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| db_err("release credit reservation", error))?;
+    let fence = touch_policy_tx(tx, owner_id, organization_id, policy.fence_version).await?;
+    let consumed = consumed_credits(tx, owner_id, organization_id).await?;
     audit_tx(
         tx,
         &quota_event(
@@ -510,43 +492,216 @@ pub async fn settle_stop_tx(
             workspace_name,
             organization_id,
             owner_id,
-            "quota settled to actual uptime for a workspace stop",
+            "credit quota released for a workspace stop or delete",
             json!({
-                "kind": "quota_settled",
-                "reserved_ms": reservation.reserved_ms,
-                "uptime_ms": reservation.uptime_ms,
-                "consumed_ms": stored.consumed_ms,
-                "allowance_ms": stored.allowance_ms,
-                "fence_version": stored.fence_version,
+                "kind": "quota_released",
+                "released_credits": released,
+                "consumed_credits": consumed,
+                "fence_version": fence,
             }),
         ),
     )
     .await
 }
 
-/// Stamp a start build's reservation cost onto its row (the settle ledger
-/// read by [`settle_stop_tx`] and [`enforce_start_tx`]). The completion
-/// projector later rewrites the column with the provisioner's actual cost;
-/// completion-time re-charging is the unactivated `CommitQuota` seam.
-///
-/// # Errors
-///
-/// Propagates storage failures.
+/// Stamp a new start build's forecast and current contribution. `None` keeps
+/// all declared/reserved costs NULL (unknown), while its current contribution
+/// is zero until completion supplies an actual cost.
 pub async fn stamp_reservation_tx(
     tx: &mut Transaction<'_, Postgres>,
     build_id: Uuid,
-    cost_ms: i64,
+    cost_credits: Option<i64>,
 ) -> Result<(), libredev_common::Error> {
-    if cost_ms == 0 {
-        return Ok(());
+    if cost_credits.is_some_and(|cost| cost < 0) {
+        return Err(libredev_common::Error::validation(
+            "Credit cost cannot be negative.",
+        ));
     }
-    // `daily_cost_ms` keeps its integer width (0011 mapping); saturate.
-    let stamped = i32::try_from(cost_ms).unwrap_or(i32::MAX);
-    sqlx::query("UPDATE workspace_builds SET daily_cost_ms = $2 WHERE id = $1")
+    sqlx::query(
+        "UPDATE workspace_builds
+         SET daily_cost_credits = $2,
+             reserved_cost_credits = $2,
+             quota_consumed_credits = COALESCE($2, 0)
+         WHERE id = $1 AND transition = 'start'",
+    )
+    .bind(build_id)
+    .bind(cost_credits)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| db_err("stamp credit reservation", error))?;
+    Ok(())
+}
+
+/// Reconcile one completed build's actual cost with the latest-build ledger.
+/// The caller holds the workspace row lock. For a latest start, actual cost is
+/// admitted against the latest consumption of **all** the owner's workspaces
+/// under the same owner lock used at enqueue. A newer build or a deleted
+/// workspace makes this a historical projection: declared cost may be stored,
+/// but current contribution stays zero.
+///
+/// `succeeded = false` releases a failed start at zero without inventing a
+/// verified zero cost: its existing forecast or unknown (`NULL`) declared cost
+/// is preserved. Non-start transitions always contribute zero even if their
+/// provisioner reports a nonzero plan cost. Prebuilds store declared actual
+/// cost but always contribute zero.
+pub async fn settle_completed_build_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    build_id: Uuid,
+    actual_cost_credits: i64,
+    succeeded: bool,
+) -> Result<(), libredev_common::Error> {
+    if actual_cost_credits < 0 {
+        return Err(libredev_common::Error::validation(
+            "Credit cost cannot be negative.",
+        ));
+    }
+    let row = sqlx::query(
+        "SELECT b.workspace_id, b.transition::text AS transition,
+                b.daily_cost_credits, b.reserved_cost_credits,
+                b.quota_consumed_credits,
+                w.owner_id, w.organization_id, w.is_prebuild, w.deleted_at,
+                (SELECT lb.id FROM workspace_builds lb
+                 WHERE lb.workspace_id = b.workspace_id
+                 ORDER BY lb.build_number DESC LIMIT 1) AS latest_build_id
+         FROM workspace_builds b
+         JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.id = $1",
+    )
+    .bind(build_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("read completed credit build", error))?;
+    let Some(row) = row else { return Ok(()) };
+    let workspace_id: Uuid = row
+        .try_get("workspace_id")
+        .map_err(|error| db_err("decode completed workspace", error))?;
+    let transition: String = row
+        .try_get("transition")
+        .map_err(|error| db_err("decode completed transition", error))?;
+    let owner_id: Uuid = row
+        .try_get("owner_id")
+        .map_err(|error| db_err("decode completed owner", error))?;
+    let organization_id: Uuid = row
+        .try_get("organization_id")
+        .map_err(|error| db_err("decode completed organization", error))?;
+    let is_prebuild: bool = row
+        .try_get("is_prebuild")
+        .map_err(|error| db_err("decode completed prebuild", error))?;
+    let deleted_at: Option<chrono::DateTime<chrono::Utc>> = row
+        .try_get("deleted_at")
+        .map_err(|error| db_err("decode completed deletion", error))?;
+    let latest_build_id: Option<Uuid> = row
+        .try_get("latest_build_id")
+        .map_err(|error| db_err("decode latest completed build", error))?;
+    let reserved_cost_credits: Option<i64> = row
+        .try_get("reserved_cost_credits")
+        .map_err(|error| db_err("decode reserved credit cost", error))?;
+    let existing_cost_credits: Option<i64> = row
+        .try_get("daily_cost_credits")
+        .map_err(|error| db_err("decode declared credit cost", error))?;
+    let previous_consumption: i64 = row
+        .try_get("quota_consumed_credits")
+        .map_err(|error| db_err("decode previous credit contribution", error))?;
+
+    let is_start = transition == "start";
+    // A failed projection has no trustworthy actual cost. Keep the admission
+    // forecast (or NULL for an unknown first cost) instead of relabeling the
+    // build as a verified zero-cost build. Consumption is released below.
+    let declared_cost = if succeeded {
+        Some(actual_cost_credits)
+    } else {
+        existing_cost_credits
+    };
+    let contribution = if is_start && succeeded {
+        actual_cost_credits
+    } else {
+        0
+    };
+    let is_latest = latest_build_id == Some(build_id);
+
+    if is_prebuild || !is_latest || deleted_at.is_some() {
+        sqlx::query(
+            "UPDATE workspace_builds
+             SET daily_cost_credits = $2, quota_consumed_credits = 0
+             WHERE id = $1",
+        )
         .bind(build_id)
-        .bind(stamped)
+        .bind(declared_cost)
         .execute(&mut **tx)
         .await
-        .map_err(|error| db_err("stamp quota reservation", error))?;
+        .map_err(|error| db_err("project historical credit cost", error))?;
+        return Ok(());
+    }
+
+    let policy = policy_for_update(tx, owner_id, organization_id).await?;
+    let allowance = effective_allowance(tx, policy, owner_id, organization_id).await?;
+    let consumed = consumed_credits(tx, owner_id, organization_id).await?;
+    let settled = consumed.checked_sub(previous_consumption).ok_or_else(|| {
+        internal(format!(
+            "build {build_id} contribution {previous_consumption} exceeds owner consumption {consumed}"
+        ))
+    })?;
+    let admitted = settled.checked_add(contribution).ok_or_else(|| {
+        internal(format!(
+            "credit consumption overflow: {settled} + {contribution}"
+        ))
+    })?;
+    if is_start && succeeded && admitted > allowance {
+        return Err(libredev_common::Error::quota_exceeded(format!(
+            "Workspace start actual cost exceeds the credit quota: {contribution} credits/day \
+             and {settled} credits/day would be spent against an allowance of {allowance} \
+             credits/day in this organization."
+        )));
+    }
+
+    sqlx::query(
+        "UPDATE workspace_builds
+         SET daily_cost_credits = $2, quota_consumed_credits = $3
+         WHERE id = $1",
+    )
+    .bind(build_id)
+    .bind(declared_cost)
+    .bind(contribution)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| db_err("settle completed credit cost", error))?;
+    let fence = touch_policy_tx(tx, owner_id, organization_id, policy.fence_version).await?;
+    if is_start {
+        let workspace_name: String =
+            sqlx::query_scalar("SELECT name FROM workspaces WHERE id = $1")
+                .bind(workspace_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|error| db_err("read completed workspace name", error))?;
+        audit_tx(
+            tx,
+            &quota_event(
+                AuditAction::Write,
+                workspace_id,
+                &workspace_name,
+                organization_id,
+                owner_id,
+                if succeeded {
+                    "actual credit cost committed for a workspace start"
+                } else {
+                    "failed workspace start released its credit reservation"
+                },
+                json!({
+                    "kind": if succeeded { "quota_completed" } else { "quota_released" },
+                    "reserved_credits": reserved_cost_credits,
+                    "actual_credits": if succeeded {
+                        json!(actual_cost_credits)
+                    } else {
+                        serde_json::Value::Null
+                    },
+                    "previous_consumed_credits": previous_consumption,
+                    "consumed_credits": admitted,
+                    "allowance_credits": allowance,
+                    "fence_version": fence,
+                }),
+            ),
+        )
+        .await?;
+    }
     Ok(())
 }

@@ -219,8 +219,8 @@ async fn malformed_bodies_are_rejected() {
         .expect("request");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
-    // The item path routes GET and DELETE only; a POST there is refused
-    // by the router (405) before any body parsing happens.
+    // The item path has no POST route; it is refused by the router (405)
+    // before any body parsing happens.
     let response = fixture
         .post(
             &format!("/api/v1/workspaces/{}", uuid::Uuid::now_v7()),
@@ -233,7 +233,79 @@ async fn malformed_bodies_are_rejected() {
 }
 
 #[tokio::test]
-async fn token_without_workspace_create_scope_is_forbidden() {
+async fn scheduling_validation_precedes_storage_access() {
+    let fixture = Fixture::start().await;
+    let workspace_id = uuid::Uuid::now_v7();
+    for (method, path, body, field) in [
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/workspaces/{workspace_id}/scheduling"),
+            serde_json::json!({"autostart_schedule": "not a cron"}),
+            "autostart_schedule",
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("/api/v1/workspaces/{workspace_id}/scheduling"),
+            serde_json::json!({"ttl_ms": 1}),
+            "ttl_ms",
+        ),
+        (
+            reqwest::Method::PATCH,
+            format!("/api/v1/workspaces/{workspace_id}"),
+            serde_json::json!({"name": "Invalid"}),
+            "name",
+        ),
+        (
+            reqwest::Method::POST,
+            format!("/api/v1/workspaces/{workspace_id}/extend"),
+            serde_json::json!({"duration_ms": 0}),
+            "duration_ms",
+        ),
+    ] {
+        let response = reqwest::Client::new()
+            .request(method, fixture.url(&path))
+            .bearer_auth(&fixture.session_token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body: serde_json::Value = response.json().await.expect("envelope");
+        assert_eq!(body["code"], "VALIDATION_FAILED");
+        assert_eq!(body["validations"][0]["field"], field);
+    }
+}
+
+#[tokio::test]
+async fn dormant_route_validates_body_before_storage() {
+    let fixture = Fixture::start().await;
+    let workspace_id = uuid::Uuid::now_v7();
+    let client = reqwest::Client::new();
+    let response = client
+        .put(fixture.url(&format!("/api/v1/workspaces/{workspace_id}/dormant")))
+        .bearer_auth(&fixture.session_token)
+        .json(&serde_json::json!({"dormant": "yes"}))
+        .send()
+        .await
+        .expect("malformed dormant request");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("envelope");
+    assert_eq!(body["code"], "VALIDATION_FAILED");
+
+    let response = client
+        .put(fixture.url(&format!("/api/v1/workspaces/{workspace_id}/dormant")))
+        .bearer_auth(&fixture.session_token)
+        .json(&serde_json::json!({"dormant": true}))
+        .send()
+        .await
+        .expect("unwired dormant request");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = response.json().await.expect("envelope");
+    assert_eq!(body["code"], "UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn token_without_workspace_write_scopes_is_forbidden() {
     let config = libredev_config::Deployment::default();
     let store = Arc::new(InMemoryAuthStore::new());
     let auth = AuthService::with_store(store.clone(), &config);
@@ -276,6 +348,34 @@ async fn token_without_workspace_create_scope_is_forbidden() {
         .send()
         .await
         .expect("request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = response.json().await.expect("envelope");
+    assert_eq!(body["code"], "FORBIDDEN");
+
+    let response = reqwest::Client::new()
+        .put(format!(
+            "http://{addr}/api/v1/workspaces/{}/scheduling",
+            uuid::Uuid::now_v7()
+        ))
+        .bearer_auth(&restricted)
+        .json(&serde_json::json!({"ttl_ms": 3_600_000}))
+        .send()
+        .await
+        .expect("schedule request");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: serde_json::Value = response.json().await.expect("envelope");
+    assert_eq!(body["code"], "FORBIDDEN");
+
+    let response = reqwest::Client::new()
+        .put(format!(
+            "http://{addr}/api/v1/workspaces/{}/dormant",
+            uuid::Uuid::now_v7()
+        ))
+        .bearer_auth(&restricted)
+        .json(&serde_json::json!({"dormant": true}))
+        .send()
+        .await
+        .expect("dormant request");
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body: serde_json::Value = response.json().await.expect("envelope");
     assert_eq!(body["code"], "FORBIDDEN");

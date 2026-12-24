@@ -35,8 +35,9 @@ pub use env::{
 };
 pub use error::{Error, Result};
 pub use extract::{
-    Agent, App, Extracted, MetadataItem, Prebuild, Preset, Resource, Script, convert,
-    total_daily_cost,
+    Agent, AgentMetadata, App, Env, Extracted, MetadataItem, Prebuild, Preset, Resource, Script,
+    ScriptDependency, ScriptDependencyRequirement, convert, total_daily_cost, validate_daily_cost,
+    validated_total_daily_cost,
 };
 pub use graph::DotGraph;
 pub use params::{

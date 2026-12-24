@@ -10,12 +10,78 @@
 #![allow(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
-    clippy::doc_markdown
+    clippy::doc_markdown,
+    // Unsupported catalog methods intentionally preserve the async client API
+    // while returning a ready error without performing I/O.
+    clippy::unused_async,
+    clippy::unused_async_trait_impl
 )]
 
+pub mod agent_events;
+// Autostart parameter-mismatch preflight lane: typed read beside the
+// server's `workspaces/autostart_preflight.rs` route (no `endpoints.rs`
+// growth; DTOs shared through `libredev-types`).
+pub mod autostart;
+pub mod deployment;
+// Dotfiles server-route lane (reports/dotfiles-server-route.md): typed
+// self-service read/write beside the server's `users/dotfiles.rs` route;
+// DTOs shared through `libredev-types`, no `endpoints.rs` growth.
+pub mod dotfiles;
 pub mod endpoints;
+pub mod external_agent;
+// External-auth app-installation SDK lane (reports/external-provider-compatibility-installations.md):
+// typed reads over the existing status route, no `endpoints.rs` growth.
+pub mod external_auth_installations;
+pub mod fleet_updates;
+pub mod oauth2;
+pub mod oidc_claims;
+pub mod port_shares;
+// Atomic active-version preset bulk invalidation lane
+// (reports/active-version-preset-invalidation.md): typed call beside the
+// server's `prebuilds/handlers.rs` bulk route; the view DTO is module-owned
+// pending the OpenAPI surface handoff. No `endpoints.rs` growth.
+pub mod prebuild_invalidation;
+pub mod presets;
+pub mod setup;
+pub mod template_tags;
+pub mod template_principals;
+// Lifecycle-policy management surface (reports/template-lifecycle-policy-management.md):
+// typed sparse read/write of `failure_ttl_ms`, `dormant_after_ms`,
+// `auto_delete_when_dormant_ms`, `activity_bump_ms`, and
+// `allow_user_cancel_jobs` over the existing template PATCH and schedule
+// routes; no `endpoints.rs` growth, no new server routes.
+pub mod template_policies;
+pub mod template_version_cleanup;
+pub mod template_version_compare;
+pub mod workspace_operations;
+pub mod workspace_proxy;
+// Operational SDK families lane (reports/operational-sdk-families-lane.md).
+pub mod account;
+pub mod connectionlog;
+pub mod insights;
+pub mod notifications;
+pub mod sharing_policy;
+// Mounted domain SDK modules lane (reports/domain-sdk-modules-account-recovery.md):
+// app management, firewall audit, web push, and token-key rotation.
+pub mod apps;
+pub mod firewall;
+pub mod rotation;
+pub mod webpush;
+// Runtime profile collection lane (reports/runtime-profile-collection.md):
+// raw-byte profile client beside the server's `debug/profile.rs` route;
+// DTOs shared through `libredev-types`, no `endpoints.rs` growth.
+pub mod profiling;
+// Agent resource-sample reads lane (reports/resource-statistics-pipeline.md):
+// typed read of the additive `resource_stats` projection on the EXISTING
+// `GET /agents/{agent_id}` route beside the server's
+// `agents/resource_stats.rs` store; no new route, no `endpoints.rs` growth.
+pub mod resource_stats;
+// Support-bundle agent diagnostics lane (reports/support-bundle-agent-diagnostics.md):
+// raw-byte client for the workspace-read-authorized debug-log proxy beside
+// the server's `agents/debug_proxy.rs` route; no `endpoints.rs` growth.
+pub mod support_bundle_agent;
 
-pub use endpoints::{Cursor, ListQuery, ListWorkspacesQuery};
+pub use endpoints::{Cursor, DownloadedFile, ListQuery, ListWorkspacesQuery, ProvisionerJobsQuery};
 
 use serde::de::DeserializeOwned;
 use std::fmt;
@@ -34,6 +100,12 @@ pub enum Error {
     /// Transport failure (DNS, TLS, connection reset).
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
+    /// WebSocket handshake or frame transport failure.
+    #[error("websocket error: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    /// A WebSocket URL or frame violated the evaluation protocol.
+    #[error("websocket protocol error: {0}")]
+    WebSocketProtocol(String),
     /// Server answered with the spec 17 error envelope.
     #[error("api error ({status}): {error}")]
     Api {
@@ -50,9 +122,24 @@ pub enum Error {
         /// Raw body, truncated.
         body: String,
     },
+    /// The endpoint has no implementation on the current server contract,
+    /// so the call is refused client-side without touching the network.
+    /// Each site documents what the server actually offers instead (or the
+    /// lane that owns the route); this keeps absent surfaces from reading
+    /// as ordinary `NOT_FOUND` phantoms.
+    #[error("unsupported endpoint {endpoint}: {reason}")]
+    Unsupported {
+        /// Canonical endpoint identifier (e.g. `PUT /token-policy`).
+        endpoint: &'static str,
+        /// Why this is refused, and what to use instead when known.
+        reason: &'static str,
+    },
     /// A stream frame's payload did not decode into the requested type.
     #[error("invalid stream event: {0}")]
     Decode(#[from] serde_json::Error),
+    /// A same-origin browser handoff did not contain the expected redirect.
+    #[error("invalid browser handoff: {0}")]
+    InvalidHandoff(String),
 }
 
 /// Result alias for client calls.
@@ -65,6 +152,29 @@ pub struct Client {
     base_url: String,
     cookies: Option<Arc<Mutex<CookieJar>>>,
     bearer_auth: bool,
+    /// Retained for the independent WebSocket handshake; never included in Debug.
+    bearer_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct GithubConversionInitiation {
+    state: String,
+    expires_at: String,
+    login_url: String,
+    user_id: String,
+    admin_initiated: bool,
+}
+
+/// The same-origin portion of a GitHub conversion. The external GitHub
+/// authorization and callback are deliberately left to a browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubConversionHandoff {
+    pub state: String,
+    pub expires_at: String,
+    pub login_url: String,
+    pub user_id: String,
+    pub admin_initiated: bool,
+    pub authorization_url: String,
 }
 
 #[derive(Clone)]
@@ -84,22 +194,31 @@ impl Cookie {
     }
 }
 
+const GITHUB_FLOW_COOKIE_NAME: &str = "__Host-libredev_github_flow";
+const GITHUB_CONVERSION_COOKIE_NAME: &str = "__Host-libredev_github_convert";
+
 #[derive(Default)]
 struct CookieJar {
     session_token: Option<Cookie>,
     csrf_token: Option<Cookie>,
+    github_flow: Option<Cookie>,
+    github_conversion: Option<Cookie>,
 }
 
 impl CookieJar {
     fn header_value(&mut self, now: SystemTime, url: &reqwest::Url) -> Option<String> {
-        let mut pairs = Vec::with_capacity(2);
+        let mut pairs = Vec::with_capacity(4);
         let Self {
             session_token,
             csrf_token,
+            github_flow,
+            github_conversion,
         } = self;
         for (name, target) in [
             (SESSION_COOKIE_NAME, session_token),
             (CSRF_COOKIE_NAME, csrf_token),
+            (GITHUB_FLOW_COOKIE_NAME, github_flow),
+            (GITHUB_CONVERSION_COOKIE_NAME, github_conversion),
         ] {
             if target
                 .as_ref()
@@ -124,7 +243,11 @@ impl CookieJar {
             return;
         };
         let name = name.trim();
-        if name != SESSION_COOKIE_NAME && name != CSRF_COOKIE_NAME {
+        if name != SESSION_COOKIE_NAME
+            && name != CSRF_COOKIE_NAME
+            && name != GITHUB_FLOW_COOKIE_NAME
+            && name != GITHUB_CONVERSION_COOKIE_NAME
+        {
             return;
         }
         let mut max_age = None;
@@ -148,10 +271,12 @@ impl CookieJar {
         if secure && !secure_transport_allowed(url) {
             return;
         }
-        let target = if name == SESSION_COOKIE_NAME {
-            &mut self.session_token
-        } else {
-            &mut self.csrf_token
+        let target = match name {
+            SESSION_COOKIE_NAME => &mut self.session_token,
+            CSRF_COOKIE_NAME => &mut self.csrf_token,
+            GITHUB_FLOW_COOKIE_NAME => &mut self.github_flow,
+            GITHUB_CONVERSION_COOKIE_NAME => &mut self.github_conversion,
+            _ => return,
         };
         let cleared = value.is_empty()
             || max_age.is_some_and(|seconds| seconds <= 0)
@@ -192,6 +317,14 @@ impl fmt::Debug for CookieJar {
                 "csrf_token",
                 &self.csrf_token.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "github_flow",
+                &self.github_flow.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "github_conversion",
+                &self.github_conversion.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -220,15 +353,17 @@ impl Client {
         Self::with_credential(base_url.into(), None, None)
     }
 
-    /// Build a client that stores the session and CSRF cookies returned by
-    /// login or bootstrap, then sends them on subsequent requests.
+    /// Build a client that stores session, CSRF, and GitHub browser-flow cookies
+    /// returned by login, bootstrap, or account conversion, then sends them on
+    /// subsequent same-origin requests.
     #[must_use]
     pub fn cookie_jar(base_url: impl Into<String>) -> Self {
         Self::with_credential(base_url.into(), None, Some(CookieJar::default()))
     }
 
     /// Build a cookie-authenticated client from an existing session and CSRF
-    /// token. The values are kept in memory and redacted from debug output.
+    /// token. The values are kept in memory and redacted from debug output;
+    /// GitHub conversion cookies are captured separately when received.
     #[must_use]
     pub fn with_cookies(
         base_url: impl Into<String>,
@@ -243,6 +378,7 @@ impl Client {
             Some(CookieJar {
                 session_token: (!session_token.is_empty()).then(|| Cookie::new(session_token)),
                 csrf_token: (!csrf_token.is_empty()).then(|| Cookie::new(csrf_token)),
+                ..CookieJar::default()
             }),
         )
     }
@@ -253,6 +389,7 @@ impl Client {
         cookies: Option<CookieJar>,
     ) -> Self {
         let base_url = base_url.into();
+        let bearer_token = token.clone();
         let bearer_auth = token.is_some();
         let http = reqwest::Client::builder()
             .default_headers({
@@ -272,6 +409,7 @@ impl Client {
             base_url: normalize_base(&base_url),
             cookies: cookies.map(|jar| Arc::new(Mutex::new(jar))),
             bearer_auth,
+            bearer_token,
         }
     }
 
@@ -330,6 +468,89 @@ impl Client {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for value in values {
             jar.capture(&value, SystemTime::now(), &url);
+        }
+    }
+
+    /// Start self-service GitHub account conversion with a browser-style cookie
+    /// jar and return the external authorization URL without following it.
+    ///
+    /// This is intentionally a handoff, not a claim that reqwest completed the
+    /// GitHub flow. The caller must use a browser for GitHub and the callback;
+    /// bearer-only and cookieless CLI clients are refused before any I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unsupported` for non-browser credentials, transport/API errors,
+    /// or a malformed same-origin handoff.
+    pub async fn begin_github_conversion(
+        &self,
+        password: &str,
+        redirect: &str,
+    ) -> Result<GithubConversionHandoff> {
+        if self.bearer_auth || self.cookies.is_none() {
+            return Err(Error::Unsupported {
+                endpoint: "POST /users/me/github/convert + GitHub browser callback",
+                reason: "GitHub conversion requires a browser cookie jar; bearer-only CLI clients are refused",
+            });
+        }
+        let initiation: GithubConversionInitiation = self
+            .json(
+                reqwest::Method::POST,
+                "/users/me/github/convert".to_owned(),
+                None::<serde_json::Value>,
+                Some(serde_json::json!({"password": password, "redirect": redirect})),
+            )
+            .await?;
+        let response = self.github_login_redirect(&initiation.login_url).await?;
+        let authorization_url = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::InvalidHandoff("GitHub login did not return a Location header".to_owned())
+            })?
+            .to_owned();
+        Ok(GithubConversionHandoff {
+            state: initiation.state,
+            expires_at: initiation.expires_at,
+            login_url: initiation.login_url,
+            user_id: initiation.user_id,
+            admin_initiated: initiation.admin_initiated,
+            authorization_url,
+        })
+    }
+
+    async fn github_login_redirect(&self, login_url: &str) -> Result<reqwest::Response> {
+        let path = login_url
+            .strip_prefix(API_PREFIX)
+            .filter(|path| path.starts_with("/auth/github/login?"))
+            .ok_or_else(|| {
+                Error::InvalidHandoff("login_url is not a same-origin GitHub login path".to_owned())
+            })?;
+        let url = format!("{}{API_PREFIX}{path}", self.base_url);
+        let (cookie_header, csrf_header) =
+            self.credential_headers_for_url(&reqwest::Method::GET, &url);
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let mut request = http.get(url);
+        if let Some(value) = cookie_header
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
+        {
+            request = request.header(reqwest::header::COOKIE, value);
+        }
+        if let Some(value) = csrf_header
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
+        {
+            request = request.header(CSRF_HEADER_NAME, value);
+        }
+        let response = request.send().await?;
+        if response.status() == reqwest::StatusCode::FOUND {
+            self.capture_cookies(&response);
+            Ok(response)
+        } else {
+            self.finalize(response).await
         }
     }
 }
@@ -506,7 +727,13 @@ impl Client {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await?;
+        self.finalize(request.send().await?).await
+    }
+
+    /// Shared response tail for every request shape (JSON, raw bytes,
+    /// multipart): capture `Set-Cookie`, then turn non-2xx into the spec 17
+    /// `Error::Api` envelope when decodable, else truncated `Error::Status`.
+    async fn finalize(&self, response: reqwest::Response) -> Result<reqwest::Response> {
         self.capture_cookies(&response);
         let status = response.status();
         if status.is_success() {
@@ -520,11 +747,60 @@ impl Client {
             });
         }
         let mut body = body;
-        body.truncate(1024);
+        truncate_body(&mut body, MAX_ERROR_BODY_BYTES);
         Err(Error::Status {
             status: status.as_u16(),
             body,
         })
+    }
+
+    /// Raw-byte GET with identical credential and error handling as JSON
+    /// calls; returns the body plus the response `Content-Type`. Serves
+    /// success bodies that are not JSON (e.g. `GET /files/{id}`).
+    pub(crate) async fn get_bytes(
+        &self,
+        path: impl Into<String>,
+        query: Option<impl serde::Serialize>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
+        let response = self
+            .send(reqwest::Method::GET, &path.into(), to_query(query), None)
+            .await?;
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok((response.bytes().await?.to_vec(), content_type))
+    }
+
+    /// POST a pre-encoded body (e.g. a hand-built multipart form) under an
+    /// explicit content type; the session/bearer credential rides the
+    /// request as on every call and non-2xx answers decode identically.
+    pub(crate) async fn post_raw(
+        &self,
+        path: impl Into<String>,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::Response> {
+        let method = reqwest::Method::POST;
+        let url = format!("{}{API_PREFIX}{}", self.base_url, path.into());
+        let (cookie_header, csrf_header) = self.credential_headers_for_url(&method, &url);
+        let mut request = self
+            .http
+            .request(method, &url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        if let Some(value) = cookie_header
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
+        {
+            request = request.header(reqwest::header::COOKIE, value);
+        }
+        if let Some(value) = csrf_header
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
+        {
+            request = request.header(CSRF_HEADER_NAME, value);
+        }
+        self.finalize(request.send().await?).await
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(
@@ -623,20 +899,6 @@ impl Client {
         .await
     }
 
-    pub(crate) async fn put_unit(
-        &self,
-        path: impl Into<String>,
-        body: &impl serde::Serialize,
-    ) -> Result<()> {
-        self.unit(
-            reqwest::Method::PUT,
-            path.into(),
-            None::<serde_json::Value>,
-            Some(to_value(body)),
-        )
-        .await
-    }
-
     pub(crate) async fn put_empty_unit(&self, path: impl Into<String>) -> Result<()> {
         self.unit(
             reqwest::Method::PUT,
@@ -680,9 +942,46 @@ fn to_value<B: serde::Serialize>(body: &B) -> serde_json::Value {
     serde_json::to_value(body).expect("request bodies are serializable")
 }
 
+/// Byte cap applied to raw (non-envelope) error bodies before they are
+/// carried in [`Error::Status`].
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+/// Trim `body` to at most `max_bytes` bytes, cutting at the last character
+/// boundary at or below the cap. Plain `String::truncate` panics when the
+/// cap lands inside a multibyte UTF-8 sequence, and error bodies from
+/// upstreams are arbitrary text.
+fn truncate_body(body: &mut String, max_bytes: usize) {
+    if body.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.truncate(end);
+}
+
+/// Convert a WebSocket handshake/frame error without losing the control-plane
+/// error envelope when the server refused the upgrade with ordinary HTTP.
+fn map_ws_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let status = response.status().as_u16();
+            let bytes = response.body().as_deref().unwrap_or_default().to_vec();
+            let mut body = String::from_utf8_lossy(&bytes).into_owned();
+            if let Ok(error) = serde_json::from_str::<ApiError>(&body) {
+                return Error::Api { status, error };
+            }
+            truncate_body(&mut body, MAX_ERROR_BODY_BYTES);
+            Error::Status { status, body }
+        }
+        other => Error::WebSocket(other),
+    }
+}
+
 // ---- Server-sent events (spec 21 section 2.2) ----
 
-use futures_util::StreamExt as _;
+use futures_util::{SinkExt as _, StreamExt as _};
 
 /// One decoded data frame from an [`EventStream`].
 #[derive(Debug, Clone)]
@@ -800,6 +1099,75 @@ impl EventStream {
     }
 }
 
+/// A request/response WebSocket for dynamic parameter evaluation. The server
+/// does not send an initial frame: call [`ParameterEvaluationStream::send`]
+/// with an id, then use [`ParameterEvaluationStream::next`] and correlate the
+/// returned id. Ping frames are answered automatically; binary frames and
+/// malformed JSON are surfaced as errors rather than ignored.
+pub struct ParameterEvaluationStream {
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl std::fmt::Debug for ParameterEvaluationStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParameterEvaluationStream")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ParameterEvaluationStream {
+    /// Send one evaluation request as a text WebSocket frame.
+    pub async fn send(&mut self, request: &types::EvaluateParametersWsRequest) -> Result<()> {
+        let text = serde_json::to_string(request)?;
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
+            .await
+            .map_err(map_ws_error)?;
+        Ok(())
+    }
+
+    /// Receive the next evaluation response, or `None` after a normal close.
+    pub async fn next(&mut self) -> Option<Result<types::EvaluateParametersWsResponse>> {
+        loop {
+            match self.socket.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                    return Some(serde_json::from_str(text.as_str()).map_err(Error::Decode));
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                    if let Err(error) = self
+                        .socket
+                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                        .await
+                    {
+                        return Some(Err(map_ws_error(error)));
+                    }
+                }
+                Some(Ok(
+                    tokio_tungstenite::tungstenite::Message::Pong(_)
+                    | tokio_tungstenite::tungstenite::Message::Frame(_),
+                )) => {}
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_))) => {
+                    return Some(Err(Error::WebSocketProtocol(
+                        "the evaluation server sent an unexpected binary frame".to_owned(),
+                    )));
+                }
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                    return None;
+                }
+                Some(Err(error)) => return Some(Err(map_ws_error(error))),
+            }
+        }
+    }
+
+    /// Close the WebSocket cleanly.
+    pub async fn close(&mut self) -> Result<()> {
+        self.socket.close(None).await.map_err(map_ws_error)
+    }
+}
+
 impl Client {
     /// Open one SSE stream under `/api/v1`. The session/bearer credential
     /// rides the request as on every call; `last_event_id` is the exact
@@ -827,6 +1195,61 @@ impl Client {
                 .bytes_stream()
                 .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
         ))
+    }
+}
+
+impl Client {
+    /// Open the mounted dynamic-parameter evaluation WebSocket. Credentials
+    /// are applied to the independent handshake just as they are for HTTP;
+    /// failed upgrades retain the ordinary API error envelope when available.
+    pub(crate) async fn parameter_evaluation_ws(
+        &self,
+        path: &str,
+    ) -> Result<ParameterEvaluationStream> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, COOKIE};
+        use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+
+        let http_url = format!("{}{API_PREFIX}{path}", self.base_url);
+        let mut url = reqwest::Url::parse(&http_url).map_err(|error| {
+            Error::WebSocketProtocol(format!("invalid control-plane URL: {error}"))
+        })?;
+        let scheme = match url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            other => {
+                return Err(Error::WebSocketProtocol(format!(
+                    "unsupported control-plane URL scheme: {other}"
+                )));
+            }
+        };
+        url.set_scheme(scheme).map_err(|()| {
+            Error::WebSocketProtocol("could not construct WebSocket URL".to_owned())
+        })?;
+        let (cookie_header, csrf_header) =
+            self.credential_headers_for_url(&reqwest::Method::GET, &http_url);
+        let mut request = url.as_str().into_client_request().map_err(map_ws_error)?;
+        if let Some(token) = &self.bearer_token
+            && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+        {
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        if let Some(value) = cookie_header.and_then(|value| HeaderValue::from_str(&value).ok()) {
+            request.headers_mut().insert(COOKIE, value);
+        }
+        if let Some(value) = csrf_header.and_then(|value| HeaderValue::from_str(&value).ok()) {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static(CSRF_HEADER_NAME), value);
+        }
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(64 * 1024))
+            .max_frame_size(Some(64 * 1024));
+        let (socket, _) =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+                .await
+                .map_err(map_ws_error)?;
+        Ok(ParameterEvaluationStream { socket })
     }
 }
 
@@ -935,6 +1358,51 @@ mod tests {
     fn base_url_trims_trailing_slashes() {
         let client = Client::new("http://127.0.0.1:3001///", "ldv_at_x");
         assert_eq!(client.base_url(), "http://127.0.0.1:3001");
+    }
+
+    #[test]
+    fn truncate_body_keeps_short_and_exact_bodies() {
+        let mut short = String::from("bad gateway");
+        truncate_body(&mut short, MAX_ERROR_BODY_BYTES);
+        assert_eq!(short, "bad gateway");
+
+        let mut exact = "x".repeat(MAX_ERROR_BODY_BYTES);
+        truncate_body(&mut exact, MAX_ERROR_BODY_BYTES);
+        assert_eq!(exact.len(), MAX_ERROR_BODY_BYTES);
+    }
+
+    #[test]
+    fn truncate_body_never_splits_multibyte_characters() {
+        // 1023 ASCII bytes, then a 2-byte character straddling the 1024-byte
+        // cap, then more content: `String::truncate(1024)` panics here
+        // because byte 1024 is the middle of the `é` sequence.
+        let mut body = "a".repeat(MAX_ERROR_BODY_BYTES - 1) + "éèç尾尾tail";
+        let full = body.clone();
+        truncate_body(&mut body, MAX_ERROR_BODY_BYTES);
+        assert_eq!(body, full[..MAX_ERROR_BODY_BYTES - 1]);
+        assert_eq!(body.len(), MAX_ERROR_BODY_BYTES - 1);
+        assert!(body.is_char_boundary(body.len()));
+
+        // 3- and 4-byte sequences straddling the cap the same way.
+        for filler_width in [2_usize, 1, 0] {
+            let mut body = "a".repeat(MAX_ERROR_BODY_BYTES - filler_width) + "中😀tail";
+            truncate_body(&mut body, MAX_ERROR_BODY_BYTES);
+            assert!(
+                body.len() <= MAX_ERROR_BODY_BYTES && body.is_char_boundary(body.len()),
+                "filler_width={filler_width} produced a split boundary"
+            );
+            assert!(
+                body.ends_with(&"a".repeat(MAX_ERROR_BODY_BYTES - filler_width)),
+                "filler_width={filler_width} must drop the straddling character whole"
+            );
+        }
+
+        // A body made only of a character wider than the cap still truncates
+        // cleanly (to empty), and an all-multibyte body keeps a valid prefix.
+        let mut wide = "😀".repeat(400);
+        truncate_body(&mut wide, MAX_ERROR_BODY_BYTES);
+        assert_eq!(wide.len(), MAX_ERROR_BODY_BYTES / 4 * 4);
+        assert!(wide.is_char_boundary(wide.len()));
     }
 
     #[test]
@@ -1115,5 +1583,105 @@ mod tests {
         for request in requests {
             assert_eq!(request.headers.get(CSRF_HEADER_NAME), None);
         }
+    }
+
+    #[tokio::test]
+    async fn github_conversion_handoff_retains_browser_cookies() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/users/me/github/convert"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({
+                        "state": "github-convert:state",
+                        "expires_at": "2026-12-23T12:05:00Z",
+                        "login_url": "/api/v1/auth/github/login?convert=github-convert%3Astate",
+                        "user_id": "11111111-1111-1111-1111-111111111111",
+                        "admin_initiated": false
+                    }))
+                    .append_header(
+                        "Set-Cookie",
+                        "__Host-libredev_github_convert=conversion; Path=/; Max-Age=300; Secure; HttpOnly; SameSite=Lax",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/auth/github/login"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .append_header(
+                        "Location",
+                        "https://github.com/login/oauth/authorize?state=github-convert%3Astate",
+                    )
+                    .append_header(
+                        "Set-Cookie",
+                        "__Host-libredev_github_flow=flow; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let client = Client::with_cookies(server.uri(), "session", "csrf");
+        let handoff = client
+            .begin_github_conversion("current-password", "/security")
+            .await
+            .expect("browser handoff");
+        assert_eq!(handoff.state, "github-convert:state");
+        assert_eq!(
+            handoff.authorization_url,
+            "https://github.com/login/oauth/authorize?state=github-convert%3Astate"
+        );
+        let url = reqwest::Url::parse(&format!("{}{API_PREFIX}", server.uri())).expect("url");
+        let cookies = client.cookies.as_ref().expect("cookie jar");
+        let header = cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .header_value(SystemTime::now(), &url)
+            .expect("retained cookies");
+        assert!(header.contains("__Host-libredev_github_convert=conversion"));
+        assert!(header.contains("__Host-libredev_github_flow=flow"));
+        let requests = server.received_requests().await.expect("request recording");
+        assert_eq!(requests.len(), 2);
+        let login_cookie = requests[1]
+            .headers
+            .get(reqwest::header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(login_cookie.contains("__Host-libredev_github_convert=conversion"));
+    }
+
+    #[tokio::test]
+    async fn github_conversion_refuses_bearer_and_cookieless_clients() {
+        use wiremock::MockServer;
+
+        let server = MockServer::start().await;
+        for client in [
+            Client::new(server.uri(), "ldv_at_bearer"),
+            Client::anonymous(server.uri()),
+        ] {
+            let error = client
+                .begin_github_conversion("current-password", "/security")
+                .await
+                .expect_err("browser-only flow must be refused");
+            assert!(
+                matches!(
+                    &error,
+                    Error::Unsupported { reason, .. }
+                        if reason.contains("bearer-only CLI clients are refused")
+                ),
+                "{error}"
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("request recording")
+                .is_empty(),
+            "refusal must happen before network I/O"
+        );
     }
 }

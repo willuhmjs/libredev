@@ -202,6 +202,7 @@ fn provisioner_and_identity_tables() {
         LoginType::Oidc => "oidc",
         LoginType::Token => "token",
         LoginType::Oauth2App => "oauth2_app",
+        LoginType::None => "none",
         LoginType::Unknown => "unknown",
         TokenKind::Session => "session",
         TokenKind::Pat => "pat",

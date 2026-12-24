@@ -66,6 +66,10 @@ impl Fixture {
     /// * carol: colleague with org-level `update` only (no `read`).
     /// * dan: not an organization member and holding no grants at all.
     async fn start(tag: &str) -> Option<Self> {
+        Self::start_with_poll(tag, Duration::from_millis(1)).await
+    }
+
+    async fn start_with_poll(tag: &str, watch_poll: Duration) -> Option<Self> {
         let Some(pg) = TestPg::start_or_skip()
             .await
             .expect("classify test Postgres availability")
@@ -277,7 +281,7 @@ impl Fixture {
         let app = Router::new()
             .nest(
                 "/api/v1",
-                devcontainers::routes_with_watch_poll(Duration::from_millis(1))
+                devcontainers::routes_with_watch_poll(watch_poll)
                     .layer(AddExtensionLayer::new(auth))
                     .with_state(state.clone()),
             )
@@ -417,6 +421,80 @@ impl Fixture {
         let value = response.json().await.unwrap_or(Value::Null);
         (status, value)
     }
+
+    fn watch_path(&self) -> String {
+        format!(
+            "/api/v1/agents/{}/devcontainers/watch",
+            self.parent_agent_id
+        )
+    }
+
+    async fn open_watch(&self, actor: &Actor) -> reqwest::Response {
+        reqwest::Client::new()
+            .get(format!("{}{}", self.base, self.watch_path()))
+            .bearer_auth(actor.bearer())
+            .header(http::header::ACCEPT, "text/event-stream")
+            .send()
+            .await
+            .expect("open devcontainer watch")
+    }
+}
+
+/// Small SSE reader for the watch contract. It retains partial wire chunks
+/// and exposes named frames without confusing heartbeat comments with DTOs.
+struct SseReader {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl SseReader {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+        }
+    }
+
+    async fn next_frame(&mut self) -> Option<String> {
+        loop {
+            if let Some(frame) = self.take_frame() {
+                return Some(frame);
+            }
+            match tokio::time::timeout(Duration::from_secs(10), self.response.chunk())
+                .await
+                .expect("SSE frame deadline")
+                .expect("SSE response chunk")
+            {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None => return None,
+            }
+        }
+    }
+
+    async fn next_event_named(&mut self, name: &str) -> Option<Value> {
+        loop {
+            let frame = self.next_frame().await?;
+            if sse_field(&frame, "event").as_deref() == Some(name) {
+                return Some(
+                    serde_json::from_str(&sse_field(&frame, "data").expect("event data"))
+                        .expect("event JSON"),
+                );
+            }
+        }
+    }
+
+    fn take_frame(&mut self) -> Option<String> {
+        let end = self.buffer.windows(2).position(|window| window == b"\n\n")?;
+        let raw: Vec<u8> = self.buffer.drain(..end + 2).collect();
+        Some(String::from_utf8_lossy(&raw[..raw.len() - 2]).into_owned())
+    }
+}
+
+fn sse_field(frame: &str, key: &str) -> Option<String> {
+    frame.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name == key).then(|| value.strip_prefix(' ').unwrap_or(value).to_owned())
+    })
 }
 
 #[tokio::test]
@@ -658,6 +736,281 @@ async fn list_watches_recreates_and_deletes_through_the_parent_agent() {
     assert_eq!(rows.len(), 1, "one child remains: {body}");
     assert_eq!(rows[0]["name"], "alpha");
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn watch_reauthorizes_workspace_read_revocation_and_refuses_reconnect() {
+    let Some(fixture) = Fixture::start_with_poll("dc-watch-revoke", Duration::from_millis(50))
+        .await
+    else {
+        return;
+    };
+    let response = fixture.open_watch(&fixture.alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = SseReader::new(response);
+    for expected in ["alpha", "beta"] {
+        let event = reader
+            .next_event_named("devcontainer")
+            .await
+            .expect("initial authorized DTO");
+        assert_eq!(event["name"], expected);
+    }
+
+    // This is the same invalidation a role writer performs. The next pass
+    // must resolve a fresh authorizer instead of trusting the request's
+    // original grants for the remaining 300-poll budget.
+    sqlx::query(
+        "DELETE FROM role_assignments \
+         WHERE user_id = $1 AND role_id IN \
+         (SELECT id FROM roles WHERE organization_id = $2 AND name = 'member-role')",
+    )
+    .bind(fixture.alice.id)
+    .bind(fixture.organization_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("revoke workspace read");
+    libredev_server::authorization::invalidate_role_cache();
+
+    let resync = reader
+        .next_event_named("resync")
+        .await
+        .expect("terminal resync after revocation");
+    assert_eq!(resync["reason"], "workspace-changed");
+    assert!(
+        reader.next_frame().await.is_none(),
+        "the terminal resync closes the response"
+    );
+
+    // Reconnect is a new HTTP authorization, not a continuation of the old
+    // stream's grant.
+    let (status, body) = fixture
+        .call(
+            Some(&fixture.alice),
+            reqwest::Method::GET,
+            &fixture.watch_path(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "reconnect: {body}");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn watch_initial_auth_hiding_and_authorized_root_child_reads_are_preserved() {
+    let Some(fixture) = Fixture::start_with_poll("dc-watch-initial", Duration::from_millis(50))
+        .await
+    else {
+        return;
+    };
+    let (status, body) = fixture
+        .call(None, reqwest::Method::GET, &fixture.watch_path())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous {body}");
+    let (status, body) = fixture
+        .call(
+            Some(&fixture.carol),
+            reqwest::Method::GET,
+            &fixture.watch_path(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "update-only member {body}");
+    let unknown = format!("/api/v1/agents/{}/devcontainers/watch", Uuid::now_v7());
+    let (status, body) = fixture
+        .call(Some(&fixture.alice), reqwest::Method::GET, &unknown)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unknown parent {body}");
+
+    // Bob has legitimate org-level workspace read, not merely an owner
+    // fast-path. Both root/child rows retain their full DTO fields.
+    let response = fixture.open_watch(&fixture.bob).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = SseReader::new(response);
+    let alpha = reader
+        .next_event_named("devcontainer")
+        .await
+        .expect("alpha DTO");
+    let beta = reader
+        .next_event_named("devcontainer")
+        .await
+        .expect("beta DTO");
+    assert_eq!(alpha["name"], "alpha");
+    assert_eq!(alpha["image"], "mcr.microsoft.com/devcontainers/base:debian");
+    assert_eq!(alpha["workspace_folder"], "/work/alpha");
+    assert_eq!(alpha["status"], "running");
+    assert_eq!(beta["name"], "beta");
+    assert_eq!(beta["workspace_folder"], "/work/beta");
+    assert_eq!(beta["status"], "stopped");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn watch_denial_drops_dtos_and_never_emits_revoked_fields() {
+    let Some(fixture) = Fixture::start_with_poll("dc-watch-no-dto", Duration::from_millis(100))
+        .await
+    else {
+        return;
+    };
+    let response = fixture.open_watch(&fixture.alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = SseReader::new(response);
+    for _ in 0..2 {
+        reader
+            .next_event_named("devcontainer")
+            .await
+            .expect("initial DTO");
+    }
+
+    // Change the workspace coordinates and sensitive row fields in one
+    // transaction. A poll can only see the old authorized snapshot or the
+    // new denied snapshot, never an authorized read of the new values.
+    let mut tx = fixture.pool.begin().await.expect("begin denial transition");
+    sqlx::query("UPDATE workspaces SET owner_id = $2 WHERE id = $1")
+        .bind(fixture.workspace_id)
+        .bind(fixture.bob.id)
+        .execute(&mut *tx)
+        .await
+        .expect("move workspace owner");
+    sqlx::query(
+        "UPDATE workspace_devcontainers \
+         SET image = 'revoked-image', workspace_folder = '/revoked-folder', \
+             status = 'error', error = 'revoked-error', updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(fixture.devcontainer_one)
+    .execute(&mut *tx)
+    .await
+    .expect("change DTO after revocation");
+    tx.commit().await.expect("commit denial transition");
+
+    let mut saw_resync = false;
+    while let Some(frame) = reader.next_frame().await {
+        assert_ne!(
+            sse_field(&frame, "event").as_deref(),
+            Some("devcontainer"),
+            "a DTO was emitted after denial: {frame}"
+        );
+        for forbidden in [
+            "revoked-image",
+            "/revoked-folder",
+            "revoked-error",
+        ] {
+            assert!(!frame.contains(forbidden), "post-denial DTO leaked: {frame}");
+        }
+        if sse_field(&frame, "event").as_deref() == Some("resync") {
+            let data: Value = serde_json::from_str(
+                &sse_field(&frame, "data").expect("resync data"),
+            )
+            .expect("resync JSON");
+            assert_eq!(data["reason"], "workspace-changed");
+            saw_resync = true;
+            break;
+        }
+    }
+    assert!(saw_resync, "denial must end in the shared resync vocabulary");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn watch_workspace_move_and_parent_deletion_require_a_fresh_stream() {
+    let Some(fixture) = Fixture::start_with_poll("dc-watch-move", Duration::from_millis(50))
+        .await
+    else {
+        return;
+    };
+    let response = fixture.open_watch(&fixture.alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = SseReader::new(response);
+    for _ in 0..2 {
+        reader
+            .next_event_named("devcontainer")
+            .await
+            .expect("initial DTO");
+    }
+
+    let new_workspace = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workspaces (id, organization_id, owner_id, template_id, name) \
+         VALUES ($1, $2, $3, $4, 'moved')",
+    )
+    .bind(new_workspace)
+    .bind(fixture.organization_id)
+    .bind(fixture.alice.id)
+    .bind(Uuid::now_v7())
+    .execute(&fixture.pool)
+    .await
+    .expect("seed destination workspace");
+    sqlx::query("UPDATE workspace_builds SET workspace_id = $2 WHERE workspace_id = $1")
+        .bind(fixture.workspace_id)
+        .bind(new_workspace)
+        .execute(&fixture.pool)
+        .await
+        .expect("move parent lineage");
+    let resync = reader
+        .next_event_named("resync")
+        .await
+        .expect("workspace move resync");
+    assert_eq!(resync["reason"], "workspace-changed");
+
+    // A fresh connection is authorized against the destination workspace,
+    // but the old rows must not reappear under that new grant.
+    let (status, body) = fixture
+        .call(
+            Some(&fixture.alice),
+            reqwest::Method::GET,
+            &format!(
+                "/api/v1/agents/{}/devcontainers",
+                fixture.parent_agent_id
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "destination list: {body}");
+    assert_eq!(body["devcontainers"].as_array().expect("array").len(), 0);
+
+    let response = fixture.open_watch(&fixture.alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut destination = SseReader::new(response);
+    let first = destination.next_frame().await.expect("destination frame");
+    assert_ne!(
+        sse_field(&first, "event").as_deref(),
+        Some("devcontainer"),
+        "old workspace DTOs crossed the move: {first}"
+    );
+
+    sqlx::query("UPDATE workspace_agents SET deleted_at = now() WHERE id = $1")
+        .bind(fixture.parent_agent_id)
+        .execute(&fixture.pool)
+        .await
+        .expect("delete parent");
+    let resync = destination
+        .next_event_named("resync")
+        .await
+        .expect("parent deletion resync");
+    assert_eq!(resync["reason"], "workspace-changed");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn watch_backend_failure_closes_with_listener_reset() {
+    let Some(fixture) = Fixture::start_with_poll("dc-watch-backend", Duration::from_millis(50))
+        .await
+    else {
+        return;
+    };
+    let response = fixture.open_watch(&fixture.alice).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reader = SseReader::new(response);
+    for _ in 0..2 {
+        reader
+            .next_event_named("devcontainer")
+            .await
+            .expect("initial DTO");
+    }
+    fixture.pool.close().await;
+    let resync = reader
+        .next_event_named("resync")
+        .await
+        .expect("backend resync");
+    assert_eq!(resync["reason"], "listener-reset");
     fixture.finish().await;
 }
 

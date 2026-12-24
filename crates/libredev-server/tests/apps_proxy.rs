@@ -20,8 +20,12 @@ use axum::routing::get;
 use futures_util::{SinkExt as _, StreamExt as _};
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_mesh::dial::{ByteStream, DialError, MeshStream};
-use libredev_server::apps::{self, APP_GRANT_COOKIE, AppDialBackend, UnavailableAppDialBackend};
-use libredev_server::authn::store::{Amr, AuthMethod, AuthStore, Role};
+use libredev_server::apps::{
+    self, APP_GRANT_COOKIE, AppDialBackend, AppTokenRing, UnavailableAppDialBackend,
+};
+use libredev_server::authn::store::{
+    Amr, AuthMethod, AuthStore, NewToken, Role, TokenKind, resource_scope_entry,
+};
 use libredev_server::authn::{AuthService, InMemoryAuthStore};
 use libredev_server::middleware::csrf::SESSION_COOKIE;
 use libredev_server::{AppState, ServerOptions};
@@ -65,6 +69,25 @@ impl AppDialBackend for FakeDial {
             service,
             1,
         ))
+    }
+
+    async fn dial_upstream_for_user(
+        &self,
+        user: &libredev_server::authn::store::UserRecord,
+        _token_scope: Option<libredev_server::authorization::model::Scope>,
+        workspace_id: Uuid,
+        agent_id: Uuid,
+        service: &str,
+    ) -> Result<MeshStream, DialError> {
+        assert!(
+            !user.id.is_nil(),
+            "the proxy must resolve an active subject"
+        );
+        assert!(
+            !workspace_id.is_nil(),
+            "the proxy must supply the workspace"
+        );
+        self.dial_upstream(agent_id, service).await
     }
 }
 
@@ -133,6 +156,18 @@ async fn fake_workload(io: tokio::io::DuplexStream, observed: Arc<Mutex<Vec<Stri
     let _ = io.write_all(response.as_bytes()).await;
 }
 
+struct Replica {
+    addr: SocketAddr,
+    server: tokio::task::JoinHandle<()>,
+    state: AppState,
+}
+
+impl Replica {
+    async fn finish(self) {
+        self.server.abort();
+    }
+}
+
 struct Fixture {
     pg: TestPg,
     fresh: FreshDb,
@@ -141,7 +176,16 @@ struct Fixture {
     server: tokio::task::JoinHandle<()>,
     alice: String,
     bob: String,
+    carol: String,
+    alice_id: Uuid,
+    auth: AuthService,
+    config: libredev_config::Deployment,
+    options: Arc<ServerOptions>,
+    app_root: [u8; 32],
+    workspace_a: Uuid,
+    workspace_b: Uuid,
     agent_id: Uuid,
+    agent_b: Uuid,
     observed: Arc<Mutex<Vec<String>>>,
 }
 
@@ -183,7 +227,8 @@ impl Fixture {
             .expect("seed organization");
         let alice = make_actor(&auth_store, &auth, &pool, "alice").await;
         let bob = make_actor(&auth_store, &auth, &pool, "bob").await;
-        for member in [&alice, &bob] {
+        let carol = make_actor(&auth_store, &auth, &pool, "carol").await;
+        for member in [&alice, &bob, &carol] {
             sqlx::query(
                 "INSERT INTO organization_members (user_id, organization_id) VALUES ($1, $2)",
             )
@@ -195,7 +240,9 @@ impl Fixture {
         }
         // alice owns `devbox` and carries org_member-level grants (the
         // owner fast-path alone must not be assumed by these tests); bob
-        // holds org-level read/connect but owns nothing.
+        // holds org-level read/connect but owns nothing; carol is an org
+        // member with no role grants at all: shares may admit her, but no
+        // dial may mint without `connect`.
         grant_role(
             &pool,
             organization_id,
@@ -216,7 +263,21 @@ impl Fixture {
         .await;
 
         // One live agent in alice's `devbox` workspace (same seed shape as
-        // `apps_crud_pg.rs`).
+        // `apps_crud_pg.rs`). Existing proxy scenarios use the broadest cap;
+        // cap-specific tests lower it explicitly.
+        let template_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO templates
+                 (id, organization_id, name, provisioner, created_by, max_port_sharing_level)
+             VALUES ($1, $2, $3, 'terraform'::provisioner_type, $4, 'public')",
+        )
+        .bind(template_id)
+        .bind(organization_id)
+        .bind(format!("template-{tag}"))
+        .bind(alice.0)
+        .execute(&pool)
+        .await
+        .expect("seed template");
         let workspace_id = Uuid::now_v7();
         let resource_id = Uuid::now_v7();
         let agent_id = Uuid::now_v7();
@@ -228,7 +289,7 @@ impl Fixture {
         .bind(workspace_id)
         .bind(organization_id)
         .bind(alice.0)
-        .bind(Uuid::now_v7())
+        .bind(template_id)
         .execute(&pool)
         .await
         .expect("seed workspace");
@@ -266,14 +327,19 @@ impl Fixture {
         .execute(&pool)
         .await
         .expect("seed agent");
+        let (workspace_b, agent_b) =
+            Self::seed_workspace(&pool, organization_id, template_id, alice.0, "otherbox").await;
 
         let observed = Arc::new(Mutex::new(Vec::new()));
-        let mut state = AppState::new(config);
-        state.db = Some(pool.clone());
-        state.options = Arc::new(ServerOptions {
+        let app_root = [81_u8; 32];
+        let options = Arc::new(ServerOptions {
             path_apps_enable: path_apps,
             ..ServerOptions::default()
         });
+        let mut state = AppState::new(config.clone());
+        state.db = Some(pool.clone());
+        state.options = options.clone();
+        state = state.with_app_tokens(AppTokenRing::from_root(&app_root, 1));
         state = state.with_auth(auth.clone());
         state = state.with_app_dial(Arc::new(FakeDial {
             observed: observed.clone(),
@@ -283,7 +349,7 @@ impl Fixture {
             .nest(
                 "/api/v1",
                 apps::routes()
-                    .layer(AddExtensionLayer::new(auth))
+                    .layer(AddExtensionLayer::new(auth.clone()))
                     .with_state(state.clone()),
             )
             .fallback(get(|| async { (StatusCode::NOT_FOUND, "dashboard") }))
@@ -308,7 +374,16 @@ impl Fixture {
             server,
             alice: alice.1,
             bob: bob.1,
+            carol: carol.1,
+            alice_id: alice.0,
+            auth,
+            config,
+            options,
+            app_root,
+            workspace_a: workspace_id,
+            workspace_b,
             agent_id,
+            agent_b,
             observed,
         })
     }
@@ -338,9 +413,17 @@ impl Fixture {
         format!("{label}--devbox--alice.{ZONE}")
     }
 
+    fn host_b(&self, label: &str) -> String {
+        format!("{label}--otherbox--alice.{ZONE}")
+    }
+
     /// Registers an app and (optionally) widens its sharing beyond the
     /// default `owner` level.
     async fn register(&self, slug: &str, share_level: Option<&str>) {
+        self.register_on(self.agent_id, slug, share_level).await;
+    }
+
+    async fn register_on(&self, agent_id: Uuid, slug: &str, share_level: Option<&str>) {
         let mut body = json!({
             "slug": slug,
             "display_name": format!("{slug} app"),
@@ -348,7 +431,7 @@ impl Fixture {
             "subdomain": true,
         });
         let response = no_redirect_client()
-            .post(self.url(&format!("/api/v1/agents/{}/apps", self.agent_id)))
+            .post(self.url(&format!("/api/v1/agents/{agent_id}/apps")))
             .bearer_auth(&self.alice)
             .json(&body)
             .send()
@@ -358,7 +441,7 @@ impl Fixture {
         if let Some(level) = share_level {
             body = json!({ "share_level": level });
             let response = no_redirect_client()
-                .patch(self.url(&format!("/api/v1/agents/{}/apps/{slug}", self.agent_id)))
+                .patch(self.url(&format!("/api/v1/agents/{agent_id}/apps/{slug}")))
                 .bearer_auth(&self.alice)
                 .json(&body)
                 .send()
@@ -370,6 +453,145 @@ impl Fixture {
 
     fn observed(&self) -> Vec<String> {
         self.observed.lock().expect("unpoisoned").clone()
+    }
+
+    /// Seed a second live workspace with the same build/resource/agent shape
+    /// as the primary fixture, so resource-ceiling tests have distinct A/B
+    /// workspace ids rather than merely different app slugs.
+    async fn seed_workspace(
+        pool: &sqlx::PgPool,
+        organization_id: Uuid,
+        template_id: Uuid,
+        owner_id: Uuid,
+        name: &str,
+    ) -> (Uuid, Uuid) {
+        let workspace_id = Uuid::now_v7();
+        let resource_id = Uuid::now_v7();
+        let agent_id = Uuid::now_v7();
+        let job_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO workspaces (id, organization_id, owner_id, template_id, name)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(workspace_id)
+        .bind(organization_id)
+        .bind(owner_id)
+        .bind(template_id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("seed second workspace");
+        sqlx::query(
+            "INSERT INTO workspace_builds
+                 (id, workspace_id, template_version_id, build_number, transition,
+                  initiator_id, job_id)
+             VALUES ($1, $2, $3, 1, 'start', $4, $5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(workspace_id)
+        .bind(Uuid::now_v7())
+        .bind(owner_id)
+        .bind(job_id)
+        .execute(pool)
+        .await
+        .expect("seed second build");
+        sqlx::query(
+            "INSERT INTO workspace_resources (id, job_id, transition, type, name)
+             VALUES ($1, $2, 'start', 'docker_container', 'dev')",
+        )
+        .bind(resource_id)
+        .bind(job_id)
+        .execute(pool)
+        .await
+        .expect("seed second resource");
+        sqlx::query(
+            "INSERT INTO workspace_agents
+                 (id, resource_id, name, auth_token_hash, architecture,
+                  operating_system, first_connected_at)
+             VALUES ($1, $2, 'main', $3, 'amd64', 'linux', now())",
+        )
+        .bind(agent_id)
+        .bind(resource_id)
+        .bind(agent_id.as_bytes().as_slice())
+        .execute(pool)
+        .await
+        .expect("seed second agent");
+        (workspace_id, agent_id)
+    }
+
+    /// Mint a real connection PAT whose resource ceiling contains only
+    /// `allowed_workspace`.
+    async fn restricted_pat(&self, user_id: Uuid, allowed_workspace: Uuid) -> String {
+        let (id, secret, token) = libredev_server::authn::tokens::mint("pat").expect("mint PAT");
+        let hashed_secret = self
+            .auth
+            .tokens()
+            .hash_secret(&secret)
+            .expect("hash PAT secret");
+        self.auth
+            .store()
+            .create_token(
+                &id,
+                NewToken {
+                    user_id,
+                    kind: TokenKind::Pat,
+                    hashed_secret,
+                    scopes: vec![
+                        "connection:use".to_owned(),
+                        resource_scope_entry(allowed_workspace),
+                    ],
+                    name: format!("app-proxy-restricted-{id}"),
+                    lifetime_secs: 3600,
+                    absolute_lifetime_secs: None,
+                    auth_method: AuthMethod::Token,
+                    amr: Amr::empty(),
+                    pending_mfa: false,
+                    csrf_token: None,
+                },
+            )
+            .await
+            .expect("store restricted PAT");
+        token
+    }
+
+    /// Spawn an independent replica with its own ring derived from the same
+    /// deployment root, sharing only Postgres and the authentication service.
+    async fn spawn_replica(&self) -> Replica {
+        let mut state = AppState::new(self.config.clone());
+        state.db = Some(self.pool.clone());
+        state.options = self.options.clone();
+        state = state.with_auth(self.auth.clone());
+        state = state.with_app_tokens(AppTokenRing::from_root(&self.app_root, 1));
+        state = state.with_app_dial(Arc::new(FakeDial {
+            observed: self.observed.clone(),
+            unavailable: false,
+        }));
+        let app = Router::new()
+            .nest(
+                "/api/v1",
+                apps::routes()
+                    .layer(AddExtensionLayer::new(self.auth.clone()))
+                    .with_state(state.clone()),
+            )
+            .fallback(get(|| async { (StatusCode::NOT_FOUND, "dashboard") }))
+            .layer(from_fn_with_state(state.clone(), apps::proxy_guard))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind replica listener");
+        let addr = listener.local_addr().expect("replica address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        Replica {
+            addr,
+            server,
+            state,
+        }
     }
 }
 
@@ -450,6 +672,22 @@ async fn grant_role(
     .expect("assign role");
 }
 
+async fn set_port_cap(fx: &Fixture, level: &str) {
+    let template_id: Uuid =
+        sqlx::query_scalar("SELECT template_id FROM workspaces WHERE name = 'devbox'")
+            .fetch_one(&fx.pool)
+            .await
+            .expect("workspace template");
+    sqlx::query(
+        "UPDATE templates SET max_port_sharing_level = $2::app_sharing_level WHERE id = $1",
+    )
+    .bind(template_id)
+    .bind(level)
+    .execute(&fx.pool)
+    .await
+    .expect("set port cap");
+}
+
 fn no_redirect_client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -517,9 +755,13 @@ fn headers_named(headers: &[(String, String)], name: &str) -> Vec<String> {
 /// Walks the API hop for `identity`/`return_path` with a bearer session
 /// and returns the single-use sign-in token the 303 carries in the query.
 async fn hop_token(fixture: &Fixture, bearer: &str, identity: &str, return_path: &str) -> String {
+    hop_token_at(fixture.addr, bearer, identity, return_path).await
+}
+
+async fn hop_token_at(addr: SocketAddr, bearer: &str, identity: &str, return_path: &str) -> String {
     let redirect_uri = format!("http://{identity}{return_path}");
     let response = no_redirect_client()
-        .get(fixture.url("/api/v1/apps/auth-redirect"))
+        .get(format!("http://{addr}/api/v1/apps/auth-redirect"))
         .bearer_auth(bearer)
         .query(&[
             ("host", identity),
@@ -541,6 +783,30 @@ async fn hop_token(fixture: &Fixture, bearer: &str, identity: &str, return_path:
         .rsplit_once("libredev_token=")
         .unwrap_or_else(|| panic!("token in location: {location}"))
         .1
+        .to_owned()
+}
+
+/// Runs the sign-in hop as `bearer` and completes the proxy-side exchange,
+/// returning the raw grant cookie pair for follow-up requests.
+async fn owner_grant(fixture: &Fixture, bearer: &str, host: &str) -> String {
+    let token = hop_token(fixture, bearer, host, "/").await;
+    let (status, headers, body) = raw(
+        fixture.addr,
+        host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status, 307,
+        "grant exchange must set a cookie (body: {body})"
+    );
+    header(&headers, "set-cookie")
+        .expect("grant cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
         .to_owned()
 }
 
@@ -656,26 +922,145 @@ async fn hop_exchange_then_proxied_request_with_grant_cookie() {
 }
 
 #[tokio::test]
-async fn public_app_proxies_anonymously_without_a_cookie() {
+async fn public_share_alone_does_not_authorize_anonymous_mesh_dial() {
     let Some(fx) = Fixture::start("apps-proxy-public", false, false).await else {
         return;
     };
     fx.register("hub", Some("public")).await;
+    let host = fx.host("hub");
 
-    let (status, headers, body) = raw(fx.addr, &fx.host("hub"), "GET", "/", &[]).await;
+    // A public share no longer authorizes a mesh dial by itself: an
+    // anonymous viewer is bounced through the sign-in hop (identity might
+    // carry `connect`), and the hop leg never dials.
+    let (status, headers, _) = raw(fx.addr, &host, "GET", "/", &[]).await;
+    assert_eq!(status, 302);
+    assert!(
+        header(&headers, "location")
+            .expect("hop location")
+            .starts_with("http://control.test/api/v1/apps/auth-redirect"),
+        "{headers:?}"
+    );
+    assert!(fx.observed().is_empty(), "the hop leg must not dial");
+
+    // carol is an organization member with no role grants: signed in,
+    // admitted by the public share, but without workspace `connect` she
+    // gets an honest 403 at the exchange leg, still without a dial.
+    let token = hop_token(&fx, &fx.carol, &host, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(body.contains("Workspace connect"), "{body}");
+    assert!(
+        fx.observed().is_empty(),
+        "share-only access without connect must not reach the dial backend"
+    );
+
+    // bob carries org-level `connect`: the same public app opens for him
+    // through the ordinary exchange + cookie flow.
+    let grant = owner_grant(&fx, &fx.bob, &host).await;
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant)]).await;
     assert_eq!(status, 200);
     assert_eq!(body, "hello");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn organization_share_without_connect_denies_with_honest_403() {
+    let Some(fx) = Fixture::start("apps-proxy-orgshare", false, false).await else {
+        return;
+    };
+    fx.register("team", Some("organization")).await;
+    let host = fx.host("team");
+
+    // carol satisfies the organization share (membership) but holds no
+    // `connect` grant: honest 403, never a dial, never a 502.
+    let token = hop_token(&fx, &fx.carol, &host, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(body.contains("Workspace connect"), "{body}");
     assert!(
-        !headers_named(&headers, "set-cookie")
-            .iter()
-            .any(|cookie| cookie.starts_with(&format!("{APP_GRANT_COOKIE}="))),
-        "anonymous opens get no grant"
+        fx.observed().is_empty(),
+        "an org share without connect must not dial"
     );
-    let observed = fx.observed();
-    assert_eq!(observed.len(), 1);
+
+    // The workspace owner with `connect` opens the same app normally.
+    let grant = owner_grant(&fx, &fx.alice, &host).await;
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn port_share_public_admits_visibility_but_only_connect_authorizes_the_dial() {
+    let Some(fx) = Fixture::start("apps-proxy-portshare", false, false).await else {
+        return;
+    };
+    let workspace_id: Uuid = sqlx::query_scalar("SELECT id FROM workspaces WHERE name = 'devbox'")
+        .fetch_one(&fx.pool)
+        .await
+        .expect("seed workspace id");
+    sqlx::query(
+        "INSERT INTO workspace_agent_port_shares
+             (workspace_id, agent_name, port, share_level, protocol)
+         VALUES ($1, 'main', 5500, 'public', 'http')",
+    )
+    .bind(workspace_id)
+    .execute(&fx.pool)
+    .await
+    .expect("seed public port share");
+    let host = fx.host("5500--main");
+
+    // Anonymous on a public port share: visibility yes, dial never; the
+    // viewer is sent through the sign-in hop first.
+    let (status, headers, _) = raw(fx.addr, &host, "GET", "/", &[]).await;
+    assert_eq!(status, 302);
     assert!(
-        !observed[0].contains("cookie:"),
-        "no cookie to forward: {}",
+        header(&headers, "location")
+            .expect("hop location")
+            .starts_with("http://control.test/api/v1/apps/auth-redirect"),
+        "{headers:?}"
+    );
+
+    // carol signs in: the public share admits her identity, but without
+    // `connect` the dial gate answers an honest 403.
+    let token = hop_token(&fx, &fx.carol, &host, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(body.contains("Workspace connect"), "{body}");
+
+    // bob's org-level `connect` is what authorizes the same dial.
+    let grant = owner_grant(&fx, &fx.bob, &host).await;
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant)]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, "hello");
+    let observed = fx.observed();
+    assert_eq!(observed.len(), 1, "only bob's dial reaches the agent");
+    assert!(
+        observed[0].contains(&format!("host: {host}")),
+        "{}",
         observed[0]
     );
 
@@ -715,8 +1100,10 @@ async fn offline_agent_and_dial_failure_answer_honestly() {
         return;
     };
     fx.register("hub", Some("public")).await;
+    let host = fx.host("hub");
+    let grant = owner_grant(&fx, &fx.alice, &host).await;
 
-    let (status, _, body) = raw(fx.addr, &fx.host("hub"), "GET", "/", &[]).await;
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant)]).await;
     assert_eq!(status, 502);
     assert!(body.contains("Workspace"), "{body}");
 
@@ -845,6 +1232,7 @@ async fn path_form_disabled_by_default() {
 struct AppWsRequest {
     uri: String,
     host: String,
+    cookie: Option<String>,
 }
 
 impl tokio_tungstenite::tungstenite::client::IntoClientRequest for AppWsRequest {
@@ -863,6 +1251,12 @@ impl tokio_tungstenite::tungstenite::client::IntoClientRequest for AppWsRequest 
             axum::http::header::HOST,
             HeaderValue::from_str(&self.host).expect("host"),
         );
+        if let Some(cookie) = self.cookie {
+            headers.insert(
+                axum::http::header::COOKIE,
+                HeaderValue::from_str(&cookie).expect("grant cookie"),
+            );
+        }
         headers.insert(
             axum::http::header::CONNECTION,
             HeaderValue::from_static("Upgrade"),
@@ -890,12 +1284,14 @@ async fn websocket_upgrades_bridge_through_the_dial() {
     };
     fx.register("hub", Some("public")).await;
     let host = fx.host("hub");
+    let grant = owner_grant(&fx, &fx.alice, &host).await;
 
     let stream = TcpStream::connect(fx.addr).await.expect("connect");
     let (ws, response) = tokio_tungstenite::client_async(
         AppWsRequest {
             uri: format!("ws://{host}/ws"),
             host: host.clone(),
+            cookie: Some(grant),
         },
         stream,
     )
@@ -937,5 +1333,407 @@ async fn websocket_upgrades_bridge_through_the_dial() {
         "{}",
         observed[0]
     );
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn port_cap_denies_anonymous_and_stale_opens_but_preserves_implicit_owner() {
+    let Some(fx) = Fixture::start("apps-proxy-port-cap", false, false).await else {
+        return;
+    };
+    let workspace_id: Uuid = sqlx::query_scalar("SELECT id FROM workspaces WHERE name = 'devbox'")
+        .fetch_one(&fx.pool)
+        .await
+        .expect("workspace id");
+    sqlx::query(
+        "INSERT INTO workspace_agent_port_shares
+             (workspace_id, agent_name, port, share_level, protocol)
+         VALUES ($1, 'main', 5500, 'public', 'http')",
+    )
+    .bind(workspace_id)
+    .execute(&fx.pool)
+    .await
+    .expect("seed public share");
+    let public_host = fx.host("5500--main");
+    fx.register("hub", Some("public")).await;
+    let app_host = fx.host("hub");
+
+    // Lowering the cap without reconciliation must not leave an anonymous
+    // public bypass for either an app or a port. Requests are denied before
+    // the sign-in hop or dial.
+    set_port_cap(&fx, "owner").await;
+    let (status, _, body) = raw(fx.addr, &app_host, "GET", "/", &[]).await;
+    assert_eq!(status, 403, "{body}");
+    let (status, _, body) = raw(fx.addr, &public_host, "GET", "/", &[]).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(fx.observed().is_empty());
+
+    // The same stale row is denied for an identified connect holder too.
+    let token = hop_token(&fx, &fx.bob, &public_host, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &public_host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(fx.observed().is_empty());
+
+    // Public visibility returns only when the cap permits it; anonymous users
+    // still go through the normal sign-in hop rather than dialing directly.
+    set_port_cap(&fx, "public").await;
+    let (status, headers, _) = raw(fx.addr, &app_host, "GET", "/", &[]).await;
+    assert_eq!(status, 302);
+    assert!(header(&headers, "location").is_some());
+    let (status, headers, _) = raw(fx.addr, &public_host, "GET", "/", &[]).await;
+    assert_eq!(status, 302);
+    assert!(header(&headers, "location").is_some());
+    assert!(fx.observed().is_empty());
+
+    // With no share row, the implicit owner route works under the strictest
+    // cap for the owner, while a share-only viewer still needs connect.
+    set_port_cap(&fx, "owner").await;
+    let implicit_host = fx.host("5699--main");
+    let grant = owner_grant(&fx, &fx.alice, &implicit_host).await;
+    let (status, _, body) = raw(fx.addr, &implicit_host, "GET", "/", &[("cookie", grant)]).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fx.observed().len(), 1);
+
+    let token = hop_token(&fx, &fx.carol, &implicit_host, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &implicit_host,
+        "GET",
+        &format!("/?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        fx.observed().len(),
+        1,
+        "only the owner dial reached the agent"
+    );
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn path_routes_stay_owner_forced_under_a_strict_cap() {
+    let Some(fx) = Fixture::start("apps-proxy-path-cap", true, false).await else {
+        return;
+    };
+    fx.register("hub", Some("public")).await;
+    set_port_cap(&fx, "owner").await;
+    let path = "/@alice/devbox.main/apps/hub/";
+
+    let (status, _, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        path,
+        &[("authorization", format!("Bearer {}", fx.alice))],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        path,
+        &[("authorization", format!("Bearer {}", fx.bob))],
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, headers, _) = raw(fx.addr, CONTROL, "GET", path, &[]).await;
+    assert_eq!(status, 302);
+    assert!(header(&headers, "location").is_some());
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn path_grant_does_not_cross_agent_route_identities() {
+    let Some(fx) = Fixture::start("apps-proxy-path-identity", true, false).await else {
+        return;
+    };
+    fx.register("hub", Some("public")).await;
+    let identity = "control.test/@alice/devbox.main/apps/hub";
+    let token = hop_token(&fx, &fx.alice, identity, "/").await;
+    let path = "/@alice/devbox.main/apps/hub/";
+    let (status, headers, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        &format!("{path}?libredev_token={token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 307, "{body}");
+    let cookie = header(&headers, "set-cookie")
+        .expect("path grant cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+
+    // The agent segment is route identity even though database lookup folds
+    // its ASCII case. A manually presented cookie must not cross that route.
+    let (status, _, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        "/@alice/devbox.MAIN/apps/hub/",
+        &[("cookie", cookie.clone())],
+    )
+    .await;
+    assert_eq!(status, 302, "cross-agent grant replay: {body}");
+    assert!(fx.observed().is_empty(), "replay must not dial");
+
+    // The same identity still works, and DNS host case folding remains valid.
+    for host in [CONTROL, "CONTROL.TEST"] {
+        let (status, _, body) =
+            raw(fx.addr, host, "GET", path, &[("cookie", cookie.clone())]).await;
+        assert_eq!(status, 200, "same path grant on {host}: {body}");
+    }
+    assert_eq!(fx.observed().len(), 2);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn restricted_pat_and_grants_stay_within_workspace_identity() {
+    let Some(fx) = Fixture::start("apps-proxy-pat-identity", true, false).await else {
+        return;
+    };
+    fx.register("alpha", Some("public")).await;
+    fx.register_on(fx.agent_b, "beta", Some("public")).await;
+    let host_a = fx.host("alpha");
+    let host_b = fx.host_b("beta");
+    assert_ne!(fx.workspace_a, fx.workspace_b);
+    let pat = fx.restricted_pat(fx.alice_id, fx.workspace_a).await;
+
+    // Alice owns both workspaces, but an A-ceiling PAT is not an owner
+    // bypass: neither handoff endpoint may mint for B.
+    let redirect_b = format!("http://{host_b}/");
+    let response = no_redirect_client()
+        .get(fx.url("/api/v1/apps/auth-redirect"))
+        .bearer_auth(&pat)
+        .query(&[
+            ("host", host_b.as_str()),
+            ("redirect_uri", redirect_b.as_str()),
+            ("mode", "query"),
+        ])
+        .send()
+        .await
+        .expect("foreign auth redirect");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = no_redirect_client()
+        .post(fx.url("/api/v1/apps/host-token"))
+        .bearer_auth(&pat)
+        .json(&json!({ "host": host_b }))
+        .send()
+        .await
+        .expect("foreign host token");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // The same PAT may complete A's handoff. Present its sign-in at B first:
+    // identity verification rejects it without consuming the jti, so the
+    // legitimate A exchange still succeeds and a later replay is refused.
+    let signin = hop_token(&fx, &pat, &host_a, "/").await;
+    let (status, _, body) = raw(
+        fx.addr,
+        &host_b,
+        "GET",
+        &format!("/?libredev_token={signin}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403, "A sign-in at B: {body}");
+    assert!(fx.observed().is_empty());
+    let (status, headers, body) = raw(
+        fx.addr,
+        &host_a,
+        "GET",
+        &format!("/?libredev_token={signin}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 307, "A sign-in at A: {body}");
+    let cookie = header(&headers, "set-cookie")
+        .expect("A grant cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    let (status, _, _) = raw(
+        fx.addr,
+        &host_a,
+        "GET",
+        &format!("/?libredev_token={signin}"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 403, "sign-in replay must fail");
+    assert!(fx.observed().is_empty());
+
+    // A's grant cannot be used at B, while the same-identity cookie leg still
+    // proxies and re-mints normally.
+    let before = fx.observed().len();
+    let (status, _, body) = raw(fx.addr, &host_b, "GET", "/", &[("cookie", cookie.clone())]).await;
+    assert_eq!(status, 302, "A grant at B: {body}");
+    assert_eq!(fx.observed().len(), before);
+    let (status, _, body) = raw(fx.addr, &host_a, "GET", "/", &[("cookie", cookie)]).await;
+    assert_eq!(status, 200, "A grant at A: {body}");
+    assert_eq!(fx.observed().len(), before + 1);
+
+    // Direct path-form bearer legs carry the PAT ceiling on every request,
+    // including the owner fast-path: B is denied and A still dials.
+    let before = fx.observed().len();
+    let (status, _, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        "/@alice/otherbox/apps/beta/",
+        &[("authorization", format!("Bearer {pat}"))],
+    )
+    .await;
+    assert_eq!(status, 403, "A-ceiling PAT at path B: {body}");
+    assert_eq!(fx.observed().len(), before);
+    let (status, _, body) = raw(
+        fx.addr,
+        CONTROL,
+        "GET",
+        "/@alice/devbox/apps/alpha/",
+        &[("authorization", format!("Bearer {pat}"))],
+    )
+    .await;
+    assert_eq!(status, 200, "A-ceiling PAT at path A: {body}");
+    assert_eq!(fx.observed().len(), before + 1);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn cookie_requests_recheck_share_and_role_revocation() {
+    let Some(fx) = Fixture::start("apps-proxy-revocation", false, false).await else {
+        return;
+    };
+    fx.register("staff", Some("authenticated")).await;
+    let host = fx.host("staff");
+    let grant = owner_grant(&fx, &fx.bob, &host).await;
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant.clone())]).await;
+    assert_eq!(status, 200, "initial cookie open: {body}");
+    let before = fx.observed().len();
+
+    // Revoking the share must invalidate the already-issued cookie on the
+    // next request, rather than trusting its stateless subject claim.
+    sqlx::query(
+        "UPDATE workspace_apps SET sharing_level = 'owner' WHERE agent_id = $1 AND slug = 'staff'",
+    )
+    .bind(fx.agent_id)
+    .execute(&fx.pool)
+    .await
+    .expect("revoke app share");
+    let (status, _, _) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant.clone())]).await;
+    assert_eq!(status, 404, "revoked share must hide the owner app");
+    assert_eq!(fx.observed().len(), before);
+
+    // Restore visibility, then revoke Bob's connect-bearing role. The role
+    // cache is invalidated as the role writer does; the next cookie request
+    // must still re-evaluate connect and refuse the dial.
+    sqlx::query(
+        "UPDATE workspace_apps SET sharing_level = 'authenticated' WHERE agent_id = $1 AND slug = 'staff'",
+    )
+    .bind(fx.agent_id)
+    .execute(&fx.pool)
+    .await
+    .expect("restore app share");
+    sqlx::query(
+        "DELETE FROM role_assignments WHERE user_id = (SELECT id FROM users WHERE username = 'bob')",
+    )
+    .execute(&fx.pool)
+    .await
+    .expect("revoke role");
+    libredev_server::authorization::invalidate_role_cache();
+    let (status, _, body) = raw(fx.addr, &host, "GET", "/", &[("cookie", grant)]).await;
+    assert_eq!(status, 403, "revoked connect role: {body}");
+    assert_eq!(fx.observed().len(), before);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_http_signin_redemption_is_single_use_across_replicas() {
+    let Some(fx) = Fixture::start("apps-proxy-ha-http", false, false).await else {
+        return;
+    };
+    fx.register("hub", Some("public")).await;
+    let replica = fx.spawn_replica().await;
+    let expected = AppTokenRing::from_root(&fx.app_root, 1);
+    assert_eq!(
+        replica.state.app_tokens.jwks(),
+        expected.jwks(),
+        "independent replicas publish the same root-derived JWKS"
+    );
+    let host = fx.host("hub");
+    let token = hop_token_at(replica.addr, &fx.alice, &host, "/").await;
+
+    let first_addr = fx.addr;
+    let second_addr = replica.addr;
+    let first_host = host.clone();
+    let second_host = host.clone();
+    let first_token = token.clone();
+    let first = tokio::spawn(async move {
+        raw(
+            first_addr,
+            &first_host,
+            "GET",
+            &format!("/?libredev_token={first_token}"),
+            &[],
+        )
+        .await
+    });
+    let second = tokio::spawn(async move {
+        raw(
+            second_addr,
+            &second_host,
+            "GET",
+            &format!("/?libredev_token={token}"),
+            &[],
+        )
+        .await
+    });
+    let (status_a, headers_a, body_a) = first.await.expect("first redemption");
+    let (status_b, headers_b, body_b) = second.await.expect("second redemption");
+    let mut statuses = [status_a, status_b];
+    statuses.sort_unstable();
+    assert_eq!(
+        statuses,
+        [307, 403],
+        "exactly one HTTP redemption wins: {status_a} ({body_a}), {status_b} ({body_b})"
+    );
+    let (winner, winner_headers) = if status_a == 307 {
+        (fx.addr, headers_a)
+    } else {
+        (replica.addr, headers_b)
+    };
+    let cookie = header(&winner_headers, "set-cookie")
+        .expect("winning grant cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    let other = if winner == fx.addr {
+        replica.addr
+    } else {
+        fx.addr
+    };
+    let (status, _, body) = raw(other, &host, "GET", "/", &[("cookie", cookie)]).await;
+    assert_eq!(status, 200, "grant verifies on the other replica: {body}");
+
+    replica.finish().await;
     fx.finish().await;
 }

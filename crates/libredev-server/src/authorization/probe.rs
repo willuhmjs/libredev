@@ -51,9 +51,11 @@ impl ResourceProbe for NoResourceProbe {
 }
 
 /// Reads facts from the baseline tables whose columns already exist
-/// (`workspaces`, `templates`). Deleted rows are invisible; every other
-/// resource type returns `Ok(None)` until its owning lane extends this
-/// probe or registers its own implementation.
+/// (`workspaces`, `templates`) and the coder-agents vertical tables
+/// (`coder_chats`, `coder_attachments`, `ai_providers`, `mcp_servers`,
+/// `organization_skills` / `user_skills`). Deleted rows are invisible;
+/// every other resource type returns `Ok(None)` until its owning lane
+/// extends this probe or registers its own implementation.
 #[derive(Debug, Clone)]
 pub struct SqlResourceProbe {
     db: PgPool,
@@ -84,6 +86,43 @@ impl ResourceProbe for SqlResourceProbe {
                         user_acl, group_acl
                  FROM templates WHERE id = $1 AND deleted_at IS NULL"
             }
+            crate::authorization::model::resources::CODER_CHAT => {
+                "SELECT owner_id AS owner, organization_id AS organization,
+                        user_acl, group_acl
+                 FROM coder_chats WHERE id = $1 AND deleted_at IS NULL"
+            }
+            // Attachments carry no independent ACL: the parent chat's
+            // owner/org/ACL rows are the authoritative facts, and a
+            // missing or soft-deleted parent yields no row (deny).
+            crate::authorization::model::resources::CODER_ATTACHMENT => {
+                "SELECT c.owner_id AS owner, c.organization_id AS organization,
+                        c.user_acl, c.group_acl
+                 FROM coder_attachments a
+                 JOIN coder_chats c ON c.id = a.chat_id AND c.deleted_at IS NULL
+                 WHERE a.id = $1 AND a.deleted_at IS NULL"
+            }
+            crate::authorization::model::resources::AI_PROVIDER => {
+                "SELECT owner_id AS owner, organization_id AS organization,
+                        user_acl, group_acl
+                 FROM ai_providers WHERE id = $1 AND deleted_at IS NULL"
+            }
+            crate::authorization::model::resources::MCP_SERVER => {
+                "SELECT owner_id AS owner, organization_id AS organization,
+                        user_acl, group_acl
+                 FROM mcp_servers WHERE id = $1 AND deleted_at IS NULL"
+            }
+            // A skill id may name a personal row (owner is the user, no
+            // organization, no ACL — sharing is by content copy, not ACL)
+            // or an organization row (full owner/org/ACL facts).
+            crate::authorization::model::resources::CODER_SKILL => {
+                "SELECT owner_id AS owner, organization_id AS organization,
+                        user_acl, group_acl
+                 FROM organization_skills WHERE id = $1 AND deleted_at IS NULL
+                 UNION ALL
+                 SELECT user_id AS owner, NULL AS organization,
+                        '{}'::jsonb AS user_acl, '{}'::jsonb AS group_acl
+                 FROM user_skills WHERE id = $1 AND deleted_at IS NULL"
+            }
             _ => return Ok(None),
         };
         let row = sqlx::query(sql)
@@ -95,10 +134,10 @@ impl ResourceProbe for SqlResourceProbe {
             return Ok(None);
         };
         let owner = row
-            .try_get::<Uuid, _>("owner")
+            .try_get::<Option<Uuid>, _>("owner")
             .map_err(|error| ProbeError(error.to_string()))?;
         let organization = row
-            .try_get::<Uuid, _>("organization")
+            .try_get::<Option<Uuid>, _>("organization")
             .map_err(|error| ProbeError(error.to_string()))?;
         let user_acl = row
             .try_get::<serde_json::Value, _>("user_acl")
@@ -107,8 +146,8 @@ impl ResourceProbe for SqlResourceProbe {
             .try_get::<serde_json::Value, _>("group_acl")
             .map_err(|error| ProbeError(error.to_string()))?;
         Ok(Some(ResourceFacts {
-            owner: Some(owner),
-            organization: Some(organization),
+            owner,
+            organization,
             acl: Acl::from_columns(&user_acl, &group_acl),
         }))
     }

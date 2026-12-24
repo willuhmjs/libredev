@@ -35,6 +35,7 @@
 //! [`RealtimeHub::in_memory`] (tests, state-only routers).
 
 pub mod coordination;
+pub mod fleet_updates;
 pub mod pubsub;
 pub mod registry;
 pub mod sse;
@@ -299,11 +300,29 @@ pub fn routes() -> Router<AppState> {
             get(stream::workspace_events_ws),
         )
         .route(
+            "/workspaces/{workspaceId}/agent-events",
+            get(stream::workspace_agent_events_sse),
+        )
+        .route(
+            "/workspaces/{workspaceId}/agent-events-ws",
+            get(stream::workspace_agent_events_ws),
+        )
+        .route(
             "/notifications/stream",
             get(stream::notifications_stream_sse),
         )
         .route(
             "/notifications/stream-ws",
             get(stream::notifications_stream_ws),
+        )
+        // Deployment-wide fleet build updates (LibreDev admin route; the
+        // site-scope workspace-read guard lives in the handler).
+        .route(
+            "/admin/fleet-build-updates",
+            get(fleet_updates::fleet_build_updates_sse),
+        )
+        .route(
+            "/admin/fleet-build-updates-ws",
+            get(fleet_updates::fleet_build_updates_ws),
         )
 }

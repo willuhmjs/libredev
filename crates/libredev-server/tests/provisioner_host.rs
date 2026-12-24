@@ -25,8 +25,10 @@ use tonic::Code;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
-// Shim for the `#[path]`-included module: its `use crate::health::...` lines
-// resolve against this crate root.
+// Shim for the `#[path]`-included module: its `use crate::health::...` and
+// `use crate::authn::...` lines resolve against this crate root.
+#[allow(unused_imports)]
+use libredev_server::authn;
 #[allow(unused_imports)]
 use libredev_server::health;
 

@@ -1,11 +1,13 @@
 //! Startup configuration from the environment (spec 07 "Configuration via
 //! environment", spec 22 section 3.4 contract).
 //!
-//! The two-var bootstrap contract is binding: `LIBREDEV_AGENT_URL` and
-//! `LIBREDEV_AGENT_TOKEN`. Everything else the agent needs to know about
-//! itself arrives over the wire from `GET /manifest`. The devcontainer child
-//! form (spec 38 section 4) may pass the same two inputs as flags
-//! (`--agent-url`, `--agent-token`, `--agent-token-file`); flags beat env.
+//! Token authentication uses `LIBREDEV_AGENT_URL` plus
+//! `LIBREDEV_AGENT_TOKEN` (or its file fallback). Cloud instance-identity
+//! authentication instead selects `LIBREDEV_AGENT_AUTH` and exchanges a fresh
+//! platform proof before the authenticated API is constructed. Everything else
+//! the agent needs to know about itself arrives over the wire from
+//! `GET /manifest`. The devcontainer child form may pass the URL/token inputs
+//! as flags; `--auth` and `--agent-name` select identity disambiguation.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use libredev_agent_api::Manifest;
 
 use crate::devcontainer::bootstrap::{BootstrapOverrides, is_container_bound_scrubbed};
+use crate::identity::{IdentityConfig, InstanceIdentityProvider};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -25,8 +28,16 @@ pub enum ConfigError {
     InsecureUrl,
     #[error("LIBREDEV_AGENT_URL must not carry userinfo")]
     UrlUserinfo,
-    #[error("LIBREDEV_AGENT_TOKEN or LIBREDEV_AGENT_TOKEN_FILE is required")]
+    #[error(
+        "LIBREDEV_AGENT_TOKEN or LIBREDEV_AGENT_TOKEN_FILE is required for token authentication"
+    )]
     MissingToken,
+    #[error(
+        "LIBREDEV_AGENT_AUTH must be token, aws-instance-identity, azure-instance-identity, or google-instance-identity (got {0:?})"
+    )]
+    InvalidAuth(String),
+    #[error("instance-identity configuration is invalid: {0}")]
+    InvalidIdentity(String),
     #[error(
         "agent token is malformed: expected `ldv_ag_<id12>_<secret43>` (base62 id, base64url secret)"
     )]
@@ -49,7 +60,7 @@ impl ConfigError {
             Self::MissingUrl | Self::InsecureUrl | Self::UrlUserinfo => Some("LDC10"),
             Self::MissingToken | Self::TokenFile(_) => Some("LDC11"),
             Self::InvalidToken => Some("LDC12"),
-            Self::BadSpoolBytes => None,
+            Self::InvalidAuth(_) | Self::InvalidIdentity(_) | Self::BadSpoolBytes => None,
         }
     }
 }
@@ -59,8 +70,15 @@ impl ConfigError {
 pub struct AgentConfig {
     /// Control plane base URL (`LIBREDEV_AGENT_URL`).
     pub url: String,
-    /// Build-scoped `ldv_ag_` token. Never logged; `Debug` is redacted.
+    /// Build-scoped `ldv_ag_` token. Never logged; `Debug` is redacted. This
+    /// is empty only before an instance-identity exchange has supplied a
+    /// credential.
     pub token: String,
+    /// Cloud identity bootstrap configuration. `None` selects fixed-token
+    /// authentication. An explicitly supplied token takes precedence over a
+    /// provider selection, which lets child processes reuse the current
+    /// credential without contacting IMDS again.
+    pub identity: Option<IdentityConfig>,
     /// Durable state dir: log spool, per-script data dirs, startup markers.
     pub state_dir: PathBuf,
     /// Script and agent log dir; defaults to `<state_dir>/logs`.
@@ -94,6 +112,10 @@ impl std::fmt::Debug for AgentConfig {
         f.debug_struct("AgentConfig")
             .field("url", &self.url)
             .field("token", &"[redacted]")
+            .field(
+                "identity",
+                &self.identity.as_ref().map(|identity| identity.provider),
+            )
             .field("state_dir", &self.state_dir)
             .field("log_dir", &self.log_dir)
             .field("spool_bytes", &self.spool_bytes)
@@ -144,6 +166,7 @@ impl AgentConfig {
     /// # Errors
     ///
     /// See [`Self::from_env`].
+    #[allow(clippy::too_many_lines)]
     pub fn from_lookup_with_overrides(
         lookup: impl Fn(&str) -> Option<String>,
         overrides: BootstrapOverrides,
@@ -167,6 +190,13 @@ impl AgentConfig {
             _ => return Err(ConfigError::MissingUrl),
         }
 
+        let auth = override_value(overrides.auth)
+            .or_else(|| present("LIBREDEV_AGENT_AUTH"))
+            .unwrap_or_else(|| "token".to_owned());
+        let provider = InstanceIdentityProvider::parse(&auth);
+        if auth != "token" && provider.is_none() {
+            return Err(ConfigError::InvalidAuth(auth));
+        }
         let token = match (
             override_value(overrides.token),
             override_value(overrides.token_file),
@@ -175,18 +205,57 @@ impl AgentConfig {
         ) {
             // Precedence: override token, then any token file (override
             // before env), then the env token, then missing.
-            (Some(token), _, _, _) | (None, None, Some(token), _) => token,
+            (Some(token), _, _, _) | (None, None, Some(token), _) => Some(token),
             (None, Some(path), _, _) | (None, None, None, Some(path)) => {
                 let raw = std::fs::read_to_string(path).map_err(ConfigError::TokenFile)?;
-                raw.trim().to_owned()
+                Some(raw.trim().to_owned())
             }
-            (None, None, None, None) => return Err(ConfigError::MissingToken),
+            (None, None, None, None) => None,
         };
-        if token.trim().is_empty() {
-            return Err(ConfigError::MissingToken);
+        if let Some(token) = &token
+            && (token.trim().is_empty() || !canonical_agent_token(token))
+        {
+            return Err(if token.trim().is_empty() {
+                ConfigError::MissingToken
+            } else {
+                ConfigError::InvalidToken
+            });
         }
-        if !canonical_agent_token(&token) {
-            return Err(ConfigError::InvalidToken);
+        // A real token is an explicit fixed-credential choice. This is also
+        // what lets a child process reuse the parent's exchanged credential
+        // instead of fetching another proof. With the advertised identity
+        // default there is no token, so provider authentication is used.
+        let identity = if token.is_none() {
+            provider
+                .map(|provider| {
+                    let agent_name = override_value(overrides.agent_name)
+                        .or_else(|| present("LIBREDEV_AGENT_NAME"));
+                    let google_service_account = present("LIBREDEV_AGENT_GOOGLE_SERVICE_ACCOUNT")
+                        .unwrap_or_else(|| "default".to_owned());
+                    if google_service_account.trim().is_empty() {
+                        return Err(ConfigError::InvalidIdentity(
+                            "LIBREDEV_AGENT_GOOGLE_SERVICE_ACCOUNT must not be empty".to_owned(),
+                        ));
+                    }
+                    let metadata_base_url = present("LIBREDEV_AGENT_METADATA_URL");
+                    if let Some(base) = &metadata_base_url {
+                        crate::identity::validate_metadata_base(base)
+                            .map_err(ConfigError::InvalidIdentity)?;
+                    }
+                    Ok(IdentityConfig {
+                        provider,
+                        agent_name,
+                        google_service_account,
+                        metadata_base_url,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let token = token.unwrap_or_default();
+        if provider.is_none() && token.is_empty() {
+            return Err(ConfigError::MissingToken);
         }
 
         // Workspace containers typically run the agent unprivileged, and an
@@ -208,6 +277,7 @@ impl AgentConfig {
         Ok(Self {
             url,
             token,
+            identity,
             state_dir,
             log_dir,
             spool_bytes,
@@ -236,6 +306,10 @@ impl AgentConfig {
 pub const RESERVED_CREDENTIAL_ENV_VARS: &[&str] = &[
     "LIBREDEV_AGENT_TOKEN",
     "LIBREDEV_AGENT_TOKEN_FILE",
+    "LIBREDEV_AGENT_AUTH",
+    "LIBREDEV_AGENT_NAME",
+    "LIBREDEV_AGENT_GOOGLE_SERVICE_ACCOUNT",
+    "LIBREDEV_AGENT_METADATA_URL",
     "LIBREDEV_AGENT_URL",
     "LIBREDEV_AGENT_ALLOW_INSECURE",
     "LIBREDEV_AGENT_MESH_KEY_FILE",
@@ -323,7 +397,16 @@ pub fn command_environment<S: std::hash::BuildHasher>(
         }
     }
 
-    env.insert("LIBREDEV_AGENT_TOKEN".to_owned(), cfg.token.clone());
+    if !cfg.token.is_empty() {
+        env.insert("LIBREDEV_AGENT_TOKEN".to_owned(), cfg.token.clone());
+    }
+    env.insert(
+        "LIBREDEV_AGENT_AUTH".to_owned(),
+        cfg.identity
+            .as_ref()
+            .map_or("token", |identity| identity.provider.as_str())
+            .to_owned(),
+    );
     env.insert("LIBREDEV_AGENT_URL".to_owned(), cfg.url.clone());
     env.insert(
         "LIBREDEV_AGENT_ALLOW_INSECURE".to_owned(),
@@ -538,6 +621,7 @@ mod tests {
         let cfg = AgentConfig {
             url: "https://cp.example".to_owned(),
             token: VALID_TOKEN.to_owned(),
+            identity: None,
             state_dir: PathBuf::from("/state"),
             log_dir: PathBuf::from("/state/logs"),
             spool_bytes: 1 << 20,
@@ -576,6 +660,84 @@ mod tests {
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/libredev-agent"));
         assert_eq!(cfg.log_dir, PathBuf::from("/var/lib/libredev-agent/logs"));
         assert_eq!(cfg.spool_bytes, 8 << 20);
+    }
+
+    #[test]
+    fn instance_identity_provider_selection_needs_no_bootstrap_token() {
+        for (raw, expected) in [
+            ("aws-instance-identity", InstanceIdentityProvider::Aws),
+            ("azure-instance-identity", InstanceIdentityProvider::Azure),
+            ("google-instance-identity", InstanceIdentityProvider::Google),
+        ] {
+            let cfg = AgentConfig::from_lookup(vars(&[
+                ("LIBREDEV_AGENT_URL", "https://cp.example"),
+                ("LIBREDEV_AGENT_AUTH", raw),
+                ("LIBREDEV_AGENT_NAME", "agent-a"),
+                ("LIBREDEV_AGENT_METADATA_URL", "http://127.0.0.1:8080"),
+            ]))
+            .unwrap_or_else(|error| panic!("{raw} must not require a token: {error}"));
+            assert_eq!(cfg.token, "");
+            let identity = cfg.identity.expect("identity config");
+            assert_eq!(identity.provider, expected);
+            assert_eq!(identity.agent_name.as_deref(), Some("agent-a"));
+            assert_eq!(
+                identity.metadata_base_url.as_deref(),
+                Some("http://127.0.0.1:8080")
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_override_rejects_non_imds_origins_at_config_time() {
+        let error = AgentConfig::from_lookup(vars(&[
+            ("LIBREDEV_AGENT_URL", "https://cp.example"),
+            ("LIBREDEV_AGENT_AUTH", "aws-instance-identity"),
+            ("LIBREDEV_AGENT_METADATA_URL", "http://example.com"),
+        ]))
+        .expect_err("metadata override must be restricted");
+        assert!(matches!(error, ConfigError::InvalidIdentity(_)));
+    }
+
+    #[test]
+    fn explicit_token_reuses_credential_instead_of_reentering_identity() {
+        let cfg = AgentConfig::from_lookup(vars(&[
+            ("LIBREDEV_AGENT_URL", "https://cp.example"),
+            ("LIBREDEV_AGENT_AUTH", "aws-instance-identity"),
+            ("LIBREDEV_AGENT_TOKEN", VALID_TOKEN),
+        ]))
+        .expect("explicit token takes precedence");
+        assert!(cfg.identity.is_none());
+        assert_eq!(cfg.token, VALID_TOKEN);
+    }
+
+    #[test]
+    fn auth_flag_and_agent_name_override_environment() {
+        let cfg = AgentConfig::from_lookup_with_overrides(
+            vars(&[
+                ("LIBREDEV_AGENT_URL", "https://cp.example"),
+                ("LIBREDEV_AGENT_AUTH", "token"),
+                ("LIBREDEV_AGENT_NAME", "env-agent"),
+            ]),
+            BootstrapOverrides {
+                auth: Some("azure-instance-identity".to_owned()),
+                agent_name: Some("flag-agent".to_owned()),
+                ..BootstrapOverrides::default()
+            },
+        )
+        .expect("identity flags");
+        let identity = cfg.identity.expect("identity config");
+        assert_eq!(identity.provider, InstanceIdentityProvider::Azure);
+        assert_eq!(identity.agent_name.as_deref(), Some("flag-agent"));
+    }
+
+    #[test]
+    fn invalid_auth_is_a_configuration_error_not_a_missing_token_error() {
+        let error = AgentConfig::from_lookup(vars(&[
+            ("LIBREDEV_AGENT_URL", "https://cp.example"),
+            ("LIBREDEV_AGENT_AUTH", "instance-id"),
+        ]))
+        .expect_err("generic instance-id cannot select a proof");
+        assert!(matches!(error, ConfigError::InvalidAuth(_)));
     }
 
     #[test]
@@ -781,6 +943,7 @@ mod tests {
         let cfg = AgentConfig {
             url: "https://cp.example".to_owned(),
             token: VALID_TOKEN.to_owned(),
+            identity: None,
             state_dir: PathBuf::from("/state"),
             log_dir: PathBuf::from("/state/logs"),
             spool_bytes: 1 << 20,

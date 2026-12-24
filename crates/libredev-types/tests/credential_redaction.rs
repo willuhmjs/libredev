@@ -5,8 +5,10 @@ use libredev_types::auth::{
     BootstrapRequest, BootstrapResponse, CreateTokenResponse, DeviceFlow, LoginRequest,
     LoginResponse, MfaEnrollment, RecoveryCodes, VerifyCode,
 };
+use libredev_types::builds::{CreateBuildRequest, Transition};
 use libredev_types::jobs::ExternalAgentCredentials;
 use libredev_types::provisioners::{CreatedProvisionerKey, ProvisionerKey, ProvisionerToken};
+use libredev_types::templates::BuildParameter;
 use libredev_types::users::{UserRole, UserStatus, UserView};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -168,8 +170,126 @@ fn external_agent_command_and_token_are_both_redacted() {
     assert_wire_and_redacted(
         &ExternalAgentCredentials {
             command: format!("agent install --token {TOKEN}"),
-            agent_token: TOKEN.to_owned(),
+            agent_token: Some(TOKEN.to_owned()),
+            identity_provider: None,
         },
         &[TOKEN, "agent install --token"],
+    );
+}
+
+#[test]
+fn external_agent_identity_answer_omits_the_token_key_and_stays_redacted() {
+    const COMMAND: &str = "agent install --identity-provider aws-instance-identity";
+    let identity = ExternalAgentCredentials {
+        command: COMMAND.to_owned(),
+        agent_token: None,
+        identity_provider: Some("aws-instance-identity".to_owned()),
+    };
+    // Wire contract: the identity answer is exactly {command, identity_provider};
+    // an absent agent_token must not appear even as null.
+    let wire = serde_json::to_value(&identity).expect("serialize identity answer");
+    let keys: Vec<&str> = wire
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["command", "identity_provider"]);
+    // The legacy answer is exactly {command, agent_token}: no identity key.
+    let legacy = serde_json::to_value(ExternalAgentCredentials {
+        command: "agent install --token ldv_ag_marker".to_owned(),
+        agent_token: Some("ldv_ag_marker".to_owned()),
+        identity_provider: None,
+    })
+    .expect("serialize legacy answer");
+    let keys: Vec<&str> = legacy
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["agent_token", "command"]);
+    // Decoding each shape leaves the other credential field absent (`default`).
+    let decoded: ExternalAgentCredentials =
+        serde_json::from_value(serde_json::json!({"command": COMMAND})).expect("decode");
+    assert_eq!(decoded.agent_token, None);
+    assert_eq!(decoded.identity_provider, None);
+    // Debug keeps command/token redaction on both shapes.
+    let debug = format!("{identity:?}");
+    assert!(debug.contains("<redacted>"), "missing redaction: {debug}");
+    assert!(!debug.contains(COMMAND), "Debug leaked the command: {debug}");
+}
+
+#[test]
+fn build_overrides_are_wire_compatible_but_redacted_in_debug() {
+    const RICH: &str = "rich-override-marker";
+    const CLASSIC: &str = "classic-override-marker";
+    const SECRET: &str = "build-secret-marker";
+    assert_wire_and_redacted(
+        &BuildParameter {
+            name: "token".to_owned(),
+            value: RICH.to_owned(),
+        },
+        &[RICH],
+    );
+    assert_wire_and_redacted(
+        &CreateBuildRequest {
+            transition: Transition::Start,
+            template_version_id: None,
+            rich_parameter_values: vec![BuildParameter {
+                name: "token".to_owned(),
+                value: RICH.to_owned(),
+            }],
+            variable_values: Some(std::collections::BTreeMap::from([(
+                "classic_token".to_owned(),
+                CLASSIC.to_owned(),
+            )])),
+            preset_id: None,
+            dry_run: false,
+            state: None,
+            orphan: false,
+            secrets: vec![libredev_types::builds::WorkspaceSecretInput {
+                name: "TOKEN".to_owned(),
+                value: Some(SECRET.to_owned()),
+                env_name: "TOKEN".to_owned(),
+                file_path: String::new(),
+                ephemeral: false,
+            }],
+        },
+        &[RICH, CLASSIC, SECRET],
+    );
+}
+
+#[test]
+fn secret_input_debug_and_wire_roundtrip_keep_value_write_only() {
+    const SECRET: &str = "workspace-secret-marker";
+    let input = libredev_types::builds::WorkspaceSecretInput {
+        name: "TOKEN".to_owned(),
+        value: Some(SECRET.to_owned()),
+        env_name: "TOKEN".to_owned(),
+        file_path: String::new(),
+        ephemeral: true,
+    };
+    let wire = serde_json::to_string(&input).expect("serialize");
+    assert!(wire.contains(SECRET), "value must ride the request wire");
+    let decoded: libredev_types::builds::WorkspaceSecretInput =
+        serde_json::from_str(&wire).expect("deserialize");
+    assert_eq!(decoded, input);
+    assert!(
+        !format!("{input:?}").contains(SECRET),
+        "Debug leaked the value"
+    );
+
+    // A null (or omitted) value decodes as a removal, and the compact
+    // shape omits empty targets.
+    let removal: libredev_types::builds::WorkspaceSecretInput =
+        serde_json::from_str(r#"{"name":"TOKEN","value":null}"#).expect("removal decodes");
+    assert!(removal.is_removal());
+    let omitted: libredev_types::builds::WorkspaceSecretInput =
+        serde_json::from_str(r#"{"name":"TOKEN","value":""}"#).expect("empty set decodes");
+    assert!(!omitted.is_removal());
+    assert_eq!(
+        serde_json::to_string(&omitted).expect("serialize"),
+        r#"{"name":"TOKEN","value":""}"#
     );
 }

@@ -17,10 +17,11 @@
 //!
 //! Semantics pinned here follow the implementation in `real_ip.rs`, not its
 //! prose:
-//! * `Forwarded`/`X-Forwarded-For` is consulted only when the TCP peer is
-//!   inside `deployment.trusted_proxies` (empty by default: always the
-//!   socket address).
-//! * `forwarded_client_ip` walks the chain RIGHT TO LEFT and takes the
+//! * Allowlisted forwarding headers are consulted only when the TCP peer is
+//!   inside `deployment.trusted_proxies` (empty by default: always the socket
+//!   address). An empty header allowlist retains the `Forwarded`, then
+//!   `X-Forwarded-For` compatibility order.
+//! * `ProxyTrust` walks the chain RIGHT TO LEFT and takes the
 //!   first entry that is not itself a trusted proxy (reference parity, chi
 //!   `RealIP`); an all-trusted chain resolves to its leftmost entry and
 //!   oversized headers (>8 KiB) are ignored (FINDING(REALIP-ALGO) fixed).
@@ -30,7 +31,6 @@
 //!   apps egress in `apps::serve` rebuilds it for workloads), so it must not
 //!   change resolution.
 
-use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -50,11 +50,25 @@ use tower::ServiceExt;
 /// deliberately tiny global budget (2/min) so key resolution is observable
 /// in a handful of requests.
 fn app(trusted: &[&str], rate_limit_per_minute: u32) -> Router {
+    app_with_headers(trusted, &[], rate_limit_per_minute)
+}
+
+/// Committed router with an explicit proxy header allowlist. An empty list
+/// exercises the compatibility default through the real configuration path.
+fn app_with_headers(
+    trusted: &[&str],
+    header_names: &[&str],
+    rate_limit_per_minute: u32,
+) -> Router {
     let mut config = libredev_config::Deployment::default();
     for entry in trusted {
         let network = entry.parse().expect("test CIDR must parse");
         config.trusted_proxies.push(network);
     }
+    config.proxy_trusted_headers = header_names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     let state = AppState::with_options(
         config,
         ServerOptions {
@@ -363,71 +377,127 @@ async fn forwarded_header_takes_precedence_and_obfuscated_values_defer_to_xff() 
 }
 
 #[tokio::test]
-async fn oversized_xff_chains_are_not_capped_by_the_middleware() {
-    // The middleware itself imposes no length or entry-count cap: resolution
-    // stays the leftmost-entry rule however long the chain is. The byte
-    // guard lives at the serving transport (hyper's header limit); a oneshot
-    // request bypasses it on purpose here, to pin what this layer alone does
-    // (and does not) defend.
-    let mut chain = String::from("203.0.113.7");
-    for i in 0..2048 {
-        let _ = write!(chain, ", 198.51.10{}.{}", i / 256, i % 256);
-    }
+async fn oversized_forwarded_values_use_the_socket_peer_bucket() {
+    // The resolver retains its 8 KiB per-value bound even when a oneshot
+    // request bypasses the serving transport's own header limit.
+    let huge = "a".repeat(128 * 1024);
     let app = app(&["127.0.0.0/8"], 2);
+    for _ in 0..2 {
+        assert_eq!(
+            probe(
+                &app,
+                "/healthz",
+                Some("127.0.0.1"),
+                &[("x-forwarded-for", huge.as_str())]
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    // Both oversized values were keyed as 127.0.0.1, not as an address from
+    // the payload. A request without the header therefore exhausts that same
+    // peer bucket on the next call.
     assert_eq!(
-        probe(
-            &app,
-            "/healthz",
-            Some("127.0.0.1"),
-            &[("x-forwarded-for", chain.as_str())]
-        )
-        .await
-        .status(),
+        probe(&app, "/healthz", Some("127.0.0.1"), &[])
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // A different peer has an independent bucket, and a bounded valid chain
+    // still resolves normally on that peer.
+    let chain = [("x-forwarded-for", "203.0.113.7, 198.51.100.9")];
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.2"), &chain)
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
         probe(
             &app,
             "/healthz",
-            Some("127.0.0.1"),
-            &[("x-forwarded-for", chain.as_str())]
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        probe(
-            &app,
-            "/healthz",
-            Some("127.0.0.1"),
-            &[("x-forwarded-for", chain.as_str())]
+            Some("127.0.0.2"),
+            &[("x-forwarded-for", "198.51.100.9")]
         )
         .await
         .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
-    // Only the leftmost entry was ever consumed, even from a 2049-entry
-    // chain: an address deeper in the same chain still has its budget.
+}
+
+#[tokio::test]
+async fn allowlist_supports_single_value_headers_and_ignores_unlisted_chains() {
+    let app = app_with_headers(&["127.0.0.0/8"], &["X-Real-IP"], 1);
+
+    // With no allowed header, both standard headers are ignored and the
+    // trusted socket peer supplies the bucket.
+    let unlisted = [
+        ("forwarded", "for=198.51.100.9"),
+        ("x-forwarded-for", "192.0.2.9"),
+    ];
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &unlisted)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &unlisted)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // X-Real-IP is a single-value source and has its own independent bucket.
+    let allowed = [("x-real-ip", "203.0.113.7")];
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &allowed)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &allowed)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
+async fn configured_header_order_and_normalization_drive_the_bucket() {
+    let app = app_with_headers(
+        &["127.0.0.0/8"],
+        &[" X-Forwarded-For ", "FORWARDED"],
+        1,
+    );
+    let both = [
+        ("forwarded", "for=198.51.100.9"),
+        ("x-forwarded-for", "203.0.113.7"),
+    ];
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &both)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        probe(&app, "/healthz", Some("127.0.0.1"), &both)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // XFF won because it was first in the normalized allowlist. Forwarded's
+    // address is still fresh, while the XFF address shares the spent bucket.
     assert_eq!(
         probe(
             &app,
             "/healthz",
             Some("127.0.0.1"),
-            &[("x-forwarded-for", "198.51.107.255")]
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    // A single oversized garbage value resolves to the peer without panicking.
-    let huge = "a".repeat(128 * 1024);
-    assert_eq!(
-        probe(
-            &app,
-            "/healthz",
-            Some("127.0.0.2"),
-            &[("x-forwarded-for", huge.as_str())]
+            &[("forwarded", "for=198.51.100.9")]
         )
         .await
         .status(),
@@ -437,17 +507,11 @@ async fn oversized_xff_chains_are_not_capped_by_the_middleware() {
         probe(
             &app,
             "/healthz",
-            Some("127.0.0.2"),
-            &[("x-forwarded-for", huge.as_str())]
+            Some("127.0.0.1"),
+            &[("x-forwarded-for", "203.0.113.7")]
         )
         .await
         .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        probe(&app, "/healthz", Some("127.0.0.2"), &[])
-            .await
-            .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
 }

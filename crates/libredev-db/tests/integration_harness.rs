@@ -3,8 +3,9 @@
 //! Unlike `migrations.rs` (which also uses explicit inline fixtures for
 //! isolated runner behavior), these tests require and apply the real migration
 //! files through the shared [`libredev_db::testutil`] harness:
-//! key tables and provisionerd columns exist, the files key includes its kind,
-//! the 0004 inventory reconcile holds, the 0006 blobs rename landed, the 0008
+//! key tables and provisionerd columns exist, the files id key and creator-scoped
+//! content key reflect the reserved 0030 migration, the 0004 inventory reconcile
+//! holds, the 0006 blobs rename landed, the 0008
 //! durable-auth `api_keys` shape (`pat` vocabulary, auth columns, soft revoke)
 //! holds, the 0011 quota unit contract marks every duration column, and the
 //! `uuidv7()` function from `0001` mints RFC 9562 version-7 identifiers.
@@ -135,10 +136,7 @@ async fn assert_provisionerd_schema(pool: &sqlx::PgPool) {
     .fetch_all(pool)
     .await
     .unwrap();
-    assert_eq!(
-        files_primary_key,
-        vec!["hash".to_string(), "kind".to_string()]
-    );
+    assert_eq!(files_primary_key, vec!["id".to_string()]);
 
     let indexes: BTreeSet<String> = sqlx::query_scalar(
         "SELECT indexname FROM pg_indexes
@@ -380,9 +378,9 @@ async fn reconcile_migration_closes_spec_inventory_gaps() {
     fresh.destroy().await.unwrap();
 }
 
-/// Pins the inventory 36 D2 rename: the store table is `files` with the
-/// documented (hash, kind) key, the dead 0002 duplicate shape is gone, and no
-/// `blobs`-named table or primary key index remains.
+/// Pins the inventory 36 D2 rename: the store table is `files`, its content
+/// key is creator-scoped by the reserved 0030 migration, the dead 0002 duplicate
+/// shape is gone, and no `blobs`-named table or primary key index remains.
 #[tokio::test]
 async fn blobs_table_renamed_to_files_keeping_the_hash_kind_key() {
     let migrations = real_migrations();
@@ -662,11 +660,9 @@ async fn assert_vault_owner_scoped_uniques(pool: &sqlx::PgPool) {
     );
 }
 
-/// Pins the C04 quota unit contract (0011): every unit CHECK is present,
-/// every contract column declares milliseconds in its comment, the widths
-/// match the mapping's recorded exception (`daily_cost_ms` stays integer
-/// until the enforcement lane widens it), and no credit-flavored column
-/// survives anywhere in the public schema.
+/// Pins the versioned quota unit contracts (0011 and 0018): legacy unit
+/// CHECKs/comments remain intact, and generic credit columns are additive and
+/// explicitly separate from deprecated uptime milliseconds.
 #[tokio::test]
 async fn quota_contract_migration_marks_unit_columns() {
     let migrations = real_migrations();
@@ -751,16 +747,37 @@ async fn quota_contract_migration_marks_unit_columns() {
         );
     }
 
-    let credit_columns: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM information_schema.columns
-         WHERE table_schema = 'public' AND column_name ILIKE '%credit%'",
+    let credit_columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT table_name, column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND column_name ILIKE '%credit%'
+         ORDER BY table_name, column_name",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(
-        credit_columns, 0,
-        "no column may keep the retired credits vocabulary"
+        credit_columns,
+        vec![
+            ("groups".to_owned(), "quota_allowance_credits".to_owned()),
+            ("quota_policies".to_owned(), "allowance_credits".to_owned()),
+            (
+                "workspace_builds".to_owned(),
+                "daily_cost_credits".to_owned()
+            ),
+            (
+                "workspace_builds".to_owned(),
+                "quota_consumed_credits".to_owned()
+            ),
+            (
+                "workspace_builds".to_owned(),
+                "reserved_cost_credits".to_owned()
+            ),
+            (
+                "workspace_resources".to_owned(),
+                "daily_cost_credits".to_owned()
+            ),
+        ],
+        "credit schema v2 must be additive and explicit about each ledger field"
     );
 
     fresh.destroy().await.unwrap();

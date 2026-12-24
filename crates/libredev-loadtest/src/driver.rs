@@ -4,7 +4,9 @@
 //! R5.3 realtime lane from the scenario logic:
 //!
 //! - [`LoadDriver`] covers the stable surface: health, workspace lifecycle,
-//!   SSE streams per spec 21 s.2.2, Prometheus telemetry, and chaos hooks.
+//!   SSE streams over the router-mounted paths (see
+//!   `reports/loadtest-log-follower-contract.md`), Prometheus telemetry, and
+//!   chaos hooks.
 //! - [`AgentControl`] covers the F1 agent control plane (spec 07
 //!   `/api/v1/agent/*` with the build-scoped `ldv_ag_` token) and the
 //!   transition driver. `as_agent_control()` returns `None` when the live
@@ -18,6 +20,7 @@ use crate::config::{ChaosConfig, TargetConfig};
 use crate::setup::ResourceRef;
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -47,6 +50,11 @@ pub type DriverResult<T> = Result<T, DriverError>;
 pub struct WorkspaceHandle {
     pub id: String,
     pub name: String,
+    /// Id of the build the create response carried, when it carried one.
+    /// Build-log followers must key on this: the mounted log route is
+    /// `/builds/{buildId}/logs` and the server resolves the build's job
+    /// itself — job ids are not a route input.
+    pub build_id: Option<String>,
 }
 
 /// An agent visible under a workspace build.
@@ -63,15 +71,29 @@ pub struct ConnectionHandle {
     pub agent_id: String,
 }
 
-/// Which spec 21 s.2.2 SSE stream to follow.
+/// Which SSE stream to follow. Paths are the router-mounted shapes pinned
+/// by `reports/loadtest-log-follower-contract.md`; the fake driver,
+/// `RestDriver`, and the contract tests must all agree on them. The legacy
+/// spec-21 guesses `/jobs/{id}/logs` and `/agents/{id}/logs` are NOT
+/// mounted and must never be requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
-    /// `/api/v1/jobs/{id}/logs` (resume by offset).
-    JobLogs,
-    /// `/api/v1/agents/{id}/logs` (resume by offset).
+    /// `/api/v1/builds/{buildId}/logs` (SSE by default; `Last-Event-ID`
+    /// resumes strictly after the row id). `resource_id` is a build id —
+    /// the route resolves the build's provisioner job server-side.
+    BuildLogs,
+    /// `/api/v1/agents/{agentId}/startup-logs?follow=true` (`Last-Event-ID`
+    /// resumes strictly after the row id). `resource_id` is an agent id.
     AgentLogs,
     /// `/api/v1/workspaces/{id}/events` (resume by cursor).
     WorkspaceEvents,
+    /// `/api/v1/admin/fleet-build-updates` (LibreDev fleet lane; resume
+    /// by the delivered build id, replays strictly after it). No
+    /// resource id: the stream is deployment-wide, `resource_id` is
+    /// ignored. Requires site-scope workspace read; a deployment-read
+    /// credential must be configured or `open_stream` fails with the
+    /// 403 — an honest subscription refusal, never a fake follower.
+    FleetBuildUpdates,
     /// `/api/v1/notifications/stream` (deferred product; unsupported).
     Notifications,
 }
@@ -80,10 +102,26 @@ impl StreamKind {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::JobLogs => "job_logs",
+            Self::BuildLogs => "build_logs",
             Self::AgentLogs => "agent_logs",
             Self::WorkspaceEvents => "workspace_events",
+            Self::FleetBuildUpdates => "fleet_build_updates",
             Self::Notifications => "notifications",
+        }
+    }
+
+    /// Path (relative to `/api/v1`) this kind follows, or `None` for the
+    /// deferred notification product. This is the single source of truth for
+    /// request construction; contract tests pin it against the server
+    /// router's mounted surface.
+    #[must_use]
+    pub fn request_path(self, resource_id: &str) -> Option<String> {
+        match self {
+            Self::BuildLogs => Some(format!("/builds/{resource_id}/logs")),
+            Self::AgentLogs => Some(format!("/agents/{resource_id}/startup-logs?follow=true")),
+            Self::WorkspaceEvents => Some(format!("/workspaces/{resource_id}/events")),
+            Self::FleetBuildUpdates => Some("/admin/fleet-build-updates".to_owned()),
+            Self::Notifications => None,
         }
     }
 }
@@ -91,13 +129,19 @@ impl StreamKind {
 /// One SSE event delivered by a followed stream.
 #[derive(Debug, Clone)]
 pub struct StreamEvent {
-    /// SSE `id:` field (a monotonic cursor for resumable streams).
+    /// SSE `id:` field. On the log routes this is the database row id: a
+    /// monotonically increasing resume cursor, deliberately NOT a byte
+    /// offset (ids skip whenever any other row in the shared table commits).
     pub id: Option<String>,
     /// SSE `event:` field; `Some("resync")` marks a server Dropped signal.
     pub event: Option<String>,
     pub payload: Vec<u8>,
     /// Server emit timestamp (unix seconds) when the payload carries one.
     pub emitted_at: Option<f64>,
+    /// Per-source payload sequence when the route's payload exposes one.
+    /// Row ids resume; only a per-source sequence (or a known fixture) can
+    /// prove payload completeness independently of id arithmetic.
+    pub seq: Option<u64>,
 }
 
 /// Live SSE follower; drop the handle to cancel the follow task.
@@ -144,7 +188,13 @@ pub trait LoadDriver: Send + Sync {
     ) -> DriverResult<(Vec<AgentHandle>, f64)>;
 
     /// Open an SSE stream, optionally resuming after `last_event_id`
-    /// (spec 21 s.2.2 `Last-Event-ID`).
+    /// (the routes' `Last-Event-ID` row-id cursor).
+    ///
+    /// Contract: `Ok` is returned only after the target's response head
+    /// arrived and validated as `2xx` + `text/event-stream`. A driver that
+    /// answers `Ok` before validating the response lets scenarios count a
+    /// rejected request (a 404 on an unmounted path, a 401, even a JSON
+    /// page answered where SSE was required) as a connected follower.
     async fn open_stream(
         &self,
         kind: StreamKind,
@@ -341,6 +391,14 @@ fn frame_emitted_at(data: &str) -> Option<f64> {
     None
 }
 
+/// Extract the per-source payload sequence (`seq`) from an event payload
+/// when the stream exposes one. This is what payload-completeness checks
+/// consume; row-id cursors say nothing about lost payloads.
+fn frame_seq(data: &str) -> Option<u64> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    value.get("seq").and_then(serde_json::Value::as_u64)
+}
+
 // ---------------------------------------------------------------------------
 // FakeDriver: in-memory double for unit tests and dry-runs
 // ---------------------------------------------------------------------------
@@ -355,7 +413,18 @@ pub struct FakeOptions {
     pub telemetry: bool,
     pub chaos: bool,
     pub fail_create: bool,
+    /// Payload loss: the row that would carry per-source sequence `4` is
+    /// never committed on any log source, so payload continuity breaks
+    /// while row-id cursor continuity stays clean (row ids skip anyway).
     pub emit_gap: bool,
+    /// At-least-once duplication: a stream opened with a resume cursor
+    /// re-delivers the row AT the cursor once, which every cursor check
+    /// (resume, monotonicity, duplicates) must catch.
+    pub emit_duplicate: bool,
+    /// Unmounted-route simulation: every `open_stream` fails with an
+    /// HTTP 404 before a handle exists, so no follower may count as
+    /// connected.
+    pub stream_http_fail: bool,
     pub emit_resync: bool,
     pub disconnect_detection_s: f64,
     pub rehome_s: f64,
@@ -382,6 +451,8 @@ impl Default for FakeOptions {
             chaos: true,
             fail_create: false,
             emit_gap: false,
+            emit_duplicate: false,
+            stream_http_fail: false,
             emit_resync: false,
             disconnect_detection_s: 1.0,
             rehome_s: 1.0,
@@ -402,6 +473,172 @@ struct FakeState {
     kill_generation: AtomicU64,
     publish_calls: AtomicU64,
     rollup_started: std::time::Instant,
+    /// In-memory analogues of the server log tables, keyed
+    /// `"<kind>:<resource_id>"`; streams opened against one resource share
+    /// the same rows, so followers cannot pass by reading private streams.
+    sources: std::sync::Mutex<HashMap<String, Arc<FakeLogSource>>>,
+}
+
+impl FakeState {
+    fn log_source(&self, key: &str) -> Arc<FakeLogSource> {
+        let mut sources = self
+            .sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = sources.get(key) {
+            return Arc::clone(existing);
+        }
+        let source = Arc::new(FakeLogSource::default());
+        sources.insert(key.to_owned(), Arc::clone(&source));
+        source
+    }
+}
+
+/// One committed row of a [`FakeLogSource`]: a database row id (resume
+/// cursor only), the per-source payload sequence the completeness checks
+/// consume, and the JSON payload itself.
+#[derive(Debug, Clone)]
+struct FakeRow {
+    id: u64,
+    seq: u64,
+    created_at: f64,
+    payload: Vec<u8>,
+}
+
+/// Shared row stream for one `(kind, resource_id)` pair. Row ids mimic a
+/// real table sequence: they only ever increase and are never consecutive
+/// for a single source, because other sources' inserts consume ids
+/// (`fake_row_step`), exactly like `workspace_agent_logs` and
+/// `provisioner_job_logs` on the server.
+#[derive(Debug)]
+struct FakeLogSource {
+    state: std::sync::Mutex<FakeLogSourceState>,
+    /// Bumped once per committed row; followers park on it (a `watch`
+    /// keeps the newest value, so a wake can never be lost).
+    version: tokio::sync::watch::Sender<u64>,
+    producer_running: AtomicU64,
+}
+
+impl Default for FakeLogSource {
+    fn default() -> Self {
+        let (version, _) = tokio::sync::watch::channel(0_u64);
+        Self {
+            state: std::sync::Mutex::new(FakeLogSourceState::default()),
+            version,
+            producer_running: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FakeLogSourceState {
+    rows: VecDeque<FakeRow>,
+    /// Next id the sequence hands out. Starts well off zero and only ever
+    /// advances by [`fake_row_step`].
+    next_row_id: u64,
+    next_seq: u64,
+    /// Live followers; the producer commits rows while at least one stream
+    /// watches this source.
+    followers: usize,
+}
+
+impl Default for FakeLogSourceState {
+    fn default() -> Self {
+        Self {
+            rows: VecDeque::new(),
+            next_row_id: 1_000,
+            next_seq: 1,
+            followers: 0,
+        }
+    }
+}
+
+/// Id step for one committed row: 3..=13, deterministic (no RNG), and
+/// never 1 — a real per-table sequence hands out ids to every writer, so
+/// consecutive per-source ids are the anomaly, not the rule.
+const fn fake_row_step(seq: u64) -> u64 {
+    3 + (seq % 11)
+}
+
+/// Cap on retained fake rows so long dry-runs stay bounded; resume from a
+/// pruned cursor just replays from the oldest live row.
+const FAKE_LOG_RETENTION: usize = 100_000;
+
+/// Kind-appropriate JSON payload: mirrors the product wire shapes
+/// (`AgentLog`, `JobLog`, workspace event frames) plus the fake's exposed
+/// per-source `seq` that payload-continuity checks consume.
+fn fake_row_payload(kind: StreamKind, resource_id: &str, row_id: u64, seq: u64) -> Vec<u8> {
+    let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let payload = match kind {
+        StreamKind::AgentLogs => serde_json::json!({
+            "id": row_id,
+            "created_at": created_at,
+            "level": "info",
+            "output": format!("startup line {seq} for {resource_id}"),
+            "source_id": "00000000-0000-0000-0000-000000000000",
+            "seq": seq,
+        }),
+        StreamKind::BuildLogs => serde_json::json!({
+            "id": row_id,
+            "created_at": created_at,
+            "source": "provisioner",
+            "level": "info",
+            "stage": "apply",
+            "output": format!("build step {seq} for {resource_id}"),
+            "seq": seq,
+        }),
+        StreamKind::WorkspaceEvents => serde_json::json!({
+            "id": row_id,
+            "created_at": created_at,
+            "kind": "workspace_updated",
+            "workspace_id": resource_id,
+            "seq": seq,
+        }),
+        // The fleet lane's fake double mirrors the real frame shape
+        // (build-view facts + per-source `seq`), so the consumer's field
+        // validation is exercised against the same contract.
+        StreamKind::FleetBuildUpdates => {
+            let next_row = row_id + 1;
+            serde_json::json!({
+                "id": format!("00000000-0000-7000-8000-{row_id:012x}"),
+                "workspace_id": format!("00000000-0000-7000-8000-{seq:012x}"),
+                "workspace_name": format!("ws-{resource_id}"),
+                "build_number": seq,
+                "transition": "start",
+                "reason": "initiator",
+                "job": {
+                    "id": format!("00000000-0000-7000-8000-{next_row:012x}"),
+                    "status": "running",
+                    "created_at": created_at.as_str(),
+                },
+                "status": "running",
+                "created_at": created_at.as_str(),
+                "updated_at": created_at.as_str(),
+                "seq": seq,
+            })
+        }
+        StreamKind::Notifications => serde_json::json!({
+            "id": row_id,
+            "created_at": created_at,
+            "seq": seq,
+        }),
+    };
+    payload.to_string().into_bytes()
+}
+
+/// Drops one follower registration when its pump task ends.
+struct FollowGuard {
+    source: Arc<FakeLogSource>,
+}
+
+impl Drop for FollowGuard {
+    fn drop(&mut self) {
+        self.source
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .followers -= 1;
+    }
 }
 
 /// In-memory [`LoadDriver`]/[`AgentControl`] double. No sockets are ever
@@ -428,6 +665,7 @@ impl FakeDriver {
                 kill_generation: AtomicU64::new(0),
                 publish_calls: AtomicU64::new(0),
                 rollup_started: std::time::Instant::now(),
+                sources: HashMap::new(),
             }),
         }
     }
@@ -451,6 +689,9 @@ impl LoadDriver for FakeDriver {
         Ok(WorkspaceHandle {
             id: format!("fake-ws-{seq}"),
             name: name.to_owned(),
+            // The create response carries the initial build; log followers
+            // key the mounted `/builds/{buildId}/logs` route on it.
+            build_id: Some(format!("fake-ws-{seq}-build")),
         })
     }
 
@@ -480,23 +721,143 @@ impl LoadDriver for FakeDriver {
         resource_id: &str,
         resume: Option<&str>,
     ) -> DriverResult<StreamHandle> {
-        if kind == StreamKind::Notifications {
-            return Err(DriverError::Unsupported(
-                "notification stream product is deferred (C14)".to_owned(),
-            ));
+        let path = kind.request_path(resource_id).ok_or_else(|| {
+            DriverError::Unsupported("notification stream product is deferred (C14)".to_owned())
+        })?;
+        if self.opts.stream_http_fail {
+            // Unmounted-route simulation: the response head answers 404
+            // before any stream exists, so `open_stream` fails and no
+            // caller may count a connected follower.
+            return Err(DriverError::Api(format!("stream {path}: HTTP 404 Not Found")));
         }
+        let source = self.state.log_source(&format!("{}:{resource_id}", kind.as_str()));
+        let cursor = resume
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        // Subscribe before registering the follower; the watch keeps the
+        // newest version, so no committed row can slip between the two.
+        let mut version_rx = source.version.subscribe();
+        source
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .followers += 1;
         let (tx, rx) = mpsc::unbounded_channel();
         let state = Arc::clone(&self.state);
         let gap = self.opts.emit_gap;
         let resync = self.opts.emit_resync;
+        let duplicate_on_resume = self.opts.emit_duplicate && resume.is_some();
         // Streams carry the kill generation they were opened under; a
         // later chaos kill drops them (reopened streams resume exactly).
         let opened_generation = self.state.kill_generation.load(Ordering::SeqCst);
-        let mut next_id = resume
-            .and_then(|value| value.parse::<u64>().ok())
-            .map_or(0, |last| last + 8);
+
+        // One producer per source commits rows while any follower watches.
+        if source
+            .producer_running
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let producer = Arc::clone(&source);
+            let producer_resource = resource_id.to_owned();
+            tokio::spawn(async move {
+                loop {
+                    let idle = {
+                        let mut log = producer
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if log.followers == 0 {
+                            true
+                        } else {
+                            let mut seq = log.next_seq;
+                            // Payload loss simulation: the row that would
+                            // carry sequence 4 never commits. Row ids still
+                            // advance (the sequence is burned), exactly like
+                            // a rolled-back insert on the real table.
+                            if gap && seq == 4 {
+                                seq += 1;
+                            }
+                            log.next_seq = seq + 1;
+                            log.next_row_id += fake_row_step(seq);
+                            let row_id = log.next_row_id;
+                            let created_at =
+                                chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+                            let payload =
+                                fake_row_payload(kind, &producer_resource, row_id, seq);
+                            log.rows.push_back(FakeRow {
+                                id: row_id,
+                                seq,
+                                created_at,
+                                payload,
+                            });
+                            if log.rows.len() > FAKE_LOG_RETENTION {
+                                log.rows.pop_front();
+                            }
+                            let _ = producer.version.send(seq);
+                            false
+                        }
+                    };
+                    if idle {
+                        producer.producer_running.store(0, Ordering::SeqCst);
+                        // A follower may have registered while the flag
+                        // cleared; re-check and re-claim if so.
+                        let still_idle = producer
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .followers
+                            == 0;
+                        if still_idle {
+                            return;
+                        }
+                        if producer
+                            .producer_running
+                            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            });
+        }
+
         tokio::spawn(async move {
-            let mut emitted = 0u64;
+            // Unregisters this follower when the pump ends on any path.
+            let _guard = FollowGuard {
+                source: Arc::clone(&source),
+            };
+            let mut row_cursor = cursor;
+            let mut delivered = 0u64;
+            // At-least-once simulation: after a resume, re-deliver the row
+            // AT the cursor once before continuing past it. Every cursor
+            // check (resume strictly-after, monotonicity, duplicates) has
+            // to flag this; byte arithmetic could not even see it.
+            if duplicate_on_resume {
+                let replay = source
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|row| row.id == cursor)
+                    .cloned();
+                if let Some(row) = replay
+                    && tx
+                        .send(Ok(StreamEvent {
+                            id: Some(row.id.to_string()),
+                            event: None,
+                            payload: row.payload,
+                            emitted_at: Some(row.created_at),
+                            seq: Some(row.seq),
+                        }))
+                        .is_err()
+                {
+                    return;
+                }
+            }
             loop {
                 if tx.is_closed() {
                     return;
@@ -507,29 +868,48 @@ impl LoadDriver for FakeDriver {
                     )));
                     return;
                 }
-                if gap && emitted == 2 {
-                    next_id += 100;
+                let batch: Vec<FakeRow> = {
+                    let log = source
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    log.rows.iter().filter(|row| row.id > row_cursor).cloned().collect()
+                };
+                for row in batch {
+                    if resync && delivered == 1 {
+                        // A Dropped signal carries no row id: it is a
+                        // control frame, never continuity evidence.
+                        if tx
+                            .send(Ok(StreamEvent {
+                                id: None,
+                                event: Some("resync".to_owned()),
+                                payload: br#"{"reason":"backend"}"#.to_vec(),
+                                emitted_at: None,
+                                seq: None,
+                            }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    row_cursor = row.id;
+                    delivered += 1;
+                    let event = StreamEvent {
+                        id: Some(row.id.to_string()),
+                        event: None,
+                        payload: row.payload,
+                        emitted_at: Some(row.created_at),
+                        seq: Some(row.seq),
+                    };
+                    if tx.send(Ok(event)).is_err() {
+                        return;
+                    }
                 }
-                let frame_event = if resync && emitted == 1 {
-                    Some("resync".to_owned())
-                } else {
-                    None
-                };
-                let event = StreamEvent {
-                    id: Some(next_id.to_string()),
-                    event: frame_event,
-                    payload: vec![b'x'; 8],
-                    emitted_at: None,
-                };
-                next_id += 8;
-                emitted += 1;
-                if tx.send(Ok(event)).is_err() {
+                if version_rx.changed().await.is_err() {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
             }
         });
-        let _ = resource_id;
         Ok(StreamHandle { rx })
     }
 
@@ -774,14 +1154,22 @@ impl LoadDriver for RestDriver {
                 template_version_id: None,
                 preset_id: None,
                 parameters: Vec::new(),
+                variable_values: None,
                 autostart_schedule: None,
                 ttl_ms: None,
+                secrets: Vec::new(),
             })
             .await
             .map_err(|err| DriverError::Api(err.to_string()))?;
         Ok(WorkspaceHandle {
             id: workspace.id.to_string(),
             name: workspace.name,
+            // Keep the build id: the mounted log route is
+            // `/builds/{buildId}/logs`, and job ids are never a route input.
+            build_id: workspace
+                .latest_build
+                .as_ref()
+                .map(|build| build.id.to_string()),
         })
     }
 
@@ -812,10 +1200,10 @@ impl LoadDriver for RestDriver {
                 .workspace(id)
                 .await
                 .map_err(|err| DriverError::Api(err.to_string()))?;
-            let agents: Vec<AgentHandle> = workspace
-                .latest_build
-                .resources
-                .iter()
+            let latest = workspace.latest_build.as_ref();
+            let agents: Vec<AgentHandle> = latest
+                .into_iter()
+                .flat_map(|build| build.resources.iter())
                 .flat_map(|resource| resource.agents.iter())
                 .map(|agent| AgentHandle {
                     id: agent.id.to_string(),
@@ -826,11 +1214,13 @@ impl LoadDriver for RestDriver {
             if agents.len() as u32 >= count {
                 return Ok((agents, started.elapsed().as_secs_f64()));
             }
-            let status = workspace.latest_build.status;
+            let status = latest.map(|build| build.status);
             if matches!(
                 status,
-                libredev_client::types::WorkspaceStatus::Failed
-                    | libredev_client::types::WorkspaceStatus::Canceled
+                Some(
+                    libredev_client::types::WorkspaceStatus::Failed
+                        | libredev_client::types::WorkspaceStatus::Canceled
+                )
             ) {
                 return Err(DriverError::Api(format!(
                     "workspace {workspace_id} build {status:?} produced no agents"
@@ -852,41 +1242,44 @@ impl LoadDriver for RestDriver {
         resource_id: &str,
         resume: Option<&str>,
     ) -> DriverResult<StreamHandle> {
-        let path = match kind {
-            StreamKind::JobLogs => format!("/jobs/{resource_id}/logs"),
-            StreamKind::AgentLogs => format!("/agents/{resource_id}/logs"),
-            StreamKind::WorkspaceEvents => format!("/workspaces/{resource_id}/events"),
-            StreamKind::Notifications => {
-                return Err(DriverError::Unsupported(
-                    "notification stream is a deferred product area (C14)".to_owned(),
-                ));
-            }
-        };
+        let path = kind.request_path(resource_id).ok_or_else(|| {
+            DriverError::Unsupported(
+                "notification stream is a deferred product area (C14)".to_owned(),
+            )
+        })?;
         let url = format!("{}{}{path}", self.base_url(), libredev_client::API_PREFIX);
+        let mut request = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(id) = resume {
+            request = request.header("Last-Event-ID", id);
+        }
+        // Await and validate the response head BEFORE handing out a
+        // handle: an unmounted path, an auth rejection, or a JSON page
+        // answered where SSE is required must fail `open_stream` itself,
+        // never surface later as a "connected" follower with no events.
+        let response = request
+            .send()
+            .await
+            .map_err(|err| DriverError::Transport(format!("stream {path}: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(DriverError::Api(format!("stream {path}: HTTP {status}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        if !content_type.starts_with("text/event-stream") {
+            return Err(DriverError::Api(format!(
+                "stream {path}: expected text/event-stream, got `{content_type}`"
+            )));
+        }
         let (tx, rx) = mpsc::unbounded_channel();
-        let http = self.http.clone();
-        let resume = resume.map(str::to_owned);
         tokio::spawn(async move {
-            let mut request = http
-                .get(&url)
-                .header(reqwest::header::ACCEPT, "text/event-stream");
-            if let Some(id) = resume {
-                request = request.header("Last-Event-ID", id);
-            }
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(err) => {
-                    let _ = tx.send(Err(DriverError::Transport(err.to_string())));
-                    return;
-                }
-            };
-            if !response.status().is_success() {
-                let _ = tx.send(Err(DriverError::Api(format!(
-                    "stream {url}: HTTP {}",
-                    response.status()
-                ))));
-                return;
-            }
             let mut stream = response.bytes_stream();
             let mut buf = String::new();
             while let Some(chunk) = stream.next().await {
@@ -895,11 +1288,13 @@ impl LoadDriver for RestDriver {
                         buf.push_str(&String::from_utf8_lossy(&bytes));
                         for frame in take_sse_frames(&mut buf) {
                             let emitted_at = frame_emitted_at(&frame.data);
+                            let seq = frame_seq(&frame.data);
                             let event = StreamEvent {
                                 id: frame.id,
                                 event: frame.event,
                                 payload: frame.data.into_bytes(),
                                 emitted_at,
+                                seq,
                             };
                             if tx.send(Ok(event)).is_err() {
                                 return;
@@ -993,39 +1388,339 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_stream_resumes_from_last_event_id_byte_exact() {
+    async fn fake_streams_carry_realistic_row_ids_and_json_payloads() {
         let driver = FakeDriver::default();
         let mut stream = driver
             .open_stream(StreamKind::AgentLogs, "agent-1", None)
             .await
             .expect("open");
-        let mut seen: Vec<(u64, usize)> = Vec::new();
-        for _ in 0..4 {
+        let frames = collect_frames(&mut stream, 6).await;
+        for index in 1..frames.len() {
+            let (prev, _, _) = frames[index - 1];
+            let (next, len, _) = frames[index];
+            assert!(next > prev, "row ids must increase: {prev} -> {next}");
+            assert!(
+                next - prev >= 2,
+                "shared-table sequences skip ids; {prev} -> {next} is consecutive"
+            );
+            assert_ne!(
+                next - prev,
+                u64::try_from(len).expect("len fits u64"),
+                "row-id steps are not payload byte offsets"
+            );
+        }
+        let seqs: Vec<u64> = frames
+            .iter()
+            .map(|(_, _, seq)| seq.expect("fake payloads expose a per-source sequence"))
+            .collect();
+        assert_eq!(seqs, (1..=6).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn fake_build_log_stream_emits_job_log_shaped_payloads() {
+        let driver = FakeDriver::default();
+        let mut stream = driver
+            .open_stream(StreamKind::BuildLogs, "build-9", None)
+            .await
+            .expect("open");
+        for _ in 0..3 {
             let event = tokio::time::timeout(Duration::from_secs(2), stream.rx.recv())
                 .await
                 .expect("event")
-                .expect("ok")
+                .expect("open")
                 .expect("stream");
-            seen.push((
-                event.id.expect("id").parse().expect("numeric"),
-                event.payload.len(),
-            ));
+            let value: serde_json::Value = serde_json::from_slice(&event.payload).expect("json");
+            assert_eq!(value["stage"], "apply");
+            assert_eq!(value["source"], "provisioner");
+            assert!(value["id"].is_i64(), "row id rides the payload too");
+            assert!(event.seq.is_some(), "per-source seq rides the event");
         }
-        let last_id = seen.last().expect("seen").0.to_string();
+    }
+
+    #[tokio::test]
+    async fn fake_stream_resumes_strictly_after_the_row_id_cursor() {
+        let driver = FakeDriver::default();
+        let mut stream = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect("open");
+        let seen = collect_frames(&mut stream, 4).await;
+        let (last_id, last_len, _) = *seen.last().expect("seen");
         drop(stream);
         let mut resumed = driver
-            .open_stream(StreamKind::AgentLogs, "agent-1", Some(&last_id))
+            .open_stream(
+                StreamKind::AgentLogs,
+                "agent-1",
+                Some(&last_id.to_string()),
+            )
             .await
             .expect("resume");
-        let event = tokio::time::timeout(Duration::from_secs(2), resumed.rx.recv())
+        let (next_id, next_len, next_seq) = collect_frames(&mut resumed, 1).await[0];
+        // Row ids are resume cursors, not byte offsets: resume must land
+        // strictly after the cursor, and the step has no relationship to
+        // any payload length.
+        assert!(next_id > last_id, "resume must skip the cursor row");
+        assert_ne!(next_id, last_id + last_len as u64);
+        let _ = next_len;
+        assert!(next_seq.is_some());
+    }
+
+    #[tokio::test]
+    async fn fake_resume_replays_the_cursor_row_once_when_armed() {
+        let options = FakeOptions {
+            emit_duplicate: true,
+            ..FakeOptions::default()
+        };
+        let driver = FakeDriver::new(options);
+        let mut stream = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect("open");
+        let seen = collect_frames(&mut stream, 3).await;
+        let (last_id, _, _) = *seen.last().expect("seen");
+        drop(stream);
+        let mut resumed = driver
+            .open_stream(
+                StreamKind::AgentLogs,
+                "agent-1",
+                Some(&last_id.to_string()),
+            )
+            .await
+            .expect("resume");
+        let (first, _, seq) = collect_frames(&mut resumed, 1).await[0];
+        // The armed duplicate: the row AT the cursor rides again. Cursor
+        // continuity analysis must flag it; byte arithmetic could not.
+        assert_eq!(first, last_id);
+        assert!(seq.is_some());
+    }
+
+    #[tokio::test]
+    async fn fake_http_failure_before_open_yields_no_handle() {
+        let options = FakeOptions {
+            stream_http_fail: true,
+            ..FakeOptions::default()
+        };
+        let driver = FakeDriver::new(options);
+        let error = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect_err("unmounted route must fail before any handle");
+        assert!(
+            matches!(&error, DriverError::Api(detail) if detail.contains("404")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_gap_knob_breaks_payload_sequences_not_row_monotonicity() {
+        let options = FakeOptions {
+            emit_gap: true,
+            ..FakeOptions::default()
+        };
+        let driver = FakeDriver::new(options);
+        let mut stream = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect("open");
+        let frames = collect_frames(&mut stream, 6).await;
+        let seqs: Vec<u64> = frames.iter().map(|(_, _, seq)| seq.expect("seq")).collect();
+        // Sequence 4 never commits; row ids keep climbing regardless.
+        assert!(!seqs.contains(&4), "payload loss expected, got {seqs:?}");
+        for index in 1..frames.len() {
+            assert!(frames[index].0 > frames[index - 1].0);
+        }
+    }
+
+    async fn collect_frames(
+        stream: &mut StreamHandle,
+        count: usize,
+    ) -> Vec<(u64, usize, Option<u64>)> {
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let event = tokio::time::timeout(Duration::from_secs(2), stream.rx.recv())
+                .await
+                .expect("event")
+                .expect("open")
+                .expect("stream");
+            out.push((
+                event
+                    .id
+                    .as_deref()
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .expect("row id"),
+                event.payload.len(),
+                event.seq,
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn stream_paths_are_the_mounted_routes() {
+        assert_eq!(
+            StreamKind::BuildLogs.request_path("build-9").as_deref(),
+            Some("/builds/build-9/logs")
+        );
+        assert_eq!(
+            StreamKind::AgentLogs.request_path("agent-1").as_deref(),
+            Some("/agents/agent-1/startup-logs?follow=true")
+        );
+        assert_eq!(
+            StreamKind::WorkspaceEvents.request_path("ws-1").as_deref(),
+            Some("/workspaces/ws-1/events")
+        );
+        assert_eq!(StreamKind::Notifications.request_path("n"), None);
+        // The old guesses were never mounted; they must not come back.
+        for kind in [
+            StreamKind::BuildLogs,
+            StreamKind::AgentLogs,
+            StreamKind::WorkspaceEvents,
+        ] {
+            let path = kind.request_path("x").expect("mounted");
+            assert!(!path.contains("/jobs/"), "{path} requests an unmounted route");
+            assert_ne!(path, "/agents/x/logs", "unmounted legacy agent log path");
+        }
+    }
+
+    // -- RestDriver request/response contract against a wire-level double --
+
+    /// Accept one HTTP request, capture its head, and answer with
+    /// `response`; returns the base URL and the captured request head.
+    async fn spawn_http_once(response: &'static [u8]) -> (String, Arc<std::sync::Mutex<String>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = Arc::clone(&captured);
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte)).await {
+                    Ok(Ok(1)) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            *sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                String::from_utf8_lossy(&head).into_owned();
+            let _ = socket.write_all(response).await;
+            // Hold the connection so a streaming client can read the body
+            // before the socket closes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    fn rest_driver(base_url: &str) -> RestDriver {
+        RestDriver::new(
+            base_url,
+            None,
+            crate::config::TargetConfig::default(),
+            crate::config::ChaosConfig::default(),
+        )
+    }
+
+    fn captured_request(captured: &Arc<std::sync::Mutex<String>>) -> String {
+        captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn rest_driver_follows_mounted_agent_startup_logs_path() {
+        let (base_url, captured) = spawn_http_once(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nid: 7004\ndata: {\"id\":7004,\"seq\":2,\"output\":\"line\"}\n\n",
+        )
+        .await;
+        let driver = rest_driver(&base_url);
+        let mut stream = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect("validated 2xx event-stream opens");
+        let head = captured_request(&captured).to_ascii_lowercase();
+        assert!(
+            head.contains("get /api/v1/agents/agent-1/startup-logs?follow=true"),
+            "mounted startup-logs path expected, got: {head}"
+        );
+        assert!(head.contains("accept: text/event-stream"));
+        let event = tokio::time::timeout(Duration::from_secs(2), stream.rx.recv())
             .await
             .expect("event")
-            .expect("ok")
+            .expect("open")
             .expect("stream");
-        let next_id: u64 = event.id.expect("id").parse().expect("numeric");
-        let (prev_id, prev_len) = *seen.last().expect("seen");
-        // Byte-exact resume: the next offset is exactly the previous
-        // offset plus the previous payload length.
-        assert_eq!(next_id, prev_id + prev_len as u64);
+        assert_eq!(event.id.as_deref(), Some("7004"));
+        assert_eq!(event.seq, Some(2));
+    }
+
+    #[tokio::test]
+    async fn rest_driver_follows_build_logs_by_build_id_with_resume_cursor() {
+        let (base_url, captured) = spawn_http_once(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: ping\n\n",
+        )
+        .await;
+        let driver = rest_driver(&base_url);
+        let _stream = driver
+            .open_stream(StreamKind::BuildLogs, "build-9", Some("7004"))
+            .await
+            .expect("validated open");
+        let head = captured_request(&captured).to_ascii_lowercase();
+        assert!(
+            head.contains("get /api/v1/builds/build-9/logs"),
+            "build id (never a job id) keys the route, got: {head}"
+        );
+        assert!(
+            !head.contains("/jobs/"),
+            "the unmounted /jobs/{id}/logs path must never be requested: {head}"
+        );
+        assert!(head.contains("last-event-id: 7004"));
+    }
+
+    #[tokio::test]
+    async fn rest_driver_fails_before_open_on_error_status() {
+        let (base_url, _captured) = spawn_http_once(
+            b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 0\r\n\r\n",
+        )
+        .await;
+        let driver = rest_driver(&base_url);
+        let error = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect_err("a 404 must fail open_stream, not a later event");
+        assert!(matches!(&error, DriverError::Api(detail) if detail.contains("404")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rest_driver_fails_before_open_on_json_page_response() {
+        // The startup-logs route's default JSON page: a follower that asked
+        // for SSE must reject it instead of parsing JSON as frames.
+        let (base_url, _captured) = spawn_http_once(
+            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+        )
+        .await;
+        let driver = rest_driver(&base_url);
+        let error = driver
+            .open_stream(StreamKind::AgentLogs, "agent-1", None)
+            .await
+            .expect_err("a JSON page is not an SSE stream");
+        assert!(
+            matches!(&error, DriverError::Api(detail) if detail.contains("text/event-stream")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn frame_seq_reads_the_per_source_sequence() {
+        assert_eq!(frame_seq(r#"{"seq":7}"#), Some(7));
+        assert_eq!(frame_seq(r#"{"id":7004,"output":"x"}"#), None);
+        assert_eq!(frame_seq("not json"), None);
     }
 }

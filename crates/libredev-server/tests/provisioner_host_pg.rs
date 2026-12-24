@@ -31,7 +31,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
-// Shim for the `#[path]`-included module (see `provisioner_host.rs`).
+// Shim for the `#[path]`-included module (see `provisioner_host.rs`): the
+// module's `crate::health` and `crate::authn` paths resolve against this
+// crate root.
+#[allow(unused_imports)]
+use libredev_server::authn;
 #[allow(unused_imports)]
 use libredev_server::health;
 
@@ -366,6 +370,9 @@ async fn pg_spawn_psk_plane_starts_and_drains_on_a_migrated_database() {
         ctx.pool.clone(),
         TOKEN,
         service_config(ctx.organization_id),
+        // Production requires the deployment token ring for scoped-key
+        // verification; the smoke test only needs a live ring instance.
+        Arc::new(libredev_server::authn::tokens::TokenHasher::test_default()),
     )
     .await
     .expect("spawn_psk_plane on migrated database");

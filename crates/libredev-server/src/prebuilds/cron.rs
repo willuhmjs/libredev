@@ -1,24 +1,68 @@
-//! Minimal five-field cron matcher for prebuild pool schedules.
+//! Minimal five-field cron parser shared by prebuild pools and workspace
+//! autostart scheduling.
 //!
-//! Deliberately small: the dependency tree carries no cron parser and no
-//! timezone database, and a pool schedule only needs "is now inside the
-//! window". Supported syntax per field: `*`, lists (`1,2,3`), ranges
-//! (`1-5`), and steps (`* /5`, `1-30/2`, `5/10`). Day-of-week accepts 0-7
-//! with 7 normalising to 0 (Sunday).
+//! Deliberately small: the dependency tree carries no cron parser, and a pool
+//! schedule only needs "is now inside the window". Supported syntax per field:
+//! `*`, lists (`1,2,3`), ranges (`1-5`), and steps (`* /5`, `1-30/2`, `5/10`).
+//! Day-of-week accepts 0-7 with 7 normalising to 0 (Sunday).
 //!
-//! Timezone scope: matching is UTC only. A pool row may store an IANA zone
-//! (validated syntactically at the API boundary), but until a timezone
-//! database joins the tree the reconciler evaluates non-UTC zones as UTC
-//! and logs a warning. The field exists so rows do not need a migration
-//! when resolution lands.
+//! `CronSpec::matches` evaluates UTC fields for the workspace policy's zoned
+//! next-occurrence search. Prebuild pools use `matches_zoned`, which evaluates
+//! the same fields after converting the instant to their configured IANA zone.
+//! Nonexistent local times (DST gaps) never match; ambiguous local times use
+//! their first occurrence, matching the workspace scheduling policy.
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 
-use chrono::{DateTime, Datelike, Timelike};
+use chrono::{
+    DateTime, Datelike, Duration, DurationRound, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+};
+use chrono_tz::Tz;
 
 /// Error text for a schedule the parser rejects. Carried into API errors.
 #[derive(Debug)]
 pub(crate) struct CronParseError(pub String);
+
+/// Error text for a timezone the `chrono-tz` database does not recognize.
+#[derive(Debug)]
+pub(crate) struct TimezoneParseError(pub String);
+
+/// The result of evaluating a stored pool schedule. Invalid cron retains the
+/// reconciler's historical open-window fallback; invalid timezones do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleWindow {
+    Open,
+    Closed,
+    InvalidCron,
+    InvalidTimezone,
+}
+
+/// Resolve an IANA name through the same timezone database as workspace
+/// scheduling. Empty stored values are a legacy UTC default; API writes
+/// normalize their empty value to `UTC` before calling this helper.
+pub(crate) fn parse_timezone(timezone: &str) -> Result<Tz, TimezoneParseError> {
+    let name = if timezone.is_empty() { "UTC" } else { timezone };
+    Tz::from_str(name)
+        .map_err(|_| TimezoneParseError(format!("{name:?} is not a valid IANA timezone name")))
+}
+
+/// Evaluate a stored cron/timezone pair without ever falling back to UTC for
+/// an invalid zone. An empty cron is always open, but its stored zone is still
+/// validated so a corrupt row becomes visible rather than silently running.
+pub(crate) fn schedule_window(cron: &str, timezone: &str, now: DateTime<Utc>) -> ScheduleWindow {
+    let Ok(timezone) = parse_timezone(timezone) else {
+        return ScheduleWindow::InvalidTimezone;
+    };
+    if cron.is_empty() {
+        return ScheduleWindow::Open;
+    }
+    match CronSpec::parse(cron) {
+        Ok(spec) if spec.matches_zoned(now, timezone) => ScheduleWindow::Open,
+        Ok(_) => ScheduleWindow::Closed,
+        Err(_) => ScheduleWindow::InvalidCron,
+    }
+}
 
 /// One parsed cron field. `any` (a bare `*` with no step) matches every
 /// value; the classic day-of-month/day-of-week union rule needs to tell a
@@ -80,25 +124,84 @@ impl CronSpec {
 
     /// True when `when` falls inside the schedule window. Minute resolution:
     /// schedules gate whole minutes, matching sweep-cadence usage.
-    pub(crate) fn matches(&self, when: DateTime<chrono::Utc>) -> bool {
-        let dom_hit = self.day_of_month.matches(when.day());
+    pub(crate) fn matches(&self, when: DateTime<Utc>) -> bool {
+        self.matches_local(when.naive_utc())
+    }
+
+    /// True when `when` falls inside the window in `timezone`. Conversion is
+    /// done from the instant to local fields, never by treating the zone name
+    /// as UTC. For a repeated local time, only the first occurrence matches;
+    /// this is the same deterministic overlap rule as `schedule_policy`.
+    pub(crate) fn matches_zoned(&self, when: DateTime<Utc>, timezone: Tz) -> bool {
+        let local = when.with_timezone(&timezone).naive_local();
+        // `local` retains seconds and nanoseconds, so this compares the exact
+        // instant while `matches_local` deliberately gates at minute resolution.
+        // The first-occurrence rule still excludes the second overlap instant.
+        self.matches_local(local)
+            && local_to_utc(local, timezone).is_some_and(|candidate| candidate == when)
+    }
+
+    fn matches_local(&self, when: NaiveDateTime) -> bool {
+        self.minute.matches(when.minute())
+            && self.hour.matches(when.hour())
+            && self.date_matches(when.date())
+    }
+
+    /// First matching minute strictly after `after`. Searching by date rather
+    /// than by minute keeps sparse schedules inexpensive; the eight-year
+    /// horizon includes the longest possible gap between leap days (including
+    /// a non-leap century). `None` means the expression has no possible date
+    /// in that horizon, such as February 31.
+    pub(crate) fn next_after(&self, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let start = after.duration_trunc(Duration::minutes(1)).ok()? + Duration::minutes(1);
+        let mut date = start.date_naive();
+        for _ in 0..(366 * 8 + 2) {
+            if self.date_matches(date) {
+                for hour in &self.hour.values {
+                    for minute in &self.minute.values {
+                        let Some(candidate) = date.and_hms_opt(*hour, *minute, 0) else {
+                            continue;
+                        };
+                        let candidate = candidate.and_utc();
+                        if candidate >= start {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            date = date.succ_opt()?;
+        }
+        None
+    }
+
+    fn date_matches(&self, date: NaiveDate) -> bool {
+        if !self.month.matches(date.month()) {
+            return false;
+        }
+        let dom_hit = self.day_of_month.matches(date.day());
         let weekday_hit = self
             .day_of_week
-            .matches(when.weekday().num_days_from_sunday());
+            .matches(date.weekday().num_days_from_sunday());
         // Classic cron union rule: when both day fields are restricted, a
         // date matches if EITHER hits; otherwise both must (and an
         // unrestricted field always hits).
-        let day_ok = if self.day_of_month.any && self.day_of_week.any {
+        if self.day_of_month.any && self.day_of_week.any {
             true
         } else if !self.day_of_month.any && !self.day_of_week.any {
             dom_hit || weekday_hit
         } else {
             dom_hit && weekday_hit
-        };
-        self.minute.matches(when.minute())
-            && self.hour.matches(when.hour())
-            && self.month.matches(when.month())
-            && day_ok
+        }
+    }
+}
+
+/// Resolve a local cron field set using the workspace policy's overlap rule:
+/// the first occurrence wins and a DST gap has no representing instant.
+fn local_to_utc(local: NaiveDateTime, timezone: Tz) -> Option<DateTime<Utc>> {
+    match timezone.from_local_datetime(&local) {
+        chrono::LocalResult::Single(value) => Some(value.with_timezone(&Utc)),
+        chrono::LocalResult::Ambiguous(first, _) => Some(first.with_timezone(&Utc)),
+        chrono::LocalResult::None => None,
     }
 }
 
@@ -190,33 +293,10 @@ fn parse_value(
     Ok(value)
 }
 
-/// Validates the *shape* of an IANA timezone name at the API boundary.
-/// Accepting the shape and resolving it as UTC (with a reconciler warning)
-/// is preferable to rejecting the feature outright: rows written today
-/// stay valid when a timezone database joins the tree.
-pub(crate) fn timezone_shape_ok(timezone: &str) -> bool {
-    if timezone.eq_ignore_ascii_case("UTC") || timezone.eq_ignore_ascii_case("GMT") {
-        return true;
-    }
-    // IANA names are letters, digits, `_`, `+`, `-` and `/` separators,
-    // starting with a letter (e.g. `Europe/Amsterdam`, `Etc/GMT+2`). The
-    // `/` requirement also rejects bare abbreviations like `CET`, which
-    // would otherwise silently resolve with the wrong offset semantics.
-    timezone.contains('/')
-        && timezone.len() <= 64
-        && timezone.chars().all(|c| {
-            c.is_ascii_alphabetic() || c.is_ascii_digit() || matches!(c, '_' | '+' | '-' | '/')
-        })
-        && timezone
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use chrono::{Duration, TimeZone, Utc};
 
     fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
@@ -270,15 +350,112 @@ mod tests {
     }
 
     #[test]
-    fn timezone_shape_validation() {
-        assert!(timezone_shape_ok("UTC"));
-        assert!(timezone_shape_ok("Europe/Amsterdam"));
-        assert!(timezone_shape_ok("Etc/GMT+2"));
-        assert!(!timezone_shape_ok(""));
-        assert!(!timezone_shape_ok("Europe Amsterdam"));
-        assert!(!timezone_shape_ok("12:00"));
-        // A single bare word without a separator is not accepted: too easy
-        // to confuse with typos, and the resolvable zones all use `/`.
-        assert!(!timezone_shape_ok("CET"));
+    fn finds_the_next_minute_without_scanning_every_minute() {
+        let spec = CronSpec::parse("30 9 * * 1-5").expect("valid");
+        let friday = at(2026, 12, 18, 9, 30);
+        assert_eq!(
+            spec.next_after(friday),
+            Some(at(2026, 12, 21, 9, 30)),
+            "the next match is strictly after the current matching minute"
+        );
+        assert_eq!(spec.next_after(at(2026, 12, 18, 9, 29)), Some(friday));
+
+        let leap = CronSpec::parse("0 0 29 2 *").expect("valid");
+        assert_eq!(
+            leap.next_after(at(2096, 3, 1, 0, 0)),
+            Some(at(2104, 2, 29, 0, 0)),
+            "the horizon crosses the non-leap year 2100"
+        );
+        assert_eq!(
+            CronSpec::parse("0 0 31 2 *")
+                .expect("valid")
+                .next_after(at(2026, 1, 1, 0, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn timezone_validation_uses_the_iana_database() {
+        assert_eq!(parse_timezone("UTC").expect("UTC").name(), "UTC");
+        assert_eq!(
+            parse_timezone("Europe/Amsterdam")
+                .expect("IANA zone")
+                .name(),
+            "Europe/Amsterdam"
+        );
+        assert_eq!(
+            parse_timezone("Etc/GMT+2").expect("offset zone").name(),
+            "Etc/GMT+2"
+        );
+        // Empty stored rows predate the explicit default and remain UTC.
+        assert_eq!(parse_timezone("").expect("legacy default").name(), "UTC");
+        for invalid in [
+            "Europe Amsterdam",
+            "Europe/Amsterdam/Nope",
+            "12:00",
+            "+02:00",
+            "UTC+02:00",
+            "Not/AZone",
+        ] {
+            assert!(
+                parse_timezone(invalid).is_err(),
+                "{invalid:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn zoned_matching_honors_iana_and_fixed_offset_zones() {
+        let spec = CronSpec::parse("0 9 * * *").expect("valid");
+        let amsterdam = parse_timezone("Europe/Amsterdam").expect("zone");
+        // 09:00 in Amsterdam in December is 08:00 UTC, not 09:00 UTC.
+        assert!(spec.matches_zoned(at(2026, 12, 21, 8, 0), amsterdam));
+        assert!(spec.matches_zoned(at(2026, 12, 21, 8, 0) + Duration::seconds(30), amsterdam));
+        assert!(!spec.matches_zoned(at(2026, 12, 21, 9, 0), amsterdam));
+
+        // Etc/GMT+2 is UTC-02:00 (the sign is intentionally reversed).
+        let offset = parse_timezone("Etc/GMT+2").expect("offset zone");
+        assert!(spec.matches_zoned(at(2026, 12, 21, 11, 0), offset));
+        assert!(!spec.matches_zoned(at(2026, 12, 21, 9, 0), offset));
+    }
+
+    #[test]
+    fn dst_gap_is_skipped_without_shifting_to_another_local_time() {
+        let spec = CronSpec::parse("30 2 * * *").expect("valid");
+        let amsterdam = parse_timezone("Europe/Amsterdam").expect("zone");
+        // On 2026-03-29 Amsterdam jumps from 02:00 to 03:00. There is no
+        // instant whose local fields are 02:30, so the schedule is skipped.
+        assert!(!spec.matches_zoned(at(2026, 3, 29, 0, 30), amsterdam)); // 01:30 CET
+        assert!(!spec.matches_zoned(at(2026, 3, 29, 1, 30), amsterdam)); // 03:30 CEST
+        assert!(spec.matches_zoned(at(2026, 3, 30, 0, 30), amsterdam));
+    }
+
+    #[test]
+    fn dst_overlap_uses_only_the_first_occurrence() {
+        let spec = CronSpec::parse("30 2 * * *").expect("valid");
+        let amsterdam = parse_timezone("Europe/Amsterdam").expect("zone");
+        // 2026-10-25 repeats 02:30: first at 00:30 UTC (CEST), then at
+        // 01:30 UTC (CET). The workspace policy chooses the first only.
+        assert!(spec.matches_zoned(at(2026, 10, 25, 0, 30), amsterdam));
+        assert!(spec.matches_zoned(at(2026, 10, 25, 0, 30) + Duration::seconds(30), amsterdam));
+        assert!(!spec.matches_zoned(at(2026, 10, 25, 1, 30), amsterdam));
+        assert!(spec.matches_zoned(at(2026, 10, 26, 1, 30), amsterdam));
+    }
+
+    #[test]
+    fn invalid_stored_zone_is_not_an_open_or_utc_window() {
+        let now = at(2026, 12, 21, 9, 0);
+        assert_eq!(
+            schedule_window("0 9 * * *", "Not/AZone", now),
+            ScheduleWindow::InvalidTimezone
+        );
+        assert_eq!(
+            schedule_window("", "Not/AZone", now),
+            ScheduleWindow::InvalidTimezone
+        );
+        assert_eq!(
+            schedule_window("not a cron", "UTC", now),
+            ScheduleWindow::InvalidCron
+        );
     }
 }

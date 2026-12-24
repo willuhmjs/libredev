@@ -18,9 +18,13 @@ pub struct Resource {
     pub icon: String,
     pub agents: Vec<Agent>,
     pub metadata: Vec<ResourceMetadata>,
-    /// Daily cost in uptime milliseconds (C04 unit contract;
-    /// `workspace_resources.daily_cost_ms`).
-    pub daily_cost_ms: i64,
+    /// Declared generic whole credits/day; `None` means unknown or legacy.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub daily_cost_credits: Option<i64>,
+    /// Deprecated quota-v1 daily cost in uptime milliseconds. New credit-only
+    /// rows are null rather than credit numbers relabeled as milliseconds.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub daily_cost_ms: Option<i64>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -43,9 +47,13 @@ pub struct BuildResource {
     pub icon: String,
     pub agents: Vec<Agent>,
     pub metadata: Vec<ResourceMetadata>,
-    /// Daily cost in uptime milliseconds (C04 unit contract;
-    /// `workspace_resources.daily_cost_ms`).
-    pub daily_cost_ms: i64,
+    /// Declared generic whole credits/day; `None` means unknown or legacy.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub daily_cost_credits: Option<i64>,
+    /// Deprecated quota-v1 daily cost in uptime milliseconds. New credit-only
+    /// rows are null rather than credit numbers relabeled as milliseconds.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub daily_cost_ms: Option<i64>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 

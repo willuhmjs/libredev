@@ -11,8 +11,8 @@
 //! - [`claim`]: the atomic claim. One transaction selects one eligible ready
 //!   member (`FOR NO KEY UPDATE SKIP LOCKED`, oldest-first, locking the
 //!   member and its workspace row together), rewrites ownership onto the
-//!   claiming user, re-attributes quota so the pool creation's zero-reserve
-//!   becomes the claimer's reserve, and enqueues the claim start build with
+//!   claiming user, re-attributes quota so the pool member's zero current
+//!   contribution becomes the claimer's reservation, and enqueues the claim build with
 //!   the claimer as initiator.
 //! - [`handlers`]: the admin pool surface under
 //!   `/templates/{template_id}/prebuild-pools` and the user
@@ -20,7 +20,7 @@
 //!   create path additionally runs the claim attempt inline when a create
 //!   names a preset.
 //!
-//! Quota interlock (the load-bearing invariant): the R3.2 exemption
+//! Quota interlock (the load-bearing invariant): the credit exemption
 //! predicate is `workspaces.is_prebuild`, read while the workspace row is
 //! locked (see [`crate::quotas::enforce`]). The claim transaction flips
 //! `is_prebuild` to false *before* calling
@@ -28,7 +28,7 @@
 //! exempted the member instead charges the claiming user, inside the one
 //! transaction that also inserts the claim build. Pool creations insert
 //! `is_prebuild = true` owned by the prebuilds system user, where
-//! `enforce_start_tx` returns a zero reserve by construction.
+//! `enforce_start_tx` returns no forecast and contributes zero credits.
 //!
 //! Version binding: a pool is keyed by `(template_id, preset_id)` and a
 //! preset belongs to a template *version*, so a pool implicitly pins a
@@ -40,9 +40,12 @@
 //! the claim re-checks the member's build against `templates.active_version_id`.
 
 pub mod claim;
-mod cron;
+// Shared five-field UTC cron parsing with workspace autostart scheduling.
+pub(crate) mod cron;
 pub mod handlers;
+pub mod metrics;
 pub mod reconciler;
+pub mod reinit;
 pub(crate) mod store;
 
 use std::time::Duration;

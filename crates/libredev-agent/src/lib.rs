@@ -1,8 +1,10 @@
 //! `libredev_agent`: the in-workspace agent runtime (spec 07).
 //!
-//! Startup contract: read `LIBREDEV_AGENT_URL` + `LIBREDEV_AGENT_TOKEN` from
-//! the environment, `POST /hello`, then `GET /manifest`. Nothing else about
-//! the workspace is baked in. A supervisor loop owns the connection epoch
+//! Startup contract: read `LIBREDEV_AGENT_URL` plus either a fixed
+//! `LIBREDEV_AGENT_TOKEN` or a cloud `LIBREDEV_AGENT_AUTH` provider. Identity
+//! mode exchanges a fresh proof before constructing the authenticated API,
+//! then uses `POST /hello` and `GET /manifest`. Nothing else about the workspace
+//! is baked in. A supervisor loop owns the connection epoch
 //! (golden-ratio backoff, 100ms..10s, 1s jitter, 10s stability reset) and
 //! spawns the subsystem tasks, classified `stop` vs `remain` exactly as the
 //! shutdown ordering requires.
@@ -17,14 +19,25 @@
     clippy::map_unwrap_or
 )]
 
+pub mod agent_local_bridge;
 pub mod api;
 pub mod apphealth;
+pub mod appstatus;
 pub mod backoff;
 pub mod config;
 pub mod connreport;
+pub mod credentials;
+pub mod debuglogs;
 pub mod devcontainer;
+// CLI dotfiles lifecycle reporter (reports/dotfiles-lifecycle-ingestion.md):
+// projects the workspace's `.libredev-dotfiles.json` through
+// `POST /agent/dotfiles-state`; advisory, `stop` class.
+pub mod dotfiles;
+pub mod firewall;
 pub mod heartbeat;
+pub mod identity;
 pub mod lifecycle;
+pub mod listenports;
 pub mod localapi;
 pub mod logs;
 pub mod mesh;
@@ -35,11 +48,16 @@ pub mod scripts;
 pub mod shutdown;
 pub mod stats;
 
-pub use api::{AgentApi, ApiError, HttpAgentApi};
+pub use api::{AgentApi, ApiError, ExternalAuthResponse, GitSshKeyResponse, HttpAgentApi};
 pub use config::AgentConfig;
+pub use credentials::{
+    CredentialError, GitSshIdentity, TemporaryIdentity, retrieve_external_auth,
+    retrieve_git_ssh_identity, retrieve_git_ssh_key,
+};
+pub use identity::{IdentityConfig, InstanceIdentityProvider};
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -76,9 +94,36 @@ pub const EXIT_START_ERROR: i32 = 3;
 /// Returns an error for internal failures; the binary maps configuration
 /// errors to exit 2 before reaching here.
 pub async fn run(cfg: AgentConfig, bootstrap_in_use: bool) -> anyhow::Result<i32> {
+    let mut cfg = cfg;
+    // Identity bootstrap is deliberately completed before HttpAgentApi is
+    // constructed. The exchange route is anonymous; the authenticated API
+    // must never be the first thing asked to acquire a credential.
+    let identity = bootstrap_identity(&mut cfg).await?;
     let http =
         HttpAgentApi::new(&cfg.url, &cfg.token).map_err(|e| anyhow::anyhow!("agent api: {e}"))?;
-    run_with_api(cfg, Arc::new(http), bootstrap_in_use).await
+    run_with_api_and_identity(cfg, Arc::new(http), bootstrap_in_use, identity).await
+}
+
+async fn bootstrap_identity(
+    cfg: &mut AgentConfig,
+) -> anyhow::Result<Option<Arc<identity::HttpIdentityExchange>>> {
+    let Some(identity) = cfg.identity.clone() else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&cfg.state_dir).map_err(|error| {
+        anyhow::anyhow!("create agent state directory for identity bootstrap: {error}")
+    })?;
+    let exchange = identity::HttpIdentityExchange::new(&cfg.url, identity)
+        .map_err(|error| anyhow::anyhow!("agent identity configuration: {error}"))?;
+    let token = exchange
+        .exchange()
+        .await
+        .map_err(|error| anyhow::anyhow!("instance-identity bootstrap failed: {error}"))?;
+    let path = config::persisted_token_path(&cfg.state_dir);
+    config::atomic_write_owner_only(&path, format!("{token}\n").as_bytes())
+        .map_err(|error| anyhow::anyhow!("persist exchanged agent credential: {error}"))?;
+    cfg.token = token;
+    Ok(Some(Arc::new(exchange)))
 }
 
 /// Entry point shared with `libredev agent`; `api` is the test seam.
@@ -92,12 +137,23 @@ pub async fn run_with_api(
     api: Arc<dyn AgentApi>,
     bootstrap_in_use: bool,
 ) -> anyhow::Result<i32> {
+    let identity = bootstrap_identity(&mut cfg).await?;
+    run_with_api_and_identity(cfg, api, bootstrap_in_use, identity).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_with_api_and_identity(
+    mut cfg: AgentConfig,
+    api: Arc<dyn AgentApi>,
+    bootstrap_in_use: bool,
+    identity: Option<Arc<identity::HttpIdentityExchange>>,
+) -> anyhow::Result<i32> {
     std::fs::create_dir_all(&cfg.state_dir)?;
     std::fs::create_dir_all(&cfg.log_dir)?;
     // Only a child whose credential is still the injected bootstrap can be
-    // rejected with LDC13; once the state dir holds a persisted (upgraded)
-    // token, hello failures are ordinary connectivity per spec 07.
-    let mut bootstrap_pending = bootstrap_in_use;
+    // rejected with LDC13. Identity bootstrap has already exchanged a fresh
+    // credential and is not an injected devcontainer bootstrap.
+    let mut bootstrap_pending = bootstrap_in_use && identity.is_none();
     if let Some(token) = config::load_persisted_token(&cfg.state_dir)? {
         api.replace_token(&token)?;
         cfg.token = token;
@@ -117,7 +173,44 @@ pub async fn run_with_api(
 
     let mut backoff = backoff::ReconnectBackoff::new();
     let mut pty_host = None;
+    // `run` has already performed the initial exchange. Authentication
+    // failures schedule a fresh proof/token exchange; ordinary reconnects keep
+    // a valid credential instead of needlessly rotating it. A heartbeat-only
+    // failure is covered by the next hello's authentication result.
+    let mut identity_refresh_pending = false;
     loop {
+        let refresh_identity = std::mem::take(&mut identity_refresh_pending);
+        if refresh_identity {
+            if let Some(exchange) = &identity {
+                match exchange.exchange().await {
+                    Ok(token) => {
+                        adopt_rotated_token(&mut cfg, &api, &token, None)?;
+                        bootstrap_pending = false;
+                    }
+                    Err(error) => {
+                        // Keep the last durable credential, but do not run an
+                        // epoch with a credential we know may have rotated.
+                        // The clear provider-attributed error is logged and
+                        // the bounded reconnect backoff retries the exchange.
+                        tracing::error!(
+                            error = %error,
+                            "instance-identity refresh failed; retaining persisted credential and retrying"
+                        );
+                        identity_refresh_pending = true;
+                        let delay = backoff.next_delay();
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            changed = wait_shutdown(shutdown_rx.clone()) => {
+                                if changed { return Ok(EXIT_CLEAN); }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let mut refresh_after_redial = false;
         let epoch_start = Instant::now();
         let outcome = match run_epoch(
             &mut cfg,
@@ -141,6 +234,16 @@ pub async fn run_with_api(
                     );
                     return Ok(EXIT_CONFIG_ERROR);
                 }
+                Some(ApiError::Http { status: 401, .. }) => {
+                    refresh_after_redial = identity.is_some();
+                    tracing::warn!(error = %error, "agent credential was rejected; refreshing identity before redial");
+                    EpochOutcome::Redial(None)
+                }
+                Some(ApiError::InvalidToken) => {
+                    refresh_after_redial = identity.is_some();
+                    tracing::warn!(error = %error, "agent credential was malformed; refreshing identity before redial");
+                    EpochOutcome::Redial(None)
+                }
                 Some(_) => {
                     tracing::warn!(error = %error, "connection attempt failed; redialing");
                     EpochOutcome::Redial(None)
@@ -148,24 +251,31 @@ pub async fn run_with_api(
                 None => return Err(error),
             },
         };
-        match outcome {
+        let (host, discard_pty) = match outcome {
             EpochOutcome::Shutdown(code) => return Ok(code),
-            EpochOutcome::Redial(host) => {
-                // The epoch reached past hello, so the credential in use is
-                // no longer a fresh bootstrap presentation.
-                bootstrap_pending = false;
-                if let Some(host) = host {
-                    pty_host = Some(host);
-                }
-                backoff.note_connection_lived(epoch_start.elapsed());
-                let delay = backoff.next_delay();
-                tracing::info!(?delay, "epoch ended, redialing");
-                tokio::select! {
-                    () = tokio::time::sleep(delay) => {}
-                    changed = wait_shutdown(shutdown_rx.clone()) => {
-                        if changed { return Ok(EXIT_CLEAN); }
-                    }
-                }
+            EpochOutcome::Redial(host) => (host, false),
+            EpochOutcome::RedialDiscardPty => (None, true),
+        };
+        // The epoch reached past hello, so the credential in use is no longer
+        // a fresh bootstrap presentation.
+        bootstrap_pending = false;
+        identity_refresh_pending = refresh_after_redial;
+        if discard_pty {
+            // `Redial(None)` normally preserves the PTY. A temporary Git
+            // identity instead requires an explicit discard so the next epoch
+            // cannot reuse a command containing the deleted path.
+            pty_host = None;
+        }
+        if let Some(host) = host {
+            pty_host = Some(host);
+        }
+        backoff.note_connection_lived(epoch_start.elapsed());
+        let delay = backoff.next_delay();
+        tracing::info!(?delay, "epoch ended, redialing");
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            changed = wait_shutdown(shutdown_rx.clone()) => {
+                if changed { return Ok(EXIT_CLEAN); }
             }
         }
     }
@@ -174,6 +284,7 @@ pub async fn run_with_api(
 enum EpochOutcome {
     Shutdown(i32),
     Redial(Option<ptyhost::PtyHost>),
+    RedialDiscardPty,
 }
 
 // The epoch body is a straight-line startup sequence; splitting it would
@@ -244,7 +355,25 @@ async fn run_epoch(
     let cwd = scripts::shell::resolve_working_dir(&manifest.directory);
     std::fs::create_dir_all(&cwd).ok();
     let inherited = std::env::vars().collect::<HashMap<String, String>>();
-    let env = config::command_environment(cfg, &manifest, &inherited);
+    let mut env = config::command_environment(cfg, &manifest, &inherited);
+
+    // Git SSH retrieval is best-effort: a deployment without a key or an
+    // older control plane must not prevent the rest of the epoch from
+    // starting. An explicitly supplied Git SSH command always wins, and an
+    // existing identity is never overwritten. The guard lives through start
+    // and stop scripts, then is dropped on every return path (including
+    // redial and signal shutdown).
+    let git_identity = prepare_git_identity(api, cfg, &mut env, &hello.features).await;
+    let temporary_git_identity = git_identity
+        .as_ref()
+        .is_some_and(credentials::GitSshIdentity::is_temporary);
+    if *shutdown_rx.borrow() {
+        // The signal may have arrived while the credential request was in
+        // flight, before the guard's signal task was armed. Do not leave a
+        // newly written identity behind in that case.
+        drop(git_identity);
+        return Ok(EpochOutcome::Shutdown(EXIT_CLEAN));
+    }
 
     let startup_ack = api
         .startup(StartupRequest {
@@ -269,10 +398,19 @@ async fn run_epoch(
     // in-workspace tooling for the life of the epoch. Bind failures degrade
     // inside `run` (warn), never the epoch; forward events reach the same
     // conn reporter as PTY events.
+    //
+    // The app-status reporter is built from this epoch's manifest before
+    // the socket: it resolves in-workspace app slugs to their manifest app
+    // ids and forwards transitions with the agent credential from its own
+    // task. The local API only ever holds that submission handle, so the
+    // credential stays out of reach of workspace apps.
     let forward_reporter = conn.clone();
+    let app_status = appstatus::AppStatusReporter::new(api.clone(), &manifest);
     let local_api = Arc::new(
         localapi::LocalApi::new(&cfg.state_dir)
-            .with_connection_event_hook(Arc::new(move |event| forward_reporter.report(event))),
+            .with_connection_event_hook(Arc::new(move |event| forward_reporter.report(event)))
+            .with_app_status(Arc::clone(&app_status))
+            .with_debug_logs(debuglogs::debug_log_root(&cfg.log_dir)),
     );
 
     // The acceptor is the terminal-service core: it holds the dial-grant
@@ -281,6 +419,11 @@ async fn run_epoch(
     // otherwise it stays the MeshRefresh seam, and it is absent without a
     // canonical token.
     let mesh_acceptor = build_mesh_acceptor(cfg, mesh_token.as_ref(), &pty);
+
+    // The stats counters are shared by the mesh loopback pump and the stats
+    // reporter: what the data plane observes is exactly what the report
+    // retains (bytes, packets, connect latency, per-app live sessions).
+    let stats_counters = Arc::new(stats::StatsCounters::new());
 
     // Spec 07 ordering: mesh membership starts only after hello/manifest,
     // because the attach advertises manifest facts (agent id, direct policy)
@@ -293,8 +436,10 @@ async fn run_epoch(
             match mesh_attach::MeshAttachment::prepare(
                 cfg,
                 &manifest.agent_id,
+                &manifest.workspace_id,
                 manifest.disable_direct_connections,
                 acceptor.clone(),
+                Arc::clone(&stats_counters),
             ) {
                 Ok(attachment) => Some(attachment),
                 Err(error) => {
@@ -394,12 +539,13 @@ async fn run_epoch(
     let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<HeartbeatControl>();
 
     let mut stop_tasks = vec![
-        tokio::spawn(stats::run(
+        tokio::spawn(stats::run_with_counters(
             api.clone(),
             hello.epoch,
             Duration::from_millis(
                 u64::try_from(hello.stats_interval_ms.max(1000)).unwrap_or(60_000),
             ),
+            Arc::clone(&stats_counters),
             stop_rx.clone(),
         )),
         tokio::spawn(
@@ -428,10 +574,18 @@ async fn run_epoch(
             manifest.apps.clone(),
             stop_rx.clone(),
         )),
+        tokio::spawn(listenports::run(api.clone(), stop_rx.clone())),
+        // Advisory lifecycle projection: reads one small state file beside
+        // the home and reports it; failures never end the epoch.
+        tokio::spawn(dotfiles::run(api.clone(), stop_rx.clone())),
     ];
     // The local API serve loop is `stop` class: shutdown step 3 stops it via
     // the shared handle, and the supervisor's `stop_rx` covers redial.
     stop_tasks.push(tokio::spawn(local_api.clone().run(stop_rx.clone())));
+    // App-status forwarding drains the local intake to the control plane;
+    // advisory like app health, so it is `stop` class and never ends the
+    // epoch on report failures. A redial rebuilds it from the new manifest.
+    stop_tasks.push(tokio::spawn(app_status.run(stop_rx.clone())));
 
     // Spec 08: the reconnecting coordinate session, the served dial listener,
     // and the terminal-service registration run as one stop-class task.
@@ -500,8 +654,26 @@ async fn run_epoch(
                 let _ = task.await;
             }
             stop_remain_tasks(log_stop_tx, log_handle, conn_stop_tx, conn_handle).await;
-            pty.set_connection_event_hook(None);
-            Ok(EpochOutcome::Redial(Some(pty)))
+            // The PTY hook is deliberately kept installed across a redial:
+            // surviving sessions may finish (exit, reap) while the epoch is
+            // down, and their single close must land in the connection
+            // reporter's durable queue for the next epoch to deliver.
+            // A temporary identity is removed when this epoch returns. Do
+            // not carry a PTY configured with its now-deleted path into the
+            // next epoch; an existing identity can safely reuse the PTY.
+            if temporary_git_identity {
+                // The discard must still close what it drops: bounded
+                // drain so every live session emits its single audit
+                // close into the connection reporter's queue (the same
+                // reporter survives into the next epoch to deliver it),
+                // instead of leaving rows open forever.
+                tokio::time::timeout(Duration::from_secs(2), pty.drain(Duration::from_secs(2)))
+                    .await
+                    .ok();
+                Ok(EpochOutcome::RedialDiscardPty)
+            } else {
+                Ok(EpochOutcome::Redial(Some(pty)))
+            }
         }
         CloseReason::Signal => {
             graceful_close(
@@ -780,6 +952,53 @@ fn agent_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
+async fn prepare_git_identity(
+    api: &Arc<dyn AgentApi>,
+    cfg: &AgentConfig,
+    env: &mut HashMap<String, String>,
+    features: &[String],
+) -> Option<credentials::GitSshIdentity> {
+    let identity_file =
+        existing_git_identity_file().unwrap_or_else(|| cfg.state_dir.join("git-ssh/id_ed25519"));
+    prepare_git_identity_at(api, env, features, &identity_file).await
+}
+
+async fn prepare_git_identity_at(
+    api: &Arc<dyn AgentApi>,
+    env: &mut HashMap<String, String>,
+    features: &[String],
+    identity_file: &Path,
+) -> Option<credentials::GitSshIdentity> {
+    if !features
+        .iter()
+        .any(|feature| feature == credentials::GIT_SSH_FEATURE)
+        || env.contains_key("GIT_SSH_COMMAND")
+    {
+        return None;
+    }
+    match credentials::retrieve_git_ssh_identity(api, identity_file).await {
+        Ok(identity) => {
+            if identity.is_temporary() {
+                env.insert(
+                    "GIT_SSH_COMMAND".to_owned(),
+                    credentials::git_ssh_command(identity.path()),
+                );
+            }
+            Some(identity)
+        }
+        Err(error) => {
+            tracing::debug!(error = %error, "Git SSH credential unavailable for this epoch");
+            None
+        }
+    }
+}
+
+fn existing_git_identity_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let identity = home.join(".ssh/id_ed25519");
+    identity.is_file().then_some(identity)
+}
+
 fn read_boot_id(state_dir: &Path) -> String {
     if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         return raw.trim().to_owned();
@@ -869,9 +1088,9 @@ pub(crate) mod testutil {
     use super::*;
     use async_trait::async_trait;
     use libredev_agent_api::{
-        Ack, AppHealthRequest, ConnectionEventsRequest, HeartbeatResponse, HelloResponse,
-        LifecycleResponse, LogBatchRequest, LogBatchResponse, LogSource, LogSourcesResponse,
-        MetadataRequest, ScriptTimingsRequest, StatsResponse,
+        Ack, AppHealthRequest, AppStatusRequest, ConnectionEventsRequest, HeartbeatResponse,
+        HelloResponse, LifecycleResponse, LogBatchRequest, LogBatchResponse, LogSource,
+        LogSourcesResponse, MetadataRequest, ScriptTimingsRequest, StatsResponse,
     };
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -885,8 +1104,13 @@ pub(crate) mod testutil {
         sent_logs: Mutex<Vec<(String, LogBatchRequest)>>,
         log_fn: Mutex<Option<LogResponder>>,
         log_queue: Mutex<VecDeque<LogBatchResponse>>,
+        app_status: Mutex<Vec<AppStatusRequest>>,
+        app_status_failures: AtomicU64,
+        app_health_calls: AtomicU64,
         pub hello_response: Mutex<Option<HelloResponse>>,
         pub manifest_response: Mutex<Option<Manifest>>,
+        pub git_ssh_response: Mutex<Option<api::GitSshKeyResponse>>,
+        pub git_ssh_calls: AtomicU64,
     }
 
     impl Default for MockApi {
@@ -898,8 +1122,13 @@ pub(crate) mod testutil {
                 sent_logs: Mutex::new(Vec::new()),
                 log_fn: Mutex::new(None),
                 log_queue: Mutex::new(VecDeque::new()),
+                app_status: Mutex::new(Vec::new()),
+                app_status_failures: AtomicU64::new(0),
+                app_health_calls: AtomicU64::new(0),
                 hello_response: Mutex::new(None),
                 manifest_response: Mutex::new(None),
+                git_ssh_response: Mutex::new(None),
+                git_ssh_calls: AtomicU64::new(0),
             }
         }
     }
@@ -934,6 +1163,22 @@ pub(crate) mod testutil {
         pub fn close_requests(&self) -> Vec<libredev_agent_api::CloseRequest> {
             self.closes.lock().expect("mock lock poisoned").clone()
         }
+
+        /// Every `app_status` call seen, in order (failed forwards count
+        /// too: the record is what was attempted).
+        pub fn app_status_calls(&self) -> Vec<AppStatusRequest> {
+            self.app_status.lock().expect("mock lock poisoned").clone()
+        }
+
+        /// Make the next `times` `app_status` calls fail with a transport
+        /// error while still recording them.
+        pub fn fail_app_status(&self, times: u64) {
+            self.app_status_failures.store(times, Ordering::SeqCst);
+        }
+
+        pub fn app_health_calls(&self) -> u64 {
+            self.app_health_calls.load(Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
@@ -964,6 +1209,15 @@ pub(crate) mod testutil {
                 .expect("mock lock poisoned")
                 .clone()
                 .unwrap_or_default())
+        }
+
+        async fn git_ssh_key(&self) -> api::Result<api::GitSshKeyResponse> {
+            self.git_ssh_calls.fetch_add(1, Ordering::SeqCst);
+            self.git_ssh_response
+                .lock()
+                .expect("mock lock poisoned")
+                .clone()
+                .ok_or_else(|| ApiError::Transport("no scripted Git SSH key".to_owned()))
         }
 
         async fn startup(&self, _req: StartupRequest) -> api::Result<Ack> {
@@ -1043,6 +1297,21 @@ pub(crate) mod testutil {
         }
 
         async fn app_health(&self, _req: AppHealthRequest) -> api::Result<Ack> {
+            self.app_health_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Ack::ok())
+        }
+
+        async fn app_status(&self, req: AppStatusRequest) -> api::Result<Ack> {
+            let ordinal = {
+                let mut calls = self.app_status.lock().expect("mock lock poisoned");
+                calls.push(req);
+                u64::try_from(calls.len()).unwrap_or(u64::MAX)
+            };
+            if ordinal <= self.app_status_failures.load(Ordering::SeqCst) {
+                return Err(ApiError::Transport(
+                    "scripted app status failure".to_owned(),
+                ));
+            }
             Ok(Ack::ok())
         }
 
@@ -1067,5 +1336,71 @@ pub(crate) mod testutil {
             self.closes.lock().expect("mock lock poisoned").push(req);
             Ok(Ack::ok())
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_runtime_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn negotiated_ssh_retrieval_cleans_up_across_epochs() {
+        let directory = std::env::temp_dir().join(format!(
+            "libredev-agent-epoch-credentials-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let identity_file = directory.join("id_ed25519");
+        let mock = Arc::new(testutil::MockApi::default());
+        *mock.git_ssh_response.lock().expect("mock lock") = Some(api::GitSshKeyResponse {
+            public_key: "ssh-ed25519 public".to_owned(),
+            private_key: "private-key-canary".to_owned(),
+        });
+        let api: Arc<dyn AgentApi> = mock.clone();
+        let mut env = HashMap::new();
+
+        assert!(
+            prepare_git_identity_at(&api, &mut env, &[], &identity_file)
+                .await
+                .is_none(),
+            "an old server without the capability must not be probed"
+        );
+        assert_eq!(mock.git_ssh_calls.load(Ordering::SeqCst), 0);
+
+        let features = vec![credentials::GIT_SSH_FEATURE.to_owned()];
+        let first = prepare_git_identity_at(&api, &mut env, &features, &identity_file)
+            .await
+            .expect("first epoch identity");
+        assert!(first.is_temporary());
+        let first_path = first.path().to_path_buf();
+        assert!(first_path.exists());
+        assert!(env["GIT_SSH_COMMAND"].contains("IdentitiesOnly=yes"));
+        assert!(!env["GIT_SSH_COMMAND"].contains("private-key-canary"));
+        first.close().expect("first epoch cleanup");
+        assert!(!first_path.exists());
+        env.clear();
+
+        let second = prepare_git_identity_at(&api, &mut env, &features, &identity_file)
+            .await
+            .expect("second epoch identity");
+        let second_path = second.path().to_path_buf();
+        assert_ne!(first_path, second_path);
+        assert!(!first_path.exists());
+        second.close().expect("second epoch cleanup");
+        assert!(!second_path.exists());
+        assert_eq!(mock.git_ssh_calls.load(Ordering::SeqCst), 2);
+
+        let mut explicit = HashMap::from([(
+            "GIT_SSH_COMMAND".to_owned(),
+            "custom-ssh-command".to_owned(),
+        )]);
+        assert!(
+            prepare_git_identity_at(&api, &mut explicit, &features, &identity_file)
+                .await
+                .is_none()
+        );
+        assert_eq!(explicit["GIT_SSH_COMMAND"], "custom-ssh-command");
+        assert_eq!(mock.git_ssh_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

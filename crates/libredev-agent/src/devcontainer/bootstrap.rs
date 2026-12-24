@@ -32,6 +32,10 @@ pub const FLAG_URL: &str = "--agent-url";
 pub const FLAG_TOKEN: &str = "--agent-token";
 /// Token file flag (beats [`ENV_TOKEN_FILE`]).
 pub const FLAG_TOKEN_FILE: &str = "--agent-token-file";
+/// Authentication mechanism flag (beats `LIBREDEV_AGENT_AUTH`).
+pub const FLAG_AUTH: &str = "--auth";
+/// Instance-identity agent selector flag (beats `LIBREDEV_AGENT_NAME`).
+pub const FLAG_AGENT_NAME: &str = "--agent-name";
 /// Positional subcommand the controller execs (`libredev_agent agent`).
 pub const POSITIONAL_SUBCOMMAND: &str = "agent";
 /// In-container agent binary path the controller uploads and execs
@@ -48,6 +52,10 @@ pub struct BootstrapOverrides {
     pub token: Option<String>,
     /// Value of `--agent-token-file`.
     pub token_file: Option<String>,
+    /// Value of `--auth` (`token` or a cloud instance-identity provider).
+    pub auth: Option<String>,
+    /// Value of `--agent-name`, used to disambiguate shared instance IDs.
+    pub agent_name: Option<String>,
     /// True when the process was execed in the controller's child form
     /// (`libredev_agent agent`, spec 38 section 3 step 7). Distinguishes a
     /// bootstrap child from a parent agent that shares the same two
@@ -80,6 +88,8 @@ impl BootstrapOverrides {
                 FLAG_URL => Some(&mut overrides.url),
                 FLAG_TOKEN => Some(&mut overrides.token),
                 FLAG_TOKEN_FILE => Some(&mut overrides.token_file),
+                FLAG_AUTH => Some(&mut overrides.auth),
+                FLAG_AGENT_NAME => Some(&mut overrides.agent_name),
                 _ => None,
             };
             let Some(target) = target else {

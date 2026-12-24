@@ -50,8 +50,9 @@
 		<a
 			class="text-action mt-6 inline-block text-sm hover:underline"
 			href={`${resolve('/(auth)/reset-password/change')}?email=${encodeURIComponent(email)}`}
-			>Enter the passcode</a
 		>
+			Enter the passcode
+		</a>
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 	{:else}
 		<form class="mt-4 flex flex-col gap-4" onsubmit={submit}>
@@ -75,7 +76,7 @@
 		</form>
 	{/if}
 
-	<a class="text-action mt-6 inline-block text-sm hover:underline" href={resolve('/login')}
-		>Back to sign in</a
-	>
+	<a class="text-action mt-6 inline-block text-sm hover:underline" href={resolve('/login')}>
+		Back to sign in
+	</a>
 </Card>

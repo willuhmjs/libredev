@@ -1,6 +1,6 @@
 //! HTTP surface for `/api/v1/files` and `/api/v1/templates*`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -10,23 +10,27 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use bytes::Bytes;
+use libredev_types::apps::AppSharingLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::audit::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
 use crate::authn::middleware::AuthContext;
-use crate::authn::store::Role;
+use crate::authn::store::{Role, SCOPE_FILE_CREATE};
+use crate::authorization::{Acl, Action, Authz, Grant, Level, Resource, evaluate, resources};
 use crate::{ApiError, ApiResult, AppState};
 
 use super::archive::{MAX_UPLOAD_BYTES, MULTIPART_FIELD, ValidatedArchive, validate_archive};
 use super::examples;
 use super::store::{
-    ActivateOutcome, Actor, NewTemplate, NewVersion, OrgRecord, SqlTemplateStore, TemplateRecord,
-    TemplateStoreHandle, VersionRecord,
+    ActivateOutcome, Actor, ClassicVariable, FileRecord, NewTemplate, NewVersion, OrgRecord,
+    SqlTemplateStore, TemplateRecord, TemplateStoreHandle, VersionRecord,
 };
 
-/// Token scope every template write requires (authn `SCOPES`).
-const SCOPE_TEMPLATE_MANAGE: &str = "template:manage";
+/// Token scope every template write requires (the central
+/// `authn::store::SCOPE_TEMPLATE_MANAGE` catalog name).
+pub(crate) const SCOPE_TEMPLATE_MANAGE: &str = crate::authn::store::SCOPE_TEMPLATE_MANAGE;
 
 /// Provisioner kinds the shipped `provisioner_type` enum accepts.
 const PROVISIONERS: &[&str] = &["echo", "terraform"];
@@ -40,6 +44,7 @@ pub fn templates_routes() -> Router<AppState> {
             "/files",
             post(upload_file).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
         )
+        .route("/files/{file_id}", get(download_file))
         .route("/templates", get(list_templates).post(create_template))
         .route("/templates/{template_id}", get(get_template))
         .route(
@@ -49,6 +54,18 @@ pub fn templates_routes() -> Router<AppState> {
         .route(
             "/templates/{template_id}/versions/{version_id}",
             get(get_version),
+        )
+        .route(
+            "/templates/{template_id}/versions/{version_id}/variables",
+            get(get_version_variables),
+        )
+        .route(
+            "/templates/{template_id}/versions/{version_id}/parameters",
+            get(get_version_parameters),
+        )
+        .route(
+            "/templates/{template_id}/versions/{version_id}/source",
+            get(get_version_source),
         )
         .route("/versions/{version_id}", get(get_version_by_id))
         .route(
@@ -61,6 +78,11 @@ pub fn templates_routes() -> Router<AppState> {
             "/templates/examples/{example_id}/archive",
             get(get_example_archive),
         )
+        .merge(super::builder::routes())
+        .merge(super::control::routes())
+        .merge(super::lifecycle::routes())
+        .merge(super::parameters::routes())
+        .merge(super::sharing::routes())
 }
 
 // ---------------------------------------------------------------------------
@@ -72,7 +94,7 @@ fn validation(detail: impl Into<String>) -> ApiError {
     ApiError::from(libredev_common::Error::validation("Invalid request.").with_detail(detail))
 }
 
-fn validation_field(field: &str, detail: impl Into<String>) -> ApiError {
+pub(crate) fn validation_field(field: &str, detail: impl Into<String>) -> ApiError {
     ApiError::from(
         libredev_common::Error::validation("Invalid request.").with_validation(field, detail),
     )
@@ -86,10 +108,14 @@ fn forbidden(message: impl Into<String>) -> ApiError {
     ApiError::from(libredev_common::Error::forbidden(message))
 }
 
+fn conflict(message: impl Into<String>) -> ApiError {
+    ApiError::from(libredev_common::Error::conflict(message))
+}
+
 /// Resolve the store handle: an injected extension (unit tests) or a store
 /// over the shared pool. Without either, the domain honestly reports 503.
 #[allow(clippy::unused_async)] // uniform async seam for injected and pooled stores
-async fn resolve_store(
+pub(crate) async fn resolve_store(
     state: &AppState,
     extension: Option<Extension<TemplateStoreHandle>>,
 ) -> ApiResult<TemplateStoreHandle> {
@@ -123,20 +149,154 @@ fn parse_path_id(raw: &str) -> Result<Uuid, ApiError> {
 }
 
 /// Load a template and enforce read visibility (existence-hiding).
-async fn visible_template(
+pub(crate) async fn visible_template(
     store: &TemplateStoreHandle,
     auth: &AuthContext,
     template_id: Uuid,
 ) -> ApiResult<TemplateRecord> {
     let template = store.template(template_id).await?.ok_or_else(not_found)?;
-    if site_admin(auth)
+    if (site_admin(auth)
         || store
             .is_member(auth.user.id, template.organization_id)
-            .await?
+            .await?)
+        && template_read_allowed(auth, &template)
     {
         return Ok(template);
     }
     Err(not_found())
+}
+
+const FILE_RESOURCE: &str = "file";
+
+fn file_resource(file: &FileRecord) -> Resource {
+    Resource::new(FILE_RESOURCE)
+        .with_id(file.id)
+        .with_owner(file.created_by)
+}
+
+fn template_resource(template: &TemplateRecord) -> Resource {
+    Resource::new(resources::TEMPLATE)
+        .with_id(template.id)
+        .with_owner(template.created_by)
+        .in_org(template.organization_id)
+        .with_acl(Acl::from_columns(&template.user_acl, &template.group_acl))
+}
+
+/// Apply the credential's resource allow-list to the existing template read
+/// visibility rule. Unrestricted credentials retain the current membership and
+/// site-owner behavior; restricted credentials cannot reveal another template.
+fn template_read_allowed(auth: &AuthContext, template: &TemplateRecord) -> bool {
+    auth.authorization_scope()
+        .is_none_or(|scope| scope.permits(resources::TEMPLATE, Action::Read, Some(template.id)))
+}
+
+/// Authorize a file without reading its bytes. A file is visible to its
+/// creator (through the same owner floor used for other owned resources), or
+/// to anyone with update access to a live template version using it. The
+/// fallback is deliberately per template, not per organization: membership
+/// alone must not turn somebody else's source archive into an import input.
+/// Every denial is `404` so file and template existence stay hidden.
+async fn authorize_file_access(
+    state: &AppState,
+    store: &TemplateStoreHandle,
+    auth: &AuthContext,
+    file: &FileRecord,
+    templates: &[TemplateRecord],
+) -> ApiResult<()> {
+    let mut resolved = Authz::from_state(state)
+        .resolve_user(auth.user.id, auth.user.role == Role::Owner)
+        .await
+        .map_err(|error| error.into_api_error())?;
+    // In-memory stores have no role tables. Supply their seeded memberships
+    // so direct user ACLs and the creator floor behave like the SQL path.
+    if state.db.is_none() {
+        resolved.actor.memberships = store.member_organizations(auth.user.id).await?;
+    }
+    resolved.actor.scope = auth.authorization_scope();
+    resolved
+        .grants
+        .push(Grant::allow(Level::User, FILE_RESOURCE, "*", None));
+    resolved
+        .grants
+        .push(Grant::allow(Level::User, resources::TEMPLATE, "*", None));
+
+    if evaluate(
+        &resolved.actor,
+        &resolved.grants,
+        Action::Read,
+        &file_resource(file),
+    )
+    .is_allow()
+    {
+        return Ok(());
+    }
+    for template in templates {
+        if evaluate(
+            &resolved.actor,
+            &resolved.grants,
+            Action::Update,
+            &template_resource(template),
+        )
+        .is_allow()
+        {
+            return Ok(());
+        }
+    }
+    Err(not_found())
+}
+
+/// Scope + RBAC gate for `POST /files`, run before any multipart body is
+/// parsed or persisted: unauthorized credentials must never reach storage
+/// (an upload persists up to `MAX_UPLOAD_BYTES` of attacker-chosen bytes).
+///
+/// Deliberate creation-time rule: a credential carrying a resource
+/// allow-list (`resource:<uuid>` entries) is always denied — a brand-new
+/// file id can never pre-exist in that allow-list, and the engine's id-less
+/// creation question only passes for allow-list-free scopes anyway. Fail
+/// closed here rather than leaning on the intersection.
+///
+/// Scope-wise `template:manage` is accepted as the documented upload alias
+/// alongside `file:create`: CLI/builder publishers upload template archives
+/// with the manage scope they already hold, and template content-write
+/// authority subsumes uploads. The coarse name checks above ARE the scope
+/// authority for this id-less creator-floor check (service accounts carry
+/// scope names too, so they need `file:create` or `libredev:all`): the
+/// engine check below only proves role authority plus the creator floor.
+/// It deliberately runs without the token-scope intersection — the scope
+/// pair for the `template:manage` alias covers `template`, not `file`, and
+/// the alias is this gate's documented product decision (shared-core
+/// scope-audit note: since the centralized intersection, `allow`-side
+/// evaluation here would silently veto the alias).
+async fn require_file_create(state: &AppState, auth: &AuthContext) -> ApiResult<()> {
+    if auth.require_scope(SCOPE_FILE_CREATE).is_err() {
+        auth.require_scope(SCOPE_TEMPLATE_MANAGE)?;
+    }
+    if !auth.token.allowed_resources().is_empty() {
+        return Err(forbidden(
+            "A resource-restricted token cannot create files.",
+        ));
+    }
+    let mut resolved = Authz::from_state(state)
+        .resolve_user(auth.user.id, auth.user.role == Role::Owner)
+        .await
+        .map_err(|error| error.into_api_error())?;
+    // Creator floor, mirroring `authorize_file_access`: every user may
+    // create `file` rows they own. See the doc comment for why the token
+    // scope is not intersected into this id-less creation check.
+    resolved
+        .grants
+        .push(Grant::allow(Level::User, FILE_RESOURCE, "*", None));
+    if evaluate(
+        &resolved.actor,
+        &resolved.grants,
+        Action::Create,
+        &Resource::new(FILE_RESOURCE).with_owner(auth.user.id),
+    )
+    .is_allow()
+    {
+        return Ok(());
+    }
+    Err(forbidden("You do not have permission to upload files."))
 }
 
 /// Scope + organization-membership gate for every template write. Site
@@ -178,7 +338,7 @@ fn is_name_shape(name: &str, permissive: bool) -> bool {
         && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(bytes: Bytes) -> ApiResult<T> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(bytes: Bytes) -> ApiResult<T> {
     serde_json::from_slice(&bytes).map_err(|error| validation(error.to_string()))
 }
 
@@ -191,14 +351,17 @@ fn parse_json<T: serde::de::DeserializeOwned>(bytes: Bytes) -> ApiResult<T> {
 ///
 /// # Errors
 ///
-/// 400 without the `file` field or with an empty body; 401/403 from the
-/// auth extractor; 413 over the body limit; 500 on store failure.
+/// 403 when the credential lacks the upload scope (see
+/// [`require_file_create`], enforced before the body is parsed);
+/// 400 without the `file` field or with an empty body; 401 from the auth
+/// extractor; 413 over the body limit; 500 on store failure.
 async fn upload_file(
     State(state): State<AppState>,
     auth: AuthContext,
     extension: Option<Extension<TemplateStoreHandle>>,
     upload: Option<Multipart>,
 ) -> ApiResult<Response> {
+    require_file_create(&state, &auth).await?;
     let store = resolve_store(&state, extension).await?;
     let mut multipart = upload.ok_or_else(|| {
         validation_field(
@@ -247,6 +410,53 @@ async fn upload_file(
         .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct DownloadFileQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// `GET /api/v1/files/{file_id}` returns the original uploaded bytes, not a
+/// reconstructed archive. The metadata authorization check happens before the
+/// byte load, just as it does for version creation and stored-source reads.
+async fn download_file(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    extension: Option<Extension<TemplateStoreHandle>>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<DownloadFileQuery>,
+) -> ApiResult<Response> {
+    if query
+        .format
+        .as_deref()
+        .is_some_and(|format| !format.is_empty())
+    {
+        return Err(validation("Unsupported conversion format."));
+    }
+    auth.require_scope("read")?;
+    let store = resolve_store(&state, extension).await?;
+    let file_id = parse_path_id(&raw_id)?;
+    let (file, templates) = store.file_access(file_id).await?.ok_or_else(not_found)?;
+    authorize_file_access(&state, &store, &auth, &file, &templates).await?;
+    let (_, data) = store.file_with_data(file_id).await?.ok_or_else(not_found)?;
+
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, file.mimetype.as_str())
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file_id}.tar\""),
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(data));
+    response.map_err(|error| {
+        ApiError::from(
+            libredev_common::Error::internal("The stored file response is invalid.")
+                .with_detail(error.to_string()),
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Templates
 // ---------------------------------------------------------------------------
@@ -269,7 +479,34 @@ struct CreateTemplateBody {
     #[serde(default)]
     icon: Option<String>,
     #[serde(default)]
+    default_ttl_ms: Option<i64>,
+    /// Autostop-reminder lead in milliseconds (0 = no reminder). Same
+    /// optional-on-the-wire rollout as `default_ttl_ms`.
+    #[serde(default)]
+    autostop_warn_ms: Option<i64>,
+    /// Failed-build cleanup grace in milliseconds (0 = never clean up failed
+    /// builds). Omitted keeps the schema default (0); negative is refused.
+    #[serde(default)]
+    failure_ttl_ms: Option<i64>,
+    /// Inactivity window before dormancy in milliseconds (0 = never dormant).
+    #[serde(default)]
+    dormant_after_ms: Option<i64>,
+    /// Delay after dormancy before auto-deletion in milliseconds
+    /// (0 = never auto-delete).
+    #[serde(default)]
+    auto_delete_when_dormant_ms: Option<i64>,
+    /// Activity-bump window in milliseconds (0 = pings never extend the
+    /// autostop deadline). Omitted keeps the schema default (one hour).
+    #[serde(default)]
+    activity_bump_ms: Option<i64>,
+    /// Whether workspace users may cancel running jobs. Omitted keeps the
+    /// schema default (true).
+    #[serde(default)]
+    allow_user_cancel_jobs: Option<bool>,
+    #[serde(default)]
     provisioner: Option<String>,
+    #[serde(default, alias = "max_port_sharing_level")]
+    max_port_share_level: Option<AppSharingLevel>,
 }
 
 #[derive(Debug, Serialize)]
@@ -297,7 +534,12 @@ async fn list_templates(
         None if admin => Vec::new(),
         None => store.member_organizations(auth.user.id).await?,
     };
-    let items = store.list_templates(admin, &organization_ids).await?;
+    let items = store
+        .list_templates(admin, &organization_ids)
+        .await?
+        .into_iter()
+        .filter(|template| template_read_allowed(&auth, template))
+        .collect::<Vec<_>>();
     let total = items.len();
     Ok(Json(TemplateListBody { items, total }))
 }
@@ -316,6 +558,7 @@ async fn get_template(
 async fn create_template(
     State(state): State<AppState>,
     auth: AuthContext,
+    parts: axum::http::request::Parts,
     extension: Option<Extension<TemplateStoreHandle>>,
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<TemplateRecord>)> {
@@ -326,6 +569,31 @@ async fn create_template(
             "name",
             "expected 1-64 characters from [a-z0-9_-], starting and ending alphanumeric",
         ));
+    }
+    if body.max_port_share_level == Some(AppSharingLevel::Unknown) {
+        return Err(validation_field(
+            "max_port_share_level",
+            "expected owner, organization, authenticated, or public",
+        ));
+    }
+    if body.default_ttl_ms.is_some_and(|ttl| ttl < 0) {
+        return Err(validation_field("default_ttl_ms", "must not be negative"));
+    }
+    if body.autostop_warn_ms.is_some_and(|lead| lead < 0) {
+        return Err(validation_field("autostop_warn_ms", "must not be negative"));
+    }
+    // Lifecycle-policy timing keys: an absent key keeps the schema default,
+    // a present key must be non-negative, and zero is the explicit disabled
+    // value — never a fallback to the default.
+    for (field, value) in [
+        ("failure_ttl_ms", body.failure_ttl_ms),
+        ("dormant_after_ms", body.dormant_after_ms),
+        ("auto_delete_when_dormant_ms", body.auto_delete_when_dormant_ms),
+        ("activity_bump_ms", body.activity_bump_ms),
+    ] {
+        if value.is_some_and(|ms| ms < 0) {
+            return Err(validation_field(field, "must not be negative"));
+        }
     }
     let provisioner = body.provisioner.as_deref().unwrap_or("terraform");
     if !PROVISIONERS.contains(&provisioner) {
@@ -344,20 +612,112 @@ async fn create_template(
         })?,
     };
     require_write(&store, &auth, organization.id).await?;
-    let template = store
-        .create_template(
-            &actor(&auth),
-            organization.id,
-            &NewTemplate {
-                name: body.name,
-                display_name: body.display_name.unwrap_or_default(),
-                description: body.description.unwrap_or_default(),
-                icon: body.icon.unwrap_or_default(),
-                provisioner: provisioner.to_owned(),
-            },
+    let input = NewTemplate {
+        name: body.name,
+        display_name: body.display_name.unwrap_or_default(),
+        description: body.description.unwrap_or_default(),
+        icon: body.icon.unwrap_or_default(),
+        provisioner: provisioner.to_owned(),
+        default_ttl_ms: body.default_ttl_ms,
+        autostop_warn_ms: body.autostop_warn_ms,
+        failure_ttl_ms: body.failure_ttl_ms,
+        dormant_after_ms: body.dormant_after_ms,
+        auto_delete_when_dormant_ms: body.auto_delete_when_dormant_ms,
+        activity_bump_ms: body.activity_bump_ms,
+        allow_user_cancel_jobs: body.allow_user_cancel_jobs,
+        max_port_share_level: body.max_port_share_level,
+    };
+    // Durable stores commit the new template row and its creation audit row
+    // (plus the export-queue entry) on one transaction; every refusal —
+    // validation, membership, duplicate name — returns before either write.
+    let template = if let Some(db) = store.conn() {
+        let mut tx = db.begin().await.map_err(tx_error)?;
+        let created = store
+            .create_template_tx(&mut tx, &actor(&auth), organization.id, &input)
+            .await?;
+        crate::users::record_audit_tx(
+            &state.audit,
+            &mut tx,
+            &created_template_event(&parts, &auth, &created),
         )
         .await?;
+        tx.commit().await.map_err(tx_error)?;
+        created
+    } else {
+        let created = store
+            .create_template(&actor(&auth), organization.id, &input)
+            .await?;
+        crate::users::record_audit(
+            &state.audit,
+            &created_template_event(&parts, &auth, &created),
+        )
+        .await?;
+        created
+    };
     Ok((StatusCode::CREATED, Json(template)))
+}
+
+/// Map a sqlx transaction lifecycle failure onto the internal envelope.
+fn tx_error(error: sqlx::Error) -> ApiError {
+    ApiError::from(libredev_common::Error::internal(format!(
+        "template transaction failed: {error}"
+    )))
+}
+
+fn created_template_event(
+    parts: &axum::http::request::Parts,
+    auth: &AuthContext,
+    template: &TemplateRecord,
+) -> AuditEvent {
+    let event = AuditEvent::from_auth(
+        parts,
+        auth,
+        AuditAction::Create,
+        AuditResource::new(AuditResourceType::Template, template.id.to_string())
+            .with_target(template.name.clone()),
+    )
+    .with_organization(template.organization_id)
+    .with_optional_diff(None, Some(&super::lifecycle::snapshot(template)));
+    super::lifecycle::with_template_ttl_diff(event, None, template)
+}
+
+fn created_version_event(
+    parts: &axum::http::request::Parts,
+    auth: &AuthContext,
+    template: &TemplateRecord,
+    version: &VersionRecord,
+) -> AuditEvent {
+    AuditEvent::from_auth(
+        parts,
+        auth,
+        AuditAction::Create,
+        AuditResource::new(AuditResourceType::TemplateVersion, version.id.to_string())
+            .with_target(format!("{}/{}", template.name, version.name)),
+    )
+    .with_organization(template.organization_id)
+    .with_optional_diff(None, Some(&super::lifecycle::version_snapshot(version)))
+}
+
+fn activated_event(
+    parts: &axum::http::request::Parts,
+    auth: &AuthContext,
+    before: &TemplateRecord,
+    after: &TemplateRecord,
+) -> AuditEvent {
+    // `active_version_id` is a tracked template snapshot field, so the
+    // pointer flip lands in the diff through the ordinary snapshot path.
+    AuditEvent::from_auth(
+        parts,
+        auth,
+        AuditAction::Write,
+        AuditResource::new(AuditResourceType::Template, after.id.to_string())
+            .with_target(after.name.clone()),
+    )
+    .with_organization(after.organization_id)
+    .with_optional_diff(
+        Some(&super::lifecycle::snapshot(before)),
+        Some(&super::lifecycle::snapshot(after)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -375,8 +735,25 @@ struct CreateVersionBody {
     name: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    /// Classic Terraform variable values. `parameter_values` remains an
+    /// alias for compatibility with the original control-plane client; rich
+    /// parameters use the separate version-parameter/build APIs.
+    #[serde(default, alias = "parameter_values")]
+    variable_values: Option<BTreeMap<String, String>>,
+    /// Copy explicit classic values from this same-template version before
+    /// applying `variable_values`. This keeps sensitive values server-side
+    /// when a settings form leaves their replacement blank.
     #[serde(default)]
-    parameter_values: Option<BTreeMap<String, String>>,
+    inherit_variables_from_version_id: Option<String>,
+    /// Provisioner routing tags for the import job. Omitted inherits the
+    /// template's active-version import job tags (organization default when
+    /// there is no active version); an explicit map — including an empty
+    /// one — overrides inheritance. The reserved `scope`/`owner` pair is
+    /// re-pinned to the authenticated submitter and a foreign submitted
+    /// owner is refused, so the claim domain of the queued job is always
+    /// the server's, never the caller's claim.
+    #[serde(default)]
+    provisioner_tags: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -419,6 +796,212 @@ async fn get_version(
     Ok(Json(version))
 }
 
+async fn managed_version(
+    store: &TemplateStoreHandle,
+    auth: &AuthContext,
+    raw_template: &str,
+    raw_version: &str,
+) -> ApiResult<(TemplateRecord, VersionRecord)> {
+    let template = visible_template(store, auth, parse_path_id(raw_template)?).await?;
+    // Source and classic values can contain sensitive material. Reading them
+    // for editing is a manage operation, not merely template visibility.
+    require_write(store, auth, template.organization_id).await?;
+    let version = store
+        .version(template.id, parse_path_id(raw_version)?)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok((template, version))
+}
+
+#[derive(Debug, Serialize)]
+struct VariableResponse {
+    name: String,
+    description: String,
+    #[serde(rename = "type")]
+    variable_type: String,
+    value: String,
+    default_value: String,
+    required: bool,
+    sensitive: bool,
+    /// Whether an effective value exists, without disclosing a sensitive one.
+    has_value: bool,
+}
+
+fn variable_response(variable: ClassicVariable) -> VariableResponse {
+    const REDACTED: &str = "*redacted*";
+    let has_value = !variable.value.is_empty();
+    let sensitive = variable.sensitive;
+    VariableResponse {
+        name: variable.name,
+        description: variable.description,
+        variable_type: variable.variable_type,
+        value: if sensitive { REDACTED } else { &variable.value }.to_owned(),
+        default_value: if sensitive {
+            REDACTED
+        } else {
+            &variable.default_value
+        }
+        .to_owned(),
+        required: variable.required,
+        sensitive,
+        has_value,
+    }
+}
+
+/// Read classic variables from the existing import-job schema exchange.
+/// Rich parameters intentionally do not appear here: their JSON Schemas live
+/// in `template_version_parameters`, and their effective values are build
+/// inputs rather than template settings.
+async fn get_version_variables(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    extension: Option<Extension<TemplateStoreHandle>>,
+    Path((raw_template, raw_version)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<VariableResponse>>> {
+    let store = resolve_store(&state, extension).await?;
+    let (_, version) = managed_version(&store, &auth, &raw_template, &raw_version).await?;
+    if !matches!(
+        version.job_status.as_str(),
+        "succeeded" | "failed" | "canceled"
+    ) {
+        return Err(conflict("The template version import has not finished."));
+    }
+    let variables = store
+        .version_variables(version.id)
+        .await?
+        .ok_or_else(not_found)?
+        .variables
+        .into_iter()
+        .map(variable_response)
+        .collect();
+    Ok(Json(variables))
+}
+
+#[derive(Debug, Serialize)]
+struct VersionParameterResponse {
+    name: String,
+    schema: serde_json::Value,
+}
+
+/// Read a version's rich parameter schema (spec 04): each `libredev_parameter`
+/// as `{ name, schema }` — the JSON Schema document with its `x-libredev`
+/// decorations — in display order. Creation forms prompt from this surface;
+/// schema documents are template declarations, not secrets, so template
+/// visibility suffices (deliberately not the manage gate classic variable
+/// values get). `default` is stripped from sensitive parameters so a declared
+/// secret default never reaches an unauthenticated-by-write payload.
+async fn get_version_parameters(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    extension: Option<Extension<TemplateStoreHandle>>,
+    Path((raw_template, raw_version)): Path<(String, String)>,
+) -> ApiResult<Json<Vec<VersionParameterResponse>>> {
+    let store = resolve_store(&state, extension).await?;
+    let template = visible_template(&store, &auth, parse_path_id(&raw_template)?).await?;
+    let version = store
+        .version(template.id, parse_path_id(&raw_version)?)
+        .await?
+        .ok_or_else(not_found)?;
+    let pool = state.db.clone().ok_or_else(|| {
+        ApiError::from(libredev_common::Error::unavailable(
+            "Parameter schemas require a database connection.",
+        ))
+    })?;
+    // Rows first, cached import-plan projection as fallback (older imports
+    // persisted no schema rows), then the HCL `styling` conditional
+    // extension, then secret-default redaction.
+    let mut executor = super::parameters::PgConnectionLike::Pool(&pool);
+    let mut rows = super::parameters::evaluated_schemas_for_version(&mut executor, version.id)
+        .await
+        .map_err(|error| {
+            libredev_common::Error::from_source("load rich parameter schema", Box::new(error))
+        })?;
+    super::parameters::redact_sensitive_defaults(&mut rows);
+    let parameters = rows
+        .into_iter()
+        .map(|(name, schema)| VersionParameterResponse { name, schema })
+        .collect();
+    Ok(Json(parameters))
+}
+
+#[derive(Debug, Serialize)]
+struct SourceFileResponse {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SourceResponse {
+    version_id: Uuid,
+    source_file_id: Uuid,
+    files: Vec<SourceFileResponse>,
+}
+
+/// Read the validated, retained files from a version's content-addressed
+/// source archive. Publishing edits still goes through upload + import; this
+/// endpoint never mutates the immutable version.
+async fn get_version_source(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    extension: Option<Extension<TemplateStoreHandle>>,
+    Path((raw_template, raw_version)): Path<(String, String)>,
+) -> ApiResult<Json<SourceResponse>> {
+    let store = resolve_store(&state, extension).await?;
+    let template_id = parse_path_id(&raw_template)?;
+    let version = store
+        .version_by_id(parse_path_id(&raw_version)?)
+        .await?
+        .ok_or_else(not_found)?;
+    if version.template_id != template_id {
+        return Err(not_found());
+    }
+    let source_file_id = version.source_file_id.ok_or_else(not_found)?;
+    // Authorize the source before managed_version can turn a readable but
+    // uneditable template into a 403. A non-creator without update access to
+    // any template using this file therefore gets the same 404 as an unknown
+    // file, and no archive bytes are loaded.
+    let (file, templates) = store
+        .file_access(source_file_id)
+        .await?
+        .ok_or_else(not_found)?;
+    authorize_file_access(&state, &store, &auth, &file, &templates).await?;
+    let (_, version) = managed_version(&store, &auth, &raw_template, &raw_version).await?;
+    let archive = store
+        .version_source_archive(version.id)
+        .await?
+        .ok_or_else(not_found)?;
+    let validated = validate_archive(&archive)
+        .map_err(|error| conflict(format!("The stored source archive is invalid: {error}")))?;
+    let mut source_paths = HashSet::new();
+    let files = validated
+        .files
+        .into_iter()
+        .map(|file| {
+            if !source_paths.insert(file.path.clone()) {
+                return Err(conflict(format!(
+                    "Source archive contains duplicate path `{}`; upload a normalized replacement archive instead.",
+                    file.path
+                )));
+            }
+            let content = String::from_utf8(file.data).map_err(|_| {
+                conflict(format!(
+                    "Source file `{}` is not UTF-8 text; upload a replacement archive instead.",
+                    file.path
+                ))
+            })?;
+            Ok(SourceFileResponse {
+                path: file.path,
+                content,
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(Json(SourceResponse {
+        version_id: version.id,
+        source_file_id,
+        files,
+    }))
+}
+
 /// Flat canonical read of one version (spec 02: `/versions/{id}` is the
 /// resource; the nested path stays the listing tree). A version is visible
 /// exactly when its template is, so unknown, foreign, and non-UUID ids all
@@ -441,6 +1024,7 @@ async fn get_version_by_id(
 async fn create_version(
     State(state): State<AppState>,
     auth: AuthContext,
+    parts: axum::http::request::Parts,
     extension: Option<Extension<TemplateStoreHandle>>,
     Path(raw_id): Path<String>,
     body: Bytes,
@@ -463,13 +1047,25 @@ async fn create_version(
             "expected 1-64 characters from [a-zA-Z0-9._-], starting and ending alphanumeric",
         ));
     }
+    // Tag intake runs before any file/example resolution: a refused tag
+    // document (spoofed reserved owner, invalid scope) must not persist the
+    // example-push file row or load archive bytes either.
+    let submitted_tags = body
+        .provisioner_tags
+        .as_ref()
+        .map(|submitted| super::job_tags::normalize_submitted_tags(submitted, auth.user.id))
+        .transpose()?;
 
     // Source bytes come either from an uploaded `files` row or from the
     // embedded starter; example pushes persist their bytes as a file row so
     // every version keeps a durable source link.
     let (source_file_id, archive) = if let Some(raw_file) = &body.file_id {
         let file_id = parse_path_id(raw_file)?;
-        let (record, data) = store.file_with_data(file_id).await?.ok_or_else(not_found)?;
+        let (record, templates) = store.file_access(file_id).await?.ok_or_else(not_found)?;
+        authorize_file_access(&state, &store, &auth, &record, &templates).await?;
+        // Only the authorized metadata path above may be followed by a raw
+        // byte load; never replace this with an ID-only file_with_data call.
+        let (_, data) = store.file_with_data(file_id).await?.ok_or_else(not_found)?;
         (record.id, data)
     } else {
         let example_id = body.example_id.as_deref().unwrap_or_default();
@@ -482,6 +1078,48 @@ async fn create_version(
 
     let validated: ValidatedArchive =
         validate_archive(&archive).map_err(|error| validation_field("archive", error))?;
+
+    // Build-time parameter validation: every `libredev_parameter`
+    // declaration must be well-formed (attributes, options, validations,
+    // regexes), and the conditional `styling` extension must reference known
+    // parameters without cycles — before the version row exists at all.
+    if let Err(problems) = super::parameters::validate_declaration(&validated.files) {
+        let mut error =
+            libredev_common::Error::validation("Template parameter declarations are not valid.");
+        for (field, detail) in problems {
+            error = error.with_validation(field, detail);
+        }
+        return Err(ApiError::from(error));
+    }
+
+    let mut variable_values = BTreeMap::new();
+    let mut sensitive_variable_names = std::collections::BTreeSet::new();
+    if let Some(raw_inherited) = &body.inherit_variables_from_version_id {
+        let inherited_id = parse_path_id(raw_inherited)?;
+        // Resolve through the owning template so a caller cannot inherit
+        // values from an unrelated or foreign version by guessing its id.
+        store
+            .version(template.id, inherited_id)
+            .await?
+            .ok_or_else(not_found)?;
+        let inherited = store
+            .version_variables(inherited_id)
+            .await?
+            .ok_or_else(not_found)?;
+        // The inherited version's schema is the only server-side
+        // sensitivity knowledge available before this import produces its
+        // own; carry those flags into the new import payload so sensitive
+        // values stay redacted in its logs from the first plan.
+        sensitive_variable_names = inherited
+            .variables
+            .iter()
+            .filter(|variable| variable.sensitive)
+            .map(|variable| variable.name.clone())
+            .collect();
+        variable_values.extend(inherited.values);
+    }
+    variable_values.extend(body.variable_values.unwrap_or_default());
+
     let organization = store
         .organization(&template.organization_id.to_string())
         .await?
@@ -490,31 +1128,95 @@ async fn create_version(
             name: String::new(),
             display_name: String::new(),
         });
-    let version = store
-        .create_import_version(
-            &actor(&auth),
-            &template,
-            &organization,
-            source_file_id,
-            &archive,
-            &NewVersion {
-                name: body.name,
-                message: body.message.unwrap_or_default(),
-                readme: validated.readme,
-                parameter_values: body
-                    .parameter_values
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
+    let input = NewVersion {
+        name: body.name,
+        message: body.message.unwrap_or_default(),
+        readme: validated.readme,
+        parameter_values: variable_values.into_iter().collect(),
+        sensitive_variable_names,
+    };
+    // Effective claim tags for the import job: submitted tags win, omitted
+    // tags inherit the active version's import job tags, and a template
+    // without an active version keeps the organization default the durable
+    // store already inserts. In-memory test assemblies cannot persist job
+    // tags at all, so submitted tags refuse there (503) instead of
+    // silently dropping the caller's claim, and an omitted field keeps the
+    // historical behavior untouched.
+    let effective_tags = if let Some(tags) = submitted_tags {
+        if store.conn().is_none() {
+            return Err(ApiError::from(libredev_common::Error::unavailable(
+                "Import provisioner tags require a durable database connection.",
+            )));
+        }
+        Some(tags)
+    } else if let Some(pool) = store.conn() {
+        Some(
+            match super::job_tags::active_version_job_tags(&pool, template.id).await? {
+                Some(inherited) => {
+                    super::job_tags::normalize_inherited_tags(&inherited, auth.user.id)?
+                }
+                None => super::job_tags::organization_job_tags(),
             },
         )
+    } else {
+        None
+    };
+    // The version row, its import job, and the creation audit row (plus the
+    // export-queue entry) commit on one transaction for durable stores;
+    // validation and conflict refusals return before either write.
+    let version = if let Some(db) = store.conn() {
+        let mut tx = db.begin().await.map_err(tx_error)?;
+        let created = store
+            .create_import_version_tx(
+                &mut tx,
+                &actor(&auth),
+                &template,
+                &organization,
+                source_file_id,
+                &archive,
+                &input,
+            )
+            .await?;
+        if let Some(tags) = &effective_tags {
+            // Same transaction as the job insert: a tagged daemon only ever
+            // sees the stamped tags (claims re-read the row after commit).
+            super::job_tags::stamp_import_job_tags(&mut *tx, created.import_job_id, tags)
+                .await
+                .map_err(tx_error)?;
+        }
+        crate::users::record_audit_tx(
+            &state.audit,
+            &mut tx,
+            &created_version_event(&parts, &auth, &template, &created),
+        )
         .await?;
+        tx.commit().await.map_err(tx_error)?;
+        created
+    } else {
+        let created = store
+            .create_import_version(
+                &actor(&auth),
+                &template,
+                &organization,
+                source_file_id,
+                &archive,
+                &input,
+            )
+            .await?;
+        crate::users::record_audit(
+            &state.audit,
+            &created_version_event(&parts, &auth, &template, &created),
+        )
+        .await?;
+        created
+    };
     Ok((StatusCode::CREATED, Json(version)))
 }
 
 async fn activate_version(
     State(state): State<AppState>,
     auth: AuthContext,
+    parts: axum::http::request::Parts,
     extension: Option<Extension<TemplateStoreHandle>>,
     Path(raw_id): Path<String>,
     body: Bytes,
@@ -524,8 +1226,38 @@ async fn activate_version(
     require_write(&store, &auth, template.organization_id).await?;
     let body: ActivateBody = parse_json(body)?;
     let version_id = parse_path_id(&body.version_id)?;
-    match store.activate_version(template.id, version_id).await? {
-        ActivateOutcome::Applied(template) => Ok(Json(*template)),
+    // Same single-transaction posture as the lifecycle mutations: refused
+    // activations (unknown or non-activatable versions) write nothing.
+    let activated = if let Some(db) = store.conn() {
+        let mut tx = db.begin().await.map_err(tx_error)?;
+        let outcome = store
+            .activate_version_tx(&mut tx, template.id, version_id)
+            .await?;
+        let after = map_activated(outcome)?;
+        crate::users::record_audit_tx(
+            &state.audit,
+            &mut tx,
+            &activated_event(&parts, &auth, &template, &after),
+        )
+        .await?;
+        tx.commit().await.map_err(tx_error)?;
+        after
+    } else {
+        let outcome = store.activate_version(template.id, version_id).await?;
+        let after = map_activated(outcome)?;
+        crate::users::record_audit(
+            &state.audit,
+            &activated_event(&parts, &auth, &template, &after),
+        )
+        .await?;
+        after
+    };
+    Ok(Json(*activated))
+}
+
+fn map_activated(outcome: ActivateOutcome) -> Result<Box<TemplateRecord>, ApiError> {
+    match outcome {
+        ActivateOutcome::Applied(template) => Ok(template),
         ActivateOutcome::TemplateNotFound | ActivateOutcome::VersionNotFound => Err(not_found()),
         ActivateOutcome::NotActivatable => Err(ApiError::from(libredev_common::Error::conflict(
             "Only a succeeded, unarchived version of this template can be activated.",
@@ -588,10 +1320,11 @@ mod tests {
         Amr, AuthMethod, AuthStore, InMemoryAuthStore, NewToken, Role, TokenKind,
     };
     use crate::authn::tokens;
-    use crate::templates::InMemoryTemplateStore;
     use crate::templates::archive::tests::{add_file, tar_bytes};
+    use crate::templates::{InMemoryTemplateStore, TemplateStore};
     use axum::body::Body as AxumBody;
     use axum::extract::Request;
+    use libredev_proto::provisioner::v1 as pb;
     use tower::ServiceExt;
     use tower_http::add_extension::AddExtensionLayer;
 
@@ -604,6 +1337,29 @@ mod tests {
             ("main.tf", &b"resource \"libredev_agent\" \"a\" {}\n"[..]),
             ("README.md", &b"# Starter\n"[..]),
         ])
+    }
+
+    fn classic_schema() -> Vec<pb::TemplateVariable> {
+        vec![
+            pb::TemplateVariable {
+                name: "image".to_owned(),
+                description: "Container image".to_owned(),
+                r#type: "string".to_owned(),
+                default_value: "alpine".to_owned(),
+                required: false,
+                sensitive: false,
+                ..Default::default()
+            },
+            pb::TemplateVariable {
+                name: "token".to_owned(),
+                description: "Access token".to_owned(),
+                r#type: "string".to_owned(),
+                default_value: "default-secret".to_owned(),
+                required: true,
+                sensitive: true,
+                ..Default::default()
+            },
+        ]
     }
 
     fn multipart_body(field: Option<&str>, content: &[u8]) -> Vec<u8> {
@@ -623,12 +1379,24 @@ mod tests {
         scopes: &[&str],
         role: Role,
     ) -> (axum::Router, String, Uuid, Arc<InMemoryTemplateStore>) {
+        let (app, identities, store) = users_app(&[("ada@example.com", scopes, role, true)]).await;
+        let (user_id, token) = identities.into_iter().next().expect("identity");
+        (app, token, user_id, store)
+    }
+
+    /// N users on one deployment and one template store: each user gets the
+    /// given scopes/role and, when `member`, a membership in the seeded
+    /// organization. Returns the router plus each user's `(id, token)` in
+    /// request order.
+    async fn users_app(
+        users: &[(&str, &[&str], Role, bool)],
+    ) -> (
+        axum::Router,
+        Vec<(Uuid, String)>,
+        Arc<InMemoryTemplateStore>,
+    ) {
         let config = libredev_config::Deployment::default();
         let auth_store: Arc<InMemoryAuthStore> = Arc::new(InMemoryAuthStore::new());
-        let user = auth_store
-            .create_user("ada@example.com", "ada", "not-used", role)
-            .await
-            .expect("user");
         let token_hasher = tokens::TokenHasher::test_default();
         let service = AuthService::with_hashers(
             auth_store.clone(),
@@ -636,32 +1404,43 @@ mod tests {
             PasswordHasher::new(Argon2Params::test_default()),
             token_hasher.clone(),
         );
-        let (id, secret, token) = tokens::mint("pat").expect("mint token");
-        let hashed_secret = token_hasher.hash_secret(&secret).expect("hash token");
-        auth_store
-            .create_token(
-                &id,
-                NewToken {
-                    user_id: user.id,
-                    kind: TokenKind::Pat,
-                    hashed_secret,
-                    scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
-                    name: "templates-test".to_owned(),
-                    lifetime_secs: 3600,
-                    absolute_lifetime_secs: Some(3600),
-                    auth_method: AuthMethod::Password,
-                    amr: Amr::PWD,
-                    pending_mfa: false,
-                    csrf_token: None,
-                },
-            )
-            .await
-            .expect("token");
-
         let store = Arc::new(InMemoryTemplateStore::new());
         let organization = Uuid::now_v7();
         store.seed_organization(organization, "default", true);
-        store.seed_membership(user.id, organization);
+
+        let mut identities = Vec::new();
+        for (email, scopes, role, member) in users {
+            let username = email.split('@').next().expect("local part");
+            let user = auth_store
+                .create_user(email, username, "not-used", *role)
+                .await
+                .expect("user");
+            let (id, secret, token) = tokens::mint("pat").expect("mint token");
+            let hashed_secret = token_hasher.hash_secret(&secret).expect("hash token");
+            auth_store
+                .create_token(
+                    &id,
+                    NewToken {
+                        user_id: user.id,
+                        kind: TokenKind::Pat,
+                        hashed_secret,
+                        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+                        name: "templates-test".to_owned(),
+                        lifetime_secs: 3600,
+                        absolute_lifetime_secs: Some(3600),
+                        auth_method: AuthMethod::Password,
+                        amr: Amr::PWD,
+                        pending_mfa: false,
+                        csrf_token: None,
+                    },
+                )
+                .await
+                .expect("token");
+            if *member {
+                store.seed_membership(user.id, organization);
+            }
+            identities.push((user.id, token));
+        }
 
         let state = AppState::new(config);
         let handle: TemplateStoreHandle = store.clone();
@@ -672,7 +1451,7 @@ mod tests {
             .layer(Extension(handle))
             .layer(AddExtensionLayer::new(service))
             .with_state(state);
-        (Router::new().nest("/api/v1", api), token, user.id, store)
+        (Router::new().nest("/api/v1", api), identities, store)
     }
 
     async fn send(
@@ -1092,6 +1871,229 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn classic_variables_redact_secrets_and_inherit_into_new_versions() {
+        let (app, token, _, store) = member_app(&[SCOPE_TEMPLATE_MANAGE], Role::Member).await;
+        let file = upload(&app, &token, &starter_archive()).await;
+        let template = create_template(&app, &token, "variables").await;
+        let template_id = template["id"].as_str().expect("id").to_owned();
+        let (status, first) = send(
+            &app,
+            axum::http::Method::POST,
+            &format!("/api/v1/templates/{template_id}/versions"),
+            Some(&token),
+            Some("application/json"),
+            json!({
+                "file_id": file["id"],
+                "name": "v1",
+                "variable_values": {"image": "alpine", "token": "secret"}
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let first_id = Uuid::parse_str(first["id"].as_str().expect("id")).expect("uuid");
+        store.complete_job(first_id);
+        store.set_import_schema(first_id, classic_schema());
+
+        let (status, variables) = send(
+            &app,
+            axum::http::Method::GET,
+            &format!("/api/v1/templates/{template_id}/versions/{first_id}/variables"),
+            Some(&token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{variables}");
+        assert_eq!(variables[0]["name"], "image");
+        assert_eq!(variables[0]["value"], "alpine");
+        assert_eq!(variables[1]["value"], "*redacted*");
+        assert_eq!(variables[1]["default_value"], "*redacted*");
+        assert_eq!(variables[1]["has_value"], true);
+
+        let (status, source) = send(
+            &app,
+            axum::http::Method::GET,
+            &format!("/api/v1/templates/{template_id}/versions/{first_id}/source"),
+            Some(&token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{source}");
+        assert_eq!(source["version_id"], first_id.to_string());
+        assert_eq!(source["files"].as_array().map(Vec::len), Some(3));
+        assert_eq!(source["files"][0]["path"], "libredev.yaml");
+        assert_eq!(source["files"][1]["path"], "main.tf");
+        assert_eq!(source["files"][2]["path"], "README.md");
+
+        // Existing imports may contain duplicate normal entries. They remain
+        // valid, but the editor refuses to silently collapse them on save.
+        // Both entries carry real Terraform: version creation parses every
+        // `.tf` entry for parameter declarations, and this test is about the
+        // duplicate path (`main.tf` == `./main.tf`), not malformed sources.
+        let duplicate_file = upload(
+            &app,
+            &token,
+            &tar_bytes(&[
+                ("main.tf", b"variable \"image\" {}\n"),
+                ("./main.tf", b"variable \"token\" {}\n"),
+            ]),
+        )
+        .await;
+        let (status, duplicate) = send(
+            &app,
+            axum::http::Method::POST,
+            &format!("/api/v1/templates/{template_id}/versions"),
+            Some(&token),
+            Some("application/json"),
+            json!({"file_id": duplicate_file["id"], "name": "duplicates"})
+                .to_string()
+                .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{duplicate}");
+        let duplicate_id = duplicate["id"].as_str().expect("id");
+        let (status, body) = send(
+            &app,
+            axum::http::Method::GET,
+            &format!("/api/v1/templates/{template_id}/versions/{duplicate_id}/source"),
+            Some(&token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Blank sensitive replacements are omitted by the UI. The server
+        // inherits the old explicit value while applying the image overlay.
+        let (status, second) = send(
+            &app,
+            axum::http::Method::POST,
+            &format!("/api/v1/templates/{template_id}/versions"),
+            Some(&token),
+            Some("application/json"),
+            json!({
+                "file_id": file["id"],
+                "name": "v2",
+                "inherit_variables_from_version_id": first_id,
+                "variable_values": {"image": "debian"}
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        let second_id = Uuid::parse_str(second["id"].as_str().expect("id")).expect("uuid");
+        store.complete_job(second_id);
+        store.set_import_schema(second_id, classic_schema());
+        let (status, variables) = send(
+            &app,
+            axum::http::Method::GET,
+            &format!("/api/v1/templates/{template_id}/versions/{second_id}/variables"),
+            Some(&token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{variables}");
+        assert_eq!(variables[0]["value"], "debian");
+        assert_eq!(variables[1]["has_value"], true, "secret was inherited");
+        assert_eq!(variables[1]["value"], "*redacted*");
+
+        // Inheritance is resolved through the owning template, not by a bare
+        // version id that could belong to somebody else's template.
+        let other = create_template(&app, &token, "other").await;
+        let other_id = other["id"].as_str().expect("id");
+        let (status, body) = send(
+            &app,
+            axum::http::Method::POST,
+            &format!("/api/v1/templates/{other_id}/versions"),
+            Some(&token),
+            Some("application/json"),
+            json!({
+                "file_id": file["id"],
+                "inherit_variables_from_version_id": first_id
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn variable_and_source_reads_require_manage_scope() {
+        let (app, token, user_id, store) = member_app(&["read"], Role::Member).await;
+        let organization = store
+            .default_organization()
+            .await
+            .expect("organization lookup")
+            .expect("default organization");
+        let actor = Actor {
+            id: user_id,
+            username: "ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        };
+        let template = store
+            .create_template(
+                &actor,
+                organization.id,
+                &NewTemplate {
+                    name: "private-source".to_owned(),
+                    display_name: String::new(),
+                    description: String::new(),
+                    icon: String::new(),
+                    provisioner: "terraform".to_owned(),
+                    default_ttl_ms: None,
+                    autostop_warn_ms: None,
+                    failure_ttl_ms: None,
+                    dormant_after_ms: None,
+                    auto_delete_when_dormant_ms: None,
+                    activity_bump_ms: None,
+                    allow_user_cancel_jobs: None,
+                    max_port_share_level: None,
+                },
+            )
+            .await
+            .expect("template");
+        let file = store
+            .put_file(user_id, "application/x-tar", &starter_archive())
+            .await
+            .expect("file");
+        let version = store
+            .create_import_version(
+                &actor,
+                &template,
+                &organization,
+                file.id,
+                &starter_archive(),
+                &NewVersion::default(),
+            )
+            .await
+            .expect("version");
+        store.complete_job(version.id);
+        store.set_import_schema(version.id, classic_schema());
+
+        for suffix in ["variables", "source"] {
+            let (status, body) = send(
+                &app,
+                axum::http::Method::GET,
+                &format!(
+                    "/api/v1/templates/{}/versions/{}/{suffix}",
+                    template.id, version.id
+                ),
+                Some(&token),
+                None,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{suffix}: {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn example_push_and_archive() {
         let (app, token, _, _) = member_app(&[SCOPE_TEMPLATE_MANAGE], Role::Member).await;
 
@@ -1195,5 +2197,162 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    // -- upload scope gate (scope-contract finding A) --------------------
+
+    async fn post_files(
+        app: &axum::Router,
+        token: &str,
+        field: Option<&str>,
+        content: &[u8],
+    ) -> (StatusCode, serde_json::Value) {
+        send(
+            app,
+            axum::http::Method::POST,
+            "/api/v1/files",
+            Some(token),
+            Some(&format!("multipart/form-data; boundary={BOUNDARY}")),
+            multipart_body(field, content),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn upload_gate_rejects_credentials_without_an_upload_scope() {
+        for scopes in [
+            vec![],
+            vec!["read"],
+            vec!["workspace:update"],
+            vec!["audit_log:read"],
+            vec!["token:manage", "user:manage"],
+        ] {
+            let (app, token, _, _) = member_app(&scopes, Role::Member).await;
+            // The body shape would pass multipart validation and then fail
+            // with `400` (`wrong-field`); a `403` instead proves the gate
+            // runs before the body is parsed at all.
+            let (status, body) = post_files(&app, &token, Some("wrong-field"), b"payload").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "scopes {scopes:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_accepts_the_upload_scope_and_documented_alias() {
+        // `file:create` alone uploads (no template scope required).
+        let (app, token, _, _) = member_app(&[SCOPE_FILE_CREATE], Role::Member).await;
+        let body = upload(&app, &token, b"only-the-upload-scope").await;
+        assert!(body["id"].is_string(), "{body}");
+        // `template:manage` stays the documented publisher compatibility alias.
+        let (app, token, _, _) = member_app(&[SCOPE_TEMPLATE_MANAGE], Role::Member).await;
+        upload(&app, &token, b"publisher-compat").await;
+        // Site owners need nothing beyond the upload verb...
+        let (app, token, _, _) = member_app(&[SCOPE_FILE_CREATE], Role::Owner).await;
+        upload(&app, &token, b"owner-upload").await;
+        // ...and everything-scope credentials (browser sessions) pass.
+        let (app, token, _, _) = member_app(&["libredev:all"], Role::Member).await;
+        upload(&app, &token, b"all-scope").await;
+    }
+
+    #[tokio::test]
+    async fn upload_gate_denies_resource_restricted_credentials() {
+        // A `resource:<uuid>` allow-list can never contain a brand-new file
+        // id, so creation fails closed for restricted credentials —
+        // independent of how broad the scope names are.
+        for scopes in [
+            vec![
+                "file:create".to_owned(),
+                crate::authn::store::resource_scope_entry(Uuid::new_v4()),
+            ],
+            vec![
+                "libredev:all".to_owned(),
+                crate::authn::store::resource_scope_entry(Uuid::new_v4()),
+            ],
+        ] {
+            let refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
+            let (app, token, _, _) = member_app(&refs, Role::Owner).await;
+            let (status, body) =
+                post_files(&app, &token, Some(MULTIPART_FIELD), b"restricted").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{scopes:?}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_gate_keeps_dedup_and_creator_reads_working() {
+        let (app, token, _, _) = member_app(&[SCOPE_FILE_CREATE, "read"], Role::Member).await;
+        let first = upload(&app, &token, b"dedup-bytes").await;
+        let second = upload(&app, &token, b"dedup-bytes").await;
+        assert_eq!(first["id"], second["id"], "dedup preserved");
+        let (status, _) = send(
+            &app,
+            axum::http::Method::GET,
+            &format!("/api/v1/files/{}", first["id"].as_str().expect("id")),
+            Some(&token),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "creator read preserved");
+    }
+
+    #[tokio::test]
+    async fn upload_gate_is_creator_scoped_across_organizations() {
+        // ada is an organization member, bob belongs to no organization:
+        // uploads are the creator floor (organization-agnostic), but each
+        // other user's uploads stay hidden (existence-hiding `404`s).
+        let bytes = b"cross-tenant-bytes";
+        let (app, identities, _) = users_app(&[
+            (
+                "ada@example.com",
+                &[SCOPE_FILE_CREATE, "read"][..],
+                Role::Member,
+                true,
+            ),
+            (
+                "bob@example.com",
+                &[SCOPE_FILE_CREATE, "read"][..],
+                Role::Member,
+                false,
+            ),
+        ])
+        .await;
+        let (ada, bob) = (&identities[0], &identities[1]);
+        let (_, ada_token) = ada;
+        let (_, bob_token) = bob;
+        let ada_file = upload(&app, ada_token, bytes).await;
+        let bob_file = upload(&app, bob_token, bytes).await;
+        assert_ne!(
+            ada_file["id"], bob_file["id"],
+            "dedup is creator-namespaced, not global"
+        );
+        for (token, file) in [
+            (ada_token.as_str(), &ada_file["id"]),
+            (bob_token.as_str(), &bob_file["id"]),
+        ] {
+            let (status, _) = send(
+                &app,
+                axum::http::Method::GET,
+                &format!("/api/v1/files/{}", file.as_str().expect("id")),
+                Some(token),
+                None,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "creator reads own upload");
+        }
+        for (token, file) in [
+            (bob_token.as_str(), &ada_file["id"]),
+            (ada_token.as_str(), &bob_file["id"]),
+        ] {
+            let (status, _) = send(
+                &app,
+                axum::http::Method::GET,
+                &format!("/api/v1/files/{}", file.as_str().expect("id")),
+                Some(token),
+                None,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "foreign upload stays hidden");
+        }
     }
 }

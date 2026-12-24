@@ -84,7 +84,7 @@ pub enum BootstrapError {
 ///
 /// # Errors
 ///
-/// [`BootstrapError::NotEmpty`] when any user row exists;
+/// [`BootstrapError::NotEmpty`] when any live, non-system user row exists;
 /// [`BootstrapError::Store`] on SQL failure; [`BootstrapError::Audit`]
 /// when the post-commit audit write fails.
 pub async fn create_first_user(
@@ -104,13 +104,15 @@ pub async fn create_first_user(
             context: "advisory lock",
             source,
         })?;
-    let row = sqlx::query("SELECT count(*) AS total FROM users WHERE NOT is_system")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|source| BootstrapError::Store {
-            context: "count users",
-            source,
-        })?;
+    let row = sqlx::query(
+        "SELECT count(*) AS total FROM users WHERE deleted_at IS NULL AND NOT is_system",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|source| BootstrapError::Store {
+        context: "count users",
+        source,
+    })?;
     let existing: i64 = row
         .try_get("total")
         .map_err(|source| BootstrapError::Store {
@@ -157,7 +159,12 @@ pub async fn create_first_user(
             )
             .with_optional_diff(
                 None,
-                Some(&user_snapshot(params.username, params.email, "active")),
+                Some(&user_snapshot(
+                    params.username,
+                    params.email,
+                    "active",
+                    "password",
+                )),
             ),
         )
         .await

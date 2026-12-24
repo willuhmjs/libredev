@@ -5,9 +5,10 @@
 //! claim/lease/terminal semantics for unit tests:
 //! human-before-automation then FIFO claim order, tagset containment,
 //! lease ownership on every mutating call, the 1 MiB per-job log cap with
-//! the single overflow warning line, double-completion rejection, and the
+//! the single overflow warning line, double-completion rejection, the
 //! crash reaper (expired lease + offline daemon => terminal failure, never
-//! requeue; spec 06 "Job queue semantics").
+//! requeue), and the hung/daemonless job timeout detector (spec 06 "Job
+//! queue semantics").
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,7 +19,7 @@ use libredev_proto::provisioner::v1 as pb;
 use prost::Message as _;
 use tokio::sync::{broadcast, watch};
 
-use crate::tags::Tags;
+use crate::tags::{Tags, normalize_daemon_tags, normalize_tags, session_user_id, tagset_contains};
 
 mod pg;
 pub use pg::PgStore;
@@ -91,6 +92,14 @@ pub enum StoreError {
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+fn job_tag_error(error: crate::tags::TagError) -> StoreError {
+    StoreError::Other(format!("invalid provisioner job tags: {error}"))
+}
+
+fn daemon_tag_error(error: crate::tags::TagError) -> StoreError {
+    StoreError::PermissionDenied(format!("invalid provisioner daemon tags: {error}"))
+}
 
 /// The concrete `AcquiredJob.type` variant stored in [`NewJob::payload`].
 /// Explicit tagging is required because protobuf payloads are not
@@ -227,6 +236,195 @@ pub fn dead_daemon_error(daemon_name: &str) -> String {
     format!("provisioner daemon {daemon_name} died while running this job")
 }
 
+/// Default hung threshold for [`JobTimeouts`]: a started job whose owning
+/// daemon has not renewed its lease (no `UpdateJob` at all) for this long
+/// is failed by the timeout detector even while the daemon connection
+/// itself is still online. Must exceed the lease TTL plus the daemon's
+/// reconnect backoff so a brief transport blip cannot terminalize a live
+/// apply.
+pub const DEFAULT_HUNG_AFTER: TimeDelta = TimeDelta::minutes(30);
+/// Default pending threshold for [`JobTimeouts`]: a queued job older than
+/// this with no online daemon able to claim it is failed as daemonless.
+pub const DEFAULT_PENDING_AFTER: TimeDelta = TimeDelta::minutes(10);
+/// Default per-pass bound on jobs the timeout detector terminalizes.
+pub const DEFAULT_TIMEOUT_BATCH_LIMIT: i64 = 64;
+
+/// Thresholds for the hung/daemonless job timeout detector
+/// ([`DbStore::reap_timed_out_jobs`]). A non-positive threshold disables
+/// that arm only; the detector runs when at least one arm is positive and
+/// `batch_limit` is positive (deployment wiring of these values is a
+/// separate lane — see `reports/provisioner-job-timeout-reaper.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTimeouts {
+    /// A started job fails once this much time has passed since its last
+    /// daemon progress — the last `UpdateJob` lease renewal, falling back
+    /// to `started_at` when no renewal ever landed. Daemon liveness is
+    /// deliberately not progress: an online-but-stuck worker still times
+    /// out (the gap this detector exists to close).
+    pub hung_after: TimeDelta,
+    /// A queued job fails once it is at least this old *and* no online
+    /// daemon matching its organization, provisioner, and tag set has been
+    /// seen within this window. A busy but online fleet never loses work
+    /// this way: healthy long queues keep waiting.
+    pub pending_after: TimeDelta,
+    /// Upper bound on jobs terminalized by one pass (shared by both arms).
+    /// A non-positive limit disables the detector.
+    pub batch_limit: i64,
+}
+
+impl Default for JobTimeouts {
+    fn default() -> Self {
+        Self {
+            hung_after: DEFAULT_HUNG_AFTER,
+            pending_after: DEFAULT_PENDING_AFTER,
+            batch_limit: DEFAULT_TIMEOUT_BATCH_LIMIT,
+        }
+    }
+}
+
+impl JobTimeouts {
+    /// The detector never runs.
+    pub const DISABLED: Self = Self {
+        hung_after: TimeDelta::zero(),
+        pending_after: TimeDelta::zero(),
+        batch_limit: 0,
+    };
+
+    /// Advisory-lock registry name of the detector's HA election section
+    /// (`LockSection::Leader(ELECTION_JOB)` on Postgres; the in-memory
+    /// store is single-process and always holds it).
+    pub const ELECTION_JOB: &'static str = "provisioner-job-timeout-reaper";
+
+    /// Whether any pass can run.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.batch_limit > 0
+            && (self.hung_after > TimeDelta::zero() || self.pending_after > TimeDelta::zero())
+    }
+}
+
+/// Why the timeout detector terminalized a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutReason {
+    /// The owning daemon stopped reporting progress on a started job
+    /// ([`JobTimeouts::hung_after`]). Terminal text distinguishes a
+    /// crashed/offline owner ([`dead_daemon_error`]) from an
+    /// online-but-stuck one ([`hung_daemon_error`]).
+    HungWorker,
+    /// No online daemon matching the job's claim domain existed while it
+    /// sat queued past [`JobTimeouts::pending_after`].
+    DaemonlessPending,
+}
+
+impl std::fmt::Display for TimeoutReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HungWorker => f.write_str("hung worker: no lease-renewing progress"),
+            Self::DaemonlessPending => {
+                f.write_str("daemonless queue: no online daemon can claim this job")
+            }
+        }
+    }
+}
+
+/// One job terminalized by [`DbStore::reap_timed_out_jobs`].
+#[derive(Debug, Clone)]
+pub struct TimeoutFailure {
+    pub job_id: String,
+    pub reason: TimeoutReason,
+    /// Terminal error written to the job row (and echoed as an ERROR log
+    /// line so the user sees why in the job's log stream).
+    pub error: String,
+}
+
+/// Terminal failure text the timeout detector writes for a started job
+/// whose owning daemon stopped making progress while still online.
+#[must_use]
+pub fn hung_daemon_error(daemon_name: &str, hung_after: TimeDelta) -> String {
+    format!(
+        "provisioner daemon {daemon_name} made no progress on this job for {}s; failing on hung-job timeout",
+        hung_after.num_seconds()
+    )
+}
+
+/// Terminal failure text for a queued job no online daemon can claim.
+#[must_use]
+pub fn daemonless_pending_error() -> &'static str {
+    "no online provisioner daemon can run this job: start or reconnect a daemon matching \
+     this organization, provisioner, and tag set, then re-trigger"
+}
+
+/// Default offline window for [`DaemonRetention`]: a daemon row that has
+/// been offline (no contact) for this long and holds no incomplete job is
+/// reclaimed by the reaper's retention pass. Seven days comfortably
+/// outlives a long holiday or a weekend-scale outage while still keeping
+/// the inventory from accumulating the ghosts of decommissioned hosts.
+pub const DEFAULT_DAEMON_RETENTION: TimeDelta = TimeDelta::days(7);
+/// Default per-pass bound on daemon rows the retention pass deletes.
+pub const DEFAULT_DAEMON_RETENTION_BATCH_LIMIT: i64 = 64;
+
+/// Thresholds for the offline daemon-row retention pass
+/// ([`DbStore::prune_offline_daemons`]). A non-positive window or batch
+/// limit disables the pass entirely; deployment wiring of these values
+/// is a separate lane (see `reports/provisioner-daemon-retention.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DaemonRetention {
+    /// Minimum age of a daemon row's liveness clock before the row may
+    /// be reclaimed. The clock is `last_seen_at`, falling back to
+    /// `created_at` for a row whose daemon never connected (the column
+    /// is nullable in the schema even though registration always stamps
+    /// contact); a row with no readable clock at all is spared.
+    pub window: TimeDelta,
+    /// Upper bound on rows one pass deletes. A non-positive limit
+    /// disables the pass.
+    pub batch_limit: i64,
+}
+
+impl Default for DaemonRetention {
+    fn default() -> Self {
+        Self {
+            window: DEFAULT_DAEMON_RETENTION,
+            batch_limit: DEFAULT_DAEMON_RETENTION_BATCH_LIMIT,
+        }
+    }
+}
+
+impl DaemonRetention {
+    /// The retention pass never runs.
+    pub const DISABLED: Self = Self {
+        window: TimeDelta::zero(),
+        batch_limit: 0,
+    };
+
+    /// Advisory-lock registry name of the retention pass's HA election
+    /// section (`LockSection::Leader(ELECTION_DAEMONS)` on Postgres; the
+    /// in-memory store is single-process and always holds it). Distinct
+    /// from [`JobTimeouts::ELECTION_JOB`]: the timeout detector and the
+    /// row reclaimer may run on different replicas in the same tick.
+    pub const ELECTION_DAEMONS: &'static str = "provisioner-daemon-retention";
+
+    /// Whether the pass can run.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.batch_limit > 0 && self.window > TimeDelta::zero()
+    }
+}
+
+/// Rows reclaimed by one bounded [`DbStore::prune_offline_daemons`]
+/// pass. Counts only — never daemon names, organization ids, key
+/// material, or timestamps: the sweep's whole projection surface (log
+/// lines, metric labels) stays content-free, which is what makes the
+/// counts safe to export as metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonRetentionReport {
+    /// Offline rows this pass selected and locked as reclamation
+    /// candidates (bounded by [`DaemonRetention::batch_limit`]).
+    pub scanned: u64,
+    /// `provisioners` rows actually deleted — `scanned` minus rows the
+    /// delete recheck found reconnected or busy concurrently.
+    pub purged: u64,
+}
+
 /// Storage port for the `ProvisionerDaemon` service.
 #[async_trait]
 pub trait DbStore: Send + Sync + 'static {
@@ -259,6 +457,8 @@ pub trait DbStore: Send + Sync + 'static {
     ) -> StoreResult<()>;
     async fn complete_job(&self, job: &pb::CompletedJob, daemon_id: &str) -> StoreResult<()>;
     async fn fail_job(&self, job: &pb::FailedJob, daemon_id: &str) -> StoreResult<()>;
+    /// Cancel through the daemon's cooperative watch. Unclaimed jobs complete
+    /// immediately as canceled because no daemon can observe the request.
     async fn cancel_job(&self, job_id: &str) -> StoreResult<()>;
     async fn job(&self, job_id: &str) -> StoreResult<JobView>;
     fn watch_canceled(&self, job_id: &str) -> watch::Receiver<bool>;
@@ -288,6 +488,61 @@ pub trait DbStore: Send + Sync + 'static {
     /// Fail jobs whose lease expired while their daemon is offline;
     /// never requeues. Returns the failed job ids.
     async fn reap_expired_leases(&self, now: DateTime<Utc>) -> StoreResult<Vec<String>>;
+
+    /// Fail started jobs whose owning daemon stopped making progress
+    /// (`hung_after`) and queued jobs that no online daemon can claim
+    /// (`pending_after`); never requeues — applies are not idempotent and
+    /// a user re-triggers. Returns the terminalized jobs.
+    ///
+    /// Each candidate's status and update time are rechecked under a row
+    /// lock before it fails, so a daemon that resumed (renewed the lease)
+    /// or a job that terminalized concurrently is left alone. Every failed
+    /// job gets a terminal ERROR log line and a projection wake.
+    ///
+    /// The Postgres implementation is an HA-elected detector: it first
+    /// wins the transaction-scoped advisory lock of
+    /// `LockSection::Leader(JobTimeouts::ELECTION_JOB)`; when a peer
+    /// replica holds the section it skips cleanly (`Ok(vec![])`) and
+    /// retries on the next tick. The in-memory store is single-process,
+    /// and its global mutex is the row lock the rechecks run under.
+    async fn reap_timed_out_jobs(
+        &self,
+        now: DateTime<Utc>,
+        timeouts: &JobTimeouts,
+    ) -> StoreResult<Vec<TimeoutFailure>>;
+
+    /// Delete `provisioners` rows for daemons that stayed offline past
+    /// [`DaemonRetention::window`] and hold no incomplete job; returns
+    /// the pass counts. Historical `provisioner_jobs` rows are never
+    /// touched — queue history outlives the daemon row (the schema
+    /// carries no foreign key), and `worker_id` stays as the historical
+    /// attribution.
+    ///
+    /// The liveness clock is `last_seen_at` falling back to
+    /// `created_at` for a never-connected row; a row with no readable
+    /// clock at all is spared (fail closed, never deleted on a guess).
+    /// Candidates are selected oldest-contact-first up to
+    /// [`DaemonRetention::batch_limit`], and offline status plus the
+    /// absence of incomplete jobs are **rechecked inside the delete
+    /// itself**: a daemon that reconnects (its registration upsert flips
+    /// the row back to idle) or a job that lands concurrently keeps its
+    /// row, never forced. Reclaiming a row frees its (organization,
+    /// name) pair, so a replacement daemon may bind the name — under a
+    /// different key too; the "daemon name is already bound to another
+    /// key" registration conflict only exists while the row lives.
+    ///
+    /// The Postgres implementation is an HA-elected sweep like the
+    /// timeout detector: it first wins the transaction-scoped advisory
+    /// lock of `LockSection::Leader(DaemonRetention::ELECTION_DAEMONS)`;
+    /// when a peer replica holds the section it skips cleanly (a zeroed
+    /// report) and retries on the next tick. The in-memory store is
+    /// single-process, and its global mutex is the row lock the rechecks
+    /// run under.
+    async fn prune_offline_daemons(
+        &self,
+        now: DateTime<Utc>,
+        retention: &DaemonRetention,
+    ) -> StoreResult<DaemonRetentionReport>;
 
     async fn put_file(&self, kind: i32, sha256: &[u8], data: Vec<u8>) -> StoreResult<()>;
     async fn get_file(&self, kind: i32, sha256: &[u8]) -> StoreResult<Option<Vec<u8>>>;
@@ -363,6 +618,25 @@ impl InMemoryStore {
     #[must_use]
     pub fn daemons(&self) -> Vec<DaemonInfo> {
         self.lock().daemons.values().cloned().collect()
+    }
+
+    /// Test-only: move a daemon's liveness clock and status by hand, so
+    /// tests age rows into the past instead of sleeping for days. The
+    /// same surface the staleness sweep and the retention pass mutate.
+    #[cfg(test)]
+    pub(crate) fn age_daemon(
+        &self,
+        id: &str,
+        status: DaemonStatus,
+        last_seen_at: chrono::DateTime<Utc>,
+    ) {
+        let daemon = self
+            .lock()
+            .daemons
+            .get_mut(id)
+            .expect("daemon must be registered first");
+        daemon.status = status;
+        daemon.last_seen_at = last_seen_at;
     }
 
     fn wake(inner: &mut Inner) {
@@ -515,9 +789,37 @@ fn outcome(job: &JobRecord) -> UpdateOutcome {
         variable_values: redacted(&job.resolved_values),
     }
 }
+
+/// Terminalize one job the timeout detector gave up on. Preserves the
+/// FAIL, never-requeue rule (a completed row is never claimable again) and
+/// emits the terminal ERROR log line through the same capped append path
+/// as daemon logs. A canceled job keeps its canceled verdict, exactly like
+/// the crash reaper.
+fn terminalize_timed_out(job: &mut JobRecord, now: DateTime<Utc>, error: &str) {
+    job.completed_at = Some(now);
+    job.status = if job.canceled_at.is_some() {
+        JobStatus::Canceled
+    } else {
+        JobStatus::Failed
+    };
+    job.terminal_error = Some(error.to_string());
+    append_logs_locked(
+        job,
+        &[pb::Log {
+            source: pb::LogSource::ProvisionerDaemon as i32,
+            level: pb::LogLevel::Error as i32,
+            created_at_ms: now.timestamp_millis(),
+            stage: "Timing out".to_string(),
+            output: error.to_string(),
+        }],
+    );
+}
 #[async_trait]
 impl DbStore for InMemoryStore {
     async fn enqueue_job(&self, job: NewJob) -> StoreResult<String> {
+        let tags = normalize_tags(&job.tags, Some(&job.initiator_id)).map_err(job_tag_error)?;
+        let mut job = job;
+        job.tags = tags;
         let mut inner = self.lock();
         inner.seq += 1;
         let record = Self::record(job, inner.seq);
@@ -533,11 +835,16 @@ impl DbStore for InMemoryStore {
         let daemon = inner
             .daemons
             .get(&claim.daemon_id)
+            .cloned()
             .ok_or_else(|| StoreError::PermissionDenied("daemon is not registered".into()))?;
+        let daemon_tags =
+            normalize_daemon_tags(&daemon.tags, &daemon.key_id).map_err(daemon_tag_error)?;
+        let claim_tags = normalize_tags(&claim.tags, session_user_id(&daemon.key_id))
+            .map_err(daemon_tag_error)?;
         let claim_provisioners: BTreeSet<_> = claim.provisioners.iter().collect();
         let daemon_provisioners: BTreeSet<_> = daemon.provisioners.iter().collect();
         if daemon.organization_id != claim.organization_id
-            || daemon.tags != claim.tags
+            || daemon_tags != claim_tags
             || daemon_provisioners != claim_provisioners
         {
             return Err(StoreError::PermissionDenied(
@@ -561,9 +868,10 @@ impl DbStore for InMemoryStore {
             .filter(|(_, j)| {
                 j.started_at.is_none()
                     && j.completed_at.is_none()
+                    && j.canceled_at.is_none()
                     && j.organization_id == claim.organization_id
                     && claim.provisioners.contains(&j.provisioner)
-                    && crate::tags::tagset_contains(&claim.tags, &j.tags)
+                    && tagset_contains(&claim_tags, &j.tags)
             })
             .map(|(i, _)| i)
             .collect();
@@ -744,7 +1052,15 @@ impl DbStore for InMemoryStore {
         if job.completed_at.is_some() {
             return Err(StoreError::AlreadyCompleted);
         }
-        job.canceled_at = Some(Utc::now());
+        let now = Utc::now();
+        job.canceled_at = Some(now);
+        if job.started_at.is_none() {
+            // Nobody can observe a cooperative cancellation for an unclaimed
+            // job. Complete it as canceled instead of leaving queue rows in a
+            // permanent canceling state.
+            job.completed_at = Some(now);
+            job.status = JobStatus::Canceled;
+        }
         Self::touch_cancel(&mut inner, job_id);
         Ok(())
     }
@@ -771,6 +1087,7 @@ impl DbStore for InMemoryStore {
     }
 
     async fn register_daemon(&self, reg: &DaemonRegistration) -> StoreResult<DaemonInfo> {
+        let tags = normalize_daemon_tags(&reg.tags, &reg.key_id).map_err(daemon_tag_error)?;
         let mut inner = self.lock();
         let existing = inner
             .daemons
@@ -785,7 +1102,7 @@ impl DbStore for InMemoryStore {
                 ));
             }
             d.provisioners.clone_from(&reg.provisioners);
-            d.tags.clone_from(&reg.tags);
+            d.tags = tags.clone();
             d.api_version.clone_from(&reg.api_version);
             d.build_version.clone_from(&reg.build_version);
             d.last_seen_at = Utc::now();
@@ -798,7 +1115,7 @@ impl DbStore for InMemoryStore {
                 key_id: reg.key_id.clone(),
                 name: reg.name.clone(),
                 provisioners: reg.provisioners.clone(),
-                tags: reg.tags.clone(),
+                tags,
                 api_version: reg.api_version.clone(),
                 build_version: reg.build_version.clone(),
                 status: DaemonStatus::Idle,
@@ -915,6 +1232,172 @@ impl DbStore for InMemoryStore {
         Ok(failed)
     }
 
+    async fn reap_timed_out_jobs(
+        &self,
+        now: DateTime<Utc>,
+        timeouts: &JobTimeouts,
+    ) -> StoreResult<Vec<TimeoutFailure>> {
+        if !timeouts.enabled() {
+            return Ok(Vec::new());
+        }
+        let hung_floor = now - timeouts.hung_after;
+        let pending_floor = now - timeouts.pending_after;
+        let mut inner = self.lock();
+        // The store mutex is the in-memory row lock: every status and
+        // time recheck below is atomic against daemon updates.
+        let owners: HashMap<String, (DaemonStatus, String)> = inner
+            .daemons
+            .iter()
+            .map(|(id, d)| (id.clone(), (d.status, d.name.clone())))
+            .collect();
+        // Online daemons seen inside the pending window whose tags
+        // normalize. A daemon whose tags fail to normalize can never
+        // claim, so it never rescues a pending job (fail closed).
+        let mut eligible: Vec<(String, Vec<String>, Tags)> = Vec::new();
+        for d in inner.daemons.values() {
+            if d.status == DaemonStatus::Offline || d.last_seen_at <= pending_floor {
+                continue;
+            }
+            let Ok(tags) = normalize_daemon_tags(&d.tags, &d.key_id) else {
+                continue;
+            };
+            eligible.push((
+                d.organization_id.clone(),
+                d.provisioners.clone(),
+                tags,
+            ));
+        }
+        let mut failures: Vec<TimeoutFailure> = Vec::new();
+        for job in &mut inner.jobs {
+            if failures.len() as i64 >= timeouts.batch_limit {
+                break;
+            }
+            if job.completed_at.is_some() {
+                continue;
+            }
+            if job.started_at.is_some() {
+                if timeouts.hung_after <= TimeDelta::zero() {
+                    continue;
+                }
+                // A live lease is live daemon progress, by definition.
+                if lease_active(job, now) {
+                    continue;
+                }
+                // Lease renewal (every UpdateJob) is the job's daemon
+                // progress clock: append/update_schema set
+                // `lease_expires_at = now + ttl`, so `expires - ttl` is
+                // the last update. Fall back to `started_at` for a job
+                // that never renewed at all.
+                let Some(last_progress) = job
+                    .lease_expires_at
+                    .and_then(|expires| expires.checked_sub_signed(job.lease_ttl))
+                    .or(job.started_at)
+                else {
+                    continue;
+                };
+                if last_progress > hung_floor {
+                    continue;
+                }
+                let (status, name) = job
+                    .lease_owner
+                    .as_deref()
+                    .and_then(|owner| owners.get(owner))
+                    .cloned()
+                    .unwrap_or((DaemonStatus::Offline, "unknown".to_string()));
+                // An offline owner keeps the precise crash wording; the
+                // online-but-stuck case gets the timeout wording.
+                let error = if status == DaemonStatus::Offline {
+                    dead_daemon_error(&name)
+                } else {
+                    hung_daemon_error(&name, timeouts.hung_after)
+                };
+                terminalize_timed_out(job, now, &error);
+                failures.push(TimeoutFailure {
+                    job_id: job.id.clone(),
+                    reason: TimeoutReason::HungWorker,
+                    error,
+                });
+            } else {
+                if timeouts.pending_after <= TimeDelta::zero() {
+                    continue;
+                }
+                if job.created_at > pending_floor {
+                    continue;
+                }
+                // Org/provisioner/tag claim-domain eligibility against
+                // online daemons with recent contact. Any eligible daemon
+                // means the queue can still drain: leave the job queued.
+                let served = eligible.iter().any(|(org, provisioners, tags)| {
+                    org == &job.organization_id
+                        && provisioners.contains(&job.provisioner)
+                        && tagset_contains(tags, &job.tags)
+                });
+                if served {
+                    continue;
+                }
+                let error = daemonless_pending_error().to_owned();
+                terminalize_timed_out(job, now, &error);
+                failures.push(TimeoutFailure {
+                    job_id: job.id.clone(),
+                    reason: TimeoutReason::DaemonlessPending,
+                    error,
+                });
+            }
+        }
+        if !failures.is_empty() {
+            Self::wake(&mut inner);
+        }
+        Ok(failures)
+    }
+
+    async fn prune_offline_daemons(
+        &self,
+        now: DateTime<Utc>,
+        retention: &DaemonRetention,
+    ) -> StoreResult<DaemonRetentionReport> {
+        if !retention.enabled() {
+            return Ok(DaemonRetentionReport::default());
+        }
+        let floor = now - retention.window;
+        let mut inner = self.lock();
+        // The store mutex is the in-memory row lock: the offline-status,
+        // liveness-clock, and incomplete-job rechecks below are atomic
+        // against registration, heartbeat, and claim traffic — the same
+        // protection the Postgres delete recheck gives under row locks.
+        let mut candidates: Vec<(DateTime<Utc>, String)> = inner
+            .daemons
+            .iter()
+            .filter(|(_, daemon)| {
+                daemon.status == DaemonStatus::Offline && daemon.last_seen_at <= floor
+            })
+            .filter(|(id, _)| {
+                // An incomplete job (claimed and not yet terminal) still
+                // attributed to this row keeps it alive: queue history
+                // needs the worker to resolve against, and a late
+                // terminal report must still find its daemon.
+                !inner.jobs.iter().any(|job| {
+                    job.completed_at.is_none() && job.lease_owner.as_deref() == Some(id.as_str())
+                })
+            })
+            .map(|(id, daemon)| (daemon.last_seen_at, id.clone()))
+            .collect();
+        // Oldest contact first: a bounded pass converges on the ancient
+        // tail and leaves recent offline rows for their reconnect.
+        candidates.sort();
+        candidates.truncate(retention.batch_limit as usize);
+        // `scanned` counts the rows this pass claimed, matching the
+        // Postgres pass's `LIMIT`-bounded candidate selection (a
+        // backlog beyond the bound shows up across successive passes).
+        let scanned = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+        let mut purged: u64 = 0;
+        for (_, id) in candidates {
+            if inner.daemons.remove(&id).is_some() {
+                purged += 1;
+            }
+        }
+        Ok(DaemonRetentionReport { scanned, purged })
+    }
+
     async fn put_file(&self, kind: i32, sha256: &[u8], data: Vec<u8>) -> StoreResult<()> {
         self.lock().files.insert((kind, sha256.to_vec()), data);
         Ok(())
@@ -928,6 +1411,9 @@ impl DbStore for InMemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const USER_A: &str = "11111111-1111-4111-8111-111111111111";
+    const USER_B: &str = "22222222-2222-4222-8222-222222222222";
 
     fn tags(pairs: &[(&str, &str)]) -> Tags {
         pairs
@@ -971,6 +1457,27 @@ mod tests {
             last_seen_at: Utc::now(),
         };
         s.lock().daemons.insert(daemon.into(), info);
+    }
+
+    async fn register_in_org(
+        s: &InMemoryStore,
+        organization_id: &str,
+        name: &str,
+        key_id: String,
+        tags: Tags,
+    ) -> String {
+        s.register_daemon(&DaemonRegistration {
+            organization_id: organization_id.into(),
+            key_id,
+            name: name.into(),
+            provisioners: vec!["terraform".into()],
+            tags,
+            api_version: "1.0".into(),
+            build_version: "test".into(),
+        })
+        .await
+        .expect("register daemon")
+        .id
     }
 
     async fn claimed(s: &InMemoryStore, daemon: &str, provisioner: &str) -> String {
@@ -1059,6 +1566,297 @@ mod tests {
             .unwrap()
             .expect("superset claims");
         assert_eq!(got.job_id, tagged);
+    }
+
+    #[tokio::test]
+    async fn scope_owner_tag_matrix_matches_acquirer_contract() {
+        let organization = tags(&[("scope", "organization"), ("owner", "")]);
+        let tagged_organization = tags(&[
+            ("scope", "organization"),
+            ("owner", ""),
+            ("environment", "on-prem"),
+        ]);
+        let double_organization = tags(&[
+            ("scope", "organization"),
+            ("owner", ""),
+            ("environment", "on-prem"),
+            ("datacenter", "chicago"),
+        ]);
+        let user_a = tags(&[("scope", "user"), ("owner", USER_A)]);
+        let user_b = tags(&[("scope", "user"), ("owner", USER_B)]);
+        let user_tagged = tags(&[
+            ("scope", "user"),
+            ("owner", USER_A),
+            ("environment", "on-prem"),
+        ]);
+        let user_double = tags(&[
+            ("scope", "user"),
+            ("owner", USER_A),
+            ("environment", "on-prem"),
+            ("datacenter", "chicago"),
+        ]);
+        let cases = [
+            (
+                "untagged organization job",
+                organization.clone(),
+                organization.clone(),
+                true,
+                false,
+            ),
+            (
+                "tagged organization job",
+                tagged_organization.clone(),
+                tagged_organization.clone(),
+                true,
+                false,
+            ),
+            (
+                "daemon has extra organization tag",
+                tagged_organization.clone(),
+                double_organization.clone(),
+                true,
+                false,
+            ),
+            (
+                "double-tagged organization job",
+                double_organization.clone(),
+                double_organization.clone(),
+                true,
+                false,
+            ),
+            ("same user", user_a.clone(), user_a.clone(), true, false),
+            (
+                "user daemon has extra tag",
+                user_a.clone(),
+                user_tagged.clone(),
+                true,
+                false,
+            ),
+            (
+                "user job and daemon have same tag",
+                user_tagged.clone(),
+                user_tagged.clone(),
+                true,
+                false,
+            ),
+            (
+                "user daemon has extra tag",
+                user_tagged.clone(),
+                user_double.clone(),
+                true,
+                false,
+            ),
+            (
+                "user job and daemon have multiple tags",
+                user_double.clone(),
+                user_double.clone(),
+                true,
+                false,
+            ),
+            (
+                "untagged daemon and tagged job",
+                tagged_organization.clone(),
+                organization.clone(),
+                false,
+                false,
+            ),
+            (
+                "tagged daemon and untagged job",
+                organization.clone(),
+                tagged_organization.clone(),
+                false,
+                false,
+            ),
+            (
+                "double-tagged daemon and tagged job",
+                double_organization.clone(),
+                tagged_organization.clone(),
+                false,
+                false,
+            ),
+            (
+                "differing organization tags",
+                double_organization.clone(),
+                tags(&[
+                    ("scope", "organization"),
+                    ("owner", ""),
+                    ("environment", "on-prem"),
+                    ("datacenter", "new_york"),
+                ]),
+                false,
+                false,
+            ),
+            (
+                "user daemon and organization job",
+                organization.clone(),
+                user_a.clone(),
+                false,
+                false,
+            ),
+            (
+                "different user",
+                user_b.clone(),
+                user_a.clone(),
+                false,
+                false,
+            ),
+            (
+                "organization daemon and user job",
+                user_a.clone(),
+                organization.clone(),
+                false,
+                false,
+            ),
+            (
+                "organization daemon and tagged user job",
+                user_tagged.clone(),
+                organization.clone(),
+                false,
+                false,
+            ),
+            (
+                "user daemon and tagged user job",
+                user_tagged.clone(),
+                user_a.clone(),
+                false,
+                false,
+            ),
+            (
+                "user daemon has fewer tags than user job",
+                user_double.clone(),
+                user_tagged.clone(),
+                false,
+                false,
+            ),
+            (
+                "differing user tags",
+                tags(&[
+                    ("scope", "user"),
+                    ("owner", USER_A),
+                    ("environment", "on-prem"),
+                    ("datacenter", "new_york"),
+                ]),
+                user_double.clone(),
+                false,
+                false,
+            ),
+            (
+                "matching tags in different organization",
+                tagged_organization.clone(),
+                tagged_organization.clone(),
+                false,
+                true,
+            ),
+        ];
+
+        for (name, job_tags, daemon_tags, expected, unmatched_org) in cases {
+            let store = InMemoryStore::new();
+            let job_owner = job_tags
+                .get(crate::tags::OWNER_TAG)
+                .cloned()
+                .unwrap_or_else(|| USER_A.to_string());
+            let mut job = new_job("terraform", Initiator::Human, job_tags);
+            job.initiator_id = job_owner;
+            let job_id = store.enqueue_job(job).await.expect("enqueue");
+
+            let daemon_owner = daemon_tags
+                .get(crate::tags::OWNER_TAG)
+                .cloned()
+                .unwrap_or_else(|| USER_A.to_string());
+            let key_id = if daemon_tags.get(crate::tags::SCOPE_TAG).map(String::as_str)
+                == Some(crate::tags::SCOPE_USER)
+            {
+                format!("session:{daemon_owner}")
+            } else {
+                format!("psk:key-{name}")
+            };
+            let daemon_org = if unmatched_org { "org-2" } else { "org-1" };
+            let daemon =
+                register_in_org(&store, daemon_org, name, key_id, daemon_tags.clone()).await;
+            let claim = Claim {
+                organization_id: daemon_org.into(),
+                provisioners: vec!["terraform".into()],
+                tags: daemon_tags,
+                daemon_id: daemon,
+                lease_ttl: TimeDelta::seconds(90),
+            };
+            let claimed = store.claim_job(&claim).await.expect("claim attempt");
+            if expected {
+                assert_eq!(claimed.expect(name).job_id, job_id, "{name}");
+            } else {
+                assert!(claimed.is_none(), "{name} must not claim");
+                assert_eq!(
+                    store.job(&job_id).await.unwrap().status,
+                    JobStatus::Queued,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_and_handshake_normalize_reserved_tags_fail_closed() {
+        let store = InMemoryStore::new();
+        let user_id = uuid::Uuid::now_v7().to_string();
+        let mut user_job = new_job(
+            "terraform",
+            Initiator::Human,
+            tags(&[("scope", "user"), ("owner", "spoofed")]),
+        );
+        user_job.initiator_id = user_id.clone();
+        let user_job_id = store.enqueue_job(user_job).await.expect("user job");
+        let stored = store.job(&user_job_id).await.unwrap();
+        assert_eq!(stored.tags[crate::tags::SCOPE_TAG], "user");
+        assert_eq!(stored.tags[crate::tags::OWNER_TAG], user_id);
+
+        let organization_job = store
+            .enqueue_job(new_job(
+                "terraform",
+                Initiator::Human,
+                tags(&[("scope", "organization"), ("owner", "spoofed")]),
+            ))
+            .await
+            .expect("organization job");
+        let stored = store.job(&organization_job).await.unwrap();
+        assert_eq!(stored.tags[crate::tags::OWNER_TAG], "");
+
+        let invalid = store
+            .enqueue_job(new_job(
+                "terraform",
+                Initiator::Human,
+                tags(&[("scope", "invalid")]),
+            ))
+            .await;
+        assert!(invalid.is_err(), "invalid scopes fail closed");
+
+        let session = register_in_org(
+            &store,
+            "org-1",
+            "session-daemon",
+            format!("session:{user_id}"),
+            tags(&[("scope", "organization"), ("owner", "spoofed")]),
+        )
+        .await;
+        let daemon = store
+            .daemons()
+            .into_iter()
+            .find(|d| d.id == session)
+            .unwrap();
+        assert_eq!(daemon.tags[crate::tags::SCOPE_TAG], "user");
+        assert_eq!(daemon.tags[crate::tags::OWNER_TAG], user_id);
+
+        let psk_user = store
+            .register_daemon(&DaemonRegistration {
+                organization_id: "org-1".into(),
+                key_id: "psk:key-user".into(),
+                name: "psk-user".into(),
+                provisioners: vec!["terraform".into()],
+                tags: tags(&[("scope", "user"), ("owner", &user_id)]),
+                api_version: "1.0".into(),
+                build_version: "test".into(),
+            })
+            .await;
+        assert!(psk_user.is_err(), "PSK cannot invent a user owner");
     }
 
     #[tokio::test]
@@ -1257,6 +2055,363 @@ mod maintenance_tests {
         assert!(s.claim_job(&claim2).await.unwrap().is_none());
     }
 
+    fn timeouts(hung: i64, pending: i64, batch: i64) -> JobTimeouts {
+        JobTimeouts {
+            hung_after: TimeDelta::seconds(hung),
+            pending_after: TimeDelta::seconds(pending),
+            batch_limit: batch,
+        }
+    }
+
+    /// Age the only open job's created/lease clocks by hand: the detector
+    /// takes `now` as a parameter, so tests move state into the past
+    /// instead of sleeping.
+    fn age_open_job(s: &InMemoryStore, idx: usize, age: TimeDelta) {
+        let mut inner = s.inner.lock().unwrap();
+        let job = &mut inner.jobs[idx];
+        job.created_at -= age;
+        if let Some(expires) = job.lease_expires_at {
+            job.lease_expires_at = Some(expires - age);
+        }
+    }
+
+    fn claim_for(d: &DaemonInfo, lease: TimeDelta) -> Claim {
+        Claim {
+            organization_id: "org-1".into(),
+            provisioners: vec!["terraform".into()],
+            tags: Tags::new(),
+            daemon_id: d.id.clone(),
+            lease_ttl: lease,
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_fails_online_but_hung_worker() {
+        let s = InMemoryStore::new();
+        let d = s.register_daemon(&reg("stuck-daemon")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        // 5s lease so the hung threshold (30s) can pass while the daemon
+        // is still online: exactly the gap the crash reaper cannot see.
+        let job_id = s
+            .claim_job(&claim_for(&d, TimeDelta::seconds(5)))
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id;
+
+        // 25s after the last lease renewal: below threshold, untouched.
+        let t = Utc::now();
+        assert!(
+            s.reap_timed_out_jobs(t + TimeDelta::seconds(25), &timeouts(30, 0, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // 30s with no UpdateJob renewal: failed online-stuck, and the
+        // daemon never left the queue as claimable again.
+        let failures = s
+            .reap_timed_out_jobs(t + TimeDelta::seconds(30), &timeouts(30, 0, 64))
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].job_id, job_id);
+        assert_eq!(failures[0].reason, TimeoutReason::HungWorker);
+        let j = s.job(&job_id).await.unwrap();
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(
+            j.terminal_error.as_deref(),
+            Some(
+                "provisioner daemon stuck-daemon made no progress on this job for 30s; \
+                 failing on hung-job timeout"
+            )
+        );
+        // Terminal ERROR line in the job's own log stream.
+        let logs = s.inner.lock().unwrap().jobs[0].logs.clone();
+        let last = logs.last().expect("terminal log line");
+        assert_eq!(last.level, pb::LogLevel::Error as i32);
+        assert_eq!(last.output, j.terminal_error.unwrap());
+        // FAIL, never requeue.
+        let other = s.register_daemon(&reg("other")).await.unwrap();
+        assert!(
+            s.claim_job(&claim_for(&other, TimeDelta::seconds(90)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // A dead row is not reconsidered on later passes.
+        assert!(
+            s.reap_timed_out_jobs(
+                Utc::now() + TimeDelta::minutes(10),
+                &timeouts(30, 0, 64)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_uses_renewals_and_respects_live_leases() {
+        let s = InMemoryStore::new();
+        let d = s.register_daemon(&reg("d1")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        let claim = claim_for(&d, TimeDelta::seconds(90));
+        let job_id = s.claim_job(&claim).await.unwrap().unwrap().job_id;
+        // Age the job past hung_after while the lease is still live: a
+        // live lease is daemon progress by definition, so it is spared.
+        age_open_job(&s, 0, TimeDelta::seconds(60));
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(30, 0, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // An UpdateJob heartbeat (append_logs renews the lease) resets
+        // the progress clock: after the job ages past hung_after again,
+        // the renewal is still inside the window and it survives.
+        s.append_logs(
+            &job_id,
+            &d.id,
+            &[pb::Log {
+                source: pb::LogSource::Provisioner as i32,
+                level: pb::LogLevel::Debug as i32,
+                created_at_ms: 0,
+                stage: String::new(),
+                output: "still working".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        age_open_job(&s, 0, TimeDelta::seconds(100));
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(30, 0, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Silence after the renewal: once the renewed lease ages out it
+        // fails as an online-but-stuck worker.
+        let failures = s
+            .reap_timed_out_jobs(Utc::now() + TimeDelta::seconds(25), &timeouts(30, 0, 64))
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, TimeoutReason::HungWorker);
+        // An offline owner past the hung window keeps the crash wording
+        // (overlap with the crash reaper resolves to the precise text).
+        let d2 = s.register_daemon(&reg("crashed")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        let second = s
+            .claim_job(&claim_for(&d2, TimeDelta::seconds(5)))
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id;
+        age_open_job(&s, 1, TimeDelta::seconds(40));
+        s.set_daemon_status(&d2.id, DaemonStatus::Offline)
+            .await
+            .unwrap();
+        let failures = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(30, 0, 64))
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].job_id, second);
+        assert_eq!(
+            failures[0].error,
+            "provisioner daemon crashed died while running this job"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_spares_live_leases_and_disabled_arms() {
+        let s = InMemoryStore::new();
+        let d = s.register_daemon(&reg("d1")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        // Long active lease: even aged, it is unreachable while live.
+        let job_id = s
+            .claim_job(&claim_for(&d, TimeDelta::hours(2)))
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id;
+        age_open_job(&s, 0, TimeDelta::minutes(45));
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(30, 30, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Disabled detector: every arm off, open jobs all survive.
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &JobTimeouts::DISABLED)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // hung_after = 0 disables only the hung arm: the only daemon is
+        // now offline (so it rescues nothing) and an aged queued job
+        // fails daemonless while the live-lease worker stays Running.
+        s.set_daemon_status(&d.id, DaemonStatus::Offline)
+            .await
+            .unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        age_open_job(&s, 1, TimeDelta::seconds(31));
+        let failures = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 30, 64))
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, TimeoutReason::DaemonlessPending);
+        assert_eq!(s.job(&job_id).await.unwrap().status, JobStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_fails_daemonless_pending_and_never_requeues() {
+        let s = InMemoryStore::new();
+        s.enqueue_job(new_job()).await.unwrap();
+        // Young: still waiting, no matter that nobody is around.
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        age_open_job(&s, 0, TimeDelta::seconds(10));
+        let failures = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 64))
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, TimeoutReason::DaemonlessPending);
+        let j = s.job(&failures[0].job_id).await.unwrap();
+        assert_eq!(j.status, JobStatus::Failed);
+        assert_eq!(j.terminal_error.as_deref(), Some(daemonless_pending_error()));
+        // A daemon arriving afterwards cannot resurrect or re-run it.
+        let d = s.register_daemon(&reg("late")).await.unwrap();
+        assert!(
+            s.claim_job(&claim_for(&d, TimeDelta::seconds(90)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_keeps_queued_jobs_for_eligible_fleets() {
+        let s = InMemoryStore::new();
+        // Wrong org and tag-mismatched daemons cannot claim the job, so
+        // they cannot rescue it either: the queue is daemonless.
+        s.register_daemon(&DaemonRegistration {
+            organization_id: "org-2".into(),
+            ..reg("wrong-org")
+        })
+        .await
+        .unwrap();
+        s.register_daemon(&DaemonRegistration {
+            tags: tags(&[("region", "us")]),
+            ..reg("wrong-tags")
+        })
+        .await
+        .unwrap();
+        s.enqueue_job(NewJob {
+            tags: tags(&[("region", "eu")]),
+            ..new_job()
+        })
+        .await
+        .unwrap();
+        age_open_job(&s, 0, TimeDelta::seconds(30));
+        assert_eq!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 64))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        // An eligible daemon (right org and provisioner, tagset
+        // containment, seen inside the window): a busy fleet queues, it
+        // does not lose work — the job waits.
+        s.enqueue_job(NewJob {
+            tags: tags(&[("region", "eu")]),
+            ..new_job()
+        })
+        .await
+        .unwrap();
+        age_open_job(&s, 1, TimeDelta::seconds(30));
+        let d = s
+            .register_daemon(&DaemonRegistration {
+                tags: tags(&[("region", "eu"), ("arch", "arm")]),
+                ..reg("worker")
+            })
+            .await
+            .unwrap();
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 64))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Stale contact (last seen before the pending window) stops
+        // rescuing: the queue is daemonless again.
+        s.inner
+            .lock()
+            .unwrap()
+            .daemons
+            .get_mut(&d.id)
+            .unwrap()
+            .last_seen_at = Utc::now() - TimeDelta::seconds(11);
+        assert_eq!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 64))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_detector_batch_limit_bounds_each_pass() {
+        let s = InMemoryStore::new();
+        for _ in 0..5 {
+            s.enqueue_job(new_job()).await.unwrap();
+        }
+        for i in 0..5 {
+            age_open_job(&s, i, TimeDelta::seconds(11));
+        }
+        let first = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 2))
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 2);
+        let second = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 2))
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 2);
+        let third = s
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 2))
+            .await
+            .unwrap();
+        assert_eq!(third.len(), 1);
+        assert!(
+            s.reap_timed_out_jobs(Utc::now(), &timeouts(0, 10, 2))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // FIFO aging: the oldest queued jobs are the ones reaped first.
+        let remaining: Vec<_> = {
+            let inner = s.inner.lock().unwrap();
+            inner
+                .jobs
+                .iter()
+                .filter(|j| j.completed_at.is_none())
+                .map(|j| j.seq)
+                .collect()
+        };
+        assert_eq!(remaining, vec![5]);
+    }
+
     #[tokio::test]
     async fn stale_sweep_marks_daemons_offline() {
         let s = InMemoryStore::new();
@@ -1318,6 +2473,29 @@ mod maintenance_tests {
             s.cancel_job(&job_id).await,
             Err(StoreError::AlreadyCompleted)
         ));
+    }
+
+    #[tokio::test]
+    async fn canceling_an_unclaimed_job_completes_it_without_a_daemon() {
+        let s = InMemoryStore::new();
+        let d = s.register_daemon(&reg("d1")).await.unwrap();
+        let job_id = s.enqueue_job(new_job()).await.unwrap();
+
+        s.cancel_job(&job_id).await.unwrap();
+        let job = s.job(&job_id).await.unwrap();
+        assert_eq!(job.status, JobStatus::Canceled);
+        assert!(job.canceled_at.is_some());
+        assert!(job.completed_at.is_some());
+
+        // A canceled queue entry can never subsequently be claimed.
+        let claim = Claim {
+            organization_id: "org-1".into(),
+            provisioners: vec!["terraform".into()],
+            tags: Tags::new(),
+            daemon_id: d.id,
+            lease_ttl: TimeDelta::seconds(90),
+        };
+        assert!(s.claim_job(&claim).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1522,5 +2700,215 @@ mod maintenance_tests {
         );
         s.set_key("revoked", false);
         assert!(!s.key_exists("revoked").await);
+    }
+
+    fn retention(window_days: i64, batch: i64) -> DaemonRetention {
+        DaemonRetention {
+            window: TimeDelta::days(window_days),
+            batch_limit: batch,
+        }
+    }
+
+    /// Age a daemon's liveness clock into the past and force it offline:
+    /// the retention pass runs on the real clock, so tests move rows back
+    /// instead of sleeping for days.
+    fn age_offline(s: &InMemoryStore, id: &str, age: TimeDelta) {
+        s.age_daemon(id, DaemonStatus::Offline, Utc::now() - age);
+    }
+
+    fn claim_from(daemon_id: &str) -> Claim {
+        Claim {
+            organization_id: "org-1".into(),
+            provisioners: vec!["terraform".into()],
+            tags: Tags::new(),
+            daemon_id: daemon_id.into(),
+            lease_ttl: TimeDelta::seconds(3600),
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_reclaims_aged_offline_rows_and_spares_the_rest() {
+        let s = InMemoryStore::new();
+        let ancient = s.register_daemon(&reg("ancient")).await.unwrap();
+        let recent = s.register_daemon(&reg("recent")).await.unwrap();
+        let online = s.register_daemon(&reg("online")).await.unwrap();
+        age_offline(&s, &ancient.id, TimeDelta::days(30));
+        age_offline(&s, &recent.id, TimeDelta::days(1));
+
+        let report = s
+            .prune_offline_daemons(Utc::now(), &retention(7, 16))
+            .await
+            .unwrap();
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.purged, 1);
+
+        let names: Vec<String> = s.daemons().into_iter().map(|d| d.name).collect();
+        assert!(
+            !names.contains(&"ancient".to_string()),
+            "offline past the window with no open job: reclaimed"
+        );
+        assert!(
+            names.contains(&"recent".to_string()),
+            "offline inside the window keeps its row and its name"
+        );
+        assert!(names.contains(&"online".to_string()));
+        assert_eq!(
+            s.daemon_status(&recent.id).await.unwrap(),
+            DaemonStatus::Offline,
+            "the pass never mutates surviving rows"
+        );
+        assert_eq!(s.daemon_status(&online.id).await.unwrap(), DaemonStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn retention_spares_offline_rows_owed_an_incomplete_job() {
+        let s = InMemoryStore::new();
+        let busy = s.register_daemon(&reg("busy")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        let job_id = s
+            .claim_job(&claim_from(&busy.id))
+            .await
+            .unwrap()
+            .expect("claim")
+            .job_id;
+        age_offline(&s, &busy.id, TimeDelta::days(30));
+
+        let report = s
+            .prune_offline_daemons(Utc::now(), &retention(7, 16))
+            .await
+            .unwrap();
+        assert_eq!(report, DaemonRetentionReport::default());
+        assert!(
+            s.daemons().iter().any(|d| d.id == busy.id),
+            "an incomplete job still owned by the row keeps it alive"
+        );
+        assert_eq!(s.job(&job_id).await.unwrap().status, JobStatus::Running);
+
+        // Terminalize the job and the very same pass reclaims the row.
+        s.fail_job(
+            &pb::FailedJob {
+                job_id: job_id.clone(),
+                ..Default::default()
+            },
+            &busy.id,
+        )
+        .await
+        .unwrap();
+        let report = s
+            .prune_offline_daemons(Utc::now(), &retention(7, 16))
+            .await
+            .unwrap();
+        assert_eq!(report.purged, 1);
+        assert!(!s.daemons().iter().any(|d| d.id == busy.id));
+    }
+
+    #[tokio::test]
+    async fn retention_is_batch_bounded_and_converges_oldest_first() {
+        let s = InMemoryStore::new();
+        let oldest = s.register_daemon(&reg("oldest")).await.unwrap();
+        let middle = s.register_daemon(&reg("middle")).await.unwrap();
+        let newest = s.register_daemon(&reg("newest")).await.unwrap();
+        age_offline(&s, &oldest.id, TimeDelta::days(30));
+        age_offline(&s, &middle.id, TimeDelta::days(20));
+        age_offline(&s, &newest.id, TimeDelta::days(10));
+
+        let report = s.prune_offline_daemons(Utc::now(), &retention(7, 2)).await.unwrap();
+        assert_eq!(report.scanned, 2, "one pass never claims more than the bound");
+        assert_eq!(report.purged, 2);
+        let names: Vec<String> = s.daemons().into_iter().map(|d| d.name).collect();
+        assert!(!names.contains(&"oldest".to_string()));
+        assert!(!names.contains(&"middle".to_string()));
+        assert!(
+            names.contains(&"newest".to_string()),
+            "the bound leaves the least ancient candidate for the next pass"
+        );
+
+        let report = s.prune_offline_daemons(Utc::now(), &retention(7, 2)).await.unwrap();
+        assert_eq!((report.scanned, report.purged), (1, 1));
+        assert!(s.daemons().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retention_disabled_never_deletes_however_ancient() {
+        let s = InMemoryStore::new();
+        let ancient = s.register_daemon(&reg("ancient")).await.unwrap();
+        age_offline(&s, &ancient.id, TimeDelta::days(365));
+        for disabled in [
+            DaemonRetention::DISABLED,
+            retention(0, 16),
+            retention(-1, 16),
+            retention(30, 0),
+            retention(7, -1),
+        ] {
+            let report = s.prune_offline_daemons(Utc::now(), &disabled).await.unwrap();
+            assert_eq!(report, DaemonRetentionReport::default());
+            assert!(
+                s.daemons().iter().any(|d| d.id == ancient.id),
+                "a disabled pass never deletes"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_frees_the_daemon_name_for_a_replacement_under_another_key() {
+        let s = InMemoryStore::new();
+        let first = s.register_daemon(&reg("ci-box")).await.unwrap();
+        age_offline(&s, &first.id, TimeDelta::days(30));
+
+        // While the row lives the name is bound: another key is refused.
+        let takeover = DaemonRegistration {
+            key_id: "key-2".into(),
+            ..reg("ci-box")
+        };
+        assert!(matches!(
+            s.register_daemon(&takeover).await,
+            Err(StoreError::PermissionDenied(_))
+        ));
+
+        s.prune_offline_daemons(Utc::now(), &retention(7, 16))
+            .await
+            .unwrap();
+
+        // Purging the row frees (organization, name): the replacement binds it.
+        let replacement = s
+            .register_daemon(&takeover)
+            .await
+            .expect("the purged name is free again");
+        assert_ne!(replacement.id, first.id, "a replacement is a fresh row");
+        assert_eq!(replacement.status, DaemonStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn retention_preserves_historical_job_rows() {
+        let s = InMemoryStore::new();
+        let worker = s.register_daemon(&reg("worker")).await.unwrap();
+        s.enqueue_job(new_job()).await.unwrap();
+        let job_id = s
+            .claim_job(&claim_from(&worker.id))
+            .await
+            .unwrap()
+            .expect("claim")
+            .job_id;
+        s.complete_job(
+            &pb::CompletedJob {
+                job_id: job_id.clone(),
+                r#type: None,
+            },
+            &worker.id,
+        )
+        .await
+        .unwrap();
+        age_offline(&s, &worker.id, TimeDelta::days(30));
+
+        let report = s
+            .prune_offline_daemons(Utc::now(), &retention(7, 16))
+            .await
+            .unwrap();
+        assert_eq!(report.purged, 1);
+        // Queue history outlives the daemon row: the record survives the
+        // purge and still attributes to the (now gone) worker.
+        let job = s.job(&job_id).await.expect("history survives the purge");
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.lease_owner.as_deref(), Some(worker.id.as_str()));
     }
 }

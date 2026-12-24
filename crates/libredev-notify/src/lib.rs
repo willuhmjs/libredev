@@ -7,32 +7,42 @@
 //! through [`Channel`] implementations, and records attempt outcomes with
 //! bounded exponential backoff into `next_retry_at` (spec 14 "Bus + queue").
 //!
-//! Schema shape is owned by migration
+//! Schema shape starts with migration
 //! `crates/libredev-db/migrations/0007_notification_shape.sql` (spec 01
-//! "Domain: notifications", inventory 36 D9). This crate ships no vendor
-//! transports: only [`InboxChannel`] (database write) and [`RecordingChannel`]
-//! (test double); smtp/webhook/slack land with their own lanes.
+//! "Domain: notifications", inventory 36 D9). Delivery includes the durable
+//! [`InboxChannel`], plain SMTP with optional AUTH PLAIN, and webhook channels;
+//! [`RecordingChannel`] is the test double. Slack is not implemented.
 
 pub mod channel;
 pub mod dispatcher;
 pub mod error;
+pub mod retention;
 pub mod store;
+pub mod transports;
 
 pub use channel::{Channel, DeliverError, InboxChannel, RecordingChannel};
 pub use dispatcher::{Dispatcher, DispatcherConfig, TickReport};
 pub use error::NotifyError;
-pub use store::{
-    AttemptOutcome, Delivered, EnqueueRequest, NewInboxNotification, NewTemplate, Store, Template,
+pub use retention::{
+    DEFAULT_PURGE_BATCH_LIMIT, NotificationPurgeOutcome, NotificationPurgeReport,
+    NotificationPurger, NotificationRetention,
 };
+pub use store::{
+    AttemptOutcome, Delivered, DeliveryState, EnqueueRequest, InboxInsertOutcome,
+    NOTIFICATIONS_SETTINGS_SETTING, NOTIFIER_PAUSED_SETTING, NewInboxNotification, NewTemplate,
+    NotificationPreference, NotificationTemplate, Store, TERMINAL_STATUSES, Template,
+    TemplateMethodUpdate,
+};
+pub use transports::{SmtpChannel, SmtpChannelConfig, WebhookChannel};
 
 /// Canonical notification delivery method (spec 16 wire vocabulary; spec 01
 /// `notification_method`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Method {
-    /// SMTP email; transport lands in a later lane.
+    /// SMTP email through [`SmtpChannel`](crate::SmtpChannel).
     Smtp,
-    /// Deployment webhook; transport lands in a later lane.
+    /// Deployment webhook through [`WebhookChannel`](crate::WebhookChannel).
     Webhook,
     /// In-product inbox rows in `inbox_notifications`.
     Inbox,

@@ -6,7 +6,7 @@
       "display_name": "Platform team",
       "avatar_url": "/avatar/platform.png",
       "organization_id": "22222222-2222-4222-8222-222222222222",
-      "quota_allowance": "720h0m0s",
+      "quota_allowance": 30,
       "source": "user",
       "members": [
         { "user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "username": "alice" },

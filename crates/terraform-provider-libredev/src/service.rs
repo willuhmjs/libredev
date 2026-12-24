@@ -2,11 +2,12 @@
 //!
 //! Every RPC declared in the vendored protocol file is answered
 //! deliberately: the agent lifecycle is fully implemented (delegated to
-//! [`agent`]), the three offline attachment resources are implemented in
-//! [`attachments`], the devcontainer child link is implemented in
-//! [`devcontainer`] (spec 38 section 2), the four env-driven data sources
-//! are implemented in [`datasources`], and every other type from the spec's
-//! provider schema returns the honest diagnostics from [`unsupported`].
+//! [`agent`]), offline attachment and script/env declaration resources are
+//! implemented in [`attachments`] and [`lifecycle`], the devcontainer child
+//! link is implemented in [`devcontainer`] (spec 38 section 2), and the
+//! env-driven/declaration data sources are implemented in [`datasources`].
+//! External authentication remains the honest deferred diagnostic from
+//! [`unsupported`].
 //! Everything the provider does not advertise (actions, ephemeral resources,
 //! list resources, state stores, functions, resource identity) returns
 //! `Status::unimplemented` so a misbehaving client fails clearly instead of
@@ -26,7 +27,8 @@ use crate::msgpack::{self, Value};
 use crate::proto as pb;
 use crate::proto::provider_server::Provider;
 use crate::{
-    agent, attachments, datasources, devcontainer, error_diagnostic, schemas, unsupported,
+    agent, attachments, datasources, devcontainer, error_diagnostic, external_agent, lifecycle,
+    schemas, unsupported,
 };
 
 type ReplyStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -112,15 +114,21 @@ fn unknown_resource_diagnostic(type_name: &str) -> pb::Diagnostic {
     let implemented = std::iter::once(schemas::AGENT_TYPE)
         .chain(attachments::TYPES.iter().copied())
         .chain(devcontainer::TYPES.iter().copied())
+        .chain(std::iter::once(schemas::EXTERNAL_AGENT_TYPE))
+        .chain(lifecycle::TYPES.iter().copied())
         .collect::<Vec<_>>()
         .join(", ");
+    let deferred = if unsupported::UNSUPPORTED_RESOURCES.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; the types {} are declared but unsupported in this build",
+            unsupported::UNSUPPORTED_RESOURCES.join(", ")
+        )
+    };
     error_diagnostic(
         format!("Unsupported resource type `{type_name}`"),
-        format!(
-            "the libredev provider manages {implemented}; the types {} are declared but \
-             unsupported in this build",
-            unsupported::UNSUPPORTED_RESOURCES.join(", ")
-        ),
+        format!("the libredev provider manages {implemented}{deferred}"),
     )
 }
 
@@ -132,6 +140,10 @@ enum ResourceTarget {
     Attached(attachments::Kind),
     /// The `libredev_devcontainer` resource ([`devcontainer`]).
     Devcontainer,
+    /// The `libredev_external_agent` resource ([`external_agent`]).
+    ExternalAgent,
+    /// The offline script/env declaration resources ([`lifecycle`]).
+    Lifecycle(lifecycle::Kind),
     /// Declared-but-deferred or unknown type; the payload is the honest
     /// diagnostics to return for every lifecycle call.
     Unsupported(Vec<pb::Diagnostic>),
@@ -144,6 +156,10 @@ fn resource_target(type_name: &str) -> ResourceTarget {
         ResourceTarget::Attached(kind)
     } else if type_name == schemas::DEVCONTAINER_TYPE {
         ResourceTarget::Devcontainer
+    } else if type_name == schemas::EXTERNAL_AGENT_TYPE {
+        ResourceTarget::ExternalAgent
+    } else if let Some(kind) = lifecycle::Kind::from_type(type_name) {
+        ResourceTarget::Lifecycle(kind)
     } else if unsupported::UNSUPPORTED_RESOURCES.contains(&type_name) {
         ResourceTarget::Unsupported(vec![unsupported::resource_diagnostic(type_name)])
     } else {
@@ -164,6 +180,8 @@ impl Provider for LibredevProvider {
         let resources = std::iter::once(schemas::AGENT_TYPE)
             .chain(attachments::TYPES.iter().copied())
             .chain(devcontainer::TYPES.iter().copied())
+            .chain(std::iter::once(schemas::EXTERNAL_AGENT_TYPE))
+            .chain(lifecycle::TYPES.iter().copied())
             .chain(unsupported::UNSUPPORTED_RESOURCES.iter().copied())
             .map(|type_name| pb::get_metadata::ResourceMetadata {
                 type_name: type_name.to_owned(),
@@ -195,6 +213,12 @@ impl Provider for LibredevProvider {
             schemas::DEVCONTAINER_TYPE.to_owned(),
             schemas::devcontainer_schema(),
         );
+        resource_schemas.insert(
+            schemas::EXTERNAL_AGENT_TYPE.to_owned(),
+            schemas::external_agent_schema(),
+        );
+        resource_schemas.insert(schemas::SCRIPT_TYPE.to_owned(), schemas::script_schema());
+        resource_schemas.insert(schemas::ENV_TYPE.to_owned(), schemas::env_schema());
         resource_schemas.extend(unsupported::resource_schemas_by_type());
         let mut data_source_schemas: HashMap<String, pb::Schema> = HashMap::new();
         data_source_schemas.insert(
@@ -212,6 +236,18 @@ impl Provider for LibredevProvider {
         data_source_schemas.insert(
             schemas::PARAMETER_TYPE.to_owned(),
             schemas::parameter_schema(),
+        );
+        data_source_schemas.insert(
+            schemas::WORKSPACE_PRESET_TYPE.to_owned(),
+            schemas::preset_schema(),
+        );
+        data_source_schemas.insert(
+            schemas::WORKSPACE_TAGS_TYPE.to_owned(),
+            schemas::workspace_tags_schema(),
+        );
+        data_source_schemas.insert(
+            schemas::SCRIPT_ORDER_TYPE.to_owned(),
+            schemas::script_order_schema(),
         );
         data_source_schemas.extend(unsupported::data_source_schemas_by_type());
         Ok(Response::new(pb::get_provider_schema::Response {
@@ -262,6 +298,8 @@ impl Provider for LibredevProvider {
             ResourceTarget::Agent => agent::validate(&config),
             ResourceTarget::Attached(kind) => attachments::validate(kind, &config),
             ResourceTarget::Devcontainer => devcontainer::validate(&config),
+            ResourceTarget::ExternalAgent => external_agent::validate(&config),
+            ResourceTarget::Lifecycle(kind) => lifecycle::validate(kind, &config),
             ResourceTarget::Unsupported(diagnostics) => diagnostics,
         };
         Ok(Response::new(pb::validate_resource_config::Response {
@@ -291,6 +329,10 @@ impl Provider for LibredevProvider {
                 upgrade_resource(request, move |state| attachments::normalize(kind, state))
             }
             ResourceTarget::Devcontainer => upgrade_resource(request, devcontainer::normalize),
+            ResourceTarget::ExternalAgent => upgrade_resource(request, external_agent::normalize),
+            ResourceTarget::Lifecycle(kind) => {
+                upgrade_resource(request, move |state| lifecycle::normalize(kind, state))
+            }
             ResourceTarget::Unsupported(diagnostics) => pb::upgrade_resource_state::Response {
                 diagnostics,
                 ..Default::default()
@@ -338,6 +380,12 @@ impl Provider for LibredevProvider {
                 attachments::normalize(kind, &current)
             }
             ResourceTarget::Devcontainer if !current.is_null() => devcontainer::normalize(&current),
+            ResourceTarget::ExternalAgent if !current.is_null() => {
+                external_agent::normalize(&current)
+            }
+            ResourceTarget::Lifecycle(kind) if !current.is_null() => {
+                lifecycle::normalize(kind, &current)
+            }
             ResourceTarget::Unsupported(diagnostics) => {
                 return Ok(Response::new(pb::read_resource::Response {
                     diagnostics,
@@ -379,6 +427,21 @@ impl Provider for LibredevProvider {
             }
             ResourceTarget::Devcontainer => {
                 let result = devcontainer::plan(&prior, &proposed, &config);
+                (result.planned, result.requires_replace)
+            }
+            ResourceTarget::ExternalAgent => {
+                let env = |name: &str| std::env::var(name).ok();
+                let result = external_agent::plan(
+                    &prior,
+                    &proposed,
+                    &config,
+                    self.configured_url().as_deref(),
+                    &env,
+                );
+                (result.planned, result.requires_replace)
+            }
+            ResourceTarget::Lifecycle(kind) => {
+                let result = lifecycle::plan(kind, &prior, &proposed);
                 (result.planned, result.requires_replace)
             }
             ResourceTarget::Unsupported(diagnostics) => {
@@ -423,6 +486,25 @@ impl Provider for LibredevProvider {
                 let planned = decode_dynamic(&request.planned_state)?;
                 new_state = devcontainer::apply(&prior, &planned);
             }
+            ResourceTarget::ExternalAgent => {
+                let prior = decode_dynamic(&request.prior_state)?;
+                let planned = decode_dynamic(&request.planned_state)?;
+                let env = |name: &str| std::env::var(name).ok();
+                match external_agent::apply(
+                    &prior,
+                    &planned,
+                    self.configured_url().as_deref(),
+                    &env,
+                ) {
+                    Ok(state) => new_state = state,
+                    Err(diagnostic) => diagnostics.push(diagnostic),
+                }
+            }
+            ResourceTarget::Lifecycle(kind) => {
+                let prior = decode_dynamic(&request.prior_state)?;
+                let planned = decode_dynamic(&request.planned_state)?;
+                new_state = lifecycle::apply(kind, &prior, &planned);
+            }
             ResourceTarget::Unsupported(diags) => diagnostics = diags,
         }
         Ok(Response::new(pb::apply_resource_change::Response {
@@ -460,6 +542,16 @@ impl Provider for LibredevProvider {
                  reconstructed from an import id; recreate the build instead."
                     .to_owned(),
             )],
+            ResourceTarget::ExternalAgent => vec![error_diagnostic(
+                format!(
+                    "Importing `{}` is not supported",
+                    schemas::EXTERNAL_AGENT_TYPE
+                ),
+                "Agent identity (id and token) is minted at apply time and cannot be \
+                 reconstructed from an import id; recreate the build instead."
+                    .to_owned(),
+            )],
+            ResourceTarget::Lifecycle(kind) => vec![lifecycle::import_diagnostic(kind)],
             ResourceTarget::Unsupported(diags) => diags,
         };
         Ok(Response::new(pb::import_resource_state::Response {

@@ -1,5 +1,7 @@
-//! `GET /api/v1/auth/oidc/login` and `GET /api/v1/auth/oidc/callback`
-//! (spec 10 "OIDC RP flow").
+//! `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback`,
+//! `GET /api/v1/users/me/oidc-claims`, and
+//! `POST /api/v1/users/{user}/oidc/convert` (spec 10 "OIDC RP flow" plus
+//! password-proved account linking).
 //!
 //! Login mints the one-shot flow state, seals it into the single
 //! `__Host-libredev_oidc_flow` cookie, and answers `302` with the provider
@@ -14,13 +16,13 @@
 use std::sync::Arc;
 
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{Extension, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -31,17 +33,21 @@ use crate::{
     ApiError, AppState,
     audit::{AuditAction, AuditEvent, AuditResource, AuditResourceType, AuditUser},
     authn::{
-        AuthService, cookies,
-        store::{Amr, AuthMethod, Role, UserStatus},
+        AuthContext, AuthService, cookies,
+        store::{Amr, AuthMethod, Role, TokenKind, UserStatus},
     },
+    authorization::{Action, Authorizer, Resource, resources},
+    mfa::{PENDING_MFA_TTL_SECS, PrimaryOutcome},
     middleware::{ClientIp, request_id::RequestIdExt},
 };
 
 use super::{
     OidcService, UserinfoMode,
     claims::{self, ClaimError},
+    conversion as conversion_flow,
     flow::{self, FlowState},
     provider::{AuthorizeRequest, ProviderError, TokenSet},
+    reconcile,
     store::{IdpTokens, InMemoryOidcStore, OidcStore, ProvisionError},
 };
 
@@ -75,15 +81,22 @@ impl std::fmt::Debug for CallbackQuery {
 #[derive(Debug, Deserialize)]
 pub struct LoginQuery {
     pub redirect: Option<String>,
+    /// Optional signed-conversion state returned by the account-security
+    /// initiation route. It becomes the OIDC `state` value for this flow.
+    pub convert: Option<String>,
 }
 
-/// The OIDC routes (unauthenticated; the 10/min/IP budget is enforced in
-/// the handlers). `auth` supplies the credential store and the first-owner
-/// claim lock shared with `/bootstrap`.
+/// The OIDC browser login/callback routes are unauthenticated; conversion
+/// initiation and the owner claims route require a session through
+/// `AuthContext`. The 10/min/IP budget is enforced in the browser handlers.
+/// `auth` supplies the credential store and the first-owner claim lock shared
+/// with `/bootstrap`.
 pub fn oidc_routes(service: Arc<OidcService>, auth: AuthService) -> Router<AppState> {
     Router::new()
         .route("/auth/oidc/login", get(login))
         .route("/auth/oidc/callback", get(callback))
+        .route("/users/me/oidc-claims", get(personal_oidc_claims))
+        .route("/users/{user}/oidc/convert", post(conversion_flow::convert))
         .layer(AddExtensionLayer::new(service))
         .layer(AddExtensionLayer::new(auth))
         .layer(from_fn(no_store))
@@ -135,6 +148,56 @@ pub fn oidc_routes_for(state: &AppState, auth: &AuthService) -> Option<Router<Ap
     Some(oidc_routes(service, auth.clone()))
 }
 
+/// `GET /users/me/oidc-claims`: the authenticated owner's merged claims.
+/// Both the narrow credential scope and the owner-scoped personal RBAC floor
+/// are required. The store projection selects only `claims`; redaction runs
+/// on the owned response value and never writes back to reconciliation data.
+async fn personal_oidc_claims(
+    State(state): State<AppState>,
+    Extension(service): Extension<Arc<OidcService>>,
+    auth: AuthContext,
+) -> Result<Json<libredev_types::oidc_claims::OidcClaimsResponse>, ApiError> {
+    auth.require_scope("read_personal")?;
+    let authz = Authorizer::from_context(&state, &auth).await?;
+    authz.require(
+        Action::ReadPersonal,
+        &Resource::new(resources::USER)
+            .with_id(auth.user.id)
+            .with_owner(auth.user.id)
+            .in_any_org(),
+    )?;
+
+    let stored = service
+        .identities()
+        .identity_claims_by_user(auth.user.id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::from(libredev_common::Error::validation(
+                "OIDC claims are available only for accounts with a linked OIDC identity.",
+            ))
+        })?;
+    redacted_claims_response(stored).map(Json)
+}
+
+fn redacted_claims_response(
+    mut stored: serde_json::Value,
+) -> Result<libredev_types::oidc_claims::OidcClaimsResponse, ApiError> {
+    if !stored.is_object() {
+        return Err(ApiError::from(libredev_common::Error::internal(
+            "The stored OIDC claims could not be read.",
+        )));
+    }
+    libredev_common::redact::redact_json(&mut stored);
+    match stored {
+        serde_json::Value::Object(claims) => {
+            Ok(libredev_types::oidc_claims::OidcClaimsResponse::new(claims))
+        }
+        _ => Err(ApiError::from(libredev_common::Error::internal(
+            "The stored OIDC claims could not be read.",
+        ))),
+    }
+}
+
 async fn login(
     Extension(service): Extension<Arc<OidcService>>,
     ClientIp(ip): ClientIp,
@@ -145,11 +208,21 @@ async fn login(
         .check_login_rate(&ip.to_string())
         .map_err(|retry| rate_limited("Too many login attempts.", retry))?;
     let redirect = flow::sanitize_redirect(query.redirect.as_deref().unwrap_or("/"));
-    let flow = FlowState::new(&redirect, Utc::now()).map_err(|error| {
+    let mut flow = FlowState::new(&redirect, Utc::now()).map_err(|error| {
         ApiError::from(
             libredev_common::Error::internal("Could not start the login flow.").with_detail(error),
         )
     })?;
+    if let Some(convert) = query.convert.as_deref() {
+        if !conversion_flow::is_conversion_state(convert) {
+            return Err(ApiError::from(libredev_common::Error::validation(
+                "The account-linking state is invalid; start again.",
+            )));
+        }
+        // Keep nonce and PKCE random, but use the signed conversion's random
+        // state as the provider CSRF value so the callback can bind them.
+        flow.state = convert.to_owned();
+    }
     let location = service
         .provider()
         .authorize_url(&AuthorizeRequest { flow: &flow })
@@ -178,6 +251,18 @@ async fn callback(
     Query(query): Query<CallbackQuery>,
 ) -> Response {
     let service = Arc::clone(&service.0);
+    let conversion_callback =
+        conversion_flow::has_conversion_prefix(query.state.as_deref().unwrap_or(""))
+            || flow::read_flow_cookie(&headers)
+                .and_then(|value| {
+                    flow::decode_flow_cookie(
+                        &service.settings().flow_cookie_key,
+                        &value,
+                        Utc::now(),
+                    )
+                    .ok()
+                })
+                .is_some_and(|decoded| conversion_flow::has_conversion_prefix(&decoded.state));
     let outcome =
         complete_callback(&service, &state, &auth, &ip.to_string(), &headers, query).await;
     let mut response = match outcome {
@@ -191,8 +276,14 @@ async fn callback(
     };
     // The flow state is single-use on every outcome (spec 10 "OIDC RP
     // flow"): clear it whether the login succeeded or was refused.
-    if let Err(error) = append_cookie(&mut response, &flow::clear_flow_cookie()) {
-        return error.into_response();
+    let mut cookies_to_clear = vec![flow::clear_flow_cookie()];
+    if conversion_callback {
+        cookies_to_clear.push(conversion_flow::clear_conversion_cookie());
+    }
+    for cookie in cookies_to_clear {
+        if let Err(error) = append_cookie(&mut response, &cookie) {
+            return error.into_response();
+        }
     }
     response
 }
@@ -228,6 +319,29 @@ async fn complete_callback(
             "Login flow state did not match; start the sign-in again.",
         )));
     }
+
+    // A conversion state is authorized only by its own short-lived signed
+    // cookie. Validate it before exchanging the authorization code; the
+    // verified claims are checked against this target again below.
+    let conversion = if conversion_flow::has_conversion_prefix(&flow.state) {
+        Some(
+            conversion_flow::read_state(
+                &service.settings().flow_cookie_key,
+                headers,
+                Utc::now(),
+                &flow.state,
+                service.provider().issuer(),
+                &service.settings().provider.redirect_url,
+            )
+            .map_err(|_| {
+                ApiError::from(libredev_common::Error::unauthorized(
+                    "The account-linking flow expired or is invalid; start again.",
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
 
     // Step 3: provider errors short-circuit the exchange with a 400 naming
     // the error parameter (spec 10 "Provider error responses").
@@ -293,7 +407,79 @@ async fn complete_callback(
         .await
         .map_err(ApiError::from)?;
     let mut provisioned = false;
-    let user = if let Some(identity) = existing {
+    let user = if let Some(conversion) = conversion.as_ref() {
+        // A conversion is a first-time link, never a fallback for an already
+        // linked subject. This also makes a replayed callback fail closed.
+        if existing.is_some() {
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "That identity is already linked; start a new sign-in instead.",
+            )));
+        }
+        let mut user = store
+            .find_user_by_email(&mapped.email)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::from(libredev_common::Error::validation(
+                    "The OIDC email does not match the account being linked.",
+                ))
+            })?;
+        let email_matches = user.email.eq_ignore_ascii_case(&mapped.email)
+            && conversion.email.eq_ignore_ascii_case(&mapped.email);
+        if user.id != conversion.user_id || !email_matches {
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "The OIDC identity does not belong to the account being linked.",
+            )));
+        }
+        if user.login_type != AuthMethod::Password || user.hashed_password.is_empty() {
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "This account does not have password authentication available for conversion.",
+            )));
+        }
+        match user.status {
+            UserStatus::Suspended => {
+                return Err(ApiError::from(libredev_common::Error::forbidden(
+                    "That account cannot sign in with single sign-on.",
+                )));
+            }
+            UserStatus::Dormant | UserStatus::Active => {}
+        }
+        // Check the user-side link as well as the subject-side lookup. The
+        // store repeats both checks atomically to close concurrent races.
+        if identities
+            .find_identity_by_user(user.id)
+            .await
+            .map_err(ApiError::from)?
+            .is_some()
+        {
+            return Err(ApiError::from(libredev_common::Error::conflict(
+                "That account is already linked to an identity.",
+            )));
+        }
+        identities
+            .bind_identity(
+                user.id,
+                issuer,
+                &mapped.subject,
+                &idp_tokens(&tokens),
+                &claims,
+            )
+            .await
+            .map_err(|error| match error {
+                crate::authn::store::StoreError::Conflict(_) => ApiError::from(
+                    libredev_common::Error::conflict("That identity or account is already linked."),
+                ),
+                other @ crate::authn::store::StoreError::Internal(_) => ApiError::from(other),
+            })?;
+        if user.status == UserStatus::Dormant {
+            store
+                .reactivate_user(user.id)
+                .await
+                .map_err(ApiError::from)?;
+            user.status = UserStatus::Active;
+        }
+        user
+    } else if let Some(identity) = existing {
         let user = store
             .find_user_by_id(identity.user_id)
             .await
@@ -303,6 +489,11 @@ async fn complete_callback(
                     "That account cannot sign in with single sign-on.",
                 ))
             })?;
+        if user.login_type == AuthMethod::None {
+            return Err(ApiError::from(libredev_common::Error::forbidden(
+                "That account cannot sign in with single sign-on.",
+            )));
+        }
         match user.status {
             UserStatus::Suspended => {
                 return Err(ApiError::from(libredev_common::Error::forbidden(
@@ -339,26 +530,177 @@ async fn complete_callback(
             tracing::info!(%ip, "oidc login refused: email matches an unlinked account");
             return Err(ApiError::from(libredev_common::Error::forbidden(
                 "That email belongs to an account without a linked identity; \
-                 an administrator must connect them.",
+                 an administrator must connect them, or the user can link from account security settings.",
             )));
         }
         provisioned = true;
         provision(service, auth, &mapped, &claims, &tokens).await?
     };
 
-    // Step 9: session, audits, redirect. Pending-MFA is not an OIDC login
-    // outcome (spec 10 defers step-up to the admin/MFA modules).
-    let session = auth
-        .issue_session(&user, AuthMethod::Oidc, Amr::empty(), false)
-        .await?;
+    if user.login_type == AuthMethod::None {
+        return Err(ApiError::from(libredev_common::Error::forbidden(
+            "That account cannot sign in with single sign-on.",
+        )));
+    }
+
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    record_login_audit(state, ip, user_agent, &user, &mapped, issuer, provisioned).await;
+
+    if let Some(conversion) = conversion.as_ref() {
+        let initiator = store
+            .find_user_by_id(conversion.initiator_id)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| user.clone());
+        record_conversion_audit(
+            state,
+            ip,
+            user_agent,
+            &user,
+            &initiator,
+            conversion,
+            issuer,
+            &mapped.subject,
+        )
+        .await;
+        // Conversion is a credential change: invalidate old interactive
+        // sessions before issuing the new OIDC session (or pending-MFA
+        // credential), without revoking unrelated PATs or daemon tokens.
+        let sessions = store
+            .list_tokens_for_user(user.id)
+            .await
+            .map_err(ApiError::from)?;
+        for session in sessions
+            .into_iter()
+            .filter(|token| token.kind == TokenKind::Session && token.revoked_at.is_none())
+        {
+            store
+                .revoke_token(&session.id)
+                .await
+                .map_err(ApiError::from)?;
+        }
+    }
+
+    // Step 8.5: claim reconciliation (spec 10 group sync) plus the
+    // provisioning default-organization membership. Runs after identity
+    // resolution/refresh and before any credential or MFA handoff is minted.
+    // A sync failure rolls the whole plan back and is logged, not fatal: the
+    // next login retries the diff, and refusing service outright on a
+    // transient store failure is worse than one stale grant. Suspension is
+    // different — it commits, and this request must not then issue a session
+    // for the account it just deprovisioned.
+    if settings.group_sync.enabled || provisioned || conversion.is_some() {
+        if let Some(db) = &state.db {
+            match reconcile::sync_user(
+                db,
+                settings,
+                store,
+                &state.audit,
+                &user,
+                &claims,
+                &mapped.groups,
+                provisioned,
+                &ip.to_string(),
+                user_agent,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    if outcome.plan.suspend {
+                        tracing::info!(
+                            %ip,
+                            user_id = %user.id,
+                            "oidc group sync suspended the account; refusing sign-in"
+                        );
+                        return Err(ApiError::from(libredev_common::Error::forbidden(
+                            "That account cannot sign in with single sign-on.",
+                        )));
+                    }
+                    if !outcome.skipped.is_empty() {
+                        tracing::warn!(
+                            %ip,
+                            skipped = ?outcome.skipped,
+                            "oidc group sync skipped unmapped targets"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %ip,
+                        user_id = %user.id,
+                        error = %error,
+                        "oidc group sync failed; login continues with existing grants"
+                    );
+                }
+            }
+        } else if settings.group_sync.enabled {
+            tracing::warn!("oidc group sync is enabled but no database is attached; skipping");
+        }
+    }
+
+    // Step 9: apply the same deployment MFA policy as password login before
+    // minting any credential. A pending OIDC primary receives only the
+    // five-minute MFA cookie and a browser handoff to the existing MFA screen.
+    let pending_mfa = match state.mfa.as_ref() {
+        Some(mfa) => mfa.primary_outcome(&user, AuthMethod::Oidc).await? == PrimaryOutcome::Pending,
+        None => false,
+    };
+
+    if pending_mfa {
+        let pending = auth
+            .issue_session(&user, AuthMethod::Oidc, Amr::empty(), true)
+            .await?;
+        record_login_audit(
+            state,
+            ip,
+            user_agent,
+            &user,
+            &mapped,
+            issuer,
+            provisioned,
+            true,
+        )
+        .await;
+        let mut response = found_redirect(&pending_mfa_location(&flow.redirect));
+        // An older full session must not survive a new login that is still
+        // waiting for its second factor.
+        append_cookie(&mut response, &cookies::clear_session_cookie())?;
+        append_cookie(
+            &mut response,
+            &cookies::mfa_cookie(&pending.token, PENDING_MFA_TTL_SECS),
+        )?;
+        if let Some(csrf) = pending.csrf_token.as_deref() {
+            append_cookie(
+                &mut response,
+                &cookies::csrf_cookie_with_ttl(csrf, PENDING_MFA_TTL_SECS),
+            )?;
+        } else {
+            append_cookie(&mut response, &cookies::clear_csrf_cookie())?;
+        }
+        return Ok(response);
+    }
+
+    let session = auth
+        .issue_session(&user, AuthMethod::Oidc, Amr::empty(), false)
+        .await?;
+    record_login_audit(
+        state,
+        ip,
+        user_agent,
+        &user,
+        &mapped,
+        issuer,
+        provisioned,
+        false,
+    )
+    .await;
 
     let mut response = found_redirect(&flow.redirect);
     append_cookie(&mut response, &cookies::session_cookie(&session.token))?;
+    append_cookie(&mut response, &cookies::clear_mfa_cookie())?;
     if let Some(csrf) = session.csrf_token.as_deref() {
         append_cookie(&mut response, &cookies::csrf_cookie(csrf))?;
     }
@@ -419,7 +761,7 @@ async fn provision(
             Err(ProvisionError::EmailTaken) => {
                 return Err(ApiError::from(libredev_common::Error::forbidden(
                     "That email belongs to an account without a linked identity; \
-                     an administrator must connect them.",
+                     an administrator must connect them, or the user can link from account security settings.",
                 )));
             }
             Err(ProvisionError::Failed(error)) => return Err(ApiError::from(error)),
@@ -485,6 +827,49 @@ async fn merge_userinfo(
     }
 }
 
+/// Record the security-sensitive link after the atomic bind. The initiation
+/// event is written by the conversion route; this event records the verified
+/// callback result without ever logging the state, password, or identity
+/// provider tokens.
+#[allow(clippy::too_many_arguments)]
+async fn record_conversion_audit(
+    state: &AppState,
+    ip: &str,
+    user_agent: &str,
+    user: &crate::authn::store::UserRecord,
+    initiator: &crate::authn::store::UserRecord,
+    conversion: &conversion_flow::ConversionState,
+    issuer: &str,
+    external_id: &str,
+) {
+    let actor = AuditUser {
+        id: initiator.id,
+        username: initiator.username.clone(),
+        name: initiator.username.clone(),
+        avatar_url: String::new(),
+        email: initiator.email.clone(),
+        status: format!("{:?}", initiator.status).to_lowercase(),
+    };
+    let event = AuditEvent::background(
+        AuditAction::Write,
+        AuditResource::new(AuditResourceType::User, user.id.to_string())
+            .with_target(user.username.clone()),
+    )
+    .with_ip(ip)
+    .with_user_agent(user_agent)
+    .with_actor(actor)
+    .with_additional(json!({
+        "oidc_conversion": "completed",
+        "issuer": issuer,
+        "external_id": external_id,
+        "initiator_id": conversion.initiator_id,
+        "admin_initiated": conversion.admin_initiated,
+    }));
+    if let Err(error) = state.audit.record(&event).await {
+        tracing::warn!(error = %error, "oidc conversion audit record failed");
+    }
+}
+
 /// Audit the successful login, plus a `register` event when the login
 /// created the account (spec 10 audit bullets).
 async fn record_login_audit(
@@ -495,6 +880,7 @@ async fn record_login_audit(
     mapped: &claims::MappedClaims,
     issuer: &str,
     provisioned: bool,
+    pending_mfa: bool,
 ) {
     let actor = AuditUser {
         id: user.id,
@@ -526,7 +912,12 @@ async fn record_login_audit(
     .with_ip(ip)
     .with_user_agent(user_agent)
     .with_actor(actor)
-    .with_additional(json!({"login_type": "oidc", "issuer": issuer, "email": mapped.email}));
+    .with_additional(json!({
+        "login_type": "oidc",
+        "issuer": issuer,
+        "email": mapped.email,
+        "mfa_pending": pending_mfa,
+    }));
     if let Err(error) = state.audit.record(&event).await {
         tracing::warn!(error = %error, "oidc login audit record failed");
     }
@@ -549,6 +940,15 @@ fn append_cookie(response: &mut Response, cookie: &str) -> Result<(), ApiError> 
     })?;
     response.headers_mut().append(header::SET_COOKIE, value);
     Ok(())
+}
+
+/// Build the same-site pending-MFA handoff while preserving the sanitized
+/// post-login destination. Form encoding keeps the redirect as one query value.
+fn pending_mfa_location(redirect: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("redirect_uri", redirect)
+        .finish();
+    format!("/auth/mfa?{query}")
 }
 
 /// A `302 Found` carrying `Location`, as the module contract specifies:

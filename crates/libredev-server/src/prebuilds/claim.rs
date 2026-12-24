@@ -10,26 +10,32 @@
 //! start.
 //!
 //! The claim itself is one transaction: pick the member (`FOR NO KEY UPDATE
-//! SKIP LOCKED`, oldest-first), rewrite ownership onto the claimer, consume
-//! the member row, charge the claimer's quota (`is_prebuild` is already
-//! false at this point, so the R3.2 exemption no longer applies), and
-//! enqueue the claim start build with the claimer as initiator.
+//! SKIP LOCKED`, oldest-first), rewrite ownership onto the owner (the target
+//! user of a delegated create, equal to the initiator for self-service),
+//! consume the member row, charge the owner's quota (`is_prebuild` is
+//! already false at this point, so the credit exemption no longer applies),
+//! and enqueue the claim start build with the initiator as build initiator
+//! and audit actor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use libredev_crypto::envelope::Keyring;
 use libredev_types::templates::BuildParameter;
 
-use crate::audit::event::{AuditAction, AuditResourceType};
-use crate::workspaces::store::is_org_member;
+use crate::audit::event::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
+use crate::audit::{AuditOutbox, AuditRecorder};
+use crate::workspaces::store::{is_org_member, is_org_member_tx};
 
+use super::reinit;
 use super::store;
 
 /// Request-level inputs a claim needs. Mirrors `ClaimPrebuildRequest` plus
 /// the parameter values used for matching.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClaimRequest<'a> {
     pub template_id: Uuid,
     /// Explicit preset selection; when set, only that preset's pool can win.
@@ -37,6 +43,40 @@ pub struct ClaimRequest<'a> {
     /// The workspace name the claimer wants (validated by the caller).
     pub name: String,
     pub parameters: &'a [BuildParameter],
+    pub variable_values: Option<&'a BTreeMap<String, String>>,
+    /// Secret inputs from the create request that claimed this member. They
+    /// ride the claim build; the member's pool-owned history contributes
+    /// nothing (no carry-forward across the ownership boundary).
+    pub secrets: &'a [libredev_types::builds::WorkspaceSecretInput],
+}
+
+impl std::fmt::Debug for ClaimRequest<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClaimRequest")
+            .field("template_id", &self.template_id)
+            .field("preset_id", &self.preset_id)
+            .field("name", &self.name)
+            .field("parameters", &self.parameters)
+            .field(
+                "variable_values",
+                &self.variable_values.map(|values| {
+                    values
+                        .keys()
+                        .map(|name| (name, "<redacted>"))
+                        .collect::<BTreeMap<_, _>>()
+                }),
+            )
+            .field(
+                "secrets",
+                &self
+                    .secrets
+                    .iter()
+                    .map(|secret| (&secret.name, secret.value.as_ref().map(|_| "<redacted>")))
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// Identity of a successful claim, for response assembly, audit, and logs.
@@ -76,6 +116,46 @@ pub enum ClaimRefusal {
     Ambiguous,
     /// Matched pools exist but none currently has an eligible member.
     NoEligibleMember,
+    /// The template is deprecated: new workspaces (warm or cold) are refused
+    /// before any member is consumed. The cold fallback refuses identically.
+    DeprecatedTemplate,
+}
+
+/// Create/claim preflight shared by the claim entry paths (the inline
+/// preset-backed create and the dedicated claim endpoint): the template must
+/// exist, live in an organization the claimer can create in, and not be
+/// deprecated. The cold create repeats the same checks inside
+/// [`crate::workspaces::WorkspaceService::create`]; the decisive ones (org
+/// membership, deprecation) run *again* inside the claim transaction.
+///
+/// A deleted/missing template answers 404, a foreign template is hidden the
+/// same way (mirroring the create path: no disclosure outside the org), a
+/// deprecated template answers 409.
+pub(crate) async fn check_claim_preflight(
+    pool: &PgPool,
+    claimer_id: Uuid,
+    is_site_owner: bool,
+    template_id: Uuid,
+) -> Result<store::ClaimTemplate, libredev_common::Error> {
+    let template = store::load_claim_preflight(pool, template_id)
+        .await?
+        .ok_or_else(libredev_common::Error::not_found)?;
+    if !is_site_owner && !is_org_member(pool, claimer_id, template.organization_id).await? {
+        return Err(libredev_common::Error::not_found());
+    }
+    if !template.deprecated_reason.is_empty() {
+        return Err(deprecated_template_error(&template.deprecated_reason));
+    }
+    Ok(template)
+}
+
+/// The one refusal shape deprecated templates produce on every path (warm
+/// claim, inline claim, cold fallback): 409 whose message names deprecation
+/// as the cause, identical across the three entry paths.
+pub(crate) fn deprecated_template_error(reason: &str) -> libredev_common::Error {
+    libredev_common::Error::conflict(format!(
+        "This template is deprecated and does not accept new workspaces: {reason}."
+    ))
 }
 
 /// One pool's match score against the request: how many of the pool's
@@ -141,24 +221,42 @@ fn rank_candidates(candidates: &[(Uuid, String, i32)]) -> Result<Vec<Uuid>, Clai
 /// errors map back to [`ClaimRefusal::NoEligibleMember`] so a racing claim
 /// or pool delete simply cold-starts instead of failing the user.
 ///
+/// `owner_id` is the user the claimed workspace becomes the property of
+/// (org membership, name uniqueness, quota, and the ownership rewrite key
+/// off it); `initiator_id`/`initiator_username` is the human who ran the
+/// claim (the claim build's initiator and the audit actor). Self-service
+/// claims pass the same user twice; delegated creation passes the target
+/// owner and the delegating caller respectively.
+///
 /// `allow_all_orgs` (site owner) skips the pool-organization membership
 /// gate; everyone else may only claim members from pools in organizations
-/// they belong to.
+/// the *owner* belongs to.
+#[allow(clippy::too_many_arguments)] // the claim needs the full actor/pool context
 pub async fn try_claim(
     pool: &PgPool,
     access_url: &str,
-    claimer_id: Uuid,
-    claimer_username: &str,
+    owner_id: Uuid,
+    initiator_id: Uuid,
+    initiator_username: &str,
     allow_all_orgs: bool,
     request: &ClaimRequest<'_>,
+    parameter_keyring: Option<Arc<Keyring>>,
+    audit: Option<Arc<AuditRecorder>>,
 ) -> Result<Claimed, libredev_common::Error> {
     let candidates = store::claim_candidates(pool, request.template_id).await?;
     if candidates.is_empty() {
         return Ok(Claimed::No(ClaimRefusal::NoPools));
     }
+    // Deprecated templates never hand out a warm member (defense in depth
+    // behind the entry-path preflight; the cold fallback refuses too).
+    if let Some(template) = store::load_claim_preflight(pool, request.template_id).await?
+        && !template.deprecated_reason.is_empty()
+    {
+        return Ok(Claimed::No(ClaimRefusal::DeprecatedTemplate));
+    }
     let mut visible = Vec::new();
     for candidate in candidates {
-        if allow_all_orgs || is_org_member(pool, claimer_id, candidate.organization_id).await? {
+        if allow_all_orgs || is_org_member(pool, owner_id, candidate.organization_id).await? {
             visible.push(candidate);
         }
     }
@@ -202,10 +300,14 @@ pub async fn try_claim(
         match claim_one_pool(
             pool,
             access_url,
-            claimer_id,
-            claimer_username,
+            owner_id,
+            initiator_id,
+            initiator_username,
             request,
             pool_id,
+            allow_all_orgs,
+            parameter_keyring.clone(),
+            audit.clone(),
         )
         .await
         {
@@ -226,13 +328,18 @@ pub async fn try_claim(
 
 /// One pool's claim transaction. Returns [`Claimed::No`] when this pool has
 /// no member it could take right now.
+#[allow(clippy::too_many_arguments)] // mirrors `try_claim`'s context per pool
 async fn claim_one_pool(
     pool: &PgPool,
     access_url: &str,
-    claimer_id: Uuid,
-    claimer_username: &str,
+    owner_id: Uuid,
+    initiator_id: Uuid,
+    initiator_username: &str,
     request: &ClaimRequest<'_>,
     pool_id: Uuid,
+    allow_all_orgs: bool,
+    parameter_keyring: Option<Arc<Keyring>>,
+    audit: Option<Arc<AuditRecorder>>,
 ) -> Result<Claimed, libredev_common::Error> {
     let mut tx = pool.begin().await.map_err(|error| {
         libredev_common::Error::from_source("begin prebuild claim", Box::new(error))
@@ -240,35 +347,61 @@ async fn claim_one_pool(
     let Some(member) = store::claim_eligible_member_tx(&mut tx, pool_id).await? else {
         return Ok(Claimed::No(ClaimRefusal::NoEligibleMember));
     };
-    if store::name_taken_tx(&mut tx, claimer_id, &request.name).await? {
+    if store::name_taken_tx(&mut tx, owner_id, &request.name).await? {
         return Err(
             libredev_common::Error::conflict("A workspace with this name already exists.")
                 .with_validation("name", "already taken"),
         );
     }
     let template = store::claim_template_tx(&mut tx, request.template_id).await?;
+    // Decisive re-checks inside the transaction, before the ownership
+    // rewrite: what the preflight saw is advisory (an admin can deprecate
+    // the template or revoke the membership in the window), so the claim
+    // itself refuses on the same facts and the rollback keeps the member
+    // and quota untouched. The membership fact that decides is the NEW
+    // OWNER's: the row this transaction produces belongs to them.
+    if !template.deprecated_reason.is_empty() {
+        return Err(deprecated_template_error(&template.deprecated_reason));
+    }
+    if !allow_all_orgs && !is_org_member_tx(&mut tx, owner_id, member.organization_id).await? {
+        return Err(libredev_common::Error::forbidden(
+            "You are not a member of this pool's organization.",
+        ));
+    }
     // The pool the member belongs to carries the winning preset (the
     // ranking above already resolved which pool the request maps to).
-    let pool_preset_id: Uuid = sqlx::query_scalar(
-        "SELECT pp.preset_id FROM prebuild_pools pp WHERE pp.id = $1 AND pp.deleted_at IS NULL",
+    let preset_row = sqlx::query(
+        "SELECT pp.preset_id, tp.name AS preset_name
+         FROM prebuild_pools pp
+         JOIN template_presets tp ON tp.id = pp.preset_id
+         WHERE pp.id = $1 AND pp.deleted_at IS NULL",
     )
     .bind(pool_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| store::db_err("load claimed pool preset", error))?
     .ok_or_else(libredev_common::Error::not_found)?;
+    let pool_preset_id: Uuid = preset_row
+        .try_get("preset_id")
+        .map_err(|error| store::db_err("decode claimed pool preset", error))?;
+    let preset_name: String = preset_row
+        .try_get("preset_name")
+        .map_err(|error| store::db_err("decode claimed preset name", error))?;
 
     // Ownership rewrite first: `is_prebuild = false` is what makes the
-    // quota call below charge the claimer (see [`super`] module docs).
+    // quota call below charge the new owner (see [`super`] module docs);
+    // the rewrite target is the owner, never the initiator.
     store::reassign_claimed_workspace_tx(
         &mut tx,
         member.workspace_id,
-        claimer_id,
+        owner_id,
         &request.name,
         pool_preset_id,
     )
     .await?;
-    store::consume_claimed_member_tx(&mut tx, member.member_id, claimer_id).await?;
+    // `claimed_by` records who executed the claim (the initiator), which is
+    // exactly the audit-trail fact the column is for.
+    store::consume_claimed_member_tx(&mut tx, member.member_id, initiator_id).await?;
     let enqueued = store::enqueue_claim_build_tx(
         &mut tx,
         &member,
@@ -276,32 +409,88 @@ async fn claim_one_pool(
         &template.name,
         &template.provisioner,
         pool_preset_id,
-        claimer_id,
-        claimer_username,
+        initiator_id,
+        initiator_username,
+        request.parameters,
+        request.variable_values,
+        request.secrets,
         access_url,
+        parameter_keyring,
     )
     .await?;
 
-    let mut event = store::pool_event(
-        AuditAction::Start,
-        pool_id,
-        member.organization_id,
-        "claimed a prebuilt workspace member",
-        serde_json::json!({
-            "kind": "prebuild_claim",
-            "pool_id": pool_id.to_string(),
-            "member_id": member.member_id.to_string(),
-            "workspace_id": member.workspace_id.to_string(),
-            "workspace_name": request.name,
-            "build_id": enqueued.build_id.to_string(),
-        }),
-    );
-    event.user_id = Some(claimer_id);
-    // The audited resource is the claimed workspace; the pool identity sits
-    // in additional fields (a pool row itself is unchanged by a claim).
-    event.resource_type = AuditResourceType::Workspace;
-    event.resource_id = member.workspace_id.to_string();
+    // Durable reinit intent on the same transaction (migration 0052): the
+    // row keys the claim build just created and the NEW owner just written,
+    // so a rolled-back claim leaves no phantom intent and a committed claim
+    // has exactly one. Nothing reads it yet — emission rides the build
+    // projector slice, the stream slice serves it.
+    reinit::insert_reinit_intent_tx(
+        &mut tx,
+        member.workspace_id,
+        enqueued.build_id,
+        enqueued.build_number,
+        owner_id,
+    )
+    .await?;
+
+    // A successful claim is a workspace creation from the claimer's point of
+    // view. Record that event on the same transaction as the ownership rewrite
+    // and claim build, so the audit row and its transactional export outbox
+    // entry commit or roll back together. The pool/member IDs remain useful
+    // context, while template and preset facts make the create auditable.
+    // The actor stays the initiator (who pressed the button); a delegated
+    // claim additionally names the new owner so the trail shows both sides.
+    let mut event = AuditEvent::background(
+        AuditAction::Create,
+        AuditResource::new(
+            AuditResourceType::Workspace,
+            member.workspace_id.to_string(),
+        )
+        .with_target(request.name.clone())
+        .in_organization(member.organization_id),
+    )
+    .with_actor_id(initiator_id)
+    .with_organization(member.organization_id)
+    .with_optional_diff(
+        None,
+        Some(&serde_json::json!({
+            "name": request.name,
+            "template_id": request.template_id,
+            "template_name": template.name,
+            "preset_id": pool_preset_id,
+            "preset_name": preset_name,
+        })),
+    )
+    .with_additional(serde_json::json!({
+        "kind": "prebuild_claim",
+        "pool_id": pool_id.to_string(),
+        "member_id": member.member_id.to_string(),
+        "workspace_id": member.workspace_id.to_string(),
+        "workspace_name": request.name,
+        "build_id": enqueued.build_id.to_string(),
+        "template_id": request.template_id,
+        "template_name": template.name,
+        "preset_id": pool_preset_id,
+        "preset_name": preset_name,
+        "owner_id": owner_id,
+    }));
+    "claimed a prebuilt workspace member".clone_into(&mut event.description);
+    // Keep the claim's existing Postgres audit sink. In particular, do not
+    // use the recorder's standalone fallback (or an in-memory transactional
+    // write): either could leave an event behind when this transaction rolls
+    // back. A durable recorder's outbox is queued on this same connection.
     store::insert_event_tx(&mut tx, &event).await?;
+    if audit
+        .as_ref()
+        .and_then(|recorder| recorder.outbox())
+        .is_some()
+    {
+        AuditOutbox::enqueue_tx(&mut tx, &event)
+            .await
+            .map_err(|error| {
+                libredev_common::Error::from_source("workspace claim audit outbox", Box::new(error))
+            })?;
+    }
 
     tx.commit().await.map_err(|error| {
         libredev_common::Error::from_source("commit prebuild claim", Box::new(error))
@@ -310,7 +499,8 @@ async fn claim_one_pool(
         workspace_id = %member.workspace_id,
         build_id = %enqueued.build_id,
         pool_id = %pool_id,
-        claimer_id = %claimer_id,
+        owner_id = %owner_id,
+        initiator_id = %initiator_id,
         "prebuild member claimed"
     );
     Ok(Claimed::Yes(ClaimOutcome {

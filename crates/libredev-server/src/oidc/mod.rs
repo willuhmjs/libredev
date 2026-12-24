@@ -1,5 +1,7 @@
-//! OIDC relying party: `GET /api/v1/auth/oidc/login` and
-//! `GET /api/v1/auth/oidc/callback` (spec 10 "OIDC RP flow").
+//! OIDC relying party: `GET /api/v1/auth/oidc/login`,
+//! `GET /api/v1/auth/oidc/callback`, and the password-proved
+//! `POST /api/v1/users/{user}/oidc/convert` account-linking route (spec 10
+//! "OIDC RP flow").
 //!
 //! Wiring (one router line, added by HANDOFF, deliberately not done here so
 //! this module lands as new files only):
@@ -25,9 +27,12 @@
 //!    so IP is the only key until the identity resolves.
 
 pub mod claims;
+pub mod conversion;
 pub mod flow;
 pub mod handlers;
+pub mod idpsync_settings;
 pub mod provider;
+pub mod reconcile;
 pub mod store;
 
 use std::{sync::Arc, time::Duration};
@@ -80,6 +85,9 @@ pub struct OidcSettings {
     /// HMAC key for the flow cookie (`oidc.flow_cookie_key`; when unset,
     /// derived from the client secret).
     pub flow_cookie_key: Vec<u8>,
+    /// Returning-user claim reconciliation (`oidc.group_sync.*`). Parsed
+    /// once at boot; disabled by default.
+    pub group_sync: reconcile::GroupSyncSettings,
 }
 
 /// `--oidc-use-userinfo` modes.
@@ -159,6 +167,7 @@ impl OidcSettings {
                 || derive_flow_key(oidc.client_secret.reveal().as_bytes()),
                 |key| key.reveal().as_bytes().to_vec(),
             ),
+            group_sync: reconcile::GroupSyncSettings::from_config(&oidc.group_sync)?,
         })
     }
 
@@ -175,6 +184,12 @@ impl OidcSettings {
             tracing::info!(
                 "oidc auto-provisioning is disabled: unknown identities will be refused until \
                  an admin binds them"
+            );
+        }
+        if self.group_sync.enabled && self.group_sync.suspend_unassigned {
+            tracing::warn!(
+                "oidc group sync will suspend returning users whose claims match no binding; \
+                 verify mappings before an outage locks people out"
             );
         }
     }

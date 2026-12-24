@@ -159,6 +159,12 @@ const ALLOWLIST: &[InventoryEntry] = &[
         rationale: "'HMAC of the ldv_pr_ daemon token secret (decision F2)' with 60s heartbeat revocation (0001 comment)",
     },
     InventoryEntry {
+        table: "provisioner_keys",
+        column: "token_id",
+        classification: Classification::PublicIdentifier,
+        rationale: "public id12 segment of the key's ldv_pr_ token (0026 comment); selects the row, proves nothing -- the secret lives only in hashed_secret",
+    },
+    InventoryEntry {
         table: "provisioners",
         column: "key_id",
         classification: Classification::PublicIdentifier,
@@ -183,11 +189,55 @@ const ALLOWLIST: &[InventoryEntry] = &[
         classification: Classification::PublicIdentifier,
         rationale: "agent metadata entry name (the `sensitive` flag marks value secrecy, not the key); key/value pairs re-pushed by agents on connect (0001 UNLOGGED table)",
     },
+    // Collector display_name is a configuration label, not a secret-named
+    // column. script is executable configuration and may contain credentials;
+    // it is intentionally delivered to the agent manifest for execution, not
+    // exposed as dashboard metadata or treated as public identifier material.
+    InventoryEntry {
+        table: "workspace_agent_metadata_collectors",
+        column: "key",
+        classification: Classification::PublicIdentifier,
+        rationale: "stable collector identifier/configuration key, not secret material; display_name is a label and script is potentially sensitive executable configuration (0025)",
+    },
     InventoryEntry {
         table: "settings",
         column: "key",
         classification: Classification::PublicIdentifier,
         rationale: "deployment settings key names in the site KV table; values are the payload, keys are names (0001)",
+    },
+    // -- per-user schedule configuration --------------------------------------
+    // user_configs.value is intentionally not an allowlist entry: the gate only
+    // scans secret-semantic names, and the current value is non-secret schedule
+    // JSON (cron, TTL, and workspace exclusions). If a future setting contains
+    // sensitive material, encrypt it with an appropriate key-version mirror and
+    // classify it separately, or move it to a dedicated secret store. Do not
+    // mark this generic value column public merely to silence the inventory.
+    // The classification is limited to the current schedule setting names;
+    // future sensitive keys or values need separate review and classification.
+    InventoryEntry {
+        table: "user_configs",
+        column: "key",
+        classification: Classification::PublicIdentifier,
+        rationale: "stable setting identifier such as default_workspace_schedule, not cryptographic key material; its current value is non-secret schedule JSON (0023)",
+    },
+    // -- HA control-plane coordination and peer registry (0039) --------------
+    InventoryEntry {
+        table: "coordination_state",
+        column: "key",
+        classification: Classification::PublicIdentifier,
+        rationale: "0039 fixed internal labels ('role_cache', 'dial_keys') select epoch rows; these names are not key material, and signing seeds derive only from the deployment root key plus epoch (ha/dial_keys.rs)",
+    },
+    InventoryEntry {
+        table: "coordination_leaders",
+        column: "fencing_token",
+        classification: Classification::PublicIdentifier,
+        rationale: "0039 monotonic bigint term/fencer value, not authentication material; ha/leader.rs allocates it under the advisory lock and exposes only the numeric value",
+    },
+    InventoryEntry {
+        table: "mesh_peer_state",
+        column: "public_key",
+        classification: Classification::PublicIdentifier,
+        rationale: "0039 stores the 32-byte public half of a mesh peer identity; ha/peers.rs writes/reads only that public key and mesh/store.rs projects it as node_pub, never a private key",
     },
     // -- agent tokens and mesh credentials ------------------------------------
     InventoryEntry {
@@ -219,6 +269,18 @@ const ALLOWLIST: &[InventoryEntry] = &[
         column: "hashed_secret",
         classification: Classification::Hashed,
         rationale: "'Hashed auto-login tokens' for app access; the bearer presents the preimage (0002 comment)",
+    },
+    InventoryEntry {
+        table: "workspace_proxies",
+        column: "token_id",
+        classification: Classification::PublicIdentifier,
+        rationale: "0044 public id12 segment of the ldv_px_ token; plane.rs uses it only to select the row, management projections exclude it, and audits name it as public_id",
+    },
+    InventoryEntry {
+        table: "workspace_proxies",
+        column: "hashed_secret",
+        classification: Classification::Hashed,
+        rationale: "0044 canonical peppered-HMAC of the ldv_px_ secret; mod.rs hashes at mint and plane.rs verifies the presented preimage, while APIs/audits record presence only, never bytes",
     },
     InventoryEntry {
         table: "mesh_wireguard_keys",
@@ -344,6 +406,128 @@ const ALLOWLIST: &[InventoryEntry] = &[
         column: "key_version",
         classification: Classification::EnvelopeEncrypted,
         rationale: "spec 18 item 12 column mirror of the envelope version sealing value (0013); a keyring sequence number, safe for metadata-only queries",
+    },
+    InventoryEntry {
+        table: "workspace_build_parameters",
+        column: "key_version",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0019 column mirror of the envelope version sealing sensitive rich-parameter value ciphertext; zero marks an ordinary value and mismatches fail closed",
+    },
+    InventoryEntry {
+        table: "workspace_build_variables",
+        column: "key_version",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0019 column mirror of the envelope version sealing sensitive classic-variable value ciphertext; zero marks an ordinary value and mismatches fail closed",
+    },
+    InventoryEntry {
+        table: "external_auth_device_flows",
+        column: "device_code_hash",
+        classification: Classification::Hashed,
+        rationale: "0027 SHA-256 digest of the high-entropy RFC 8628 device_code used only as a unique lookup key; device.rs hashes on write/read, excludes it from returned records, and redacts flow Debug",
+    },
+    InventoryEntry {
+        table: "external_auth_links",
+        column: "oauth_access_token",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0020 DDL: AES-256-GCM envelope bound to external_auth_links_access, row id, purpose, and key version; metadata projections exclude it",
+    },
+    InventoryEntry {
+        table: "external_auth_links",
+        column: "access_key_version",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0020 column mirror of the envelope version sealing oauth_access_token; CHECK demands a positive version and mismatches fail closed",
+    },
+    InventoryEntry {
+        table: "external_auth_links",
+        column: "oauth_refresh_token",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0020 DDL: AES-256-GCM envelope bound to external_auth_links_refresh, row id, purpose, and key version; nullable alongside its mirror",
+    },
+    InventoryEntry {
+        table: "external_auth_links",
+        column: "refresh_key_version",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0020 column mirror of the envelope version sealing oauth_refresh_token; NULL exactly when the ciphertext is NULL",
+    },
+    InventoryEntry {
+        table: "external_auth_oauth_states",
+        column: "state_hash",
+        classification: Classification::Hashed,
+        rationale: "SHA-256 digest of the OAuth state token (service.rs); the presented state is looked up by digest and the stored form is never read back",
+    },
+    InventoryEntry {
+        table: "external_auth_oauth_states",
+        column: "pkce_key_version",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "0020 column mirror of the envelope version sealing pkce_verifier; NULL exactly when the verifier ciphertext is NULL",
+    },
+    // -- Coder Agents provider credentials: verified envelope broker (0050) ---
+    InventoryEntry {
+        table: "ai_provider_credentials",
+        column: "ciphertext",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "crypto_broker.rs seals provider keys with HKDF/AES-GCM, table/row/purpose AAD and version prefix/mirror checks; SealedCredential redacts bytes and summaries exclude them",
+    },
+    InventoryEntry {
+        table: "ai_provider_credentials",
+        column: "key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer mirror checked against the sealed prefix by crypto_broker.rs; the numeric version is intentionally present in AiProviderCredentialSummary and contains no secret",
+    },
+    InventoryEntry {
+        table: "user_ai_provider_credentials",
+        column: "ciphertext",
+        classification: Classification::EnvelopeEncrypted,
+        rationale: "crypto_broker.rs seals personal keys with table/row/purpose AAD and version prefix/mirror checks; personal runtime selection redacts plaintext and summaries exclude ciphertext",
+    },
+    InventoryEntry {
+        table: "user_ai_provider_credentials",
+        column: "key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer mirror checked against the sealed prefix by crypto_broker.rs; the numeric version is intentionally present in UserAiProviderCredentialSummary and contains no secret",
+    },
+    // -- Coder Agents non-secret identifiers and key-version metadata ---------
+    InventoryEntry {
+        table: "coder_attachments",
+        column: "key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer key-version metadata reserved for the attachment broker; the numeric value contains no secret and ChatAttachment excludes it",
+    },
+    InventoryEntry {
+        table: "coder_chat_runs",
+        column: "idempotency_key",
+        classification: Classification::PublicIdentifier,
+        rationale: "per-chat idempotency/uniqueness key used by create_run and its partial unique index; ChatRun excludes it and it is not a lease credential",
+    },
+    InventoryEntry {
+        table: "coder_chat_runs",
+        column: "lease_key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "nullable positive integer key-version metadata paired with lease ciphertext by DDL/store checks; the numeric value is excluded from ChatRun",
+    },
+    InventoryEntry {
+        table: "mcp_credentials",
+        column: "key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer key-version metadata returned only in opaque McpCredentialSummary/CredentialRecord; no static header or ciphertext value is projected",
+    },
+    InventoryEntry {
+        table: "mcp_oauth_states",
+        column: "pkce_key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer PKCE envelope-version metadata; OAuthStateRecord and the public MCP OAuth status exclude it",
+    },
+    InventoryEntry {
+        table: "mcp_oauth_tokens",
+        column: "access_key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 positive integer access-token envelope-version metadata; OAuthTokenRecord and McpOAuthStatus exclude it and expose no token",
+    },
+    InventoryEntry {
+        table: "mcp_oauth_tokens",
+        column: "refresh_key_version",
+        classification: Classification::PublicIdentifier,
+        rationale: "0050 nullable positive integer refresh-token envelope-version metadata, paired with refresh ciphertext; OAuthTokenRecord and McpOAuthStatus exclude it",
     },
 ];
 
@@ -528,9 +712,13 @@ async fn service_writes_mirrors_and_mismatches_fail_closed() {
         CreateVaultSecret {
             organization_id: organization,
             name: "API_KEY".to_owned(),
+            description: String::new(),
             scope: VaultScope::Owner,
             owner_id: Some(user),
             workspace_id: None,
+            env_name: "API_KEY".to_owned(),
+            file_path: String::new(),
+            enabled: true,
             value: SecretText::new("hunter2"),
             expires_at: None,
         },

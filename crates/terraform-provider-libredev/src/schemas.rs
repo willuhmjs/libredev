@@ -25,6 +25,15 @@ pub const METADATA_TYPE: &str = "libredev_metadata";
 /// `libredev_devcontainer`: links a parent agent to one devcontainer child
 /// agent (spec 38 section 2). Implemented in [`crate::devcontainer`].
 pub const DEVCONTAINER_TYPE: &str = "libredev_devcontainer";
+/// `libredev_external_agent`: an agent that runs on a machine the template
+/// does not create (physical host or pre-existing VM). Implemented in
+/// [`crate::external_agent`].
+pub const EXTERNAL_AGENT_TYPE: &str = "libredev_external_agent";
+/// Offline lifecycle script declaration. The control plane executes the
+/// extracted script; the provider only persists its configuration and id.
+pub const SCRIPT_TYPE: &str = "libredev_script";
+/// Offline environment-entry declaration with downstream merge semantics.
+pub const ENV_TYPE: &str = "libredev_env";
 
 /// Implemented data source types (spec 20 sections 3.3 and 5.5).
 pub const WORKSPACE_TYPE: &str = "libredev_workspace";
@@ -34,6 +43,12 @@ pub const WORKSPACE_OWNER_TYPE: &str = "libredev_workspace_owner";
 pub const PROVISIONER_TYPE: &str = "libredev_provisioner";
 /// See [`WORKSPACE_TYPE`].
 pub const PARAMETER_TYPE: &str = "libredev_parameter";
+/// See [`WORKSPACE_TYPE`].
+pub const WORKSPACE_PRESET_TYPE: &str = "libredev_workspace_preset";
+/// See [`WORKSPACE_TYPE`]. Workspace tags are echoed from configuration.
+pub const WORKSPACE_TAGS_TYPE: &str = "libredev_workspace_tags";
+/// See [`WORKSPACE_TYPE`]. Script-order rules are echoed for extraction.
+pub const SCRIPT_ORDER_TYPE: &str = "libredev_script_order";
 
 /// Agent attributes in canonical state order (object keys are always
 /// emitted complete and in this order; the `metadata` nested block is an
@@ -81,8 +96,22 @@ pub const APP_ATTRIBUTES: &[&str] = &[
     "subdomain",
     "external",
     "order",
+    "group",
+    "tooltip",
+    "hidden",
+    "open_in",
+    "healthcheck",
     "id",
 ];
+
+/// Attributes of one `healthcheck` nested block on an app, canonical state
+/// order (the bridge reads them back through `extract::App`).
+pub const APP_HEALTHCHECK_ATTRIBUTES: &[&str] = &["interval", "threshold", "path", "http_headers"];
+
+/// `open_in` values accepted by `libredev_app`. `slim_window` is the
+/// spec 16 canonical spelling; the historical kebab-case spelling is
+/// accepted for author compatibility and normalized by the bridge.
+pub const APP_OPEN_IN_VALUES: &[&str] = &["tab", "window", "slim_window", "slim-window"];
 
 /// `libredev_metadata` attributes, canonical state order. Like `metadata` in
 /// [`AGENT_ATTRIBUTES`], the `item` nested block is an object key like any
@@ -107,6 +136,45 @@ pub const DEVCONTAINER_ATTRIBUTES: &[&str] = &[
     "subagent_id",
     "subagent_name",
 ];
+
+/// `libredev_external_agent` attributes, canonical state order. `auth`
+/// selects the credential mechanism (`token` default, or `instance-id`);
+/// `identity_provider` preserves the AWS/Azure/Google selector. `token` is
+/// minted only for the token mechanism and is marked sensitive in the schema.
+/// There is deliberately no startup/shutdown script or env
+/// surface: the install command is the entire lifecycle (the bridge reads
+/// these back through `libredev_provisioner_terraform::extract`).
+pub const EXTERNAL_AGENT_ATTRIBUTES: &[&str] = &[
+    "url",
+    "os",
+    "arch",
+    "auth",
+    "identity_provider",
+    "instance_id",
+    "id",
+    "token",
+    "init_script",
+];
+
+/// `libredev_script` attributes in canonical state order. `timeout` is whole
+/// seconds, matching both the Coder source schema and the provisioner proto.
+pub const SCRIPT_ATTRIBUTES: &[&str] = &[
+    "agent_id",
+    "display_name",
+    "icon",
+    "script",
+    "run_on_start",
+    "run_on_stop",
+    "start_blocks_login",
+    "log_path",
+    "run_as",
+    "timeout",
+    "cron",
+    "id",
+];
+
+/// `libredev_env` attributes in canonical state order.
+pub const ENV_ATTRIBUTES: &[&str] = &["agent_id", "name", "value", "merge_strategy", "id"];
 
 /// Attributes of one `libredev_metadata` `item` block, canonical order. The
 /// bridge (`extract::decode_metadata`) reads `key`, `value`,
@@ -196,6 +264,32 @@ pub const PARAMETER_VALIDATION_ATTRIBUTES: &[&str] = &[
     "error",
 ];
 
+/// Preset data-source attributes in canonical state order (the `prebuild`
+/// nested block is emitted after these). Declares one parameter bundle users
+/// can pick at workspace-create time (spec 20 section 5.5).
+pub const PRESET_ATTRIBUTES: &[&str] = &[
+    "id",
+    "name",
+    "description",
+    "icon",
+    "default",
+    "parameters",
+    "last_run_at",
+];
+
+/// Attributes of one `prebuild` nested block on a preset, canonical order.
+pub const PRESET_PREBUILD_ATTRIBUTES: &[&str] = &["instances", "expiration_policy", "scheduling"];
+
+/// `libredev_workspace_tags` attributes in canonical state order.
+pub const WORKSPACE_TAGS_ATTRIBUTES: &[&str] = &["id", "tags"];
+
+/// `libredev_script_order` attributes in canonical state order (`rule` is a
+/// nested block and is appended by the data-source read).
+pub const SCRIPT_ORDER_ATTRIBUTES: &[&str] = &["id"];
+
+/// Attributes of one script-order `rule` block, canonical order.
+pub const SCRIPT_ORDER_RULE_ATTRIBUTES: &[&str] = &["run", "after", "requires", "phase"];
+
 /// Build one schema attribute with a cty type given as its JSON encoding.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 #[must_use]
@@ -222,6 +316,180 @@ pub fn attribute(
         write_only: false,
         deprecation_message: String::new(),
     }
+}
+
+/// `libredev_external_agent` schema: an agent on a machine the template does
+/// not create. `auth` selects the credential mechanism; `token` is only ever
+/// minted for `auth = "token"` and never leaves the state for the other
+/// mechanism. `init_script` and `url` are computed, mirroring
+/// [`agent_schema`].
+#[must_use]
+pub fn external_agent_schema() -> pb::Schema {
+    schema(
+        vec![
+            attribute(
+                "url",
+                CTY_STRING,
+                "Control-plane URL the agent dials home to. Defaults to the provider's `url` or `LIBREDEV_URL`.",
+                false,
+                true,
+                true,
+                false,
+            ),
+            attribute(
+                "os",
+                CTY_STRING,
+                "Operating system the machine runs: linux, windows, macos, freebsd, or openbsd.",
+                true,
+                false,
+                false,
+                false,
+            ),
+            attribute(
+                "arch",
+                CTY_STRING,
+                "CPU architecture the machine runs: amd64, armv7, or arm64.",
+                true,
+                false,
+                false,
+                false,
+            ),
+            attribute(
+                "auth",
+                CTY_STRING,
+                "Credential mechanism: \"token\" (default) mints a bearer agent token; \"instance-id\" declares platform-instance-identity authentication and mints no token. Provider-specific auth aliases are normalized to this marker plus identity_provider.",
+                false,
+                true,
+                true,
+                false,
+            ),
+            attribute(
+                "identity_provider",
+                CTY_STRING,
+                "Cloud instance-identity provider: aws-instance-identity, azure-instance-identity, or google-instance-identity. Required for instance-id authentication.",
+                false,
+                true,
+                false,
+                false,
+            ),
+            attribute(
+                "instance_id",
+                CTY_STRING,
+                "Optional platform instance identifier of the machine (informational).",
+                false,
+                true,
+                false,
+                false,
+            ),
+            attribute(
+                "id",
+                CTY_STRING,
+                "External agent identifier (UUIDv7, minted at apply).",
+                false,
+                false,
+                true,
+                false,
+            ),
+            attribute(
+                "token",
+                CTY_STRING,
+                "Bearer token the install command carries (ldv_ag_..., minted at apply for \"token\" auth; empty for \"instance-id\").",
+                false,
+                false,
+                true,
+                true,
+            ),
+            attribute(
+                "init_script",
+                CTY_STRING,
+                "Bootstrap command that installs and starts the agent on the machine.",
+                false,
+                false,
+                true,
+                false,
+            ),
+        ],
+        Vec::new(),
+        "An agent that runs on a physical machine or VM the template does not manage. The \
+         install command the operator copies from the dashboard is the whole lifecycle: the \
+         machine exists before the workspace and outlives it.",
+    )
+}
+
+/// The offline `libredev_script` declaration schema. Execution remains in the
+/// provisioner/agent lifecycle; this resource only carries the declaration.
+#[must_use]
+#[allow(clippy::too_many_lines)] // paired static schema attributes
+pub fn script_schema() -> pb::Schema {
+    schema(
+        vec![
+            required("agent_id", CTY_STRING, "Parent agent id or token."),
+            required(
+                "display_name",
+                CTY_STRING,
+                "Display name used in script logs.",
+            ),
+            optional("icon", CTY_STRING, "Script icon URL.", false),
+            required("script", CTY_STRING, "Shell command to execute."),
+            optional(
+                "run_on_start",
+                CTY_BOOL,
+                "Run when the agent starts.",
+                false,
+            ),
+            optional("run_on_stop", CTY_BOOL, "Run when the agent stops.", false),
+            optional(
+                "start_blocks_login",
+                CTY_BOOL,
+                "Delay workspace login until this start script finishes.",
+                false,
+            ),
+            optional("log_path", CTY_STRING, "Script log file path.", false),
+            optional(
+                "run_as",
+                CTY_STRING,
+                "Operating-system user used to run the script.",
+                false,
+            ),
+            optional(
+                "timeout",
+                CTY_NUMBER,
+                "Execution timeout in whole seconds; zero means no timeout.",
+                false,
+            ),
+            optional(
+                "cron",
+                CTY_STRING,
+                "Six-field cron schedule; empty disables scheduling.",
+                false,
+            ),
+            computed("id", CTY_STRING, "Resource id (UUIDv7, minted at apply)."),
+        ],
+        Vec::new(),
+        "A workspace lifecycle script declaration; ordering is declared separately by libredev_script_order.",
+    )
+}
+
+/// The offline `libredev_env` declaration schema. Duplicate merge behavior is
+/// enforced by the existing control-plane projection, including `error`.
+#[must_use]
+pub fn env_schema() -> pb::Schema {
+    schema(
+        vec![
+            required("agent_id", CTY_STRING, "Parent agent id or token."),
+            required("name", CTY_STRING, "Environment variable name."),
+            optional("value", CTY_STRING, "Environment variable value.", false),
+            optional(
+                "merge_strategy",
+                CTY_STRING,
+                "Duplicate handling: replace, append, prepend, or error (default replace).",
+                false,
+            ),
+            computed("id", CTY_STRING, "Resource id (UUIDv7, minted at apply)."),
+        ],
+        Vec::new(),
+        "One environment variable attached to a workspace agent.",
+    )
 }
 
 /// Assemble a schema block into a version-0 resource/provider schema.
@@ -512,7 +780,8 @@ pub const APP_SHARE_LEVELS: &[&str] = &["owner", "authenticated", "public"];
 /// The `libredev_app` resource (spec 20 sections 3.2/5.5): an in-workspace
 /// application tile the dashboard surfaces. Fully offline; `extract` reads
 /// `agent_id`, `slug`, `url`, `command`, `share`, `subdomain`, `external`,
-/// `icon`, and `display_name`.
+/// `icon`, `display_name`, `order`, `group`, `tooltip`, `hidden`, `open_in`,
+/// and the `healthcheck` block (interval, threshold, path, http_headers).
 #[must_use]
 pub fn app_schema() -> pb::Schema {
     schema(
@@ -579,9 +848,63 @@ pub fn app_schema() -> pb::Schema {
                 false,
             ),
             optional("order", CTY_NUMBER, "Display order; lowest first.", false),
+            optional(
+                "group",
+                CTY_STRING,
+                "Tile group label; apps sharing a group render together.",
+                false,
+            ),
+            optional(
+                "tooltip",
+                CTY_STRING,
+                "Hover text shown with the app tile.",
+                false,
+            ),
+            optional(
+                "hidden",
+                CTY_BOOL,
+                "Keep the app registered but off the dashboard tiles.",
+                false,
+            ),
+            optional(
+                "open_in",
+                CTY_STRING,
+                "How the dashboard opens the app: tab, window, or slim_window (default).",
+                false,
+            ),
             computed("id", CTY_STRING, "Resource id (UUIDv7, minted at apply)."),
         ],
-        Vec::new(),
+        vec![nested_block(
+            "healthcheck",
+            "HTTP healthcheck probe for the app (at most one).",
+            vec![
+                optional(
+                    "interval",
+                    CTY_STRING,
+                    "Probe interval (duration string, for example 30s); default 1m.",
+                    false,
+                ),
+                optional(
+                    "threshold",
+                    CTY_NUMBER,
+                    "Consecutive failures before the app is marked unhealthy; default 1.",
+                    false,
+                ),
+                optional(
+                    "path",
+                    CTY_STRING,
+                    "Path probed on the app URL's origin; empty probes the app URL itself.",
+                    false,
+                ),
+                optional(
+                    "http_headers",
+                    CTY_MAP_STRING,
+                    "Extra headers the probe sends.",
+                    false,
+                ),
+            ],
+            1,
+        )],
         "An application tile served through the agent (spec 20 section 5.5).",
     )
 }
@@ -602,7 +925,7 @@ pub fn metadata_schema() -> pb::Schema {
             attribute(
                 "daily_cost",
                 CTY_NUMBER,
-                "Cost contribution in USD per day (spec 20 section 5.7).",
+                "Generic whole credits/day contributed to the workspace quota (not USD, GPU-specific, or uptime). Must be finite, non-negative, and integral; fractional and negative values are rejected during plan.",
                 false,
                 true,
                 false,
@@ -1016,15 +1339,157 @@ pub fn parameter_schema() -> pb::Schema {
     )
 }
 
+/// The `libredev_workspace_preset` data source (spec 20 section 5.5): one
+/// parameter bundle users can pick at workspace-create time. The read is
+/// offline — the block is a declaration the bridge's import graph extraction
+/// reads back out of the plan (spec 22 preset import); nothing is fetched
+/// from the control plane. `last_run_at` stays an honest empty map until
+/// preset runtime state ships.
+#[must_use]
+pub fn preset_schema() -> pb::Schema {
+    schema(
+        vec![
+            computed("id", CTY_STRING, "Ephemeral identifier for this read."),
+            required(
+                "name",
+                CTY_STRING,
+                "Preset name; unique within the template version.",
+            ),
+            optional(
+                "description",
+                CTY_STRING,
+                "Help text shown beside the preset picker.",
+                false,
+            ),
+            optional(
+                "icon",
+                CTY_STRING,
+                "URL of an icon shown with the preset.",
+                false,
+            ),
+            optional(
+                "default",
+                CTY_BOOL,
+                "Preselect this preset in create forms. At most one preset per version may set it.",
+                false,
+            ),
+            optional(
+                "parameters",
+                CTY_MAP_STRING,
+                "Parameter name to value pins applied when the preset is picked. Names must match `libredev_parameter` blocks in the same template.",
+                false,
+            ),
+            computed(
+                "last_run_at",
+                CTY_MAP_STRING,
+                "Runtime state: times the preset last ran per instance. Always empty in this build.",
+            ),
+        ],
+        vec![nested_block(
+            "prebuild",
+            "Keep warm workspace instances ready for this preset.",
+            vec![
+                optional(
+                    "instances",
+                    CTY_NUMBER,
+                    "Desired number of ready instances. 0 (the default) disables the pool.",
+                    false,
+                ),
+                optional(
+                    "expiration_policy",
+                    CTY_STRING,
+                    "How long a ready instance survives unpicked (duration, for example 30m or 24h; empty or never means it does not expire).",
+                    false,
+                ),
+                optional(
+                    "scheduling",
+                    CTY_STRING,
+                    "Cron expression restricting when the pool refills.",
+                    false,
+                ),
+            ],
+            1,
+        )],
+        "A named parameter bundle selectable at workspace create time (spec 20 section 5.5).",
+    )
+}
+
+/// The `libredev_workspace_tags` data source. Tags are a declaration echoed
+/// into state; static and parameter-backed values are also analyzed by the
+/// bridge before the plan.
+#[must_use]
+pub fn workspace_tags_schema() -> pb::Schema {
+    schema(
+        vec![
+            computed("id", CTY_STRING, "Ephemeral identifier for this read."),
+            optional(
+                "tags",
+                CTY_MAP_STRING,
+                "Workspace tags used for scheduling and prebuild matching.",
+                false,
+            ),
+        ],
+        Vec::new(),
+        "Workspace tags for scheduling and prebuild matching.",
+    )
+}
+
+/// The `libredev_script_order` data source. Rules are echoed without reordering
+/// so the extractor can resolve selectors and preserve dependency semantics.
+#[must_use]
+pub fn script_order_schema() -> pb::Schema {
+    let mut rule = nested_block(
+        "rule",
+        "One ordering rule between scripts on the same agent.",
+        vec![
+            required(
+                "run",
+                CTY_LIST_STRING,
+                "Script selectors that wait for the prerequisites.",
+            ),
+            required(
+                "after",
+                CTY_LIST_STRING,
+                "Script selectors that must finish first.",
+            ),
+            optional(
+                "requires",
+                CTY_STRING,
+                "Required prerequisite outcome: success (default) or completion.",
+                false,
+            ),
+            optional(
+                "phase",
+                CTY_STRING,
+                "Optional lifecycle filter: start or stop.",
+                false,
+            ),
+        ],
+        0,
+    );
+    rule.min_items = 1;
+    schema(
+        vec![computed(
+            "id",
+            CTY_STRING,
+            "Ephemeral identifier for this read.",
+        )],
+        vec![rule],
+        "Deterministic libredev_script execution ordering.",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AGENT_ATTRIBUTES, AGENT_INSTANCE_ATTRIBUTES, APP_ATTRIBUTES, CTY_LIST_STRING, CTY_STRING,
-        DEVCONTAINER_ATTRIBUTES, METADATA_ITEM_ATTRIBUTES, PARAMETER_ATTRIBUTES,
-        PROVISIONER_ATTRIBUTES, WORKSPACE_ATTRIBUTES, WORKSPACE_OWNER_ATTRIBUTES,
-        agent_instance_schema, agent_schema, app_schema, devcontainer_schema, metadata_schema,
-        parameter_schema, provider_schema, provisioner_schema, workspace_owner_schema,
-        workspace_schema,
+        DEVCONTAINER_ATTRIBUTES, ENV_ATTRIBUTES, METADATA_ITEM_ATTRIBUTES, PARAMETER_ATTRIBUTES,
+        PROVISIONER_ATTRIBUTES, SCRIPT_ATTRIBUTES, SCRIPT_ORDER_ATTRIBUTES,
+        SCRIPT_ORDER_RULE_ATTRIBUTES, WORKSPACE_ATTRIBUTES, WORKSPACE_OWNER_ATTRIBUTES,
+        WORKSPACE_TAGS_ATTRIBUTES, agent_instance_schema, agent_schema, app_schema,
+        devcontainer_schema, env_schema, metadata_schema, parameter_schema, provider_schema,
+        provisioner_schema, script_order_schema, script_schema, workspace_owner_schema,
+        workspace_schema, workspace_tags_schema,
     };
     use crate::proto as pb;
 
@@ -1087,9 +1552,48 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_and_ordering_schemas_match_canonical_state() {
+        assert_eq!(names(&script_schema()), SCRIPT_ATTRIBUTES);
+        assert_eq!(names(&env_schema()), ENV_ATTRIBUTES);
+        assert_eq!(names(&workspace_tags_schema()), WORKSPACE_TAGS_ATTRIBUTES);
+        assert_eq!(names(&script_order_schema()), SCRIPT_ORDER_ATTRIBUTES);
+        let order = script_order_schema().block.expect("script order block");
+        assert_eq!(order.block_types.len(), 1);
+        assert_eq!(order.block_types[0].min_items, 1);
+        let rule = order.block_types[0].block.as_ref().expect("rule block");
+        let rule_names: Vec<&str> = rule
+            .attributes
+            .iter()
+            .map(|attribute| attribute.name.as_str())
+            .collect();
+        assert_eq!(rule_names, SCRIPT_ORDER_RULE_ATTRIBUTES);
+    }
+
+    #[test]
     fn attachment_schemas_match_their_canonical_attribute_orders() {
         assert_eq!(names(&agent_instance_schema()), AGENT_INSTANCE_ATTRIBUTES);
-        assert_eq!(names(&app_schema()), APP_ATTRIBUTES);
+        // `healthcheck` is a nested block, so the attribute list excludes
+        // it (the state list keeps it, like `item` on the metadata).
+        let app = app_schema().block.expect("app block");
+        let app_names: Vec<&str> = app.attributes.iter().map(|a| a.name.as_str()).collect();
+        let expected: Vec<&str> = APP_ATTRIBUTES
+            .iter()
+            .copied()
+            .filter(|name| *name != "healthcheck")
+            .collect();
+        assert_eq!(app_names, expected);
+        assert_eq!(app.block_types.len(), 1);
+        assert_eq!(app.block_types[0].type_name, "healthcheck");
+        assert_eq!(app.block_types[0].max_items, 1);
+        let check_names: Vec<&str> = app.block_types[0]
+            .block
+            .as_ref()
+            .expect("healthcheck block")
+            .attributes
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(check_names, super::APP_HEALTHCHECK_ATTRIBUTES);
         // `item` is a nested block, so the attribute list excludes it (the
         // state list keeps it, like `metadata` on the agent).
         let metadata = metadata_schema().block.expect("metadata block");

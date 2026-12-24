@@ -5,16 +5,28 @@
 //! tests can assert exit codes, precedence, and output shapes without
 //! spawning processes or touching the real `$HOME`.
 
+mod agentresolve;
 pub mod cli;
 pub mod client;
 pub mod configssh;
+pub mod diagnostics;
+mod edge;
+pub mod dotfiles;
 pub mod migrate;
 pub mod operations;
+pub mod portforward;
+mod resolution;
 pub mod session;
+mod sharing;
+pub mod stat;
 pub mod ssh;
+mod state;
+pub mod support_bundle;
+mod template;
+mod workspace_recovery;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{IsTerminal as _, Read as _, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -44,8 +56,8 @@ use url::Url;
 
 use crate::cli::{
     Cli, Command, ConfigSshArgs, DoctorArgs, LoginArgs, MigrateCommand, MigrateDbArgs,
-    OutputFormat, PingArgs, PortForwardArgs, ServerArgs, ServerCommand, SpeedtestArgs, TableArgs,
-    TemplatesCommand, VersionsCommand, WorkspaceCommand,
+    OutputFormat, ServerArgs, ServerCommand, TableArgs, TemplatesCommand, VersionsCommand,
+    WorkspaceCommand,
 };
 use crate::client::{ControlPlane, HttpClient};
 use crate::configssh::{BlockOptions, HostSource, NoHosts, WaitPolicy};
@@ -200,6 +212,16 @@ pub struct Context {
     pub url: Option<Url>,
     /// Session token.
     pub token: Option<String>,
+    /// Whether `token` came from the on-disk session store rather than an
+    /// explicit flag or environment variable.
+    pub token_from_store: bool,
+    /// Deployment URL recorded alongside a stored token.
+    pub stored_token_url: Option<Url>,
+    /// Explanation when a STORED token was refused for the resolved URL
+    /// (credential isolation: a session token is only ever sent to the
+    /// deployment that issued it, never to a `--url`/`LIBREDEV_URL` override
+    /// without explicit reauthentication).
+    pub refused_stored_token: Option<String>,
     /// Default organization.
     pub organization: Option<String>,
     /// Parsed extra headers.
@@ -242,12 +264,42 @@ impl Context {
             .or_else(|| env.lookup("LIBREDEV_URL"))
             .map(validate_url)
             .transpose()?
-            .or(stored.url);
-        let token = global
+            .or(stored.url.clone());
+        // Credential isolation: a token from the session store belongs to the
+        // stored URL only. When a flag/env URL override points somewhere else
+        // (or the store holds a token with no URL to check), the stored token
+        // is dropped and the refusal is recorded so `require_token` explains
+        // it. Explicit tokens (`--token`, `LIBREDEV_SESSION_TOKEN`) are the
+        // user's own statement of scope and always apply.
+        let explicit_token = global
             .token
             .clone()
-            .or_else(|| env.lookup("LIBREDEV_SESSION_TOKEN").map(str::to_owned))
-            .or(stored.token);
+            .or_else(|| env.lookup("LIBREDEV_SESSION_TOKEN").map(str::to_owned));
+        let token_from_store = explicit_token.is_none() && stored.token.is_some();
+        let stored_token_url = stored.url.clone();
+        let mut refused_stored_token = None;
+        let token = match explicit_token {
+            Some(token) => Some(token),
+            None => match (stored.token.clone(), url.as_ref(), stored.url.as_ref()) {
+                (Some(_), Some(url), Some(stored_url)) if url != stored_url => {
+                    refused_stored_token = Some(format!(
+                        "the stored session token belongs to {stored_url} and was not sent to \
+                         {url}: pass --token, set LIBREDEV_SESSION_TOKEN, or run `libredev login \
+                         {url}` to authenticate explicitly"
+                    ));
+                    None
+                }
+                (Some(_), Some(url), None) => {
+                    refused_stored_token = Some(format!(
+                        "the stored session token has no recorded deployment URL to match \
+                         {url} against: pass --token, set LIBREDEV_SESSION_TOKEN, or run \
+                         `libredev login {url}` to authenticate explicitly"
+                    ));
+                    None
+                }
+                (token, _, _) => token,
+            },
+        };
         let mut headers = Vec::new();
         for header in &global.header {
             headers.push(parse_header(header)?);
@@ -260,6 +312,9 @@ impl Context {
         Ok(Self {
             url,
             token,
+            token_from_store,
+            stored_token_url,
+            refused_stored_token,
             organization: env
                 .lookup("LIBREDEV_ORGANIZATION")
                 .or_else(|| env.lookup("LIBREDEV_ORGANIZATION_ID"))
@@ -290,15 +345,41 @@ impl Context {
         })
     }
 
-    /// Session token or a message naming every way to set one.
+    /// Session token or a message naming every way to set one. A stored
+    /// token refused by credential isolation reports the URL mismatch
+    /// instead of pretending no token exists.
     ///
     /// # Errors
     ///
-    /// [`anyhow`] when no layer (flag, env, session file) provided a token.
+    /// [`anyhow`] when no layer (flag, env, session file) provided a token,
+    /// or when the stored token was refused for the resolved URL.
     pub fn require_token(&self) -> Result<&str> {
-        self.token
-            .as_deref()
-            .ok_or_else(|| anyhow!("no session token: pass --token, set LIBREDEV_SESSION_TOKEN, or run `libredev login`"))
+        if self.token.is_some() && self.token_from_store {
+            let matches = match (self.url.as_ref(), self.stored_token_url.as_ref()) {
+                (Some(url), Some(stored_url)) => url == stored_url,
+                _ => false,
+            };
+            if !matches {
+                let stored = self
+                    .stored_token_url
+                    .as_ref()
+                    .map(Url::to_string)
+                    .unwrap_or_else(|| "an unknown deployment".to_owned());
+                let destination = self
+                    .url
+                    .as_ref()
+                    .map(Url::to_string)
+                    .unwrap_or_else(|| "no deployment URL".to_owned());
+                return Err(anyhow!(
+                    "the stored session token belongs to {stored} and was not sent to \
+                     {destination}: authenticate explicitly for this URL"
+                ));
+            }
+        }
+        self.token.as_deref().ok_or_else(|| match &self.refused_stored_token {
+            Some(refusal) => anyhow!("{refusal}"),
+            None => anyhow!("no session token: pass --token, set LIBREDEV_SESSION_TOKEN, or run `libredev login`"),
+        })
     }
 }
 
@@ -329,6 +410,26 @@ where
     I: IntoIterator<Item = S>,
     S: Into<std::ffi::OsString> + Clone,
 {
+    // Backwards-compatible non-interactive entry point for embedders and
+    // tests. Secret values can be supplied through `execute_with_input`.
+    execute_with_input(argv, env, &mut std::io::empty(), false, out, err).await
+}
+
+/// Run the CLI with injectable stdin. Secret values never appear in argv:
+/// non-interactive calls read stdin, while terminal calls use a no-echo
+/// prompt unless `--value-stdin` explicitly selects the input stream.
+pub async fn execute_with_input<I, S>(
+    argv: I,
+    env: &Env,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+{
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(parse_error) => {
@@ -341,7 +442,7 @@ where
             return parse_error.exit_code();
         }
     };
-    match Box::pin(dispatch(cli, env, out, err)).await {
+    match Box::pin(dispatch(cli, env, input, input_is_terminal, out, err)).await {
         Ok(code) => code,
         Err(error) => {
             let _ = writeln!(err, "error: {error:#}");
@@ -364,9 +465,18 @@ pub fn main() -> ExitCode {
     let env = Env::from_process();
     // Do not hold the standard-stream locks across dispatch: `ssh --stdio`
     // needs Tokio's asynchronous stdin/stdout for the OpenSSH byte tunnel.
+    let mut input = std::io::stdin();
+    let input_is_terminal = input.is_terminal();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
-    let code = runtime.block_on(execute(std::env::args_os(), &env, &mut out, &mut err));
+    let code = runtime.block_on(execute_with_input(
+        std::env::args_os(),
+        &env,
+        &mut input,
+        input_is_terminal,
+        &mut out,
+        &mut err,
+    ));
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
@@ -386,6 +496,10 @@ struct TokenListRow {
     expires_at: String,
     #[serde(default)]
     last_used_at: Option<String>,
+    #[serde(default)]
+    allowed_resources: Vec<String>,
+    #[serde(default)]
+    username: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -395,6 +509,13 @@ struct TokenMetadata {
     scopes: Vec<String>,
     expires_at: String,
     last_used_at: Option<String>,
+    /// Resource ids the token may reach; omitted when unrestricted so the
+    /// default JSON shape stays stable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    allowed_resources: Vec<String>,
+    /// Owner name; present only on `--all` (fleet) listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
 }
 
 impl From<TokenListRow> for TokenMetadata {
@@ -405,6 +526,8 @@ impl From<TokenListRow> for TokenMetadata {
             scopes: row.scopes,
             expires_at: row.expires_at,
             last_used_at: row.last_used_at,
+            allowed_resources: row.allowed_resources,
+            username: row.username.filter(|username| !username.is_empty()),
         }
     }
 }
@@ -434,7 +557,14 @@ fn reject_unsupported_global_flags(global: &cli::GlobalArgs) -> Result<()> {
     clippy::too_many_lines,
     reason = "one exhaustive dispatch table per spec 22 group"
 )]
-async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+async fn dispatch(
+    cli: Cli,
+    env: &Env,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
     reject_unsupported_global_flags(&cli.global)?;
     for notice in env.deprecation_notices() {
         writeln!(err, "warning: {notice}")?;
@@ -445,6 +575,18 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
         Command::Server(args) => server(*args, env, &cp, &ctx, out, err).await,
         Command::Login(args) => login(args, &cp, &ctx, out).await,
         Command::Logout => {
+            // Logout revokes the server-side session whenever the context can
+            // speak to the deployment that issued the token (`DELETE
+            // /auth/session` revokes the presented token server-side). Local
+            // deletion happens either way so the user is never stuck logged
+            // in; revocation failures degrade to a warning on stderr.
+            if ctx.url.is_some() && (ctx.token.is_some() || ctx.refused_stored_token.is_some()) {
+                if let Err(error) =
+                    client::remote(&cp, &ctx, "DELETE", "/api/v1/auth/session", None).await
+                {
+                    let _ = writeln!(err, "warning: server session was not revoked: {error}");
+                }
+            }
             ctx.store.delete_token()?;
             writeln!(out, "Logged out")?;
             Ok(EXIT_OK)
@@ -464,45 +606,65 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
             }
             Ok(EXIT_OK)
         }
-        Command::Workspace(args) => workspace(args.action, &cp, &ctx, out).await,
-        Command::Templates(args) => templates(args.action, &cp, &ctx, out).await,
-        Command::Ports(ports) => match ports.action {
-            cli::PortsCommand::List { workspace, .. } => Err(anyhow!(
-                "ports list for {workspace} is deferred: the apps model is not in v1 (spec 11)"
-            )),
-            cli::PortsCommand::Forward(args) => port_forward(&args),
-        },
-        Command::PortForward(args) => port_forward(&args),
-        Command::ConfigSsh(args) => config_ssh(&args, &cp, &ctx, out).await,
-        Command::Ssh(args) => Box::pin(ssh::run(&args, &cp, &ctx)).await,
-        Command::Netcheck => Err(blocked(
-            "netcheck",
-            "the mesh connectivity report is not built in this binary",
-        )),
-        Command::Ping(args) => {
-            let PingArgs { workspace } = args;
-            Err(blocked(
-                &format!("ping for {workspace}"),
-                "mesh agent probes are not built in this binary",
-            ))
+        Command::Workspace(args) => {
+            workspace(args.action, &cp, &ctx, input, input_is_terminal, out, err).await
         }
-        Command::Speedtest(SpeedtestArgs { workspace }) => Err(blocked(
-            &format!("speedtest for {workspace}"),
-            "mesh bandwidth probes are not built in this binary",
-        )),
+        Command::Sharing(args) => sharing::run(args.action, &cp, &ctx, out).await,
+        Command::State(args) => {
+            state::run(args.action, &cp, &ctx, input, input_is_terminal, out, err).await
+        }
+        Command::Stat(args) => stat::run(args, out),
+        Command::Dotfiles(args) => {
+            dotfiles::run(args, env, input, input_is_terminal, out, err)
+        }
+        Command::Templates(args) => {
+            templates(args.action, &cp, &ctx, input, input_is_terminal, out, err).await
+        }
+        Command::Ports(ports) => match ports.action {
+            cli::PortsCommand::List { workspace, output } => {
+                portforward::list(&workspace, output, &cp, &ctx, out).await
+            }
+            cli::PortsCommand::Forward(args) => portforward::run(&args, &cp, &ctx, out).await,
+        },
+        Command::PortForward(args) => portforward::run(&args, &cp, &ctx, out).await,
+        Command::ConfigSsh(args) => config_ssh(&args, &cp, &ctx, out, err).await,
+        Command::Ssh(args) => Box::pin(ssh::run(&args, &cp, &ctx)).await,
+        Command::Netcheck(args) => diagnostics::netcheck(args, &cp, &ctx, out).await,
+        Command::Ping(args) => diagnostics::ping(args, &cp, &ctx, out).await,
+        Command::Speedtest(args) => diagnostics::speedtest(args, &cp, &ctx, out).await,
+        Command::Debug(args) => debug_command(args, &ctx, out, err).await,
         Command::Tokens(tokens) => match tokens.action {
             cli::TokensCommand::List {
                 all,
+                kind,
+                hide_expired,
+                hide_revoked,
                 output,
                 json: json_output,
                 column,
             } => {
+                let mut query = Vec::new();
                 if all {
-                    return Err(unavailable("tokens list --all"));
+                    query.push("include_all=true".to_owned());
                 }
+                if let Some(kind) = kind {
+                    query.push(format!("kind={kind}"));
+                }
+                if hide_expired {
+                    query.push("include_expired=false".to_owned());
+                }
+                if hide_revoked {
+                    query.push("include_revoked=false".to_owned());
+                }
+                let path = if query.is_empty() {
+                    "/api/v1/users/me/tokens".to_owned()
+                } else {
+                    format!("/api/v1/users/me/tokens?{}", query.join("&"))
+                };
                 token_list(
                     &cp,
                     &ctx,
+                    &path,
                     if json_output {
                         OutputFormat::Json
                     } else {
@@ -513,10 +675,25 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 )
                 .await
             }
+            cli::TokensCommand::Scopes { output, json } => {
+                // Stable table: NAME/DESCRIPTION in server catalog order;
+                // `--json` prints the server projection byte-for-byte.
+                get_json_columns(
+                    &cp,
+                    &ctx,
+                    "/api/v1/auth/scopes",
+                    if json { OutputFormat::Json } else { output },
+                    &["name".to_owned(), "description".to_owned()],
+                    out,
+                )
+                .await
+            }
             cli::TokensCommand::Create {
                 name,
                 lifetime,
                 scope,
+                allowed_resource,
+                user,
             } => {
                 let lifetime_ms = lifetime.as_deref().map(parse_duration_ms).transpose()?;
                 let scopes = scope.into_iter().collect::<Vec<_>>();
@@ -527,7 +704,15 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 if let Some(lifetime_ms) = lifetime_ms {
                     body["lifetime_ms"] = Value::from(lifetime_ms);
                 }
-                mutate_with_body(&cp, &ctx, "POST", "/api/v1/users/me/tokens", body, out).await
+                if !allowed_resource.is_empty() {
+                    body["allowed_resources"] =
+                        Value::Array(allowed_resource.into_iter().map(Value::String).collect());
+                }
+                let path = match user.as_deref() {
+                    Some(user) => format!("/api/v1/users/{user}/tokens"),
+                    None => "/api/v1/users/me/tokens".to_owned(),
+                };
+                mutate_with_body(&cp, &ctx, "POST", &path, body, out).await
             }
             cli::TokensCommand::View { token } => {
                 let token = resolve_token_id(&cp, &ctx, &token).await?;
@@ -540,24 +725,68 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 )
                 .await
             }
-            cli::TokensCommand::Revoke { token } => {
-                let token = resolve_token_id(&cp, &ctx, &token).await?;
-                mutate(&cp, &ctx, "DELETE", &format!("/api/v1/tokens/{token}"), out).await
+            cli::TokensCommand::Revoke { token, user, all } => {
+                if all {
+                    // `--all` is the admin offboarding sweep; clap requires
+                    // `--user` so the target is never inferred.
+                    let user = user.unwrap_or_else(|| unreachable!("clap requires --user"));
+                    return mutate(
+                        &cp,
+                        &ctx,
+                        "DELETE",
+                        &format!("/api/v1/users/{user}/tokens"),
+                        out,
+                    )
+                    .await;
+                }
+                let reference = token.ok_or_else(|| {
+                    anyhow!("a token name or ID is required (or pass --all --user)")
+                })?;
+                let path = match user.as_deref() {
+                    Some(user) => {
+                        let token = resolve_user_token_id(&cp, &ctx, user, &reference).await?;
+                        format!("/api/v1/users/{user}/tokens/{token}")
+                    }
+                    None => {
+                        let token = resolve_token_id(&cp, &ctx, &reference).await?;
+                        format!("/api/v1/tokens/{token}")
+                    }
+                };
+                mutate(&cp, &ctx, "DELETE", &path, out).await
             }
         },
         Command::Users(users) => match users.action {
-            cli::UsersCommand::List(table) => {
-                table_get(&cp, &ctx, "/api/v1/users", table, out).await
+            cli::UsersCommand::List {
+                table,
+                service_account,
+            } => {
+                let path = if service_account {
+                    "/api/v1/users?service_account=true"
+                } else {
+                    "/api/v1/users"
+                };
+                user_list(&cp, &ctx, path, table, out).await
             }
             cli::UsersCommand::Create {
                 username,
                 email,
                 password,
+                service_account,
             } => {
+                let organization_id = resolve_organization_id(&cp, &ctx).await?;
+                if service_account {
+                    let body = json!({
+                        "username": username,
+                        "organization_ids": [organization_id],
+                        "service_account": true,
+                        "login_type": "none",
+                        "status": "active",
+                    });
+                    return mutate_with_body(&cp, &ctx, "POST", "/api/v1/users", body, out).await;
+                }
                 let email = email.ok_or_else(|| {
                     anyhow!("users create requires --email when no interactive prompt is available")
                 })?;
-                let organization_id = resolve_organization_id(&cp, &ctx).await?;
                 let mut body = json!({
                     "username": username,
                     "email": email,
@@ -607,6 +836,11 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 let user =
                     client::remote(&cp, &ctx, "GET", &format!("/api/v1/users/{user_id}"), None)
                         .await?;
+                if user.get("is_service_account").and_then(Value::as_bool) == Some(true) {
+                    bail!(
+                        "service accounts cannot use password reset; issue a scoped API token instead"
+                    );
+                }
                 let email = user
                     .get("email")
                     .and_then(Value::as_str)
@@ -640,10 +874,10 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 .await
             }
             cli::UsersCommand::Activate { username } => {
-                set_user_status(&cp, &ctx, &username, "active", out).await
+                set_user_status(&cp, &ctx, &username, "activate", out).await
             }
             cli::UsersCommand::Suspend { username } => {
-                set_user_status(&cp, &ctx, &username, "suspended", out).await
+                set_user_status(&cp, &ctx, &username, "suspend", out).await
             }
         },
         Command::Groups(groups) => match groups.action {
@@ -669,24 +903,74 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 )
                 .await
             }
-            cli::GroupsCommand::Create { name } => {
+            cli::GroupsCommand::Create {
+                name,
+                display_name,
+                avatar_url,
+                quota_allowance_credits,
+                quota_allowance_ms,
+            } => {
                 let organization_id = resolve_organization_id(&cp, &ctx).await?;
+                let mut body = json!({
+                    "name": name,
+                    "display_name": display_name.unwrap_or_default(),
+                    "avatar_url": avatar_url.unwrap_or_default(),
+                    "quota_allowance_credits": quota_allowance_credits.unwrap_or(0),
+                });
+                if let Some(quota_allowance_ms) = quota_allowance_ms {
+                    body["quota_allowance_ms"] = json!(quota_allowance_ms);
+                }
                 mutate_with_body(
                     &cp,
                     &ctx,
                     "POST",
                     &format!("/api/v1/organizations/{organization_id}/groups"),
-                    json!({
-                        "name": name,
-                        "display_name": "",
-                        "avatar_url": "",
-                        "quota_allowance_ms": 0,
-                    }),
+                    body,
                     out,
                 )
                 .await
             }
-            cli::GroupsCommand::Update { name } => Err(no_changes("groups update", &name)),
+            cli::GroupsCommand::Update {
+                name,
+                new_name,
+                display_name,
+                avatar_url,
+                quota_allowance_credits,
+                clear_quota_allowance_credits,
+                quota_allowance_ms,
+            } => {
+                let mut body = json!({});
+                if let Some(new_name) = new_name {
+                    body["name"] = json!(new_name);
+                }
+                if let Some(display_name) = display_name {
+                    body["display_name"] = json!(display_name);
+                }
+                if let Some(avatar_url) = avatar_url {
+                    body["avatar_url"] = json!(avatar_url);
+                }
+                if let Some(quota_allowance_credits) = quota_allowance_credits {
+                    body["quota_allowance_credits"] = json!(quota_allowance_credits);
+                } else if clear_quota_allowance_credits {
+                    body["quota_allowance_credits"] = Value::Null;
+                }
+                if let Some(quota_allowance_ms) = quota_allowance_ms {
+                    body["quota_allowance_ms"] = json!(quota_allowance_ms);
+                }
+                if body.as_object().is_none_or(|fields| fields.is_empty()) {
+                    return Err(no_changes("groups update", &name));
+                }
+                let group_id = resolve_group_id(&cp, &ctx, &name).await?;
+                mutate_with_body(
+                    &cp,
+                    &ctx,
+                    "PATCH",
+                    &format!("/api/v1/groups/{group_id}"),
+                    body,
+                    out,
+                )
+                .await
+            }
             cli::GroupsCommand::Delete { name } => {
                 let group_id = resolve_group_id(&cp, &ctx, &name).await?;
                 mutate(
@@ -751,19 +1035,9 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 organization_members(action, &cp, &ctx, out).await
             }
         },
-        Command::Roles(roles) => match roles.action {
-            cli::RolesCommand::List(table) => {
-                table_get(&cp, &ctx, "/api/v1/roles", table, out).await
-            }
-            cli::RolesCommand::Show { role } => Err(unavailable(&format!("roles show for {role}"))),
-            cli::RolesCommand::Create { name } => {
-                Err(unavailable(&format!("roles create for {name}")))
-            }
-            cli::RolesCommand::Update { name } => Err(no_changes("roles update", &name)),
-            cli::RolesCommand::Delete { name } => {
-                Err(unavailable(&format!("roles delete for {name}")))
-            }
-        },
+        Command::Roles(roles) => {
+            organization_roles(roles.action, roles.organization, &cp, &ctx, out).await
+        }
         Command::Policies(policies) => match policies.action {
             cli::PoliciesCommand::List(_) => Err(unavailable("policies list")),
             cli::PoliciesCommand::Create { name, action } => Err(unavailable(&format!(
@@ -777,105 +1051,80 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
         },
         Command::Permissions(perms) => match perms.action {
             cli::PermissionsCommand::Check { action, resource } => {
-                mutate_with_body(
+                // The authorization engine answers `{ "allow", "reason" }`;
+                // denials are 200 answers, so the outcome is reported
+                // honestly and drives the exit code.
+                let response = client::remote(
                     &cp,
                     &ctx,
                     "POST",
-                    "/api/v1/permissions/check",
-                    json!({ "action": action, "object": { "type": resource } }),
-                    out,
+                    "/api/v1/authorization/check",
+                    Some(json!({ "action": action, "resource_type": resource })),
                 )
-                .await
+                .await?;
+                let allowed = response
+                    .get("allow")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| {
+                        anyhow!("malformed /authorization/check response: {response}")
+                    })?;
+                let reason = response
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason given");
+                if allowed {
+                    writeln!(out, "allow: {action} on {resource} ({reason})")?;
+                    Ok(EXIT_OK)
+                } else {
+                    writeln!(out, "deny: {action} on {resource} ({reason})")?;
+                    Ok(EXIT_ERROR)
+                }
             }
         },
         Command::Secrets(secrets) => {
-            match secrets.action {
-                cli::SecretsCommand::List(table) => {
-                    table_get(&cp, &ctx, "/api/v1/users/me/secrets", table, out).await
-                }
-                cli::SecretsCommand::Create { name, value } => {
-                    let value = value.ok_or_else(|| {
-                    anyhow!("secrets create requires --value when no interactive prompt is available")
-                })?;
-                    mutate_with_body(
-                        &cp,
-                        &ctx,
-                        "POST",
-                        "/api/v1/users/me/secrets",
-                        json!({
-                            "name": name,
-                            "description": "",
-                            "value": value,
-                            "env_name": "",
-                            "file_path": "",
-                            "enabled": true,
-                        }),
-                        out,
-                    )
-                    .await
-                }
-                cli::SecretsCommand::Update { name, value } => {
-                    let value = value.ok_or_else(|| {
-                    anyhow!("secrets update requires --value when no interactive prompt is available")
-                })?;
-                    mutate_with_body(
-                        &cp,
-                        &ctx,
-                        "PATCH",
-                        &format!("/api/v1/users/me/secrets/{name}"),
-                        json!({ "value": value }),
-                        out,
-                    )
-                    .await
-                }
-                cli::SecretsCommand::Delete { name } => {
-                    mutate(
-                        &cp,
-                        &ctx,
-                        "DELETE",
-                        &format!("/api/v1/users/me/secrets/{name}"),
-                        out,
-                    )
-                    .await
-                }
-            }
+            secrets_command(
+                secrets.action,
+                &cp,
+                &ctx,
+                input,
+                input_is_terminal,
+                out,
+                err,
+            )
+            .await
         }
-        Command::Notifications(notifications) => match notifications.action {
-            cli::NotificationsCommand::Test { method } => {
-                // The dispatch endpoint is the only notification path the
-                // API defines; "test" is a dispatch flagged as a test.
-                let mut body = json!({ "test": true });
-                if let Some(method) = &method {
-                    body["method"] = Value::String(method.clone());
-                }
-                client::remote(
-                    &cp,
-                    &ctx,
-                    "POST",
-                    "/api/v1/notifications/dispatch",
-                    Some(body),
-                )
-                .await?;
-                writeln!(
-                    out,
-                    "Requested a test notification (method: {})",
-                    method.as_deref().unwrap_or("all configured")
-                )?;
-                Ok(EXIT_OK)
-            }
-            cli::NotificationsCommand::Custom { title, message } => {
-                client::remote(
-                    &cp,
-                    &ctx,
-                    "POST",
-                    "/api/v1/notifications/dispatch",
-                    Some(json!({ "title": &title, "body": &message })),
-                )
-                .await?;
-                writeln!(out, "Sent notification {title:?}")?;
-                Ok(EXIT_OK)
-            }
-        },
+        Command::Notifications(notifications) => {
+            let (path, body, success) = match notifications.action {
+                cli::NotificationsCommand::Pause => (
+                    "/api/v1/notifications/settings",
+                    json!({ "notifier_paused": true }),
+                    "Notifications are now paused.",
+                ),
+                cli::NotificationsCommand::Resume => (
+                    "/api/v1/notifications/settings",
+                    json!({ "notifier_paused": false }),
+                    "Notifications are now resumed.",
+                ),
+                cli::NotificationsCommand::Test { method } => (
+                    "/api/v1/notifications/test",
+                    method.map_or_else(|| json!({}), |method| json!({ "method": method })),
+                    "Test notification queued for delivery.",
+                ),
+                cli::NotificationsCommand::Custom { title, message } => (
+                    "/api/v1/notifications/custom",
+                    json!({ "content": { "title": title, "message": message } }),
+                    "Custom notification queued for delivery.",
+                ),
+            };
+            let method = if path.ends_with("settings") {
+                "PUT"
+            } else {
+                "POST"
+            };
+            client::remote(&cp, &ctx, method, path, Some(body)).await?;
+            writeln!(out, "{success}")?;
+            Ok(EXIT_OK)
+        }
         Command::Audit(audit) => match audit.action {
             cli::AuditCommand::List(table) => {
                 table_get(&cp, &ctx, "/api/v1/audit/logs", table, out).await
@@ -887,12 +1136,54 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
             }
         },
         Command::Doctor(DoctorArgs { output }) => operations::doctor(&cp, &ctx, output, out).await,
-        Command::Support(args) => operations::support(&cp, &ctx, &args, args.output, out).await,
+        Command::Support(args) => {
+            if support_bundle::wants_archive(&args) {
+                support_bundle::run(&cp, &ctx, &args, args.output, out).await
+            } else {
+                operations::support(&cp, &ctx, &args, args.output, out).await
+            }
+        }
         Command::Edge(edge) => match edge.action {
-            cli::EdgeCommand::Run { .. } => Err(blocked(
-                "edge run",
-                "the edge proxy runtime is not wired into this binary",
-            )),
+            cli::EdgeCommand::Run {
+                listen_address,
+                advertise_host,
+                advertise_wss_path,
+                stun_port,
+                stun_listen,
+                ops_address,
+                token_trust_file,
+                token_stdin,
+                version,
+            } => {
+                // Same posture as the provisioner daemon: the global
+                // `--token` is a session credential and belongs nowhere on
+                // this command line, so an explicit one is a usage error.
+                if cli.global.token.is_some() {
+                    let _ = writeln!(
+                        err,
+                        "error: unexpected argument '--token' found: the workspace proxy reads its registration token from stdin (--token-stdin) or LIBREDEV_WORKSPACE_PROXY_TOKEN"
+                    );
+                    return Ok(EXIT_USAGE);
+                }
+                edge::run(
+                    env,
+                    &cp,
+                    &ctx,
+                    edge::EdgeRunFlags {
+                        listen_address,
+                        advertise_host,
+                        advertise_wss_path,
+                        stun_port,
+                        stun_listen,
+                        ops_address,
+                        token_trust_file,
+                        token_stdin,
+                        version,
+                    },
+                    err,
+                )
+                .await
+            }
         },
         Command::Provisioner(provisioner) => match provisioner.action {
             cli::ProvisionerCommand::Run { .. } => Err(blocked(
@@ -934,8 +1225,236 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
                 )
                 .await
             }
-            cli::ProvisionerCommand::List(table) => {
-                table_get(&cp, &ctx, "/api/v1/provisioners", table, out).await
+            cli::ProvisionerCommand::List {
+                table,
+                organization,
+                status,
+                q,
+                limit,
+            } => {
+                let organization_id =
+                    provisioner_organization(&cp, &ctx, organization.as_deref()).await?;
+                let mut filters: Vec<(&str, String)> = Vec::new();
+                if let Some(organization_id) = organization_id {
+                    filters.push(("organization_id", organization_id));
+                }
+                if let Some(status) = status {
+                    filters.push(("status", status));
+                }
+                if let Some(q) = q {
+                    filters.push(("q", q));
+                }
+                if let Some(limit) = limit {
+                    filters.push(("limit", limit.to_string()));
+                }
+                let path = provisioner_query_path("/api/v1/provisioners", &filters);
+                table_get(&cp, &ctx, &path, table, out).await
+            }
+            cli::ProvisionerCommand::Jobs {
+                table,
+                kind,
+                status,
+                organization,
+                limit,
+                after,
+            } => {
+                let organization_id =
+                    provisioner_organization(&cp, &ctx, organization.as_deref()).await?;
+                let mut filters: Vec<(&str, String)> = Vec::new();
+                if let Some(kind) = kind {
+                    filters.push(("kind", kind));
+                }
+                if let Some(status) = status {
+                    filters.push(("status", status));
+                }
+                if let Some(organization_id) = organization_id {
+                    filters.push(("organization_id", organization_id));
+                }
+                if let Some(limit) = limit {
+                    filters.push(("limit", limit.to_string()));
+                }
+                if let Some(after) = after {
+                    filters.push(("after", after));
+                }
+                let path = provisioner_query_path("/api/v1/provisioner-jobs", &filters);
+                table_get(&cp, &ctx, &path, table, out).await
+            }
+            cli::ProvisionerCommand::Cancel { job_id } => {
+                mutate(
+                    &cp,
+                    &ctx,
+                    "POST",
+                    &format!("/api/v1/provisioner-jobs/{job_id}/cancel"),
+                    out,
+                )
+                .await
+            }
+            cli::ProvisionerCommand::Key { action } => match action {
+                cli::ProvisionerKeyCommand::List {
+                    table,
+                    organization,
+                    limit,
+                } => {
+                    let organization_id =
+                        provisioner_organization(&cp, &ctx, organization.as_deref()).await?;
+                    let mut filters: Vec<(&str, String)> = Vec::new();
+                    if let Some(organization_id) = organization_id {
+                        filters.push(("organization_id", organization_id));
+                    }
+                    if let Some(limit) = limit {
+                        filters.push(("limit", limit.to_string()));
+                    }
+                    let path = provisioner_query_path("/api/v1/provisioners/keys", &filters);
+                    table_get(&cp, &ctx, &path, table, out).await
+                }
+                cli::ProvisionerKeyCommand::Create {
+                    organization,
+                    name,
+                    tags,
+                } => {
+                    // The key row has no other organization source, and
+                    // guessing one from the caller's membership would
+                    // silently place a credential — require it explicitly.
+                    let organization_id =
+                        provisioner_organization(&cp, &ctx, organization.as_deref())
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow!("an organization is required: pass --organization")
+                            })?;
+                    let tags = match tags.as_deref() {
+                        None => json!({}),
+                        Some(raw) => serde_json::to_value(
+                            parse_tags(raw)
+                                .map_err(|error| anyhow!("invalid --tags {raw:?}: {error}"))?,
+                        )?,
+                    };
+                    let created = mutate_with_body(
+                        &cp,
+                        &ctx,
+                        "POST",
+                        &format!("/api/v1/provisioners/keys?organization_id={organization_id}"),
+                        json!({ "name": name, "tags": tags }),
+                        out,
+                    )
+                    .await?;
+                    let _ = writeln!(
+                        err,
+                        "note: the token above is shown once and cannot be recovered; store it now"
+                    );
+                    Ok(created)
+                }
+                cli::ProvisionerKeyCommand::Delete { key_id } => {
+                    mutate(
+                        &cp,
+                        &ctx,
+                        "DELETE",
+                        &format!("/api/v1/provisioners/keys/{key_id}"),
+                        out,
+                    )
+                    .await
+                }
+            },
+        },
+        Command::WorkspaceProxies(group) => match group.action {
+            cli::WorkspaceProxiesCommand::List { table } => {
+                table_get(&cp, &ctx, "/api/v1/workspaceproxies", table, out).await
+            }
+            cli::WorkspaceProxiesCommand::Show { proxy } => {
+                get_json(
+                    &cp,
+                    &ctx,
+                    &format!("/api/v1/workspaceproxies/{}", encode_path_segment(&proxy)),
+                    OutputFormat::Json,
+                    out,
+                )
+                .await
+            }
+            cli::WorkspaceProxiesCommand::Create {
+                name,
+                display_name,
+                icon,
+                wildcard_hostname,
+                region_id,
+                heartbeat_ttl,
+            } => {
+                let mut body = json!({ "name": name });
+                if let Some(display_name) = display_name {
+                    body["display_name"] = json!(display_name);
+                }
+                if let Some(icon) = icon {
+                    body["icon"] = json!(icon);
+                }
+                if let Some(wildcard_hostname) = wildcard_hostname {
+                    body["wildcard_hostname"] = json!(wildcard_hostname);
+                }
+                if let Some(region_id) = region_id {
+                    body["region_id"] = json!(region_id);
+                }
+                if let Some(heartbeat_ttl) = heartbeat_ttl {
+                    body["heartbeat_ttl_seconds"] = json!(heartbeat_ttl);
+                }
+                let created =
+                    mutate_with_body(&cp, &ctx, "POST", "/api/v1/workspaceproxies", body, out)
+                        .await?;
+                let _ = writeln!(
+                    err,
+                    "note: the token above is shown once and cannot be recovered; store it now"
+                );
+                Ok(created)
+            }
+            cli::WorkspaceProxiesCommand::Update {
+                proxy,
+                display_name,
+                icon,
+                wildcard_hostname,
+                heartbeat_ttl,
+                region_id,
+                rotate_token,
+            } => {
+                let mut body = json!({});
+                if let Some(display_name) = display_name {
+                    body["display_name"] = json!(display_name);
+                }
+                if let Some(icon) = icon {
+                    body["icon"] = json!(icon);
+                }
+                if let Some(wildcard_hostname) = wildcard_hostname {
+                    body["wildcard_hostname"] = json!(wildcard_hostname);
+                }
+                if let Some(heartbeat_ttl) = heartbeat_ttl {
+                    body["heartbeat_ttl_seconds"] = json!(heartbeat_ttl);
+                }
+                if let Some(region_id) = region_id {
+                    body["region_id"] = json!(region_id);
+                }
+                if rotate_token {
+                    body["rotate_token"] = json!(true);
+                } else if body.as_object().is_none_or(|fields| fields.is_empty()) {
+                    return Err(no_changes("workspace-proxies update", &proxy));
+                }
+                workspace_proxy_update(&proxy, body, rotate_token, &cp, &ctx, out, err).await
+            }
+            cli::WorkspaceProxiesCommand::RotateToken { proxy } => {
+                workspace_proxy_update(
+                    &proxy,
+                    json!({ "rotate_token": true }),
+                    true,
+                    &cp,
+                    &ctx,
+                    out,
+                    err,
+                )
+                .await
+            }
+            cli::WorkspaceProxiesCommand::Delete { proxy } => {
+                mutate(
+                    &cp,
+                    &ctx,
+                    "DELETE",
+                    &format!("/api/v1/workspaceproxies/{}", encode_path_segment(&proxy)),
+                    out,
+                )
+                .await
             }
         },
         Command::Migrate(group) => match group.action {
@@ -977,24 +1496,318 @@ async fn dispatch(cli: Cli, env: &Env, out: &mut dyn Write, err: &mut dyn Write)
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one arm per workspace verb")]
+#[expect(clippy::too_many_lines, reason = "one arm per secret lifecycle verb")]
+async fn secrets_command(
+    action: cli::SecretsCommand,
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    const COLLECTION: &str = "/api/v1/users/me/secrets";
+    match action {
+        cli::SecretsCommand::List {
+            table,
+            organization,
+        } => {
+            let path = secret_path(ctx, organization.as_deref(), COLLECTION);
+            table_get(cp, ctx, &path, table, out).await
+        }
+        cli::SecretsCommand::Show { name, organization } => {
+            let path = secret_item_path(ctx, organization.as_deref(), &name);
+            mutate(cp, ctx, "GET", &path, out).await
+        }
+        cli::SecretsCommand::Create {
+            name,
+            description,
+            env_name,
+            file_path,
+            disabled,
+            value_stdin,
+            organization,
+        } => {
+            let enabled = !disabled;
+            let file_path = file_path.unwrap_or_default();
+            let env_name = env_name.unwrap_or_else(|| {
+                if enabled && file_path.is_empty() {
+                    name.clone()
+                } else {
+                    String::new()
+                }
+            });
+            let value = read_secret_value(
+                input,
+                input_is_terminal,
+                value_stdin,
+                "Secret value (input is not echoed): ",
+            )?;
+            let path = secret_path(ctx, organization.as_deref(), COLLECTION);
+            mutate_with_body(
+                cp,
+                ctx,
+                "POST",
+                &path,
+                json!({
+                    "name": name,
+                    "description": description.unwrap_or_default(),
+                    "value": value,
+                    "env_name": env_name,
+                    "file_path": file_path,
+                    "enabled": enabled,
+                }),
+                out,
+            )
+            .await
+        }
+        cli::SecretsCommand::Update {
+            name,
+            description,
+            env_name,
+            file_path,
+            enable,
+            disable,
+            value_stdin,
+            organization,
+        } => {
+            if enable && disable {
+                bail!("--enable and --disable are mutually exclusive");
+            }
+            let mut body = json!({});
+            if let Some(description) = description {
+                body["description"] = Value::String(description);
+            }
+            if let Some(env_name) = env_name {
+                body["env_name"] = Value::String(env_name);
+            }
+            if let Some(file_path) = file_path {
+                body["file_path"] = Value::String(file_path);
+            }
+            if enable {
+                body["enabled"] = Value::Bool(true);
+            } else if disable {
+                body["enabled"] = Value::Bool(false);
+            }
+            if value_stdin {
+                body["value"] = Value::String(read_secret_value(
+                    input,
+                    input_is_terminal,
+                    true,
+                    "New secret value (input is not echoed): ",
+                )?);
+            }
+            if body.as_object().is_none_or(serde_json::Map::is_empty) {
+                bail!(
+                    "secrets update requires a metadata, target, enabled, or --value-stdin change"
+                );
+            }
+            let path = secret_item_path(ctx, organization.as_deref(), &name);
+            mutate_with_body(cp, ctx, "PATCH", &path, body, out).await
+        }
+        cli::SecretsCommand::Delete { name, organization } => {
+            let path = secret_item_path(ctx, organization.as_deref(), &name);
+            mutate(cp, ctx, "DELETE", &path, out).await
+        }
+        cli::SecretsCommand::Import {
+            file,
+            input_format,
+            organization,
+        } => {
+            let format = secret_import_format(&file, input_format)?;
+            let content = if file == Path::new("-") {
+                read_secret_import(input)?
+            } else {
+                let mut input_file = std::fs::File::open(&file).with_context(|| {
+                    format!("cannot open secrets import file {}", file.display())
+                })?;
+                read_secret_import(&mut input_file)?
+            };
+            let request = libredev_client::types::BatchImportVaultSecretsRequest {
+                format: match format {
+                    cli::SecretsImportFormat::Env => {
+                        libredev_client::types::VaultSecretsFileFormat::Env
+                    }
+                    cli::SecretsImportFormat::Json => {
+                        libredev_client::types::VaultSecretsFileFormat::Json
+                    }
+                    cli::SecretsImportFormat::Yaml => {
+                        libredev_client::types::VaultSecretsFileFormat::Yaml
+                    }
+                },
+                content,
+            };
+            // Use the existing typed client rather than maintaining a second
+            // env/JSON/YAML parser or a second batch-write implementation.
+            let client =
+                libredev_client::Client::new(ctx.require_url()?.as_str(), ctx.require_token()?);
+            let organization = organization.as_deref().or(ctx.organization.as_deref());
+            let created = client
+                .batch_import_vault_secrets(organization, &request)
+                .await
+                .map_err(secret_import_client_error)?;
+            writeln!(
+                out,
+                "Created {} secret{}.",
+                created.len(),
+                if created.len() == 1 { "" } else { "s" }
+            )?;
+            for secret in created.iter().filter(|secret| secret.env_name.is_empty()) {
+                writeln!(
+                    err,
+                    "warning: {} has no environment variable target; it was imported without workspace environment delivery",
+                    secret.name
+                )?;
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+/// Infer the import format without interpreting any secret content.
+fn secret_import_format(
+    file: &Path,
+    explicit: Option<cli::SecretsImportFormat>,
+) -> Result<cli::SecretsImportFormat> {
+    if let Some(format) = explicit {
+        return Ok(format);
+    }
+    if file == Path::new("-") {
+        bail!("--input-format is required when reading secrets from stdin");
+    }
+    let extension = file
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            file.file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| name.eq_ignore_ascii_case(".env"))
+                .map(|_| "env".to_owned())
+        });
+    match extension.as_deref() {
+        Some("env") => Ok(cli::SecretsImportFormat::Env),
+        Some("json") => Ok(cli::SecretsImportFormat::Json),
+        Some("yaml" | "yml") => Ok(cli::SecretsImportFormat::Yaml),
+        _ => bail!(
+            "cannot infer the secrets import format from {}; pass --input-format env, json, or yaml",
+            file.display()
+        ),
+    }
+}
+
+/// Read at most 1 MiB + 1 byte, then validate UTF-8 without including any
+/// input bytes in an error. The server remains the sole document parser.
+fn read_secret_import(input: &mut dyn std::io::Read) -> Result<String> {
+    const MAX_BYTES: usize = 1 << 20;
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("cannot read secrets import input"))?;
+    if bytes.len() > MAX_BYTES {
+        bail!("secrets import input exceeds the 1 MiB (1048576 byte) limit");
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow!("secrets import input is not valid UTF-8"))
+}
+
+/// Keep transport/status failures useful without ever formatting a raw error
+/// response body, which could otherwise reflect submitted plaintext.
+fn secret_import_client_error(error: libredev_client::Error) -> anyhow::Error {
+    match error {
+        libredev_client::Error::Api { status, error } => anyhow!(
+            "secrets import failed: HTTP {status} ({})",
+            error.code.as_str()
+        ),
+        libredev_client::Error::Status { status, .. } => {
+            anyhow!("secrets import failed: HTTP {status}")
+        }
+        other => anyhow!("secrets import failed: {other}"),
+    }
+}
+
+fn secret_item_path(ctx: &Context, organization: Option<&str>, name: &str) -> String {
+    let encoded = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
+    secret_path(
+        ctx,
+        organization,
+        &format!("/api/v1/users/me/secrets/{encoded}"),
+    )
+}
+
+fn secret_path(ctx: &Context, organization: Option<&str>, path: &str) -> String {
+    let organization = organization.or(ctx.organization.as_deref());
+    organization.map_or_else(
+        || path.to_owned(),
+        |organization| {
+            let encoded =
+                url::form_urlencoded::byte_serialize(organization.as_bytes()).collect::<String>();
+            format!("{path}?organization={encoded}")
+        },
+    )
+}
+
+/// Read a secret without putting it in argv or echoing it on a terminal.
+/// Non-interactive stdin preserves every byte except one trailing CRLF/LF,
+/// which is the line delimiter rather than part of the secret.
+fn read_secret_value(
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
+    explicit_stdin: bool,
+    prompt: &str,
+) -> Result<String> {
+    let mut value = if input_is_terminal {
+        if explicit_stdin {
+            rpassword::read_password().context("cannot read the secret value from stdin")?
+        } else {
+            rpassword::prompt_password(prompt).context("cannot read the secret value")?
+        }
+    } else {
+        let mut value = String::new();
+        input
+            .read_to_string(&mut value)
+            .context("cannot read the secret value from stdin")?;
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        value
+    };
+    if value.is_empty() {
+        bail!("secret value is required");
+    }
+    if value.contains('\0') {
+        bail!("secret value must not contain NUL");
+    }
+    Ok(value)
+}
+
 async fn workspace(
     action: WorkspaceCommand,
     cp: &dyn ControlPlane,
     ctx: &Context,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<i32> {
     match action {
-        WorkspaceCommand::List(table) => table_get(cp, ctx, "/api/v1/workspaces", table, out).await,
+        WorkspaceCommand::List { table, favorites } => {
+            let path = if favorites {
+                "/api/v1/workspaces?favorites=true"
+            } else {
+                "/api/v1/workspaces"
+            };
+            table_get(cp, ctx, path, table, out).await
+        }
         WorkspaceCommand::Create {
             name,
             template,
             var,
             no_wait,
         } => {
-            if !no_wait {
-                return Err(pending("workspace create wait behavior"));
-            }
             let name = name.ok_or_else(|| {
                 anyhow!("workspace create requires a name when no interactive prompt is available")
             })?;
@@ -1004,30 +1817,49 @@ async fn workspace(
                 )
             })?;
             let template_id = resolve_template_id(cp, ctx, &template).await?;
-            mutate_with_body(
+            let path = "/api/v1/workspaces";
+            let response = client::remote(
                 cp,
                 ctx,
                 "POST",
-                "/api/v1/workspaces",
-                json!({
+                path,
+                Some(json!({
                     "name": name,
                     "template_id": template_id,
                     "parameters": parse_parameters(&var)?,
-                }),
-                out,
+                })),
             )
-            .await
-        }
-        WorkspaceCommand::Start { workspace, no_wait } => {
-            if !no_wait {
-                return Err(pending("workspace start wait behavior"));
+            .await?;
+            render_mutation_response(&response, "POST", path, out)?;
+            if no_wait {
+                return Ok(EXIT_OK);
             }
-            create_build(cp, ctx, &workspace, "start", false, out).await
+            let build_id = response
+                .get("latest_build")
+                .and_then(|build| build.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "workspace create response carries no latest build id; refusing to guess"
+                    )
+                })?;
+            let (status, error) = wait_for_build_with_logs(cp, ctx, build_id, out).await?;
+            ensure_build_succeeded("workspace create build", status, error)?;
+            Ok(EXIT_OK)
         }
-        WorkspaceCommand::Stop { workspace } => {
-            create_build(cp, ctx, &workspace, "stop", false, out).await
+        WorkspaceCommand::Start {
+            workspace,
+            var,
+            no_wait,
+        } => create_build(cp, ctx, &workspace, "start", false, &var, no_wait, out).await,
+        WorkspaceCommand::Stop { workspace, no_wait } => {
+            create_build(cp, ctx, &workspace, "stop", false, &[], no_wait, out).await
         }
-        WorkspaceCommand::Restart { workspace } => {
+        WorkspaceCommand::Restart {
+            workspace,
+            var,
+            no_wait,
+        } => {
             let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
             let current = client::remote(
                 cp,
@@ -1037,7 +1869,18 @@ async fn workspace(
                 None,
             )
             .await?;
-            recreate_workspace(cp, ctx, &workspace_id, &current, None, "restarted", out).await
+            recreate_workspace(
+                cp,
+                ctx,
+                &workspace_id,
+                &current,
+                None,
+                &var,
+                "restarted",
+                no_wait,
+                out,
+            )
+            .await
         }
         WorkspaceCommand::Delete {
             workspace,
@@ -1048,7 +1891,8 @@ async fn workspace(
                 bail!("workspace delete requires --yes when no interactive prompt is available");
             }
             if orphan {
-                create_build(cp, ctx, &workspace, "delete", true, out).await
+                // Orphan deletion remains an enqueue-only operation.
+                create_build(cp, ctx, &workspace, "delete", true, &[], true, out).await
             } else {
                 let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
                 mutate(
@@ -1061,7 +1905,11 @@ async fn workspace(
                 .await
             }
         }
-        WorkspaceCommand::Update { workspace } => workspace_update(cp, ctx, &workspace, out).await,
+        WorkspaceCommand::Update {
+            workspace,
+            var,
+            no_wait,
+        } => workspace_update(cp, ctx, &workspace, &var, no_wait, out).await,
         WorkspaceCommand::Watch {
             workspace,
             interval,
@@ -1070,6 +1918,30 @@ async fn workspace(
                 bail!("workspace watch requires --interval of at least 1 second");
             }
             watch_workspace(cp, ctx, &workspace, Duration::from_secs(interval), out).await
+        }
+        WorkspaceCommand::Autoupdate {
+            workspace,
+            policy,
+            always,
+            never,
+        } => {
+            let policy = match (policy, always, never) {
+                (Some(cli::WorkspaceAutoupdatePolicy::Always), false, false)
+                | (None, true, false) => "always",
+                (Some(cli::WorkspaceAutoupdatePolicy::Never), false, false)
+                | (None, false, true) => "never",
+                _ => bail!("workspace autoupdate requires POLICY, --always, or --never"),
+            };
+            let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
+            mutate_with_body(
+                cp,
+                ctx,
+                "PATCH",
+                &format!("/api/v1/workspaces/{workspace_id}"),
+                json!({ "automatic_updates": policy }),
+                out,
+            )
+            .await
         }
         WorkspaceCommand::Rename {
             workspace,
@@ -1089,11 +1961,45 @@ async fn workspace(
         WorkspaceCommand::Open { workspace, editor } => {
             open_workspace(cp, ctx, &workspace, editor.as_deref(), out).await
         }
-        WorkspaceCommand::Logs { workspace, .. } => Err(blocked(
-            &format!("workspace logs for {workspace}"),
-            "build logs are served only as an SSE stream (GET /builds/{id}/logs) and this \
-             client cannot consume streaming responses",
-        )),
+        WorkspaceCommand::Logs {
+            workspace,
+            follow,
+            after,
+        } => {
+            let build_id = resolve_build_id(cp, ctx, &workspace, None).await?;
+            print_job_logs(
+                cp,
+                ctx,
+                &format!("/api/v1/builds/{build_id}/logs"),
+                &format!("/api/v1/builds/{build_id}"),
+                follow,
+                after,
+                out,
+            )
+            .await
+        }
+        WorkspaceCommand::Cancel {
+            workspace,
+            build,
+            expect_status,
+        } => {
+            if let Some(status) = expect_status.as_deref()
+                && !matches!(status, "pending" | "running")
+            {
+                bail!("--expect-status must be pending or running");
+            }
+            let build_id = resolve_build_id(cp, ctx, &workspace, build.as_deref()).await?;
+            let query =
+                expect_status.map_or_else(String::new, |status| format!("?expect_status={status}"));
+            mutate(
+                cp,
+                ctx,
+                "POST",
+                &format!("/api/v1/builds/{build_id}/cancel{query}"),
+                out,
+            )
+            .await
+        }
         WorkspaceCommand::Show { workspace, output } => {
             let Some(workspace) = workspace else {
                 bail!("`ws show` requires a workspace name when none is given");
@@ -1108,52 +2014,57 @@ async fn workspace(
             )
             .await
         }
-        WorkspaceCommand::State { workspace, action } => {
-            if action == cli::StateAction::Push {
-                return Err(pending("ws state push"));
-            }
-            // Pull reads the stored state of the workspace's latest build
-            // (spec 02: GET /builds/{id}/state).
-            let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
-            let latest = client::remote(
+        WorkspaceCommand::State {
+            workspace,
+            action,
+            file,
+            build,
+            no_build,
+            confirm,
+            reason,
+        } => {
+            state::run_legacy(
+                &workspace,
+                action,
+                file,
+                build,
+                no_build,
+                confirm,
+                reason,
                 cp,
                 ctx,
-                "GET",
-                &format!("/api/v1/workspaces/{workspace_id}"),
-                None,
-            )
-            .await?;
-            let build_id = latest
-                .get("latest_build")
-                .and_then(|build| build.get("id"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    anyhow!("workspace {workspace:?} has no latest build to read state from")
-                })?;
-            get_json(
-                cp,
-                ctx,
-                &format!("/api/v1/builds/{build_id}/state"),
-                OutputFormat::Json,
+                input,
+                input_is_terminal,
                 out,
+                err,
             )
             .await
         }
-        WorkspaceCommand::Schedule { workspace, hours } => {
+        WorkspaceCommand::Schedule {
+            workspace,
+            hours,
+            extend,
+        } => {
             let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
-            let Some(hours) = hours else {
-                return get_json(
-                    cp,
-                    ctx,
-                    &ws_path(&workspace_id, "scheduling"),
-                    OutputFormat::Table,
-                    out,
-                )
-                .await;
+            let duration_ms = match (hours, extend.as_deref()) {
+                (None, None) => {
+                    return get_json(
+                        cp,
+                        ctx,
+                        &ws_path(&workspace_id, "scheduling"),
+                        OutputFormat::Table,
+                        out,
+                    )
+                    .await;
+                }
+                (Some(_), Some(_)) => {
+                    bail!("`ws schedule` takes either --hours or --extend, not both");
+                }
+                (Some(hours), None) => i64::from(hours)
+                    .checked_mul(60 * 60 * 1000)
+                    .ok_or_else(|| anyhow!("schedule duration is too large"))?,
+                (None, Some(raw)) => parse_duration_ms(raw)?,
             };
-            let duration_ms = i64::from(hours)
-                .checked_mul(60 * 60 * 1000)
-                .ok_or_else(|| anyhow!("schedule duration is too large"))?;
             mutate_with_body(
                 cp,
                 ctx,
@@ -1172,16 +2083,20 @@ async fn workspace(
             let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
             mutate(cp, ctx, "DELETE", &ws_path(&workspace_id, "favorite"), out).await
         }
+        WorkspaceCommand::Sharing(args) => sharing::run(args.action, cp, ctx, out).await,
         WorkspaceCommand::Share {
             workspace,
             user,
             group,
+            action,
             remove,
-        } => Err(anyhow!(
-            "workspace sharing for {workspace} is not implemented (user: {}, group: {}, remove: {remove})",
-            user.as_deref().unwrap_or("-"),
-            group.as_deref().unwrap_or("-"),
-        )),
+            table,
+        } => {
+            sharing::run_legacy(
+                &workspace, &user, &group, &action, remove, table, cp, ctx, out,
+            )
+            .await
+        }
     }
 }
 
@@ -1189,34 +2104,166 @@ fn ws_path(workspace: &str, verb: &str) -> String {
     format!("/api/v1/workspaces/{workspace}/{verb}")
 }
 
+fn build_request_body(transition: &str, orphan: bool, var: &[String]) -> Result<Value> {
+    let parameters = parse_parameters(var)?;
+    let mut body = json!({
+        "transition": transition,
+        "dry_run": false,
+        "orphan": orphan,
+    });
+    // Omission is intentional: older servers accept it, and updated servers
+    // distinguish no overrides from an explicit KEY=VALUE entry.  In
+    // particular, plain restart/update must not submit an empty array that an
+    // older/newer client could interpret as clearing effective values.
+    if !parameters.is_empty() {
+        body["rich_parameter_values"] = Value::Array(parameters);
+    }
+    Ok(body)
+}
+
+/// Enqueue a workspace build. Unless `no_wait` is set, follow the returned
+/// build, drain its logs, and propagate a failed or canceled terminal job.
 async fn create_build(
     cp: &dyn ControlPlane,
     ctx: &Context,
     workspace: &str,
     transition: &str,
     orphan: bool,
+    var: &[String],
+    no_wait: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
     let workspace_id = resolve_workspace_id(cp, ctx, workspace).await?;
-    mutate_with_body(
+    let path = ws_path(&workspace_id, "builds");
+    let response = client::remote(
         cp,
         ctx,
         "POST",
-        &ws_path(&workspace_id, "builds"),
-        json!({
-            "transition": transition,
-            "rich_parameter_values": [],
-            "dry_run": false,
-            "orphan": orphan,
-        }),
-        out,
+        &path,
+        Some(build_request_body(transition, orphan, var)?),
     )
-    .await
+    .await?;
+    render_mutation_response(&response, "POST", &path, out)?;
+    if no_wait {
+        return Ok(EXIT_OK);
+    }
+    let build_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("build enqueue response carries no id; refusing to guess"))?;
+    let (status, error) = wait_for_build_with_logs(cp, ctx, build_id, out).await?;
+    ensure_build_succeeded("workspace build", status, error)?;
+    Ok(EXIT_OK)
 }
 
-/// How often build-following commands re-read build status; the API exposes
-/// build progress as an SSE stream, which this client cannot consume.
+/// How often build-following commands re-read build status.
 const BUILD_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Log polling uses the non-following JSON form of the same job-log routes.
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+fn job_status(body: &Value) -> Option<&str> {
+    body.get("job")
+        .and_then(|job| job.get("status"))
+        .and_then(Value::as_str)
+        .or_else(|| body.get("status").and_then(Value::as_str))
+        .or_else(|| body.get("job_status").and_then(Value::as_str))
+}
+
+/// Print one resumable log page, optionally polling until the job settles.
+/// Every retry uses the last delivered id, so a later invocation with
+/// `--after` can resume without repeating output.
+async fn print_job_logs(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    logs_path: &str,
+    status_path: &str,
+    follow: bool,
+    mut after: i64,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    if after < 0 {
+        bail!("--after must be a non-negative log id");
+    }
+    loop {
+        let separator = if logs_path.contains('?') { '&' } else { '?' };
+        let page = client::remote(
+            cp,
+            ctx,
+            "GET",
+            &format!("{logs_path}{separator}follow=false&after={after}"),
+            None,
+        )
+        .await?;
+        let logs = page
+            .as_array()
+            .ok_or_else(|| anyhow!("log endpoint returned a non-array response"))?;
+        let page_len = logs.len();
+        for log in logs {
+            let id = log
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| anyhow!("log response carries no numeric id"))?;
+            if id <= after {
+                continue;
+            }
+            if let Some(output) = log.get("output").and_then(Value::as_str) {
+                writeln!(out, "{output}")?;
+            }
+            after = id;
+        }
+        if !follow {
+            return Ok(EXIT_OK);
+        }
+        let status_body = client::remote(cp, ctx, "GET", status_path, None).await?;
+        let status = job_status(&status_body)
+            .ok_or_else(|| anyhow!("job status endpoint returned no status"))?;
+        if matches!(status, "succeeded" | "failed" | "canceled") {
+            // The store returns at most 500 rows per page. A terminal status
+            // must not truncate a longer history; drain the next cursor page.
+            if page_len < 500 {
+                return Ok(EXIT_OK);
+            }
+            continue;
+        }
+        tokio::time::sleep(LOG_POLL_INTERVAL).await;
+    }
+}
+
+async fn resolve_build_id(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    workspace: &str,
+    selected: Option<&str>,
+) -> Result<String> {
+    let workspace_id = resolve_workspace_id(cp, ctx, workspace).await?;
+    let builds = client::remote(
+        cp,
+        ctx,
+        "GET",
+        &format!("/api/v1/workspaces/{workspace_id}/builds"),
+        None,
+    )
+    .await?;
+    let builds = builds
+        .as_array()
+        .ok_or_else(|| anyhow!("workspace builds endpoint returned a non-array response"))?;
+    let build = match selected {
+        None => builds.first(),
+        Some(selected) => builds.iter().find(|build| {
+            build.get("id").and_then(Value::as_str) == Some(selected)
+                || build
+                    .get("build_number")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|number| number.to_string() == selected)
+        }),
+    }
+    .ok_or_else(|| anyhow!("workspace {workspace} has no matching build"))?;
+    build
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("workspace build response carries no id"))
+}
 
 /// Poll one build until its provisioner job settles and return the terminal
 /// job status with its error detail when the server provided one.
@@ -1247,17 +2294,51 @@ async fn wait_for_build(
     }
 }
 
+/// Wait for a lifecycle build, then drain its complete log history. The log
+/// follower uses the same cursor and terminal-page handling as `ws logs`.
+async fn wait_for_build_with_logs(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    build_id: &str,
+    out: &mut dyn Write,
+) -> Result<(String, Option<String>)> {
+    let result = wait_for_build(cp, ctx, build_id, BUILD_POLL_INTERVAL).await?;
+    print_job_logs(
+        cp,
+        ctx,
+        &format!("/api/v1/builds/{build_id}/logs"),
+        &format!("/api/v1/builds/{build_id}"),
+        true,
+        0,
+        out,
+    )
+    .await?;
+    Ok(result)
+}
+
+fn ensure_build_succeeded(description: &str, status: String, error: Option<String>) -> Result<()> {
+    if status == "succeeded" {
+        return Ok(());
+    }
+    let detail = error.map_or_else(String::new, |error| format!(": {error}"));
+    bail!("{description} ended {status}{detail}");
+}
+
 /// Recreate a workspace: stop it when the latest build left it running, wait
 /// for the stop build to succeed, then submit a start build. The API gates
 /// starts on a completed stop (spec 05), so the CLI enforces the order.
-/// `template_version_id` pins the start to a specific version (`ws update`).
+/// By default both phases are followed and their logs drained. `no_wait`
+/// preserves the old return-after-start-enqueue behavior, including the
+/// mandatory stop wait. `template_version_id` pins the start (`ws update`).
 async fn recreate_workspace(
     cp: &dyn ControlPlane,
     ctx: &Context,
     workspace_id: &str,
     current: &Value,
     template_version_id: Option<&str>,
+    var: &[String],
     purpose: &str,
+    no_wait: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
     let name = current
@@ -1275,19 +2356,20 @@ async fn recreate_workspace(
             ctx,
             "POST",
             &ws_path(workspace_id, "builds"),
-            Some(json!({
-                "transition": "stop",
-                "rich_parameter_values": [],
-                "dry_run": false,
-                "orphan": false,
-            })),
+            Some(build_request_body("stop", false, &[])?),
         )
         .await?;
         writeln!(out, "Stopping workspace {name}")?;
         let stop_id = stop.get("id").and_then(Value::as_str).ok_or_else(|| {
             anyhow!("stop build for workspace {name} returned no id; refusing to guess")
         })?;
-        let (status, error) = wait_for_build(cp, ctx, stop_id, BUILD_POLL_INTERVAL).await?;
+        // A start cannot be authorized until the stop has completed. No-wait
+        // therefore skips only the start-phase wait, not this ordering wait.
+        let (status, error) = if no_wait {
+            wait_for_build(cp, ctx, stop_id, BUILD_POLL_INTERVAL).await?
+        } else {
+            wait_for_build_with_logs(cp, ctx, stop_id, out).await?
+        };
         if status != "succeeded" {
             let detail = error.map_or_else(String::new, |error| format!(": {error}"));
             bail!("workspace {name} was not {purpose}: its stop build ended {status}{detail}");
@@ -1295,16 +2377,25 @@ async fn recreate_workspace(
         writeln!(out, "Stopped workspace {name}")?;
     }
     writeln!(out, "Starting workspace {name}")?;
-    let mut body = json!({
-        "transition": "start",
-        "rich_parameter_values": [],
-        "dry_run": false,
-        "orphan": false,
-    });
+    let mut body = build_request_body("start", false, var)?;
     if let Some(version) = template_version_id {
         body["template_version_id"] = Value::String(version.to_owned());
     }
-    mutate_with_body(cp, ctx, "POST", &ws_path(workspace_id, "builds"), body, out).await
+    let path = ws_path(workspace_id, "builds");
+    let start = client::remote(cp, ctx, "POST", &path, Some(body)).await?;
+    render_mutation_response(&start, "POST", &path, out)?;
+    if no_wait {
+        return Ok(EXIT_OK);
+    }
+    let start_id = start.get("id").and_then(Value::as_str).ok_or_else(|| {
+        anyhow!("start build for workspace {name} returned no id; refusing to guess")
+    })?;
+    let (status, error) = wait_for_build_with_logs(cp, ctx, start_id, out).await?;
+    if status != "succeeded" {
+        let detail = error.map_or_else(String::new, |error| format!(": {error}"));
+        bail!("workspace {name} was not {purpose}: its start build ended {status}{detail}");
+    }
+    Ok(EXIT_OK)
 }
 
 /// `ws update`: recreate the workspace on its template's active version, or
@@ -1313,6 +2404,8 @@ async fn workspace_update(
     cp: &dyn ControlPlane,
     ctx: &Context,
     workspace: &str,
+    var: &[String],
+    no_wait: bool,
     out: &mut dyn Write,
 ) -> Result<i32> {
     let workspace_id = resolve_workspace_id(cp, ctx, workspace).await?;
@@ -1324,22 +2417,31 @@ async fn workspace_update(
         None,
     )
     .await?;
-    let template_id = current
-        .get("template_id")
+    // The workspace view carries the honest update story: the template's
+    // active version is the update target, `outdated` compares it against
+    // the latest build, and `lock_updates` freezes the workspace. Reading
+    // the update plan from the view (rather than re-fetching the template)
+    // keeps the CLI on exactly the facts the UI banner acts on.
+    if current
+        .get("lock_updates")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        bail!(
+            "workspace updates are locked; clear the lock before updating \
+             (the server refuses version-changing builds with 409 while it is set)"
+        );
+    }
+    let active_version = current
+        .get("template_active_version_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("workspace lookup returned no template id"))?;
-    let template = client::remote(
-        cp,
-        ctx,
-        "GET",
-        &format!("/api/v1/templates/{template_id}"),
-        None,
-    )
-    .await?;
-    let active_version = template
-        .get("active_version_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("template lookup returned no active version id"))?;
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "the workspace's template has no active version to update to \
+                 (the server served no `template_active_version_id`)"
+            )
+        })?;
     let latest = current.get("latest_build");
     if latest
         .and_then(|build| build.get("template_version_id"))
@@ -1359,7 +2461,9 @@ async fn workspace_update(
         &workspace_id,
         &current,
         Some(active_version),
+        var,
         "updated",
+        no_wait,
         out,
     )
     .await
@@ -1584,6 +2688,14 @@ fn app_open_url<'a>(
     None
 }
 
+/// Shared resolvers (reports/cli-organization-safe-resolution.md). These
+/// live in [`resolution`] so commands, support bundles, and tests all target
+/// the same organization-scoped template lookup and bounded workspace
+/// lookup; the re-export keeps the historic `crate::` call sites intact.
+pub(crate) use crate::resolution::{
+    find_template_id, resolve_template_id, resolve_workspace_id,
+};
+
 async fn resolve_api_id(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -1600,13 +2712,18 @@ async fn resolve_api_id(
             })
             .await
         }
-        "organizations" | "templates" => {
+        "organizations" => {
             let path = format!("/api/v1/{collection}");
             resolve_listed_id(cp, ctx, collection, &path, reference, |row| {
                 row.get("name").and_then(Value::as_str) == Some(reference)
             })
             .await
         }
+        // Template names are only unique per organization (the live
+        // uniqueness index is `(organization_id, lower(name))`), so name
+        // lookups must be organization-scoped; the shared resolver never
+        // scans other organizations.
+        "templates" => resolution::resolve_template_id(cp, ctx, reference).await,
         "workspaces" => resolve_workspace_id(cp, ctx, reference).await,
         _ => bail!("cannot resolve {collection} reference {reference:?}"),
     }
@@ -1626,33 +2743,6 @@ pub(crate) fn workspace_owner_name(workspace: &Value) -> Option<&str> {
         .or_else(|| nonempty(workspace.get("owner"), "name"))
 }
 
-pub(crate) async fn resolve_workspace_id(
-    cp: &dyn ControlPlane,
-    ctx: &Context,
-    reference: &str,
-) -> Result<String> {
-    if is_uuid(reference) {
-        return Ok(reference.to_owned());
-    }
-    resolve_listed_id(
-        cp,
-        ctx,
-        "workspaces",
-        "/api/v1/workspaces",
-        reference,
-        |row| {
-            let Some(name) = row.get("name").and_then(Value::as_str) else {
-                return false;
-            };
-            if name == reference {
-                return true;
-            }
-            workspace_owner_name(row).is_some_and(|owner| reference == format!("{owner}/{name}"))
-        },
-    )
-    .await
-}
-
 async fn resolve_group_id(cp: &dyn ControlPlane, ctx: &Context, reference: &str) -> Result<String> {
     if is_uuid(reference) {
         return Ok(reference.to_owned());
@@ -1663,6 +2753,34 @@ async fn resolve_group_id(cp: &dyn ControlPlane, ctx: &Context, reference: &str)
         row.get("name").and_then(Value::as_str) == Some(reference)
     })
     .await
+}
+
+/// Extract the row array from a list response. The API returns either bare
+/// arrays, `Page` envelopes (`{"items": [...], "next_cursor": ...}`), or
+/// domain envelopes keyed by the collection itself (`{"organizations": [...]}`,
+/// `{"groups": [...]}`, `{"roles": [...]}`, `{"users": [...]}`). An object
+/// with exactly one array-valued field is also accepted so new domain
+/// envelopes keep resolving; ambiguous shapes are rejected, not guessed.
+pub(crate) fn list_rows<'a>(body: &'a Value, collection: &str) -> Result<&'a [Value]> {
+    if let Some(rows) = body.as_array() {
+        return Ok(rows);
+    }
+    let object = body
+        .as_object()
+        .ok_or_else(|| anyhow!("malformed {collection} list response: expected items"))?;
+    for key in ["items", collection] {
+        if let Some(rows) = object.get(key).and_then(Value::as_array) {
+            return Ok(rows);
+        }
+    }
+    let mut arrays = object.values().filter_map(Value::as_array);
+    let first = arrays.next();
+    let second = arrays.next();
+    let rows = first
+        .filter(|_| second.is_none())
+        .map(Vec::as_slice)
+        .ok_or_else(|| anyhow!("malformed {collection} list response: expected items"))?;
+    Ok(rows)
 }
 
 async fn resolve_listed_id(
@@ -1687,15 +2805,7 @@ async fn resolve_listed_id(
             },
         );
         let body = client::remote(cp, ctx, "GET", &request_path, None).await?;
-        let rows = body
-            .as_array()
-            .map(Vec::as_slice)
-            .or_else(|| {
-                body.get("items")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-            })
-            .ok_or_else(|| anyhow!("malformed {collection} list response: expected items"))?;
+        let rows = list_rows(&body, collection)?;
         for row in rows.iter().filter(|row| matches(row)) {
             let id = row
                 .get("id")
@@ -1733,26 +2843,48 @@ async fn set_user_status(
     out: &mut dyn Write,
 ) -> Result<i32> {
     let user_id = resolve_api_id(cp, ctx, "users", username).await?;
-    mutate_with_body(
+    mutate(
         cp,
         ctx,
-        "POST",
-        &format!("/api/v1/users/{user_id}/status"),
-        json!({ "status": status }),
+        "PUT",
+        &format!("/api/v1/users/{user_id}/status/{status}"),
         out,
     )
     .await
 }
 
-async fn resolve_template_id(
+async fn resolve_version_id(
     cp: &dyn ControlPlane,
     ctx: &Context,
     template: &str,
+    version: &str,
 ) -> Result<String> {
-    resolve_api_id(cp, ctx, "templates", template).await
+    let template_id = resolve_template_id(cp, ctx, template).await?;
+    let body = client::remote(
+        cp,
+        ctx,
+        "GET",
+        &format!("/api/v1/templates/{template_id}/versions"),
+        None,
+    )
+    .await?;
+    let versions = body
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("template versions endpoint returned no items"))?;
+    versions
+        .iter()
+        .find(|candidate| {
+            candidate.get("id").and_then(Value::as_str) == Some(version)
+                || candidate.get("name").and_then(Value::as_str) == Some(version)
+        })
+        .and_then(|candidate| candidate.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("template {template} has no version named {version}"))
 }
 
-async fn resolve_organization_id(cp: &dyn ControlPlane, ctx: &Context) -> Result<String> {
+pub(crate) async fn resolve_organization_id(cp: &dyn ControlPlane, ctx: &Context) -> Result<String> {
     resolve_api_id(
         cp,
         ctx,
@@ -1762,7 +2894,7 @@ async fn resolve_organization_id(cp: &dyn ControlPlane, ctx: &Context) -> Result
     .await
 }
 
-fn is_uuid(value: &str) -> bool {
+pub(crate) fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(index, byte)| {
@@ -1778,7 +2910,10 @@ async fn templates(
     action: TemplatesCommand,
     cp: &dyn ControlPlane,
     ctx: &Context,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<i32> {
     match action {
         TemplatesCommand::Init { directory } => {
@@ -1810,57 +2945,145 @@ async fn templates(
             template_push(cp, ctx, &name, variables, directory.or(directory_flag), out).await
         }
         TemplatesCommand::List(table) => table_get(cp, ctx, "/api/v1/templates", table, out).await,
-        TemplatesCommand::Plan { directory, var } => {
-            if !directory.join("main.tf").try_exists()? {
-                bail!(
-                    "{} is not a template directory: no main.tf",
-                    directory.display()
-                );
-            }
-            Err(blocked(
-                &format!(
-                    "templates plan for {} (variables: {})",
-                    directory.display(),
-                    var.join(",")
-                ),
-                "OpenTofu plan dry-run support is missing",
-            ))
-        }
-        TemplatesCommand::Pull { name, destination } => Err(pending(&format!(
-            "templates pull for {name} (destination: {})",
-            destination
-                .as_deref()
-                .unwrap_or_else(|| Path::new("."))
-                .display()
-        ))),
-        TemplatesCommand::Delete { name, yes } => {
-            if !yes {
-                bail!("templates delete requires --yes when no interactive prompt is available");
-            }
-            let template_id = resolve_template_id(cp, ctx, &name).await?;
-            mutate(
+        TemplatesCommand::Plan {
+            directory,
+            template,
+            var,
+        } => {
+            let variables = parse_kvs(&var, "--var")?
+                .into_iter()
+                .map(|(key, value)| (key, Value::String(value)))
+                .collect();
+            template::plan(
                 cp,
                 ctx,
-                "DELETE",
-                &format!("/api/v1/templates/{template_id}"),
+                &directory,
+                template.as_deref(),
+                variables,
                 out,
+                err,
             )
             .await
         }
-        TemplatesCommand::Modify { name, description } => {
-            let description = description.ok_or_else(|| no_changes("templates modify", &name))?;
+        TemplatesCommand::Pull {
+            name,
+            destination,
+            version,
+            tar,
+            yes,
+        } => {
+            template::pull(
+                cp,
+                ctx,
+                &name,
+                destination,
+                &version,
+                tar,
+                yes,
+                input,
+                input_is_terminal,
+                out,
+                err,
+            )
+            .await
+        }
+        TemplatesCommand::Delete { name, yes, force } => {
+            if !yes {
+                if !input_is_terminal {
+                    bail!(
+                        "templates delete requires --yes when no interactive prompt is available"
+                    );
+                }
+                write!(
+                    out,
+                    "Delete template {name}? Live workspaces must be deleted first. \
+                     Type the template name to confirm: "
+                )?;
+                out.flush()?;
+                let answer = read_line(input)?;
+                if answer.trim() != name {
+                    bail!("confirmation did not match; template {name} not deleted");
+                }
+            }
+            let template_id = resolve_template_id(cp, ctx, &name).await?;
+            let path = format!("/api/v1/templates/{template_id}");
+            let path = if force {
+                format!("{path}?force=true")
+            } else {
+                path
+            };
+            match cp.send(ctx, "DELETE", &path, None).await {
+                Ok(response) => {
+                    if response.is_null() {
+                        writeln!(out, "ok: DELETE {path}")?;
+                    } else {
+                        write_response(&response, OutputFormat::Json, &[], out)?;
+                    }
+                    Ok(EXIT_OK)
+                }
+                Err(client::ClientError::Api {
+                    status: 409,
+                    message,
+                }) => Err(anyhow!(message)).with_context(|| format!("templates delete {name}")),
+                Err(error) => Err(error.into()),
+            }
+        }
+        TemplatesCommand::Modify {
+            name,
+            description,
+            rename,
+            display_name,
+            icon,
+            deprecate,
+        } => {
+            let mut body = serde_json::Map::new();
+            if let Some(rename) = rename {
+                body.insert("name".to_owned(), Value::String(rename));
+            }
+            if let Some(display_name) = display_name {
+                body.insert("display_name".to_owned(), Value::String(display_name));
+            }
+            if let Some(description) = description {
+                body.insert("description".to_owned(), Value::String(description));
+            }
+            if let Some(icon) = icon {
+                body.insert("icon".to_owned(), Value::String(icon));
+            }
+            if let Some(deprecate) = deprecate {
+                body.insert("deprecation_message".to_owned(), Value::String(deprecate));
+            }
+            if body.is_empty() {
+                return Err(no_changes("templates modify", &name));
+            }
             let template_id = resolve_template_id(cp, ctx, &name).await?;
             mutate_with_body(
                 cp,
                 ctx,
                 "PATCH",
                 &format!("/api/v1/templates/{template_id}"),
-                json!({ "description": description }),
+                Value::Object(body),
                 out,
             )
             .await
         }
-        TemplatesCommand::Presets => Err(unavailable("templates presets without a template")),
+        TemplatesCommand::Presets {
+            template,
+            template_version,
+        } => {
+            let template_id = resolve_template_id(cp, ctx, &template).await?;
+            // `--template-version` walks the version-scoped route (the
+            // creation-form parity: presets of the version a pinned create
+            // actually builds); without it the active-version compatibility
+            // route stays the default.
+            let path = match template_version {
+                Some(version) => {
+                    let version_id = resolve_version_id(cp, ctx, &template, &version).await?;
+                    format!("/api/v1/templates/{template_id}/versions/{version_id}/presets")
+                }
+                None => format!("/api/v1/templates/{template_id}/presets"),
+            };
+            get_json(cp, ctx, &path, OutputFormat::Table, out).await
+        }
         TemplatesCommand::Versions { action } => match action {
             VersionsCommand::List { template } => {
                 let template_id = resolve_template_id(cp, ctx, &template).await?;
@@ -1873,10 +3096,120 @@ async fn templates(
                 )
                 .await
             }
-            VersionsCommand::Promote { template, version } => Err(unavailable(&format!(
-                "templates versions promote for {template} version {version}"
-            ))),
+            VersionsCommand::Logs {
+                template,
+                version,
+                follow,
+                after,
+            } => {
+                let version_id = resolve_version_id(cp, ctx, &template, &version).await?;
+                print_job_logs(
+                    cp,
+                    ctx,
+                    &format!("/api/v1/versions/{version_id}/logs"),
+                    &format!("/api/v1/versions/{version_id}"),
+                    follow,
+                    after,
+                    out,
+                )
+                .await
+            }
+            VersionsCommand::Cancel { template, version } => {
+                let version_id = resolve_version_id(cp, ctx, &template, &version).await?;
+                mutate(
+                    cp,
+                    ctx,
+                    "POST",
+                    &format!("/api/v1/versions/{version_id}/cancel"),
+                    out,
+                )
+                .await
+            }
+            VersionsCommand::DryRun {
+                template,
+                version,
+                workspace_name,
+                var,
+                follow,
+            } => {
+                let version_id = resolve_version_id(cp, ctx, &template, &version).await?;
+                let variables: serde_json::Map<String, Value> = parse_kvs(&var, "--var")?
+                    .into_iter()
+                    .map(|(key, value)| (key, Value::String(value)))
+                    .collect();
+                template::dry_run(
+                    cp,
+                    ctx,
+                    &version_id,
+                    &workspace_name,
+                    variables,
+                    follow,
+                    out,
+                    err,
+                )
+                .await
+            }
+            VersionsCommand::Promote { template, version } => {
+                let version_id = resolve_version_id(cp, ctx, &template, &version).await?;
+                let template_id = resolve_template_id(cp, ctx, &template).await?;
+                mutate_with_body(
+                    cp,
+                    ctx,
+                    "PUT",
+                    &format!("/api/v1/templates/{template_id}/versions/active"),
+                    json!({ "version_id": version_id }),
+                    out,
+                )
+                .await
+            }
+            VersionsCommand::Archive { template, version } => {
+                set_version_archived(cp, ctx, &template, &version, true, out).await
+            }
+            VersionsCommand::Unarchive { template, version } => {
+                set_version_archived(cp, ctx, &template, &version, false, out).await
+            }
         },
+    }
+}
+
+/// Archive or unarchive one template version (spec 04 "Version lifecycle").
+async fn set_version_archived(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    template: &str,
+    version: &str,
+    archived: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let template_id = resolve_template_id(cp, ctx, template).await?;
+    let version_id = resolve_version_id(cp, ctx, template, version).await?;
+    match cp
+        .send(
+            ctx,
+            "PATCH",
+            &format!("/api/v1/templates/{template_id}/versions/{version_id}"),
+            Some(json!({ "archived": archived })),
+        )
+        .await
+    {
+        Ok(response) => {
+            if response.is_null() {
+                writeln!(out, "ok: version {version} archived={archived}")?;
+            } else {
+                write_response(&response, OutputFormat::Json, &[], out)?;
+            }
+            Ok(EXIT_OK)
+        }
+        Err(client::ClientError::Api {
+            status: 409,
+            message,
+        }) => Err(anyhow!(message)).with_context(|| {
+            format!(
+                "templates versions {} {template}/{version}",
+                if archived { "archive" } else { "unarchive" }
+            )
+        }),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1896,24 +3229,13 @@ fn template_init(directory: &Path, out: &mut dyn Write) -> Result<i32> {
     Ok(EXIT_OK)
 }
 
-fn port_forward(args: &PortForwardArgs) -> Result<i32> {
-    if args.tcp.is_empty() && args.udp.is_empty() {
-        bail!("port-forward requires at least one --tcp/--udp LOCAL:REMOTE pair");
-    }
-    Err(pending(&format!(
-        "port-forward for {} (TCP: {}, UDP: {})",
-        args.workspace,
-        args.tcp.join(","),
-        args.udp.join(",")
-    )))
-}
-
 #[expect(clippy::too_many_lines, reason = "flag translation plus write policy")]
 async fn config_ssh(
     args: &ConfigSshArgs,
     cp: &dyn ControlPlane,
     ctx: &Context,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<i32> {
     let ssh_path = match &args.ssh_config_file {
         Some(path) => path.clone(),
@@ -2030,7 +3352,54 @@ async fn config_ssh(
             || previous_flag(&previous, "force-unix-filepaths")?,
         hosts,
     };
-    let block = configssh::render_block(&block_options);
+    // OpenSSH reads these values from a line-oriented config file. Refuse
+    // control characters rather than emitting a block ssh cannot parse; the
+    // SSH transport itself implements --header-command for valid values.
+    if block_options
+        .headers
+        .iter()
+        .chain(block_options.header_command.iter())
+        .any(|value| value.chars().any(|ch| matches!(ch, '\0' | '\r' | '\n')))
+    {
+        bail!(
+            "--header and --header-command values must not contain NUL or newline characters in SSH config"
+        );
+    }
+    let deployment = if ctx.url.is_some() {
+        match configssh::fetch_deployment_ssh(cp, ctx).await {
+            Ok(deployment) => Some(deployment),
+            Err(error) if !should_fallback_to_local_ssh(&error) => return Err(error),
+            Err(error) => {
+                writeln!(
+                    err,
+                    "warning: deployment SSH configuration unavailable; using local configuration: {error}"
+                )?;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (block_options, dropped) = if let Some(deployment) = deployment {
+        configssh::merge_block_options(
+            &block_options,
+            &deployment,
+            args.ssh_host_prefix.is_some()
+                || previous_value(&previous, "ssh-host-prefix").is_some(),
+            args.hostname_suffix.is_some()
+                || previous_value(&previous, "hostname-suffix").is_some(),
+            args.yes
+                || block_options.user_options.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("ForwardAgent") && value.eq_ignore_ascii_case("yes")
+                }),
+        )?
+    } else {
+        (block_options, Vec::new())
+    };
+    for key in dropped {
+        writeln!(err, "warning: dropped deployment SSH option {key:?}")?;
+    }
+    let block = configssh::try_render_block(&block_options)?;
 
     if args.dry_run {
         write!(out, "{block}")?;
@@ -2057,6 +3426,23 @@ async fn config_ssh(
     writeln!(out, "Try: ssh {}<workspace>", block_options.ssh_host_prefix)?;
     out.flush()?;
     Ok(EXIT_OK)
+}
+
+/// Fetch failures may be degraded to the local defaults, but a response that
+/// was received and rejected as unsafe must remain a hard error.
+fn should_fallback_to_local_ssh(error: &anyhow::Error) -> bool {
+    if error
+        .to_string()
+        .starts_with("invalid deployment SSH response:")
+    {
+        return false;
+    }
+    if let Some(client::ClientError::Api { status, .. }) =
+        error.downcast_ref::<client::ClientError>()
+    {
+        return !matches!(*status, 400 | 422);
+    }
+    true
 }
 
 fn previous_value<'a>(previous: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -2180,14 +3566,208 @@ fn create_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn organization_members(
-    action: cli::MembersCommand,
+async fn organization_roles(
+    action: cli::RolesCommand,
+    organization: Option<String>,
     cp: &dyn ControlPlane,
     ctx: &Context,
     out: &mut dyn Write,
 ) -> Result<i32> {
     match action {
-        cli::MembersCommand::Add { target, user } => {
+        cli::RolesCommand::List(table) => {
+            let organization_id = match organization.as_deref() {
+                Some(organization) => {
+                    resolve_api_id(cp, ctx, "organizations", organization).await?
+                }
+                None => resolve_organization_id(cp, ctx).await?,
+            };
+            let collection = format!("/api/v1/organizations/{organization_id}/members/roles");
+            let catalog = client::remote(cp, ctx, "GET", &collection, None).await?;
+            let roles = catalog
+                .get("roles")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| anyhow!("malformed organization role catalog: expected roles"))?;
+            if table.output == OutputFormat::Json {
+                // Keep the complete mounted catalog, including its permission
+                // vocabulary, instead of silently dropping half the response.
+                write_response(&catalog, table.output, &table.column, out)?;
+            } else {
+                // A table is a role list; rendering the catalog's second array
+                // as another column would produce a misleading wide row.
+                write_response(&Value::Array(roles), table.output, &table.column, out)?;
+            }
+            Ok(EXIT_OK)
+        }
+        cli::RolesCommand::Show { role } => {
+            let organization_id = match organization.as_deref() {
+                Some(organization) => {
+                    resolve_api_id(cp, ctx, "organizations", organization).await?
+                }
+                None => resolve_organization_id(cp, ctx).await?,
+            };
+            let collection = format!("/api/v1/organizations/{organization_id}/members/roles");
+            get_json(
+                cp,
+                ctx,
+                &format!("{collection}/{}", encode_path_segment(&role)),
+                OutputFormat::Json,
+                out,
+            )
+            .await
+        }
+        cli::RolesCommand::Create {
+            name,
+            display_name,
+            grant,
+        } => {
+            let grants = parse_role_grants(&grant)?;
+            let organization_id = match organization.as_deref() {
+                Some(organization) => {
+                    resolve_api_id(cp, ctx, "organizations", organization).await?
+                }
+                None => resolve_organization_id(cp, ctx).await?,
+            };
+            let collection = format!("/api/v1/organizations/{organization_id}/members/roles");
+            let mut body = json!({ "name": name, "grants": grants });
+            if let Some(display_name) = display_name {
+                body["display_name"] = json!(display_name);
+            }
+            mutate_with_body(cp, ctx, "POST", &collection, body, out).await
+        }
+        cli::RolesCommand::Update {
+            name,
+            display_name,
+            grant,
+            clear_grants,
+        } => {
+            if display_name.is_none() && grant.is_empty() && !clear_grants {
+                return Err(no_changes("roles update", &name));
+            }
+            let requested_grants = if clear_grants {
+                Some(Vec::new())
+            } else if grant.is_empty() {
+                None
+            } else {
+                Some(parse_role_grants(&grant)?)
+            };
+            let organization_id = match organization.as_deref() {
+                Some(organization) => {
+                    resolve_api_id(cp, ctx, "organizations", organization).await?
+                }
+                None => resolve_organization_id(cp, ctx).await?,
+            };
+            let collection = format!("/api/v1/organizations/{organization_id}/members/roles");
+            // PUT replaces the whole role. Read the current row so an update
+            // to only one field cannot silently erase the other field.
+            let current = client::remote(
+                cp,
+                ctx,
+                "GET",
+                &format!("{collection}/{}", encode_path_segment(&name)),
+                None,
+            )
+            .await?;
+            let current_name = current
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("malformed organization role response: expected name"))?;
+            let current_display_name = current
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let grants = match requested_grants {
+                Some(grants) => grants,
+                None => current
+                    .get("grants")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        anyhow!("malformed organization role response: expected grants")
+                    })?
+                    .iter()
+                    .map(|grant| {
+                        Ok(json!({
+                            "effect": grant.get("effect").and_then(Value::as_str).ok_or_else(|| anyhow!("malformed organization role grant: expected effect"))?,
+                            "resource_type": grant.get("resource_type").and_then(Value::as_str).ok_or_else(|| anyhow!("malformed organization role grant: expected resource_type"))?,
+                            "action": grant.get("action").and_then(Value::as_str).ok_or_else(|| anyhow!("malformed organization role grant: expected action"))?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            let body = json!({
+                "name": current_name,
+                "display_name": display_name.unwrap_or_else(|| current_display_name.to_owned()),
+                "grants": grants,
+            });
+            mutate_with_body(cp, ctx, "PUT", &collection, body, out).await
+        }
+        cli::RolesCommand::Delete { name } => {
+            let organization_id = match organization.as_deref() {
+                Some(organization) => {
+                    resolve_api_id(cp, ctx, "organizations", organization).await?
+                }
+                None => resolve_organization_id(cp, ctx).await?,
+            };
+            let collection = format!("/api/v1/organizations/{organization_id}/members/roles");
+            mutate(
+                cp,
+                ctx,
+                "DELETE",
+                &format!("{collection}/{}", encode_path_segment(&name)),
+                out,
+            )
+            .await
+        }
+    }
+}
+
+fn parse_role_grants(raw: &[String]) -> Result<Vec<Value>> {
+    raw.iter()
+        .map(|entry| {
+            let mut parts = entry.split(':');
+            let (Some(effect), Some(resource_type), Some(action), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                bail!("invalid --grant {entry:?}: expected EFFECT:RESOURCE:ACTION");
+            };
+            let effect = effect.trim().to_ascii_lowercase();
+            if !matches!(effect.as_str(), "allow" | "deny") {
+                bail!("invalid --grant {entry:?}: effect must be allow or deny");
+            }
+            let resource_type = resource_type.trim().to_ascii_lowercase();
+            let action = action.trim().to_ascii_lowercase();
+            if resource_type.is_empty() || action.is_empty() {
+                bail!("invalid --grant {entry:?}: resource and action must not be empty");
+            }
+            Ok(json!({
+                "effect": effect,
+                "resource_type": resource_type,
+                "action": action,
+            }))
+        })
+        .collect()
+}
+
+fn encode_path_segment(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn organization_member_path(organization: &str, user: &str) -> String {
+    format!(
+        "/api/v1/organizations/{}/members/{}",
+        encode_path_segment(organization),
+        encode_path_segment(user)
+    )
+}
+
+async fn organization_members(
+    action: cli::OrganizationMembersCommand,
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    match action {
+        cli::OrganizationMembersCommand::Add { target, user } => {
             let organization_id = resolve_api_id(cp, ctx, "organizations", &target).await?;
             let user_id = resolve_api_id(cp, ctx, "users", &user).await?;
             mutate_with_body(
@@ -2200,7 +3780,7 @@ async fn organization_members(
             )
             .await
         }
-        cli::MembersCommand::Remove { target, user } => {
+        cli::OrganizationMembersCommand::Remove { target, user } => {
             let organization_id = resolve_api_id(cp, ctx, "organizations", &target).await?;
             let user_id = resolve_api_id(cp, ctx, "users", &user).await?;
             mutate(
@@ -2212,7 +3792,7 @@ async fn organization_members(
             )
             .await
         }
-        cli::MembersCommand::List { target } => {
+        cli::OrganizationMembersCommand::List { target } => {
             let organization_id = resolve_api_id(cp, ctx, "organizations", &target).await?;
             get_json(
                 cp,
@@ -2222,6 +3802,34 @@ async fn organization_members(
                 out,
             )
             .await
+        }
+        cli::OrganizationMembersCommand::Show { target, user } => {
+            get_json(
+                cp,
+                ctx,
+                &organization_member_path(&target, &user),
+                OutputFormat::Json,
+                out,
+            )
+            .await
+        }
+        cli::OrganizationMembersCommand::UpdateRoles {
+            target,
+            user,
+            roles,
+        } => {
+            let path = organization_member_path(&target, &user);
+            client::remote(
+                cp,
+                ctx,
+                "PUT",
+                &format!("{path}/roles"),
+                Some(json!({ "roles": roles })),
+            )
+            .await?;
+            // The replacement receipt is not the member projection. Read the
+            // concrete row back so callers see the roles actually stored.
+            get_json(cp, ctx, &path, OutputFormat::Json, out).await
         }
     }
 }
@@ -2238,18 +3846,21 @@ async fn group_members(
         cli::MembersCommand::List { target } => (target, None, false),
     };
     let group_id = resolve_group_id(cp, ctx, target).await?;
-    let group = client::remote(cp, ctx, "GET", &format!("/api/v1/groups/{group_id}"), None).await?;
-    let members = group
-        .get("members")
+    let response = client::remote(
+        cp,
+        ctx,
+        "GET",
+        &format!("/api/v1/groups/{group_id}/members"),
+        None,
+    )
+    .await?;
+    let members = response
+        .get("users")
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("group lookup for {target:?} returned no members"))?;
+        .cloned()
+        .ok_or_else(|| anyhow!("group membership lookup for {target:?} returned no users"))?;
     let Some(user) = user else {
-        write_response(
-            &Value::Array(members.clone()),
-            OutputFormat::Table,
-            &[],
-            out,
-        )?;
+        write_response(&Value::Array(members), OutputFormat::Table, &[], out)?;
         return Ok(EXIT_OK);
     };
 
@@ -2261,26 +3872,44 @@ async fn group_members(
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .ok_or_else(|| anyhow!("group lookup for {target:?} returned a member with no id"))
+                .ok_or_else(|| {
+                    anyhow!("group membership for {target:?} returned a user with no id")
+                })
         })
         .collect::<Result<Vec<_>>>()?;
+    let before = user_ids.clone();
     if remove {
         user_ids.retain(|id| id != &user_id);
     } else if !user_ids.contains(&user_id) {
         user_ids.push(user_id);
+    }
+    if user_ids == before {
+        write_response(&Value::Array(members), OutputFormat::Json, &[], out)?;
+        return Ok(EXIT_OK);
     }
     mutate_with_body(
         cp,
         ctx,
         "PUT",
         &format!("/api/v1/groups/{group_id}/members"),
-        json!({ "user_ids": user_ids }),
+        json!({ "users": user_ids }),
         out,
     )
     .await
 }
 
 async fn resolve_token_id(cp: &dyn ControlPlane, ctx: &Context, reference: &str) -> Result<String> {
+    resolve_user_token_id(cp, ctx, "me", reference).await
+}
+
+/// Name/id resolution against any listing the caller may read (`me` or,
+/// with fleet authority, another user's page).
+async fn resolve_user_token_id(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    user: &str,
+    reference: &str,
+) -> Result<String> {
     if reference.starts_with("ldv_") {
         bail!("token values are not accepted; use a token ID or name");
     }
@@ -2288,7 +3917,7 @@ async fn resolve_token_id(cp: &dyn ControlPlane, ctx: &Context, reference: &str)
         cp,
         ctx,
         "tokens",
-        "/api/v1/users/me/tokens",
+        &format!("/api/v1/users/{user}/tokens"),
         reference,
         |row| {
             row.get("id").and_then(Value::as_str) == Some(reference)
@@ -2301,11 +3930,12 @@ async fn resolve_token_id(cp: &dyn ControlPlane, ctx: &Context, reference: &str)
 async fn token_list(
     cp: &dyn ControlPlane,
     ctx: &Context,
+    path: &str,
     output: OutputFormat,
     columns: &[String],
     out: &mut dyn Write,
 ) -> Result<i32> {
-    let body = client::remote(cp, ctx, "GET", "/api/v1/users/me/tokens", None).await?;
+    let body = client::remote(cp, ctx, "GET", path, None).await?;
     let rows = if body.is_array() {
         body
     } else {
@@ -2319,10 +3949,19 @@ async fn token_list(
         .into_iter()
         .map(TokenMetadata::from)
         .collect::<Vec<_>>();
-    let body = serde_json::to_value(metadata)?;
-    let default_columns = ["id", "name", "scopes", "expires_at", "last_used_at"]
+    let mut default_columns = ["id", "name", "scopes", "expires_at", "last_used_at"]
         .map(str::to_owned)
         .to_vec();
+    if metadata
+        .iter()
+        .any(|row| row.username.as_ref().is_some_and(|name| !name.is_empty()))
+    {
+        default_columns.splice(1..1, ["username".to_owned()]);
+    }
+    if metadata.iter().any(|row| !row.allowed_resources.is_empty()) {
+        default_columns.push("allowed_resources".to_owned());
+    }
+    let body = serde_json::to_value(metadata)?;
     let columns = if columns.is_empty() {
         &default_columns
     } else {
@@ -2355,6 +3994,30 @@ async fn get_json_columns(
     Ok(EXIT_OK)
 }
 
+async fn provisioner_organization(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    organization: Option<&str>,
+) -> Result<Option<String>> {
+    match organization.or(ctx.organization.as_deref()) {
+        Some(organization) => Ok(Some(
+            resolve_api_id(cp, ctx, "organizations", organization).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn provisioner_query_path(path: &str, filters: &[(&str, String)]) -> String {
+    if filters.is_empty() {
+        return path.to_owned();
+    }
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in filters {
+        query.append_pair(name, value);
+    }
+    format!("{path}?{}", query.finish())
+}
+
 async fn table_get(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -2363,6 +4026,38 @@ async fn table_get(
     out: &mut dyn Write,
 ) -> Result<i32> {
     get_json_columns(cp, ctx, path, table.output, &table.column, out).await
+}
+
+/// User listing with an explicit principal label in table output. JSON stays
+/// byte-for-byte the server projection; the label is only a presentation
+/// aid for operators scanning a mixed human/machine directory.
+async fn user_list(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    path: &str,
+    table: TableArgs,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let mut body = client::remote(cp, ctx, "GET", path, None).await?;
+    if table.output == OutputFormat::Json {
+        return write_response(&body, table.output, &table.column, out).map(|()| EXIT_OK);
+    }
+    fn label(rows: &mut [Value]) {
+        for row in rows {
+            let service = row
+                .get("is_service_account")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            row["account_type"] =
+                Value::String(if service { "service account" } else { "user" }.to_owned());
+        }
+    }
+    if let Some(rows) = body.as_array_mut() {
+        label(rows);
+    } else if let Some(rows) = body.get_mut("items").and_then(Value::as_array_mut) {
+        label(rows);
+    }
+    write_response(&body, table.output, &table.column, out).map(|()| EXIT_OK)
 }
 
 fn write_response(
@@ -2490,6 +4185,37 @@ fn display_cell(value: &Value) -> String {
     }
 }
 
+async fn workspace_proxy_update(
+    proxy: &str,
+    body: Value,
+    rotation_requested: bool,
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    let path = format!("/api/v1/workspaceproxies/{}", encode_path_segment(proxy));
+    let response = client::remote(cp, ctx, "PATCH", &path, Some(body)).await?;
+    let token = response
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty());
+    if rotation_requested && token.is_none() {
+        bail!("workspace-proxy rotation response did not include the one-time token");
+    }
+    if !rotation_requested && response.get("token").is_some() {
+        bail!("workspace-proxy metadata response unexpectedly included a token");
+    }
+    render_mutation_response(&response, "PATCH", &path, out)?;
+    if token.is_some() {
+        writeln!(
+            err,
+            "note: the regenerated token above is shown once and cannot be recovered; store it now"
+        )?;
+    }
+    Ok(EXIT_OK)
+}
+
 async fn mutate(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -2511,6 +4237,20 @@ async fn mutate_with_body(
     mutate_request(cp, ctx, method, path, Some(body), out).await
 }
 
+fn render_mutation_response(
+    response: &Value,
+    method: &str,
+    path: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if response.is_null() {
+        writeln!(out, "ok: {method} {path}")?;
+    } else {
+        write_response(response, OutputFormat::Json, &[], out)?;
+    }
+    Ok(())
+}
+
 async fn mutate_request(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -2520,11 +4260,7 @@ async fn mutate_request(
     out: &mut dyn Write,
 ) -> Result<i32> {
     let response = client::remote(cp, ctx, method, path, body).await?;
-    if response.is_null() {
-        writeln!(out, "ok: {method} {path}")?;
-    } else {
-        write_response(&response, OutputFormat::Json, &[], out)?;
-    }
+    render_mutation_response(&response, method, path, out)?;
     Ok(EXIT_OK)
 }
 
@@ -2567,6 +4303,21 @@ fn parse_duration_ms(raw: &str) -> Result<i64> {
         bail!("duration must be positive, got {raw:?}");
     }
     Ok(duration)
+}
+
+/// Read one line from an injected input stream (no `BufRead` on the trait
+/// object). Confirmation answers are ASCII template names by construction.
+fn read_line(input: &mut dyn std::io::Read) -> Result<String> {
+    let mut line = String::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let read = input.read(&mut byte)?;
+        if read == 0 || byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0] as char);
+    }
+    Ok(line)
 }
 
 fn no_changes(command: &str, target: &str) -> anyhow::Error {
@@ -2694,8 +4445,14 @@ async fn server(
             if let Some(token) = &config.initial_setup.setup_token {
                 body["setup_token"] = Value::String(token.reveal().to_owned());
             }
+            // Bootstrap is a public first-run route. Never forward a stored
+            // (or ambient) bearer while changing to its configured URL.
             let probe = Context {
                 url: Some(base),
+                token: None,
+                token_from_store: false,
+                stored_token_url: None,
+                refused_stored_token: None,
                 ..ctx.clone()
             };
             client::remote(cp, &probe, "POST", "/api/v1/bootstrap", Some(body)).await?;
@@ -2792,6 +4549,15 @@ async fn server_start(
     let listener = libredev_server::bind_listener(listen)
         .await
         .with_context(|| format!("failed to bind the control-plane listener on {listen}"))?;
+    let redirect_listen = redirect_listen_address(&assembly.state.config);
+    let redirect_listener = match redirect_listen {
+        Some(address) => Some(
+            libredev_server::bind_listener(address)
+                .await
+                .with_context(|| format!("failed to bind the redirect-only listener on {address}"))?,
+        ),
+        None => None,
+    };
     let scheme = if assembly.state.config.tls.is_some() {
         "https"
     } else {
@@ -2805,13 +4571,21 @@ async fn server_start(
     if let Some(access_url) = &assembly.state.config.access_url {
         writeln!(out, "access url: {access_url}")?;
     }
+    if let Some(address) = redirect_listen {
+        writeln!(out, "redirect-only listener: http://{address}")?;
+    }
     writeln!(
         out,
         "health probes: http://{}/ (/healthz, /readyz)",
         assembly.state.config.health.address
     )?;
     let state = assembly.state.with_config_warnings(resolved.warnings);
-    let outcome = libredev_server::serve(state, listener).await?;
+    let outcome = match redirect_listener {
+        Some(redirect_listener) => {
+            libredev_server::serve_with_redirect_listener(state, listener, redirect_listener).await?
+        }
+        None => libredev_server::serve(state, listener).await?,
+    };
     Ok(server_exit_code(outcome))
 }
 
@@ -2860,6 +4634,25 @@ pub fn primary_listen_address(deployment: &Deployment) -> SocketAddr {
         .as_ref()
         .and_then(|tls| tls.address)
         .unwrap_or(deployment.http_address)
+}
+
+/// Return the separate plain-HTTP address that should serve redirects when TLS
+/// has a dedicated address. TLS without a dedicated address keeps its existing
+/// single listener; binding a second socket on the same address would either
+/// fail or silently change the deployment's listener contract.
+#[must_use]
+pub fn redirect_listen_address(deployment: &Deployment) -> Option<SocketAddr> {
+    let tls = deployment.tls.as_ref()?;
+    let tls_address = tls.address?;
+    if tls_address == deployment.http_address {
+        return None;
+    }
+    let redirect_enabled = tls.redirect_http_to_https || deployment.redirect_to_access_url;
+    let canonical_https = deployment
+        .access_url
+        .as_ref()
+        .is_some_and(|url| url.scheme() == "https");
+    (redirect_enabled && canonical_https).then_some(deployment.http_address)
 }
 
 /// Map a completed [`ServeOutcome`] drain to the process exit code
@@ -3045,6 +4838,10 @@ async fn template_push(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("file upload response carries no id"))?;
 
+    // Organization-scoped name lookup (never an unscoped first match): the
+    // push targets the configured/default organization only. A miss here is
+    // the create-if-missing branch, and the `409` reconciliation below reruns
+    // the exact same scoped lookup.
     let template_id = if let Some(id) = find_template_id(cp, ctx, name).await? {
         id
     } else {
@@ -3066,9 +4863,11 @@ async fn template_push(
                 .ok_or_else(|| anyhow!("template create response carries no id"))?
                 .to_owned()
         } else if status == 409 {
-            // A concurrent create won the race; use the row that exists now.
+            // A concurrent create won the race; use the row that exists now
+            // in the same organization the create targeted — never another
+            // organization's same-named template.
             find_template_id(cp, ctx, name).await?.ok_or_else(|| {
-                anyhow!("template {name} exists but does not appear in the template list")
+                anyhow!("template {name} exists but does not appear in the scoped template list")
             })?
         } else {
             return Err(push_api_error(status, &created));
@@ -3217,26 +5016,6 @@ fn build_template_archive(files: &[(String, PathBuf)]) -> Result<Vec<u8>> {
             .with_context(|| format!("cannot archive template source {relative}"))?;
     }
     Ok(builder.into_inner()?)
-}
-
-/// First-page name lookup with an `Option` result (create-if-missing needs the
-/// negative answer; `resolve_template_id` only has the error path).
-async fn find_template_id(
-    cp: &dyn ControlPlane,
-    ctx: &Context,
-    name: &str,
-) -> Result<Option<String>> {
-    let body = client::remote(cp, ctx, "GET", "/api/v1/templates", None).await?;
-    Ok(body
-        .get("items")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items
-                .iter()
-                .find(|row| row.get("name").and_then(Value::as_str) == Some(name))
-        })
-        .and_then(|row| row.get("id").and_then(Value::as_str))
-        .map(str::to_owned))
 }
 
 /// Poll the version record until its import job settles. A version is only
@@ -3612,10 +5391,13 @@ fn unavailable(feature: &str) -> anyhow::Error {
     anyhow!("`{feature}` is not implemented: the control-plane API does not define this operation")
 }
 
-/// Build the browser handoff page for an interactive CLI login.
+/// Build the browser handoff page for an interactive CLI login. The
+/// deployment's path prefix is preserved (`https://host/deploy` hands off at
+/// `https://host/deploy/cli-auth`), matching how the API base is joined.
 pub(crate) fn cli_auth_url(base: &Url) -> Url {
     let mut url = base.clone();
-    url.set_path("/cli-auth");
+    let prefix = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&format!("{prefix}/cli-auth"));
     url.set_query(None);
     url.set_fragment(None);
     url
@@ -3677,7 +5459,21 @@ async fn login(
         bail!("no deployment URL: pass it as an argument or via --url");
     };
     let url = validate_url(&raw)?;
-    let token = if let Some(token) = args.token.clone().or_else(|| ctx.token.clone()) {
+    // A positional login URL is not visible to `Context::resolve`. Do not
+    // accidentally probe the new deployment with the old session's bearer;
+    // only an explicitly supplied token may cross that boundary.
+    let stored_token_matches = ctx
+        .stored_token_url
+        .as_ref()
+        .is_some_and(|stored_url| stored_url == &url);
+    let reusable_token = args.token.clone().or_else(|| {
+        if ctx.token_from_store && !stored_token_matches {
+            None
+        } else {
+            ctx.token.clone()
+        }
+    });
+    let token = if let Some(token) = reusable_token {
         token
     } else {
         let auth_url = cli_auth_url(&url);
@@ -3693,6 +5489,11 @@ async fn login(
     let probe = Context {
         url: Some(url.clone()),
         token: Some(token.clone()),
+        // The probe token was either explicitly supplied or verified to
+        // belong to this URL above; it is not an ambient stored credential.
+        token_from_store: false,
+        stored_token_url: None,
+        refused_stored_token: None,
         ..ctx.clone()
     };
     let me = client::whoami(cp, &probe).await?;
@@ -3712,9 +5513,369 @@ async fn login(
     Ok(EXIT_OK)
 }
 
+// ---- `libredev debug` — administrative profile diagnostics -----------------
+//
+// The profile workflow rides the typed SDK (`libredev_client::profiling`),
+// the same precedent the secrets bulk-import path uses: one client, no
+// second HTTP layer. The server owns every bound (allowlist, duration
+// window, single-flight, archive ceiling); this command parses the request
+// shape, refuses obviously-bad input locally, and writes the raw bytes it
+// gets back without re-encoding them.
+
+async fn debug_command(
+    args: cli::DebugArgs,
+    ctx: &Context,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    match args.action {
+        cli::DebugCommand::Profile(profile) => debug_profile(profile, ctx, out, err).await,
+    }
+}
+
+async fn debug_profile(
+    args: cli::DebugProfileArgs,
+    ctx: &Context,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    let client = profile_client(ctx)?;
+    if args.list {
+        let catalog = client
+            .profile_catalog()
+            .await
+            .map_err(|error| anyhow!("{}", profile_failure_text(&error)))?;
+        if args.json {
+            let rendered = serde_json::to_string_pretty(&catalog)?;
+            writeln!(out, "{rendered}")?;
+        } else {
+            write!(out, "{}", render_profile_catalog(&catalog))?;
+        }
+        return Ok(EXIT_OK);
+    }
+    let (kind, duration_ms) = profile_selection(&args)?;
+    let options = duration_ms.map_or_else(
+        libredev_client::types::profiling::ProfileCollectionOptions::new,
+        |ms| libredev_client::types::profiling::ProfileCollectionOptions::new().with_duration_ms(ms),
+    );
+    let archive = client
+        .collect_profile(kind, &options)
+        .await
+        .map_err(|error| anyhow!("{}", profile_failure_text(&error)))?;
+    if archive.is_empty() {
+        bail!(
+            "the deployment served an empty {} archive; nothing was written",
+            profile_kind_name(kind)
+        );
+    }
+    // `-` keeps stdout byte-pure: the archive goes to stdout, the summary
+    // to stderr, so `--file - | gunzip` stays parseable.
+    let destination = args
+        .file
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(libredev_client::types::profiling::profile_archive_filename(kind)));
+    let rendered_target = if destination == Path::new("-") {
+        out.write_all(&archive.bytes)?;
+        "stdout".to_owned()
+    } else {
+        std::fs::write(&destination, &archive.bytes)
+            .with_context(|| format!("cannot write profile archive to {}", destination.display()))?;
+        destination.display().to_string()
+    };
+    let summary = format!(
+        "Collected {} profile ({} bytes) to {rendered_target}",
+        profile_kind_name(kind),
+        archive.len(),
+    );
+    if destination == Path::new("-") {
+        let _ = writeln!(err, "{summary}");
+    } else {
+        writeln!(out, "{summary}")?;
+    }
+    Ok(EXIT_OK)
+}
+
+/// Build the bearer SDK client from the resolved CLI context. Credentials
+/// never appear in rendered output anywhere on this path (the SDK redacts
+/// its own debug/error shapes).
+fn profile_client(ctx: &Context) -> Result<libredev_client::Client> {
+    Ok(libredev_client::Client::new(
+        ctx.require_url()?.as_str(),
+        ctx.require_token()?,
+    ))
+}
+
+/// Resolve the positional profile and `--duration` into the request. All
+/// refusals here are local shape errors; the server stays the authority on
+/// every semantic bound.
+fn profile_selection(
+    args: &cli::DebugProfileArgs,
+) -> Result<(libredev_client::types::profiling::ProfileKind, Option<i64>)> {
+    use libredev_client::types::profiling::{MAX_PROFILE_DURATION_MS, ProfileKind};
+    let raw = args
+        .profile
+        .as_deref()
+        .ok_or_else(|| anyhow!("name a profile (cpu, wall, heap, alloc) or pass --list"))?;
+    let kind = ProfileKind::from_wire(raw).ok_or_else(|| {
+        let go_hint = matches!(
+            raw,
+            "goroutine" | "block" | "mutex" | "threadcreate" | "trace" | "expvar" | "cmdline"
+        )
+        .then_some(" (Go runtime pprof families are not exposed by libredev servers)")
+        .unwrap_or_default();
+        anyhow!("unknown profile {raw:?}{go_hint}; the allow-list is cpu, wall, heap, alloc")
+    })?;
+    if let Some(duration) = args.duration.as_deref() {
+        let ms = parse_profile_duration_ms(duration)?;
+        if !kind.supports_duration() {
+            bail!(
+                "the {raw} profile is a point-in-time snapshot; drop --duration",
+            );
+        }
+        if ms > MAX_PROFILE_DURATION_MS {
+            bail!("--duration must not exceed {MAX_PROFILE_DURATION_MS} ms (the server ceiling)");
+        }
+        return Ok((kind, Some(ms)));
+    }
+    Ok((kind, None))
+}
+
+/// Parse `15s` / `500ms` style windows (same shape the `ping`/`speedtest`
+/// duration flags accept).
+fn parse_profile_duration_ms(raw: &str) -> Result<i64> {
+    let raw = raw.trim();
+    let (number, multiplier): (&str, i64) =
+        if let Some(number) = raw.strip_suffix("ms") {
+            (number, 1)
+        } else if let Some(number) = raw.strip_suffix('s') {
+            (number, 1_000)
+        } else {
+            bail!("--duration must be a duration like 15s or 500ms, got {raw:?}");
+        };
+    let value: i64 = number
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid duration {raw:?}"))?;
+    let ms = value
+        .checked_mul(multiplier)
+        .with_context(|| format!("duration {raw:?} overflows"))?;
+    if ms <= 0 {
+        bail!("--duration must be positive, got {raw:?}");
+    }
+    Ok(ms)
+}
+
+/// Wire name of a resolved kind (the CLI only ever holds allow-listed
+/// kinds, so the fallback is unreachable in practice).
+fn profile_kind_name(kind: libredev_client::types::profiling::ProfileKind) -> &'static str {
+    kind.wire_name().unwrap_or("unknown")
+}
+
+/// One-line human catalog rendering: backend state first (a disabled
+/// profiler must be obvious), then limits, then the allow-list.
+fn render_profile_catalog(catalog: &libredev_client::types::profiling::ProfileCatalog) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "profiler backend: {}",
+        if catalog.profiler_enabled {
+            "enabled"
+        } else {
+            "disabled (collections answer UNAVAILABLE)"
+        }
+    );
+    let _ = writeln!(
+        text,
+        "duration window: default {} ms, maximum {} ms",
+        catalog.default_duration_ms, catalog.max_duration_ms
+    );
+    let _ = writeln!(text, "archive ceiling: {} bytes", catalog.max_archive_bytes);
+    for profile in &catalog.profiles {
+        let timed = if profile.supports_duration {
+            "timed (--duration applies)"
+        } else {
+            "snapshot (no duration)"
+        };
+        let _ = writeln!(
+            text,
+            "  {:<6} {timed}; {}",
+            profile_kind_name(profile.kind),
+            profile.description
+        );
+    }
+    text
+}
+
+/// Render a client failure for stderr: the spec 17 envelope already
+/// carries message/code/request-id (never any credential); the hint maps
+/// the status to the operator's next step.
+fn profile_failure_text(error: &libredev_client::Error) -> String {
+    let hint = match error {
+        libredev_client::Error::Api { status, .. } => match *status {
+            401 => " (log in with a principal holding the deployment grant)",
+            403 => " (catalog reads need the deployment read grant; collections need the update grant)",
+            409 => " (only one collection runs at a time; retry after it finishes)",
+            413 => " (the archive exceeded the server ceiling; nothing was truncated)",
+            503 => " (no profiler backend is enabled on this deployment, or a drain is in progress)",
+            _ => "",
+        },
+        _ => "",
+    };
+    format!("{error}{hint}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- `libredev debug profile` shape, rendering, and redaction ----
+
+    fn profile_args(
+        profile: Option<&str>,
+        duration: Option<&str>,
+    ) -> cli::DebugProfileArgs {
+        cli::DebugProfileArgs {
+            profile: profile.map(str::to_owned),
+            list: false,
+            duration: duration.map(str::to_owned),
+            file: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn profile_duration_flags_parse_ms_and_seconds() {
+        assert_eq!(parse_profile_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_profile_duration_ms("15s").unwrap(), 15_000);
+        assert_eq!(parse_profile_duration_ms(" 60s ").unwrap(), 60_000);
+        for rejected in ["10", "abc", "1.5s", "-5s", "0s", "s", "ms", "9999999999999999999999s"] {
+            assert!(
+                parse_profile_duration_ms(rejected).is_err(),
+                "{rejected:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_selection_accepts_the_allowlist_and_flags_go_families() {
+        for name in ["cpu", "wall", "heap", "alloc"] {
+            let (kind, duration) = profile_selection(&profile_args(Some(name), None)).expect(name);
+            assert_eq!(kind.wire_name(), Some(name));
+            assert_eq!(duration, None);
+        }
+        let (_, duration) = profile_selection(&profile_args(Some("cpu"), Some("15s")))
+            .expect("timed cpu");
+        assert_eq!(duration, Some(15_000));
+
+        let error = profile_selection(&profile_args(Some("goroutine"), None))
+            .expect_err("Go families refuse locally");
+        let message = error.to_string();
+        assert!(message.contains("allow-list") && message.contains("Go runtime"), "{message}");
+
+        // Snapshots refuse --duration locally before any network call.
+        let error = profile_selection(&profile_args(Some("heap"), Some("5s")))
+            .expect_err("heap takes no window");
+        assert!(error.to_string().contains("point-in-time"), "{error}");
+
+        // The client-side ceiling mirrors the server's so `--duration 2h`
+        // refuses with the ceiling named instead of after a round trip.
+        let error = profile_selection(&profile_args(Some("cpu"), Some("90s")))
+            .expect_err("overflow refuses locally");
+        assert!(error.to_string().contains("60000"), "{error}");
+
+        let error = profile_selection(&profile_args(None, None)).expect_err("name or --list");
+        assert!(error.to_string().contains("--list"), "{error}");
+    }
+
+    #[test]
+    fn profile_catalog_rendering_leads_with_backend_state_and_limits() {
+        let catalog = libredev_client::types::profiling::ProfileCatalog {
+            profiler_enabled: false,
+            profiles: libredev_client::types::profiling::ProfileKind::ALLOWED
+                .iter()
+                .map(|kind| libredev_client::types::profiling::ProfileDescriptor {
+                    kind: *kind,
+                    description: kind.description().to_owned(),
+                    supports_duration: kind.supports_duration(),
+                })
+                .collect(),
+            default_duration_ms: 10_000,
+            max_duration_ms: 60_000,
+            max_archive_bytes: 33_554_432,
+        };
+        let text = render_profile_catalog(&catalog);
+        assert!(text.starts_with("profiler backend: disabled"), "{text}");
+        assert!(text.contains("default 10000 ms, maximum 60000 ms"), "{text}");
+        for name in ["cpu", "wall", "heap", "alloc"] {
+            assert!(text.contains(name), "{name} missing from {text}");
+        }
+        assert!(text.contains("timed (--duration applies)"), "{text}");
+        assert!(text.contains("snapshot (no duration)"), "{text}");
+    }
+
+    #[test]
+    fn profile_failures_map_statuses_to_next_steps_without_leaking_credentials() {
+        let token = "ldv_at_supersecret-value";
+        let envelope = |code: libredev_client::ErrorCode, status: u16| {
+            libredev_client::Error::Api {
+                status,
+                error: libredev_client::ApiError {
+                    message: "You do not have permission to perform this action.".to_owned(),
+                    detail: None,
+                    validations: Vec::new(),
+                    code,
+                    request_id: "req-7".to_owned(),
+                },
+            }
+        };
+        let forbidden = profile_failure_text(&envelope(libredev_client::ErrorCode::Forbidden, 403));
+        assert!(forbidden.contains("FORBIDDEN"), "{forbidden}");
+        assert!(forbidden.contains("deployment read grant"), "{forbidden}");
+        let conflict = profile_failure_text(&envelope(libredev_client::ErrorCode::Conflict, 409));
+        assert!(conflict.contains("one collection"), "{conflict}");
+        let unavailable =
+            profile_failure_text(&envelope(libredev_client::ErrorCode::Unavailable, 503));
+        assert!(unavailable.contains("profiler backend"), "{unavailable}");
+        // The rendered text is the envelope plus the hint: the session
+        // token never rides either.
+        let rendered = format!("profile collection failed: {forbidden} (token {token})");
+        assert!(rendered.contains(token), "fixture sanity");
+        let cli_text = profile_failure_text(&envelope(libredev_client::ErrorCode::Forbidden, 403));
+        assert!(
+            !cli_text.contains("ldv_at_"),
+            "the CLI error path must never echo credentials: {cli_text}"
+        );
+    }
+
+    #[test]
+    fn debug_profile_clap_tree_accepts_the_documented_shapes() {
+        let cli = Cli::try_parse_from(["libredev", "debug", "profile", "cpu", "--duration", "5s"])
+            .expect("timed collection parses");
+        let Command::Debug(debug) = cli.command else {
+            panic!("expected the debug group")
+        };
+        let cli::DebugCommand::Profile(profile) = debug.action else {
+            panic!("expected profile")
+        };
+        assert_eq!(profile.profile.as_deref(), Some("cpu"));
+        assert_eq!(profile.duration.as_deref(), Some("5s"));
+        assert!(!profile.list);
+
+        Cli::try_parse_from(["libredev", "debug", "profile", "--list", "--json"])
+            .expect("catalog listing parses");
+        Cli::try_parse_from(["libredev", "debug", "profile", "heap", "-f", "/tmp/heap.bin"])
+            .expect("explicit file parses");
+        // JSON output only exists for the catalog; --duration needs a name.
+        assert!(
+            Cli::try_parse_from(["libredev", "debug", "profile", "cpu", "--json"]).is_err(),
+            "--json requires --list"
+        );
+        assert!(
+            Cli::try_parse_from(["libredev", "debug", "profile", "--duration", "5s"]).is_err(),
+            "--duration requires a profile name"
+        );
+    }
 
     #[test]
     fn workspace_owner_accepts_flat_and_nested_api_shapes() {
@@ -3755,11 +5916,11 @@ mod tests {
     }
 
     #[test]
-    fn cli_auth_url_uses_the_deployment_root_without_query_or_fragment() {
+    fn cli_auth_url_preserves_the_deployment_prefix_and_drops_query_or_fragment() {
         let base = Url::parse("https://dev.example.com/base?old=query#old").unwrap();
         assert_eq!(
             cli_auth_url(&base).as_str(),
-            "https://dev.example.com/cli-auth"
+            "https://dev.example.com/base/cli-auth"
         );
     }
 

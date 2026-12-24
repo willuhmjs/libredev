@@ -99,7 +99,10 @@ pub struct TokenSet {
 }
 
 /// Provider failure classes; handlers map these onto the spec-17 envelope.
-#[derive(Debug, thiserror::Error)]
+/// Equality supports mapping-layer tests (`reconcile` asserts exact
+/// configuration rejections); the payload is string-only, so deriving is
+/// lossless.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderError {
     #[error("oidc provider is misconfigured: {0}")]
     Configuration(String),

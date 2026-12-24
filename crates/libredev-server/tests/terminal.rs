@@ -56,6 +56,7 @@ impl TerminalAuthorizer for TestAuthorizer {
     async fn authorize_connect(
         &self,
         user: &UserRecord,
+        _token_scope: Option<libredev_server::authorization::model::Scope>,
         agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError> {
         self.calls
@@ -411,7 +412,7 @@ async fn default_authorizer_denies_ticket_minting() {
         Arc::new(DenyTerminalAuthorizer),
     );
     let error = service
-        .issue_ticket(&user, Uuid::new_v4())
+        .issue_ticket(&user, None, Uuid::new_v4())
         .await
         .expect_err("default deny must reject");
     assert_eq!(error.status(), http::StatusCode::FORBIDDEN);

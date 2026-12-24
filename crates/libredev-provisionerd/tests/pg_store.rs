@@ -5,9 +5,11 @@ mod pg_support;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use libredev_db::coord::{self, LockSection};
 use libredev_proto::provisioner::v1 as pb;
 use libredev_provisionerd::store::{
-    DbStore, Initiator, JobKind, JobStatus, StoreError, error_codes,
+    DbStore, Initiator, JobKind, JobStatus, JobTimeouts, StoreError, TimeoutReason,
+    daemonless_pending_error, error_codes,
 };
 use libredev_provisionerd::{DaemonStatus, Tags};
 use pg_support::{PgContext, register, tags};
@@ -901,5 +903,656 @@ async fn postgres_terminal_payload_matches_the_projector_query() {
         other => panic!("expected workspace build failure payload, got {other:?}"),
     }
 
+    ctx.finish().await;
+}
+
+/// The daemon's successful template import projects preset declarations into
+/// `template_presets`/`template_preset_parameters`: single-default
+/// enforcement (first in name order wins), expiration parsing, pool pinning,
+/// stale-row replacement, sensitive parameter values, and cross-version
+/// isolation.
+#[tokio::test]
+async fn postgres_template_import_projects_presets() {
+    let Some(ctx) = PgContext::start("pgpresets").await else {
+        return;
+    };
+    let daemon = register(
+        &ctx.store,
+        ctx.organization_id,
+        "presetd",
+        tags(&[("scope", "organization")]),
+    )
+    .await;
+
+    let version_id = Uuid::now_v7();
+    let other_version_id = Uuid::now_v7();
+    let import_id = Uuid::now_v7();
+    let import_payload = pb::TemplateImportJob {
+        metadata: Some(pb::Metadata {
+            template_id: "tpl-1".into(),
+            template_version_id: version_id.to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    sqlx::query(
+        "INSERT INTO provisioner_jobs (
+             id, organization_id, initiator_id, initiator_kind, initiator_name,
+             job_type, provisioner, tags, input, template_source_archive, payload
+         ) VALUES ($1, $2, $3, 'human', 'alice', 'template_version_import',
+                   'terraform'::provisioner_type, '{}'::jsonb, '{}'::jsonb,
+                   'template-tar', $4)",
+    )
+    .bind(import_id)
+    .bind(ctx.organization_id)
+    .bind(ctx.initiator_id)
+    .bind(import_payload)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO template_versions
+             (id, template_id, organization_id, name, created_by, import_job_id)
+         VALUES ($1, $1, $2, 'v1', $3, $4)",
+    )
+    .bind(version_id)
+    .bind(ctx.organization_id)
+    .bind(ctx.initiator_id)
+    .bind(import_id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    // A sibling version with its own preset: the projection is keyed strictly
+    // by this job's version and must not touch anyone else's rows.
+    sqlx::query(
+        "INSERT INTO template_versions
+             (id, template_id, organization_id, name, created_by, import_job_id)
+         VALUES ($1, $1, $2, 'other', $3, $1)",
+    )
+    .bind(other_version_id)
+    .bind(ctx.organization_id)
+    .bind(ctx.initiator_id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO template_presets (id, template_version_id, name) VALUES ($1, $2, 'untouched')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(other_version_id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    // A stale row on the importing version: delete-then-insert must replace it.
+    sqlx::query(
+        "INSERT INTO template_presets (id, template_version_id, name) VALUES ($1, $2, 'stale')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(version_id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let claim = ctx.claim(&daemon, tags(&[("scope", "organization")]));
+    let acquired = ctx
+        .store
+        .claim_job(&claim)
+        .await
+        .unwrap()
+        .expect("the import job claims");
+    ctx.store
+        .complete_job(
+            &pb::CompletedJob {
+                job_id: acquired.job_id.clone(),
+                r#type: Some(pb::completed_job::Type::TemplateImport(
+                    pb::CompletedTemplateImport {
+                        plan: b"import-plan".to_vec(),
+                        presets: vec![
+                            pb::Preset {
+                                name: "dev".into(),
+                                parameters: vec![pb::VariableValue {
+                                    name: "image".into(),
+                                    value: "ubuntu:24.04".into(),
+                                    sensitive: false,
+                                }],
+                                description: "Two cores".into(),
+                                icon: "/i/dev.svg".into(),
+                                default: true,
+                                desired_instances: 2,
+                                prebuild_expiration_policy: "30m".into(),
+                                prebuild_scheduling: "@daily".into(),
+                            },
+                            pb::Preset {
+                                // Duplicate default; sorts after "dev", so the
+                                // projection demotes it instead of failing.
+                                name: "prod".into(),
+                                parameters: vec![pb::VariableValue {
+                                    name: "secret".into(),
+                                    value: "hunter2".into(),
+                                    sensitive: true,
+                                }],
+                                default: true,
+                                prebuild_expiration_policy: "never".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                )),
+            },
+            &daemon,
+        )
+        .await
+        .unwrap();
+
+    let rows: Vec<(String, String, bool, Option<i32>, i64, String)> = sqlx::query_as(
+        "SELECT name, description, is_default, desired_instances,
+                invalidate_after_ms, schedule_cron
+         FROM template_presets WHERE template_version_id = $1 ORDER BY name",
+    )
+    .bind(version_id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "dev".to_owned(),
+                "Two cores".to_owned(),
+                true,
+                Some(2),
+                1_800_000,
+                "@daily".to_owned()
+            ),
+            (
+                "prod".to_owned(),
+                String::new(),
+                false,
+                None,
+                0,
+                String::new()
+            ),
+        ],
+        "presets project with metadata, demoted duplicate default, parsed expiry"
+    );
+
+    let params: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT p.name, pp.name, pp.value
+         FROM template_presets p
+         JOIN template_preset_parameters pp ON pp.preset_id = p.id
+         WHERE p.template_version_id = $1 ORDER BY p.name, pp.name",
+    )
+    .bind(version_id)
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        params,
+        vec![
+            (
+                "dev".to_owned(),
+                "image".to_owned(),
+                "ubuntu:24.04".to_owned()
+            ),
+            ("prod".to_owned(), "secret".to_owned(), "hunter2".to_owned()),
+        ],
+        "parameter pins land beside their preset"
+    );
+
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM template_presets
+         WHERE template_version_id = $1 AND name = 'stale'",
+    )
+    .bind(version_id)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(stale, 0, "the stale row must be replaced");
+    let other: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM template_presets WHERE template_version_id = $1")
+            .bind(other_version_id)
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(other, vec!["untouched".to_owned()], "siblings stay intact");
+
+    ctx.finish().await;
+}
+
+/// A terminal payload carrying an unparsable expiration policy fails the
+/// projection inside the same transaction: nothing is projected and the job
+/// stays claimable-running rather than being terminalized with bad metadata.
+#[tokio::test]
+async fn postgres_preset_projection_rejects_invalid_expiration_atomically() {
+    let Some(ctx) = PgContext::start("pgpresetbad").await else {
+        return;
+    };
+    let daemon = register(
+        &ctx.store,
+        ctx.organization_id,
+        "badpresetd",
+        tags(&[("scope", "organization")]),
+    )
+    .await;
+    let version_id = Uuid::now_v7();
+    let import_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO provisioner_jobs (
+             id, organization_id, initiator_id, initiator_kind, initiator_name,
+             job_type, provisioner, tags, input, template_source_archive, payload
+         ) VALUES ($1, $2, $3, 'human', 'alice', 'template_version_import',
+                   'terraform'::provisioner_type, '{}'::jsonb, '{}'::jsonb,
+                   'template-tar', $4)",
+    )
+    .bind(import_id)
+    .bind(ctx.organization_id)
+    .bind(ctx.initiator_id)
+    .bind(pb::TemplateImportJob::default().encode_to_vec())
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO template_versions
+             (id, template_id, organization_id, name, created_by, import_job_id)
+         VALUES ($1, $1, $2, 'v1', $3, $4)",
+    )
+    .bind(version_id)
+    .bind(ctx.organization_id)
+    .bind(ctx.initiator_id)
+    .bind(import_id)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+
+    let claim = ctx.claim(&daemon, tags(&[("scope", "organization")]));
+    let acquired = ctx.store.claim_job(&claim).await.unwrap().expect("claims");
+    let error = ctx
+        .store
+        .complete_job(
+            &pb::CompletedJob {
+                job_id: acquired.job_id.clone(),
+                r#type: Some(pb::completed_job::Type::TemplateImport(
+                    pb::CompletedTemplateImport {
+                        presets: vec![pb::Preset {
+                            name: "bad".into(),
+                            prebuild_expiration_policy: "1w".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                )),
+            },
+            &daemon,
+        )
+        .await
+        .expect_err("an unparsable policy must reject the completion");
+    assert!(
+        error
+            .to_string()
+            .contains("invalid prebuild expiration policy"),
+        "unexpected error: {error}"
+    );
+    let projected: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM template_presets WHERE template_version_id = $1")
+            .bind(version_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(projected, 0, "the failed projection must roll back");
+    assert_eq!(
+        ctx.store.job(&acquired.job_id).await.unwrap().status,
+        JobStatus::Running,
+        "the job is not terminalized by a rejected projection"
+    );
+    ctx.finish().await;
+}
+
+fn timeouts(hung: i64, pending: i64, batch: i64) -> JobTimeouts {
+    JobTimeouts {
+        hung_after: TimeDelta::seconds(hung),
+        pending_after: TimeDelta::seconds(pending),
+        batch_limit: batch,
+    }
+}
+
+/// Move a queued job's created/updated clocks into the past: the detector
+/// takes `now` as a parameter, so tests age rows instead of sleeping.
+async fn age_queued_job(ctx: &PgContext, job_id: &str, age: TimeDelta) {
+    sqlx::query(
+        "UPDATE provisioner_jobs
+         SET created_at = now() - $2, updated_at = now() - $2
+         WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(job_id).expect("job id"))
+    .bind(age)
+    .execute(&ctx.pool)
+    .await
+    .expect("age job");
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_fails_online_but_hung_worker() {
+    let Some(ctx) = PgContext::start("pghung").await else {
+        return;
+    };
+    let d1 = register(&ctx.store, ctx.organization_id, "d1", Tags::new()).await;
+    let job_id = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, Tags::new()))
+        .await
+        .unwrap();
+    // 5s lease so the hung threshold passes while the daemon row is still
+    // online: exactly the gap the crash reaper cannot see.
+    let mut claim = ctx.claim(&d1, Tags::new());
+    claim.lease_ttl = TimeDelta::seconds(5);
+    ctx.store
+        .claim_job(&claim)
+        .await
+        .unwrap()
+        .expect("claims hung job");
+
+    let t = Utc::now();
+    // Well inside the hung window: the job keeps running.
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(t + TimeDelta::seconds(20), &timeouts(30, 0, 64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Past the window with no renewal: failed online-stuck.
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(t + TimeDelta::seconds(31), &timeouts(30, 0, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job_id, job_id);
+    assert_eq!(failures[0].reason, TimeoutReason::HungWorker);
+    assert_eq!(
+        failures[0].error,
+        "provisioner daemon d1 made no progress on this job for 30s; \
+         failing on hung-job timeout"
+    );
+    let job = ctx.store.job(&job_id).await.unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.terminal_error.as_deref(), Some(failures[0].error.as_str()));
+    // Terminal ERROR line in the job's log stream (projection source).
+    let errors: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provisioner_job_logs WHERE job_id = $1 AND level = 'error'",
+    )
+    .bind(Uuid::parse_str(&job_id).expect("job id"))
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(errors, 1, "terminal ERROR line written");
+    // FAIL, never requeue.
+    let d2 = register(&ctx.store, ctx.organization_id, "d2", Tags::new()).await;
+    assert!(
+        ctx.store
+            .claim_job(&ctx.claim(&d2, Tags::new()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_respects_live_leases() {
+    let Some(ctx) = PgContext::start("pglive").await else {
+        return;
+    };
+    let d1 = register(&ctx.store, ctx.organization_id, "d1", Tags::new()).await;
+    let job_id = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, Tags::new()))
+        .await
+        .unwrap();
+    ctx.store
+        .claim_job(&ctx.claim(&d1, Tags::new()))
+        .await
+        .unwrap()
+        .expect("claims live job");
+    // A lease renewal long in the future with an old progress stamp: the
+    // renewal clock would pass the threshold, but a live lease is live
+    // daemon progress and must never be terminalized.
+    sqlx::query(
+        "UPDATE provisioner_jobs
+         SET lease_expires_at = now() + interval '60 seconds',
+             lease_ttl_ms = 150000,
+             updated_at = now() - interval '90 seconds'
+         WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&job_id).expect("job id"))
+    .execute(&ctx.pool)
+    .await
+    .expect("age lease clock");
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(Utc::now(), &timeouts(30, 0, 64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Once that lease actually expires, the stale progress fires.
+    sqlx::query("UPDATE provisioner_jobs SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1")
+        .bind(Uuid::parse_str(&job_id).expect("job id"))
+        .execute(&ctx.pool)
+        .await
+        .expect("expire lease");
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(30, 0, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job_id, job_id);
+    assert_eq!(failures[0].reason, TimeoutReason::HungWorker);
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_fails_daemonless_pending_and_never_requeues() {
+    let Some(ctx) = PgContext::start("pgpending").await else {
+        return;
+    };
+    let job_id = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, Tags::new()))
+        .await
+        .unwrap();
+    // Young: still waiting even with nobody around.
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    age_queued_job(&ctx, &job_id, TimeDelta::seconds(61)).await;
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].reason, TimeoutReason::DaemonlessPending);
+    let job = ctx.store.job(&job_id).await.unwrap();
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        job.terminal_error.as_deref(),
+        Some(daemonless_pending_error())
+    );
+    // A daemon arriving afterwards cannot resurrect or re-run it.
+    let d1 = register(&ctx.store, ctx.organization_id, "d1", Tags::new()).await;
+    assert!(
+        ctx.store
+            .claim_job(&ctx.claim(&d1, Tags::new()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_keeps_queued_jobs_for_eligible_fleets() {
+    let Some(ctx) = PgContext::start("pgfleet").await else {
+        return;
+    };
+    // A tag-mismatched online daemon cannot claim the eu job, so it
+    // cannot rescue it either: the queue is daemonless.
+    register(
+        &ctx.store,
+        ctx.organization_id,
+        "wrong-tags",
+        tags(&[("region", "us")]),
+    )
+    .await;
+    let eu = tags(&[("region", "eu")]);
+    let doomed = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, eu.clone()))
+        .await
+        .unwrap();
+    age_queued_job(&ctx, &doomed, TimeDelta::seconds(61)).await;
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job_id, doomed);
+    // A covering daemon (tagset containment, right org and provisioner,
+    // seen inside the window): a busy fleet queues, it does not lose
+    // work — the job waits.
+    let worker = register(
+        &ctx.store,
+        ctx.organization_id,
+        "worker",
+        tags(&[("region", "eu"), ("arch", "arm")]),
+    )
+    .await;
+    let queued = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, eu))
+        .await
+        .unwrap();
+    age_queued_job(&ctx, &queued, TimeDelta::seconds(61)).await;
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Stale contact stops rescuing: the queue is daemonless again.
+    sqlx::query("UPDATE provisioners SET last_seen_at = now() - interval '300 seconds' WHERE id = $1")
+        .bind(Uuid::parse_str(&worker).expect("daemon id"))
+        .execute(&ctx.pool)
+        .await
+        .expect("stale daemon");
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job_id, queued);
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_batch_limit_bounds_each_pass() {
+    let Some(ctx) = PgContext::start("pgbatch").await else {
+        return;
+    };
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = ctx
+            .store
+            .enqueue_job(ctx.job(Initiator::Human, Tags::new()))
+            .await
+            .unwrap();
+        age_queued_job(&ctx, &id, TimeDelta::seconds(61)).await;
+        ids.push(id);
+    }
+    let first = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 2))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2, "bounded pass");
+    let second = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 2))
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 2))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let failed: Vec<String> = {
+        let mut all = ids.clone();
+        let mut done: Vec<String> = first
+            .iter()
+            .chain(second.iter())
+            .map(|f| f.job_id.clone())
+            .collect();
+        all.sort();
+        done.sort();
+        done.retain(|id| all.contains(id));
+        done
+    };
+    assert_eq!(failed.len(), 3, "every queued job eventually reaped");
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn postgres_timeout_detector_skips_when_a_replica_holds_election() {
+    let Some(ctx) = PgContext::start("pgelect").await else {
+        return;
+    };
+    let job_id = ctx
+        .store
+        .enqueue_job(ctx.job(Initiator::Human, Tags::new()))
+        .await
+        .unwrap();
+    age_queued_job(&ctx, &job_id, TimeDelta::seconds(61)).await;
+    // A peer replica's election transaction holds the detector's section:
+    // this replica must clean-skip without touching the queue.
+    let guard = coord::acquire(&ctx.pool, LockSection::Leader(JobTimeouts::ELECTION_JOB))
+        .await
+        .expect("election probe")
+        .expect("section is free");
+    assert!(
+        ctx.store
+            .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+            .await
+            .unwrap()
+            .is_empty(),
+        "the losing replica no-ops"
+    );
+    assert_eq!(
+        ctx.store.job(&job_id).await.unwrap().status,
+        JobStatus::Queued,
+        "the winning replica's queue is untouched"
+    );
+    drop(guard);
+    // Lock released with the peer transaction: the next pass works.
+    let failures = ctx
+        .store
+        .reap_timed_out_jobs(Utc::now(), &timeouts(0, 60, 64))
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job_id, job_id);
     ctx.finish().await;
 }

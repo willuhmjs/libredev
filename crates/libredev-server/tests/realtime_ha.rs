@@ -160,6 +160,7 @@ async fn health_report_carries_the_realtime_section() {
         &libredev_server::health::UnwiredMesh,
         "0.0.0-test",
         Some(&hub),
+        libredev_config::HealthConfig::default().check_threshold_database,
     )
     .await;
     let section = report

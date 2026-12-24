@@ -103,9 +103,14 @@ pub struct VaultSecret {
     pub owner_id: Option<Uuid>,
     pub workspace_id: Option<Uuid>,
     pub name: String,
+    pub description: String,
     pub scope: VaultScope,
+    pub env_name: String,
+    pub file_path: String,
+    pub enabled: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Vault metadata plus the decrypted value. Reachable only from the
@@ -133,11 +138,15 @@ impl fmt::Debug for VaultSecretValue {
 pub struct CreateVaultSecret {
     pub organization_id: Uuid,
     pub name: String,
+    pub description: String,
     pub scope: VaultScope,
     /// Required for [`VaultScope::Owner`]; the acting user's id.
     pub owner_id: Option<Uuid>,
     /// Required for [`VaultScope::Workspace`].
     pub workspace_id: Option<Uuid>,
+    pub env_name: String,
+    pub file_path: String,
+    pub enabled: bool,
     pub value: SecretText,
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -147,6 +156,10 @@ pub struct CreateVaultSecret {
 #[derive(Clone, Default)]
 pub struct UpdateVaultSecret {
     pub value: Option<SecretText>,
+    pub description: Option<String>,
+    pub env_name: Option<String>,
+    pub file_path: Option<String>,
+    pub enabled: Option<bool>,
     pub expires_at: Option<Option<DateTime<Utc>>>,
     pub owner_id: Option<Uuid>,
     pub workspace_id: Option<Uuid>,
@@ -157,6 +170,10 @@ impl fmt::Debug for UpdateVaultSecret {
         formatter
             .debug_struct("UpdateVaultSecret")
             .field("value", &self.value.as_ref().map(|_| "[redacted]"))
+            .field("description", &self.description)
+            .field("env_name", &self.env_name)
+            .field("file_path", &self.file_path)
+            .field("enabled", &self.enabled)
             .field("expires_at", &self.expires_at)
             .field("owner_id", &self.owner_id)
             .field("workspace_id", &self.workspace_id)
@@ -265,6 +282,11 @@ impl fmt::Debug for PutWorkspaceSecret {
 pub struct SecretAccess {
     pub actor_id: Uuid,
     pub organization_ids: BTreeSet<Uuid>,
+    /// Restrict every vault read/write to rows owned by `actor_id`. Agent
+    /// delivery uses the default organization view; self-service REST uses
+    /// this owner-only view so organization membership never grants edit
+    /// access to another member's secrets.
+    pub(crate) owner_only: bool,
 }
 
 impl SecretAccess {
@@ -274,7 +296,26 @@ impl SecretAccess {
         Self {
             actor_id,
             organization_ids,
+            owner_only: false,
         }
+    }
+
+    /// Access for self-service user-secret lifecycle operations. Only rows
+    /// owned by `actor_id` are visible, including to users who share an
+    /// organization with the owner.
+    #[must_use]
+    pub fn for_owner(actor_id: Uuid, organization_ids: BTreeSet<Uuid>) -> Self {
+        Self {
+            actor_id,
+            organization_ids,
+            owner_only: true,
+        }
+    }
+
+    /// Whether vault queries are restricted to the actor's own rows.
+    #[must_use]
+    pub(crate) const fn owner_only(&self) -> bool {
+        self.owner_only
     }
 
     /// Whether the actor may act in `organization_id`.
@@ -402,6 +443,8 @@ pub struct SecretsBudgets {
     pub vault_per_owner: i64,
     /// Max stored (encrypted) vault value bytes per organization+owner bucket.
     pub vault_total_stored_bytes: i64,
+    /// Max stored (encrypted) bytes across env-targeted vault rows per owner bucket.
+    pub vault_env_stored_bytes: i64,
     /// Max plaintext bytes for any single secret value.
     pub secret_value_bytes: i64,
     /// Max stored (encrypted) bytes across env-targeted rows per build.
@@ -415,6 +458,7 @@ impl Default for SecretsBudgets {
         Self {
             vault_per_owner: 50,
             vault_total_stored_bytes: 200 * 1024,
+            vault_env_stored_bytes: 24 * 1024,
             secret_value_bytes: 24 * 1024,
             build_env_stored_bytes: 24 * 1024,
             build_total_stored_bytes: 200 * 1024,

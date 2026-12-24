@@ -63,7 +63,16 @@ pub fn backfill_router() -> Router<AppState> {
         .route("/notifications", get(notifications::list_inbox))
         .route("/notifications/inbox", get(notifications::list_inbox))
         .route("/notifications/read", post(notifications::mark_read))
+        .merge(notifications::inbox_write_routes())
         .route("/insights/usage", get(insights::usage))
+        .route("/insights/daus", get(insights::daus))
+        .route("/insights/user-activity", get(insights::user_activity))
+        .route("/insights/user-latency", get(insights::user_latency))
+        .route("/insights/templates", get(insights::templates))
+        .route(
+            "/insights/user-status-counts",
+            get(insights::user_status_counts),
+        )
 }
 
 /// Resolve the deployment database, or answer the spec-17 `UNAVAILABLE`

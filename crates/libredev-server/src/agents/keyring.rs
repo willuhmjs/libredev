@@ -9,17 +9,25 @@
 //! `deletes_at` (a deleted sequence never verifies), and compares
 //! constant-time inside `crypto::token::verify_secret`.
 //!
-//! The ring is the injectable seam for [`AgentService`](crate::agents): the
-//! durable ring (resolved from `encryption_keys (feature='token_hash')`)
-//! lands with the spec-35 durable-auth cutover; until then
-//! [`EphemeralKeyRing::dev`] mints a process-lifetime key, matching the
-//! "ephemeral key, tokens die with the process" dev rule (spec 35 section
-//! 2.2).
+//! The ring is the injectable seam for [`AgentService`](crate::agents).
+//! Production assemblies use [`DurableAgentKeyRing`]: the durable ring
+//! resolved from `encryption_keys (feature='token_hash')`, carried on the
+//! SAME [`SharedTokenRing`](crate::authn::tokens::SharedTokenRing) handle
+//! the authn consumers and the rotation lane publish into, so a committed
+//! rotation/retirement adopts into agent minting, verification, and build
+//! projection with zero reconstruction (spec 35 section 6 P5).
+//! [`EphemeralKeyRing::dev`] remains the dev/test ring: one
+//! process-lifetime key, tokens die with the process (spec 35 section 2.2).
 
 use std::fmt;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use libredev_agent_token::{AgentToken, TokenError};
+use libredev_crypto::ring::{FEATURE_TOKEN_HASH, FIRST_SEQUENCE};
+
+use crate::authn::tokens::SharedTokenRing;
 
 /// Length of the big-endian keyring-sequence prefix in a stored hash.
 pub const SEQ_PREFIX_LEN: usize = 4;
@@ -235,6 +243,77 @@ impl KeyRing for EphemeralKeyRing {
     }
 }
 
+/// Durable agent-token ring: the live `token_hash` keyring over
+/// `encryption_keys`, read through the ONE [`SharedTokenRing`] handle the
+/// authn consumers share with the rotation lane. Agent credentials then
+/// carry exactly the API-key lifecycle (spec 35 section 3.2/6 P5): new
+/// hashes mint under the current signing sequence, hashes under
+/// grace-retained sequences keep verifying until `deletes_at`, and a
+/// retired (or material-cleared) sequence verifies false forever.
+///
+/// Unlike [`EphemeralKeyRing`] this holds no key material of its own —
+/// every read goes through the shared handle, so rotation apply and the
+/// ring-sync listener reach agent minting/verification on the same commit
+/// they reach API-key hashing (HA rule: replicas converge through the
+/// durable ring + epoch listener, never through process state).
+#[derive(Debug)]
+pub struct DurableAgentKeyRing {
+    shared: Arc<SharedTokenRing>,
+}
+
+impl DurableAgentKeyRing {
+    /// Wrap the deployment's live `token_hash` ring view (the handle
+    /// `boot::load_shared_token_ring` returns, the same one installed on
+    /// the auth service and the rotation service).
+    #[must_use]
+    pub fn new(shared: Arc<SharedTokenRing>) -> Self {
+        Self { shared }
+    }
+}
+
+impl KeyRing for DurableAgentKeyRing {
+    fn root_key(&self, seq: u32) -> Option<[u8; 32]> {
+        let ring = self.shared.snapshot();
+        let entry = ring.entry(FEATURE_TOKEN_HASH, seq)?;
+        // `is_live` covers both bounds the durable lane enforces:
+        // `deletes_at` reached (retired) and `starts_at` not yet reached.
+        if entry.is_live(SystemTime::now()) {
+            Some(*entry.secret())
+        } else {
+            None
+        }
+    }
+
+    fn active_seq(&self) -> u32 {
+        self.shared
+            .snapshot()
+            .active_entry(FEATURE_TOKEN_HASH, SystemTime::now())
+            .map_or(FIRST_SEQUENCE, |entry| entry.sequence())
+    }
+
+    fn live_seqs(&self) -> Vec<u32> {
+        let now = SystemTime::now();
+        let ring = self.shared.snapshot();
+        let mut live: Vec<u32> = ring
+            .sequences(FEATURE_TOKEN_HASH)
+            .into_iter()
+            .filter(|seq| {
+                ring.entry(FEATURE_TOKEN_HASH, *seq)
+                    .is_some_and(|entry| entry.is_live(now))
+            })
+            .collect();
+        live.sort_unstable_by(|left, right| right.cmp(left));
+        live
+    }
+
+    fn root_key_any(&self, seq: u32) -> Option<[u8; 32]> {
+        self.shared
+            .snapshot()
+            .entry(FEATURE_TOKEN_HASH, seq)
+            .map(|entry| *entry.secret())
+    }
+}
+
 fn random_key() -> [u8; 32] {
     let mut key = [0_u8; 32];
     getrandom::fill(&mut key).expect("operating-system entropy");
@@ -371,5 +450,127 @@ mod tests {
                 stored.len()
             );
         }
+    }
+
+    fn durable_entry(
+        seq: u32,
+        key: [u8; 32],
+        deletes_at: Option<std::time::SystemTime>,
+    ) -> libredev_crypto::ring::KeyEntry {
+        let entry = libredev_crypto::ring::KeyEntry::new(FEATURE_TOKEN_HASH, seq, key);
+        match deletes_at {
+            Some(deletes_at) => entry.with_deletes_at(deletes_at),
+            None => entry,
+        }
+    }
+
+    fn durable_shared(entries: Vec<libredev_crypto::ring::KeyEntry>) -> Arc<SharedTokenRing> {
+        SharedTokenRing::new(
+            libredev_crypto::ring::KeyRing::new(entries).expect("distinct sequences"),
+        )
+    }
+
+    fn hours_from_now(hours: i64) -> std::time::SystemTime {
+        let now = std::time::SystemTime::now();
+        if hours >= 0 {
+            now + std::time::Duration::from_secs(u64::try_from(hours).unwrap() * 3_600)
+        } else {
+            now - std::time::Duration::from_secs(u64::try_from(-hours).unwrap() * 3_600)
+        }
+    }
+
+    #[test]
+    fn durable_ring_mints_under_the_signing_sequence_and_verifies_grace_retained() {
+        let old_key = random_key();
+        let shared = durable_shared(vec![
+            durable_entry(1, old_key, Some(hours_from_now(1))),
+            durable_entry(2, random_key(), None),
+        ]);
+        let ring = DurableAgentKeyRing::new(shared);
+        assert_eq!(ring.active_seq(), 2, "the newest live sequence signs");
+        assert_eq!(ring.live_seqs(), vec![2, 1]);
+        // A credential minted while sequence 1 signed keeps verifying for
+        // the whole keep-old window: the lookup offers its candidate.
+        let minted_under_old = token();
+        let old_stored = {
+            let pre_rotation = DurableAgentKeyRing::new(durable_shared(vec![durable_entry(
+                1, old_key, None,
+            )]));
+            pre_rotation.hash(&minted_under_old).expect("hash at seq 1")
+        };
+        let lookups = ring.lookup_hashes(&minted_under_old).expect("lookup");
+        assert!(lookups.iter().any(|(_, hash)| *hash == old_stored));
+        assert!(ring.verify(&minted_under_old.as_str(), &old_stored).expect("verify grace seq"));
+        // New mints carry the signing sequence.
+        assert_eq!(split_stored(&ring.hash(&token()).expect("hash")).expect("split").0, 2);
+    }
+
+    #[test]
+    fn durable_ring_refuses_retired_sequences_and_root_key_any_serves_rehash() {
+        let old_key = random_key();
+        let shared = durable_shared(vec![
+            durable_entry(1, old_key, Some(hours_from_now(-1))),
+            durable_entry(2, random_key(), None),
+        ]);
+        let ring = DurableAgentKeyRing::new(shared);
+        assert_eq!(ring.live_seqs(), vec![2]);
+        let minted = token();
+        let retired_stored = ring
+            .hash_with_seq(&minted, 1)
+            .expect("re-hash under a retiring sequence resolves via root_key_any");
+        assert_eq!(split_stored(&retired_stored).expect("split").0, 1);
+        assert!(ring.root_key(1).is_none(), "the deadline blocks verification");
+        assert!(
+            !ring
+                .verify(&minted.as_str(), &retired_stored)
+                .expect("retired sequence answers false"),
+            "a retired sequence never verifies"
+        );
+        assert!(ring.root_key_any(1).is_some_and(|key| key == old_key));
+    }
+
+    #[test]
+    fn durable_ring_adopts_a_swapped_shared_ring_without_reconstruction() {
+        let pre = random_key();
+        let shared = durable_shared(vec![durable_entry(1, pre, None)]);
+        let ring = DurableAgentKeyRing::new(Arc::clone(&shared));
+        let minted = token();
+        let stored = ring.hash(&minted).expect("hash at seq 1");
+        // Rotation apply / ring-sync publishes a fully formed new ring.
+        shared.swap(
+            libredev_crypto::ring::KeyRing::new(vec![
+                durable_entry(1, pre, Some(hours_from_now(1))),
+                durable_entry(2, random_key(), None),
+            ])
+            .expect("distinct sequences"),
+        );
+        assert_eq!(ring.active_seq(), 2, "the same handle adopts the swap");
+        assert!(ring.verify(&minted.as_str(), &stored).expect("grace verify"));
+        // And when the schedule is pulled forward, verification stops
+        // without anyone reconstructing the adapter (restart/multi-replica
+        // convergence is the same read through the reloaded durable ring).
+        shared.swap(
+            libredev_crypto::ring::KeyRing::new(vec![
+                durable_entry(1, pre, Some(hours_from_now(-1))),
+                durable_entry(2, random_key(), None),
+            ])
+            .expect("distinct sequences"),
+        );
+        assert!(
+            !ring
+                .verify(&minted.as_str(), &stored)
+                .expect("retired verify is a false"),
+            "retirement reaches every holder of the shared handle"
+        );
+    }
+
+    #[test]
+    fn durable_ring_debug_never_carries_key_material() {
+        let key = [0xAB_u8; 32];
+        let ring = DurableAgentKeyRing::new(durable_shared(vec![durable_entry(1, key, None)]));
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let shown = format!("{ring:?}");
+        assert!(!shown.contains(&hex), "Debug output leaked the sequence key");
+        assert!(!format!("{:?}", ring.live_seqs()).is_empty());
     }
 }

@@ -62,6 +62,30 @@ pub enum Purpose {
     OauthToken,
     /// Agent token hash pepper material.
     AgentTokenHashPepper,
+    /// Web Push VAPID private key material.
+    WebpushVapid,
+    /// Per-user Git SSH private key material.
+    GitSshPrivateKey,
+    /// Organization-scoped AI-provider API key material.
+    AiProviderCredential,
+    /// Self-service personal AI-provider API key material.
+    UserAiProviderCredential,
+    /// Coder Agents run lease fencing token.
+    CoderAgentLeaseToken,
+    /// Coder Agents encrypted chat attachment content.
+    CoderAgentAttachment,
+    /// Coder Agents outbound MCP static-header credential.
+    CoderAgentMcpCredential,
+    /// Coder Agents outbound OAuth PKCE verifier.
+    CoderAgentPkceVerifier,
+    /// Coder Agents outbound OAuth access token.
+    CoderAgentOAuthAccessToken,
+    /// Coder Agents outbound OAuth refresh token.
+    CoderAgentOAuthRefreshToken,
+    /// `encryption_keys` keyring rows for the `token_hash` feature (spec 35
+    /// section 2.4): the row AAD binds table, `feature/sequence` row id, and
+    /// key version, so a wrapped row cannot migrate between sequences.
+    TokenHashKey,
 }
 
 impl Purpose {
@@ -73,6 +97,17 @@ impl Purpose {
             Self::WorkspaceSecret => "workspace_secret",
             Self::OauthToken => "oauth_token",
             Self::AgentTokenHashPepper => "agent_token_hash_pepper",
+            Self::WebpushVapid => "webpush_vapid",
+            Self::GitSshPrivateKey => "git_ssh_private_key",
+            Self::AiProviderCredential => "ai_provider_credential",
+            Self::UserAiProviderCredential => "user_ai_provider_credential",
+            Self::CoderAgentLeaseToken => "coder_agent_lease_token",
+            Self::CoderAgentAttachment => "coder_agent_attachment",
+            Self::CoderAgentMcpCredential => "coder_agent_mcp_credential",
+            Self::CoderAgentPkceVerifier => "coder_agent_pkce_verifier",
+            Self::CoderAgentOAuthAccessToken => "coder_agent_oauth_access_token",
+            Self::CoderAgentOAuthRefreshToken => "coder_agent_oauth_refresh_token",
+            Self::TokenHashKey => "token_hash_key",
         }
     }
 }

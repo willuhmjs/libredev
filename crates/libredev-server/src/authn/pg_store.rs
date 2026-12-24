@@ -52,7 +52,7 @@ use crate::authn::{
         Amr, AuthMethod, AuthStore, NewToken, Role, StoreError, TokenKind, TokenRecord, UserRecord,
         UserStatus,
     },
-    tokens::TokenHasher,
+    tokens::{SharedTokenRing, TokenHasher},
 };
 
 /// Advisory-lock namespace for first-user setup (spec 35 section 5.1:
@@ -68,7 +68,7 @@ const INSERT_USER_SQL: &str = "INSERT INTO users (id, username, email, hashed_pa
  VALUES ($1, $2, $3, $4, 'active') RETURNING created_at";
 
 const SELECT_USER_COLUMNS: &str = "SELECT users.id, users.username, users.email, users.hashed_password, \
-        users.status::text AS status, users.created_at, \
+        users.login_type, users.status::text AS status, users.created_at, \
         otp.hashed_secret AS pending_otp, otp.expires_at AS pending_otp_expires \
    FROM users \
    LEFT JOIN LATERAL ( \
@@ -79,16 +79,16 @@ const SELECT_USER_COLUMNS: &str = "SELECT users.id, users.username, users.email,
    ) otp ON TRUE";
 
 const INSERT_TOKEN_SQL: &str = "INSERT INTO api_keys (
-   token_id, kind, user_id, hashed_secret, name, scopes,
+   token_id, kind, user_id, hashed_secret, name, scopes, allowed_resources,
    created_at, updated_at, last_used_at, expires_at, absolute_expires_at, auth_method, amr,
    csrf_token, pending_mfa
  ) VALUES (
-   $1, $2::api_key_kind, $3, $4, $5, $6,
-   $7, $7, $7, $8, $9, $10, $11, $12, $13
+   $1, $2::api_key_kind, $3, $4, $5, $6, $7,
+   $8, $8, $8, $9, $10, $11, $12, $13, $14
  )";
 
 const SELECT_TOKEN_COLUMNS: &str = "SELECT token_id, kind::text AS kind, user_id, hashed_secret,
-   name, scopes,
+   name, scopes, allowed_resources,
    created_at, last_used_at, host(last_used_ip) AS last_used_ip, expires_at,
    absolute_expires_at, auth_method, amr, revoked_at, csrf_token, pending_mfa,
    (extract(epoch from (expires_at - created_at)))::bigint AS lifetime_secs
@@ -132,8 +132,44 @@ const INSERT_ONE_TIME_KEY_SQL: &str =
     "INSERT INTO one_time_keys (hashed_secret, reason, ip_address, expires_at, user_id)
  VALUES ($1, $2, $3::inet, $4, $5)";
 
-const UPDATE_USER_PASSWORD_SQL: &str =
-    "UPDATE users SET hashed_password = $2, updated_at = $3 WHERE id = $1 RETURNING id";
+const UPDATE_USER_PASSWORD_SQL: &str = "UPDATE users SET hashed_password = $2, updated_at = $3 \
+     WHERE id = $1 AND NOT is_service_account RETURNING id";
+
+/// Account-activity write behind [`AuthStore::mark_user_seen`]. `GREATEST`
+/// keeps `last_seen_at` a monotonic high-water mark: clock skew between
+/// replicas can never rewind observed activity, which is the dormancy
+/// sweeper's cutoff source. Soft-deleted rows stay untouched.
+const MARK_USER_SEEN_SQL: &str = "UPDATE users SET last_seen_at = GREATEST(last_seen_at, $2), \
+     updated_at = now() WHERE id = $1 AND deleted_at IS NULL RETURNING id";
+
+/// Sign-in reactivation: the dormant→active flip and the activity refresh
+/// are one write, so a reactivated account never looks stale to the
+/// dormancy sweeper between the two statements. Non-dormant rows keep
+/// their status and only refresh the timestamp.
+const REACTIVATE_USER_SQL: &str = "UPDATE users \
+     SET status = CASE WHEN status = 'dormant' THEN 'active'::user_status ELSE status END, \
+         last_seen_at = GREATEST(last_seen_at, now()), updated_at = now() \
+   WHERE id = $1 AND deleted_at IS NULL RETURNING id";
+
+/// Expired-credential purge behind
+/// [`crate::audit::retention::ExpiredKeyPurger`]. Mirrors the audit
+/// retention deletes: a bounded, deterministic id set first, never an
+/// unbounded `DELETE ... WHERE expires_at < ...`. The `revoked_at IS NULL`
+/// predicate both keeps the revoke audit trail (soft-revoked rows are the
+/// forensic record and stay in place, unusable) and matches the partial
+/// `api_keys_expiry_sweep` index so the scan stays index-driven.
+const DELETE_EXPIRED_KEYS_SQL: &str = "
+    WITH expired AS (
+        SELECT token_id
+        FROM api_keys
+        WHERE revoked_at IS NULL AND expires_at < $1
+        ORDER BY expires_at ASC, token_id ASC
+        LIMIT $2
+    )
+    DELETE FROM api_keys AS target
+    USING expired
+    WHERE target.token_id = expired.token_id
+    RETURNING target.token_id";
 
 const SEED_KEYRING_SQL: &str = "INSERT INTO encryption_keys (feature, sequence, secret, starts_at)
  VALUES ($1, $2, $3, $4) ON CONFLICT (feature, sequence) DO NOTHING";
@@ -150,6 +186,41 @@ fn last_used_from_row(
     created_at: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     (last_used_at > created_at).then_some(last_used_at)
+}
+
+/// Splits a canonical `scopes` list into the plain scope names (the
+/// `scopes text[]` column) and the `resource:<uuid>` allow-list ids (the
+/// 0028 `allowed_resources uuid[]` column). Malformed `resource:` entries
+/// drop out of both sides; the handler validation that produces them is the
+/// only place a bad id could have entered.
+fn split_scopes(scopes: &[String]) -> (Vec<String>, Vec<Uuid>) {
+    let mut plain = Vec::new();
+    let mut allowed = Vec::new();
+    for scope in scopes {
+        if scope.starts_with(crate::authn::store::RESOURCE_ALLOW_PREFIX) {
+            if let Some(id) = crate::authn::store::resource_scope_id(scope) {
+                if !allowed.contains(&id) {
+                    allowed.push(id);
+                }
+            }
+        } else if !plain.contains(scope) {
+            plain.push(scope.clone());
+        }
+    }
+    (plain, allowed)
+}
+
+/// Inverse of [`split_scopes`]: re-joins the two durable columns back into
+/// the record's canonical `scopes` list (plain names first, then the
+/// allow-list entries in stored order).
+fn merge_scopes(plain: Vec<String>, allowed: Vec<Uuid>) -> Vec<String> {
+    let mut scopes = plain;
+    scopes.extend(
+        allowed
+            .into_iter()
+            .map(crate::authn::store::resource_scope_entry),
+    );
+    scopes
 }
 
 fn kind_to_text(kind: TokenKind) -> &'static str {
@@ -179,6 +250,7 @@ fn auth_method_to_text(method: AuthMethod) -> &'static str {
         AuthMethod::Oidc => "oidc",
         AuthMethod::Passkey => "passkey",
         AuthMethod::Token => "token",
+        AuthMethod::None => "none",
     }
 }
 
@@ -188,6 +260,7 @@ fn auth_method_from_text(text: &str) -> Result<AuthMethod, StoreError> {
         "oidc" => Ok(AuthMethod::Oidc),
         "passkey" => Ok(AuthMethod::Passkey),
         "token" => Ok(AuthMethod::Token),
+        "none" => Ok(AuthMethod::None),
         other => Err(StoreError::Internal(format!(
             "unknown auth_method {other:?}"
         ))),
@@ -385,6 +458,10 @@ impl PgAuthStore {
     /// Wrap a migrated pool and the runtime `token_hash` ring. The store
     /// rehashes only within `ring`'s view, so rotating the ring is a matter
     /// of loading rows again and rebuilding (spec 35 section 3.3).
+    ///
+    /// Durable assemblies that must adopt rotation/retirement without a
+    /// restart build through [`Self::new_shared`] on the deployment's
+    /// [`SharedTokenRing`] instead.
     #[must_use]
     pub fn new(pool: PgPool, ring: Arc<KeyRing>) -> Self {
         let hasher = TokenHasher::with_ring((*ring).clone());
@@ -396,9 +473,26 @@ impl PgAuthStore {
         }
     }
 
-    /// Feed verification outcomes to `observer` (boot wires this to
-    /// `RotationMetrics::observe`; see the rotation lane HANDOFFS item 5).
-    #[allow(dead_code)] // boot wires it in the lib; the include-shim target does not
+    /// Live-ring construction (spec 35 section 6 P5, the boot/pg_store
+    /// handoff from `reports/token-key-rotation-security.md`): verification
+    /// and the sliding re-hash read through `shared` on every operation, so
+    /// a ring swap by the rotation apply path or the epoch listener changes
+    /// this store's behavior without reconstruction. The `ring` field keeps
+    /// the construction-time snapshot as the `Debug` projection only.
+    #[must_use]
+    pub fn new_shared(pool: PgPool, shared: Arc<SharedTokenRing>) -> Self {
+        let hasher = TokenHasher::with_shared_ring(Arc::clone(&shared));
+        Self {
+            pool,
+            ring: shared.snapshot(),
+            hasher,
+            rehash_observer: None,
+        }
+    }
+
+    /// Feed verification outcomes to `observer` (boot wires this — through
+    /// [`MeteredAuthStore::with_rehash_observer`](crate::authn::rotation::MeteredAuthStore::with_rehash_observer)
+    /// — to `RotationMetrics::observe`; spec 35 section 3.3).
     #[must_use]
     pub fn with_rehash_observer(
         mut self,
@@ -462,10 +556,19 @@ impl PgAuthStore {
     /// `secret` was cleared by rotation retire are skipped: a missing entry
     /// verifies false, matching the `deletes_at` rule (section 3.2).
     ///
+    /// **Legacy-format load.** This reader decodes the plain-base64url row
+    /// format only. Once a rotation has written `env1.` envelope rows the
+    /// load REFUSES them (fail closed — it cannot unlock them); durable
+    /// assemblies must then load through the rotation lane's dual-format
+    /// loader ([`crate::authn::rotation::load_into_shared`], the boot path
+    /// `boot::load_shared_token_ring` uses) and construct through
+    /// [`Self::new_shared`] (spec 35 sections 2.4 + 6 P5,
+    /// `reports/token-rotation-boot-compatibility.md`).
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError::Internal`] on a database failure or a
-    /// malformed stored secret.
+    /// malformed stored secret (including envelope rows).
     pub async fn load_token_hash_ring(pool: &PgPool) -> Result<KeyRing, StoreError> {
         let rows = sqlx::query(SELECT_KEYRING_SQL)
             .bind(FEATURE_TOKEN_HASH)
@@ -477,8 +580,12 @@ impl PgAuthStore {
             let Some(secret): Option<String> = row.try_get("secret").map_err(internal)? else {
                 continue;
             };
-            let decoded = URL_SAFE_NO_PAD.decode(secret).map_err(|error| {
-                internal(format!("encryption_keys secret is not base64url: {error}"))
+            let decoded = URL_SAFE_NO_PAD.decode(&secret).map_err(|error| {
+                internal(format!(
+                    "encryption_keys secret has an unknown format ({error}); \
+                     envelope-wrapped `env1.` rows require the rotation-lane \
+                     loader (crate::authn::rotation::load_into_shared)"
+                ))
             })?;
             let key: [u8; 32] = decoded
                 .try_into()
@@ -502,6 +609,14 @@ impl PgAuthStore {
     /// Durable assembly convenience: seed, load, construct (spec 35
     /// sections 4.5 and 5.3 - the refusal flag and config live in the P4
     /// wiring handoff, not here).
+    ///
+    /// Legacy-format path: the load is [`Self::load_token_hash_ring`], so
+    /// this constructor refuses a database whose rows a rotation has
+    /// envelope-wrapped, and the resulting store carries a frozen ring
+    /// snapshot. Server boot no longer uses it — it seeds through
+    /// [`Self::seed_token_hash_ring`] and assembles the live-ring shape
+    /// (`boot::load_shared_token_ring` + [`Self::new_shared`], spec 35
+    /// section 6 P5).
     ///
     /// # Errors
     ///
@@ -693,8 +808,41 @@ impl PgAuthStore {
         Ok(None)
     }
 
+    /// Bounded hard-delete of API keys whose `expires_at` passed at or
+    /// before `cutoff`, run on the caller's transaction so the HA election
+    /// lock and the delete commit together. Expired-credential grace is the
+    /// caller's `cutoff` arithmetic (see
+    /// [`crate::audit::retention::ExpiredKeyPurger`]); this statement only
+    /// enforces the bound and the revoked-row exclusion. Returns the number
+    /// of rows deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Internal`] for a non-positive batch limit or a
+    /// database failure.
+    pub async fn purge_expired_keys_tx(
+        conn: &mut sqlx::PgConnection,
+        cutoff: DateTime<Utc>,
+        batch_limit: i64,
+    ) -> Result<u64, StoreError> {
+        if batch_limit <= 0 {
+            return Err(StoreError::Internal(
+                "expired key purge batch limit must be positive".to_owned(),
+            ));
+        }
+        let deleted = sqlx::query(DELETE_EXPIRED_KEYS_SQL)
+            .bind(cutoff)
+            .bind(batch_limit)
+            .execute(&mut *conn)
+            .await
+            .map_err(internal)?
+            .rows_affected();
+        Ok(deleted)
+    }
+
     fn user_from_row(row: &sqlx::postgres::PgRow) -> Result<UserRecord, StoreError> {
         let hashed: Option<Vec<u8>> = row.try_get("hashed_password").map_err(internal)?;
+        let login_type: String = row.try_get("login_type").map_err(internal)?;
         let hashed_password = match hashed {
             Some(bytes) => String::from_utf8(bytes).map_err(internal)?,
             None => String::new(),
@@ -704,9 +852,14 @@ impl PgAuthStore {
             email: row.try_get("email").map_err(internal)?,
             username: row.try_get("username").map_err(internal)?,
             hashed_password,
-            // 0001 has no login_type column on users; password is the only
-            // family the store itself can establish. Divergence D4.
-            login_type: AuthMethod::Password,
+            login_type: match login_type.as_str() {
+                "password" => AuthMethod::Password,
+                "oidc" => AuthMethod::Oidc,
+                "none" => AuthMethod::None,
+                // Unknown and application/token identities must never become
+                // password-login principals through a storage fallback.
+                _ => AuthMethod::Token,
+            },
             // roles/role_assignments are RBAC-scope and outside spec 35;
             // reads cannot reconstruct the create-time role. Divergence D4.
             role: Role::Member,
@@ -878,15 +1031,50 @@ impl AuthStore for PgAuthStore {
         row.as_ref().map(Self::user_from_row).transpose()
     }
 
-    async fn reactivate_user(&self, user_id: Uuid) -> Result<(), StoreError> {
-        let changed = sqlx::query(
-            "UPDATE users SET status = 'active', updated_at = now() WHERE id = $1 AND status = 'dormant' RETURNING id",
-        )
-        .bind(user_id)
+    async fn find_user_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserRecord>, StoreError> {
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "{SELECT_USER_COLUMNS} WHERE deleted_at IS NULL AND username = $1"
+        )))
+        .bind(username.trim())
         .fetch_optional(&self.pool)
         .await
         .map_err(internal)?;
+        row.as_ref().map(Self::user_from_row).transpose()
+    }
+
+    async fn reactivate_user(&self, user_id: Uuid) -> Result<(), StoreError> {
+        // Status flip plus the `last_seen_at` refresh in one statement:
+        // sign-in is real activity, and the reactivated account must not
+        // look stale to the dormancy sweeper between separate writes.
+        let changed = sqlx::query(REACTIVATE_USER_SQL)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?;
         if changed.is_none() && !self.user_exists(user_id).await? {
+            return Err(StoreError::Internal("user not found".to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn mark_user_seen(
+        &self,
+        user_id: Uuid,
+        seen_at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let changed = sqlx::query(MARK_USER_SEEN_SQL)
+            .bind(user_id)
+            .bind(seen_at)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?;
+        if changed.is_none() {
+            // Match the in-memory store's fail-closed contract; the
+            // sweeper and middleware only ever mark principals that
+            // authenticated, so a miss here means a deleted/unknown row.
             return Err(StoreError::Internal("user not found".to_owned()));
         }
         Ok(())
@@ -915,6 +1103,15 @@ impl AuthStore for PgAuthStore {
         hashed_otp: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        if self
+            .find_user_by_id(user_id)
+            .await?
+            .is_some_and(|user| user.login_type == AuthMethod::None)
+        {
+            return Err(StoreError::Internal(
+                "service accounts cannot use password reset".to_owned(),
+            ));
+        }
         sqlx::query(
             "UPDATE one_time_keys SET used_at = now() \
              WHERE user_id = $1 AND used_at IS NULL AND reason = 'password_reset'",
@@ -949,6 +1146,13 @@ impl AuthStore for PgAuthStore {
         hashed_password: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
+        if self
+            .find_user_by_id(user_id)
+            .await?
+            .is_some_and(|user| user.login_type == AuthMethod::None)
+        {
+            return Ok(false);
+        }
         let mut tx = self.pool.begin().await.map_err(internal)?;
         let claimed = sqlx::query(CONSUME_PASSCODE_SQL)
             .bind(expected_hashed_otp)
@@ -998,13 +1202,18 @@ impl AuthStore for PgAuthStore {
         let absolute_expires_at = row
             .absolute_lifetime_secs
             .map(|seconds| created_at + chrono::Duration::seconds(seconds));
+        // The record's canonical `scopes` carry `resource:<uuid>` allow-list
+        // entries; the durable home is the `allowed_resources uuid[]` column
+        // (0028), so the write splits them out and the reads rejoin them.
+        let (plain_scopes, allowed_resources) = split_scopes(&row.scopes);
         sqlx::query(INSERT_TOKEN_SQL)
             .bind(id)
             .bind(kind_to_text(row.kind))
             .bind(row.user_id)
             .bind(stored)
             .bind(&row.name)
-            .bind(&row.scopes)
+            .bind(&plain_scopes)
+            .bind(&allowed_resources)
             .bind(created_at)
             .bind(expires_at)
             .bind(absolute_expires_at)
@@ -1063,7 +1272,10 @@ impl AuthStore for PgAuthStore {
             user_id: row.try_get("user_id").map_err(internal)?,
             kind: kind_from_text(row.try_get("kind").map_err(internal)?)?,
             hashed_secret,
-            scopes: row.try_get("scopes").map_err(internal)?,
+            scopes: merge_scopes(
+                row.try_get("scopes").map_err(internal)?,
+                row.try_get("allowed_resources").map_err(internal)?,
+            ),
             name: row.try_get("name").map_err(internal)?,
             created_at,
             lifetime_secs: row.try_get("lifetime_secs").map_err(internal)?,
@@ -1132,7 +1344,53 @@ impl AuthStore for PgAuthStore {
                 user_id: row.try_get("user_id").map_err(internal)?,
                 kind: kind_from_text(row.try_get("kind").map_err(internal)?)?,
                 hashed_secret: encode_text(&stored).map_err(internal)?,
-                scopes: row.try_get("scopes").map_err(internal)?,
+                scopes: merge_scopes(
+                    row.try_get("scopes").map_err(internal)?,
+                    row.try_get("allowed_resources").map_err(internal)?,
+                ),
+                name: row.try_get("name").map_err(internal)?,
+                created_at,
+                lifetime_secs: row.try_get("lifetime_secs").map_err(internal)?,
+                last_used_at: last_used_from_row(last_used_at, created_at),
+                last_used_ip: row.try_get("last_used_ip").map_err(internal)?,
+                expires_at: row.try_get("expires_at").map_err(internal)?,
+                absolute_expires_at: row.try_get("absolute_expires_at").map_err(internal)?,
+                auth_method: auth_method_from_text(row.try_get("auth_method").map_err(internal)?)?,
+                amr: Amr(u8::try_from(amr_raw).map_err(internal)?),
+                revoked_at: row.try_get("revoked_at").map_err(internal)?,
+                csrf_token: row.try_get("csrf_token").map_err(internal)?,
+                pending_mfa: row.try_get("pending_mfa").map_err(internal)?,
+            });
+        }
+        Ok(tokens)
+    }
+
+    /// Fleet `include_all` listing. The row bound keeps the response and the
+    /// per-row authorization filter bounded; newest-first order makes the
+    /// truncation drop the oldest rows (callers wanting a stale tail can
+    /// filter per user through `list_tokens_for_user`).
+    async fn list_all_tokens(&self) -> Result<Vec<TokenRecord>, StoreError> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "{SELECT_TOKEN_COLUMNS} ORDER BY created_at DESC, token_id DESC LIMIT 1000"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut tokens = Vec::with_capacity(rows.len());
+        for row in rows {
+            let stored: Vec<u8> = row.try_get("hashed_secret").map_err(internal)?;
+            let created_at: DateTime<Utc> = row.try_get("created_at").map_err(internal)?;
+            let last_used_at: DateTime<Utc> = row.try_get("last_used_at").map_err(internal)?;
+            let amr_raw: i16 = row.try_get("amr").map_err(internal)?;
+            tokens.push(TokenRecord {
+                id: row.try_get("token_id").map_err(internal)?,
+                user_id: row.try_get("user_id").map_err(internal)?,
+                kind: kind_from_text(row.try_get("kind").map_err(internal)?)?,
+                hashed_secret: encode_text(&stored).map_err(internal)?,
+                scopes: merge_scopes(
+                    row.try_get("scopes").map_err(internal)?,
+                    row.try_get("allowed_resources").map_err(internal)?,
+                ),
                 name: row.try_get("name").map_err(internal)?,
                 created_at,
                 lifetime_secs: row.try_get("lifetime_secs").map_err(internal)?,
@@ -1195,6 +1453,31 @@ mod tests {
     }
 
     #[test]
+    fn mark_user_seen_and_reactivate_sql_stay_monotonic_and_delete_safe() {
+        // The dormancy cutoff reads last_seen_at, so a lagging replica's
+        // write can only advance it (GREATEST), and soft-deleted rows must
+        // never be touched by either write.
+        assert!(MARK_USER_SEEN_SQL.contains("last_seen_at = GREATEST(last_seen_at, $2)"));
+        assert!(MARK_USER_SEEN_SQL.contains("deleted_at IS NULL"));
+        assert!(REACTIVATE_USER_SQL.contains(
+            "status = CASE WHEN status = 'dormant' THEN 'active'::user_status ELSE status END"
+        ));
+        assert!(REACTIVATE_USER_SQL.contains("last_seen_at = GREATEST(last_seen_at, now())"));
+        assert!(REACTIVATE_USER_SQL.contains("deleted_at IS NULL"));
+    }
+
+    #[test]
+    fn expired_key_delete_sql_is_bounded_index_shaped_and_skips_revoked() {
+        // Bounded id-set delete (never an unbounded DELETE), the partial
+        // `api_keys_expiry_sweep` predicate, and the revoke audit trail
+        // surviving the sweep are all pinned here.
+        assert!(DELETE_EXPIRED_KEYS_SQL.contains("WHERE revoked_at IS NULL AND expires_at < $1"));
+        assert!(DELETE_EXPIRED_KEYS_SQL.contains("ORDER BY expires_at ASC, token_id ASC"));
+        assert!(DELETE_EXPIRED_KEYS_SQL.contains("LIMIT $2"));
+        assert!(DELETE_EXPIRED_KEYS_SQL.contains("DELETE FROM api_keys AS target"));
+    }
+
+    #[test]
     fn touch_sql_placeholders_match_bind_positions() {
         let (sql, params) = touch_plan("tok", Some(at(1_000)), None, Some(at(2_000)));
         // last_used_at, ip (possibly NULL), expires, id bind in order; every
@@ -1232,11 +1515,15 @@ mod tests {
     #[test]
     fn token_sql_casts_enum_and_decodes_lifetime() {
         assert!(INSERT_TOKEN_SQL.contains("$2::api_key_kind"));
+        // The 0028 allow-list column is part of the insert/read pair: a
+        // minted token's restriction must survive the round trip.
+        assert!(INSERT_TOKEN_SQL.contains("allowed_resources"));
+        assert!(SELECT_TOKEN_COLUMNS.contains("allowed_resources"));
         // `list_tokens_for_user` hydrates `TokenRecord.id` from the row.
         assert!(SELECT_TOKEN_COLUMNS.contains("SELECT token_id,"));
         // Fresh rows stamp last_used_at = created_at (the sentinel); reads
         // map equality back to None.
-        assert!(INSERT_TOKEN_SQL.contains("$7, $7, $7"));
+        assert!(INSERT_TOKEN_SQL.contains("$8, $8, $8"));
         assert!(SELECT_TOKEN_COLUMNS.contains("::bigint AS lifetime_secs"));
         assert!(SELECT_TOKEN_COLUMNS.contains("host(last_used_ip)"));
     }
@@ -1263,6 +1550,7 @@ mod tests {
             AuthMethod::Oidc,
             AuthMethod::Passkey,
             AuthMethod::Token,
+            AuthMethod::None,
         ] {
             assert_eq!(
                 auth_method_from_text(auth_method_to_text(method)).expect("roundtrip"),

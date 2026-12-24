@@ -55,3 +55,57 @@
 .toast-item {
 	animation: toast-in var(--ld-duration-base) var(--ld-ease-out);
 }
+
+@keyframes ld-skeleton-shimmer {
+	from {
+		transform: translateX(-100%);
+	}
+	to {
+		transform: translateX(100%);
+	}
+}
+
+@keyframes ld-fade-in {
+	from {
+		opacity: 0;
+		transform: translateY(4px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.ld-skeleton {
+	position: relative;
+	overflow: hidden;
+}
+
+.ld-skeleton::after {
+	position: absolute;
+	inset: 0;
+	content: '';
+	background: linear-gradient(
+		90deg,
+		transparent,
+		light-dark(rgb(255 255 255 / 0.72), rgb(255 255 255 / 0.09)),
+		transparent
+	);
+	animation: ld-skeleton-shimmer 1.6s var(--ld-ease-in-out) infinite;
+}
+
+.ld-fade-in {
+	animation: ld-fade-in var(--ld-duration-base) var(--ld-ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ld-skeleton::after,
+	.ld-fade-in,
+	.toast-item {
+		animation: none;
+	}
+
+	.ld-skeleton::after {
+		display: none;
+	}
+}

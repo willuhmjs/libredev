@@ -1,16 +1,28 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
+	import { resolve } from '$app/paths';
 	import { page } from '$app/stores';
+	import { createQuery } from '@tanstack/svelte-query';
+	import { authorizationCheckQueryOptions } from '$lib/api/queries/auth';
 	import { groupsQueryOptions, quotasQueryOptions } from '$lib/api/queries/directories';
+	import type { User } from '$lib/api/types.gen';
 	import Button from '$lib/components/ui/button.svelte';
 	import Card from '$lib/components/ui/card.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
 	import Table from '$lib/components/ui/table.svelte';
+	import { useOrganizationContext } from '$lib/organization-context.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
-	import { formatDurationMs } from '$lib/status';
 
-	const orgId = $derived($page.data.me?.organization_ids[0]);
+	// Organization-aware lookups: the persisted switcher selection (and any
+	// `?organization=` deep link) replaces the old `organization_ids[0]`.
+	const context = useOrganizationContext($page.data.me as User | null | undefined);
+	const orgId = $derived(context.organizationId);
 	const groups = reactiveQuery(() => groupsQueryOptions(orgId));
 	const quotas = reactiveQuery(() => quotasQueryOptions(orgId));
+	const createPermission = createQuery(() =>
+		authorizationCheckQueryOptions({ action: 'create', resource: 'group' })
+	);
+	const createDisabled = $derived(createPermission.data?.allowed === false);
 	const groupItems = $derived(groups.data ?? []);
 	const quotaItems = $derived(quotas.data ?? []);
 
@@ -22,9 +34,17 @@
 <div class="mb-6 flex items-center justify-between gap-4">
 	<div>
 		<h1 class="text-content text-lg font-semibold">Groups</h1>
-		<p class="text-content-muted text-sm">Directory groups and their workspace quotas.</p>
+		<p class="text-content-muted text-sm">
+			Directory groups and their workspace quotas in
+			<strong class="text-content font-medium">{context.label || 'your organization'}</strong>.
+		</p>
 	</div>
-	<Button variant="secondary" disabled title="Group management lands with the org API">
+	<Button
+		variant="secondary"
+		disabled={createDisabled}
+		title={createDisabled ? 'Your role does not allow creating groups.' : undefined}
+		onclick={() => void goto(resolve('/(app)/groups/new'))}
+	>
 		Create group
 	</Button>
 </div>
@@ -49,7 +69,7 @@
 					<tr>
 						<th class={thClass}>Group</th>
 						<th class={thClass}>Members</th>
-						<th class={thClass}>Quota allowance</th>
+						<th class={thClass}>Credit allowance/day</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -57,7 +77,11 @@
 						<tr>
 							<td class={`${tdClass} font-medium`}>{group.display_name || group.name}</td>
 							<td class={tdClass}>{group.members_count}</td>
-							<td class={tdClass}>{formatDurationMs(group.quota_allowance_ms) ?? 'None'}</td>
+							<td class={tdClass}>
+								{group.quota_allowance_credits === null
+									? 'Not configured'
+									: `${group.quota_allowance_credits} credits/day`}
+							</td>
 						</tr>
 					{/each}
 				</tbody>
@@ -67,7 +91,9 @@
 
 	<Card class="h-fit p-5">
 		<h2 class="text-content text-sm font-semibold">Quota policies</h2>
-		<p class="text-content-muted mt-1 text-xs">Consumed / allowance uptime per policy owner.</p>
+		<p class="text-content-muted mt-1 text-xs">
+			Latest-build consumed / allowance in generic credits/day.
+		</p>
 		<div class="mt-3">
 			<QueryState
 				pending={Boolean(orgId) && quotas.isPending}
@@ -86,8 +112,7 @@
 								Owner {policy.owner_id}
 							</dt>
 							<dd class="font-code text-content text-xs">
-								{formatDurationMs(policy.consumed_ms) ?? '0 seconds'} /
-								{formatDurationMs(policy.allowance_ms) ?? '0 seconds'}
+								{policy.consumed_credits} / {policy.allowance_credits} credits/day
 							</dd>
 						</div>
 					{/each}

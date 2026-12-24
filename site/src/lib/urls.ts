@@ -80,61 +80,196 @@ export const NOTIFICATIONS_HREF: `/${string}` = '/notifications';
 export interface AppLinkOptions {
 	/** Deployment wildcard hostname; enables subdomain app URLs. */
 	wildcardHostname?: string;
-	/** Mint a one-time session key on click for an allowed external handler. */
+	/**
+	 * Mint a click-time token for the link. The dashboard supplies a
+	 * per-app closure backed by `POST /api/v1/apps/host-token`, which
+	 * re-checks sharing and the workspace `connect` gate before signing;
+	 * it is used for an allowed external handler's `$SESSION_TOKEN`.
+	 */
 	mintToken?: () => Promise<string>;
-	/** Deployment URL that must match the handler's `url` query parameter. */
+	/**
+	 * URL the handler must name in its `url` query parameter (the app's
+	 * own resolved target); a handler pointing elsewhere never receives
+	 * the minted token.
+	 */
 	deploymentUrl?: string;
 	/** Custom-protocol handler origins and paths eligible for token substitution. */
 	tokenHandlerAllowlist?: readonly string[];
 }
 
-function handlerKey(rawUrl: string): string | null {
+const SESSION_TOKEN_PLACEHOLDER = '$SESSION_TOKEN';
+
+interface HandlerKey {
+	origin: string;
+	path: string;
+}
+
+function hasControlCharacter(value: string): boolean {
+	for (const character of value) {
+		const code = character.charCodeAt(0);
+		if (code <= 0x1f || code === 0x7f) return true;
+	}
+	return false;
+}
+
+function hasUserinfo(rawUrl: string): boolean {
+	const schemeEnd = rawUrl.indexOf('://');
+	if (schemeEnd === -1) return false;
+	const authority = rawUrl.slice(schemeEnd + 3).split(/[/?#]/, 1)[0];
+	return authority.includes('@') || authority.includes('%');
+}
+
+function parseUrl(rawUrl: string): URL | null {
+	if (hasControlCharacter(rawUrl)) return null;
 	try {
-		const url = new URL(rawUrl);
-		return `${url.protocol}//${url.host}${url.pathname}`;
+		return new URL(rawUrl);
 	} catch {
 		return null;
 	}
 }
 
-function sameUrl(left: string, right: string): boolean {
-	try {
-		return new URL(left).href === new URL(right).href;
-	} catch {
-		return left === right;
+function isAscii(value: string): boolean {
+	for (const character of value) {
+		if (character.charCodeAt(0) > 0x7f) return false;
 	}
+	return true;
+}
+
+function originKey(url: URL): string {
+	return `${url.protocol}//${url.host}`.toLowerCase();
+}
+
+function handlerKey(rawUrl: string): HandlerKey | null {
+	const url = parseUrl(rawUrl);
+	if (
+		!url ||
+		!url.host ||
+		!isAscii(url.hostname) ||
+		hasUserinfo(rawUrl) ||
+		url.username ||
+		url.password ||
+		url.pathname.includes('%')
+	) {
+		return null;
+	}
+	return {
+		origin: originKey(url),
+		path: url.pathname === '/' ? '' : url.pathname,
+	};
+}
+
+function candidateKey(rawUrl: string): HandlerKey | null {
+	const url = parseUrl(rawUrl);
+	if (
+		!url ||
+		url.protocol === 'http:' ||
+		url.protocol === 'https:' ||
+		!url.hostname ||
+		!isAscii(url.hostname) ||
+		hasUserinfo(rawUrl) ||
+		url.search ||
+		url.hash ||
+		rawUrl.includes('?') ||
+		rawUrl.includes('#')
+	) {
+		return null;
+	}
+	return handlerKey(rawUrl);
+}
+
+function deploymentOrigin(rawUrl: string): string | null {
+	const url = parseUrl(rawUrl);
+	if (
+		!url ||
+		(url.protocol !== 'http:' && url.protocol !== 'https:') ||
+		!url.host ||
+		!isAscii(url.hostname) ||
+		hasUserinfo(rawUrl) ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash ||
+		(url.pathname !== '/' && url.pathname !== '')
+	) {
+		return null;
+	}
+	return originKey(url);
+}
+
+function hasUnsafeQueryEncoding(rawUrl: string): boolean {
+	const queryStart = rawUrl.indexOf('?');
+	if (queryStart === -1 || rawUrl.includes('#')) return true;
+	const query = rawUrl.slice(queryStart + 1);
+	for (let index = 0; index < query.length; index += 1) {
+		if (query[index] !== '%') continue;
+		if (!/^[0-9a-fA-F]{2}$/.test(query.slice(index + 1, index + 3))) return true;
+		if (query.slice(index, index + 3).toLowerCase() === '%25') return true;
+		index += 2;
+	}
+	return query.split('&').some((entry) => entry.split('=', 1)[0].includes('%'));
+}
+
+function handlerMatches(candidate: string, rawUrl: string): boolean {
+	const allowed = candidateKey(candidate);
+	const actual = handlerKey(rawUrl);
+	if (!allowed || !actual || allowed.origin !== actual.origin) return false;
+	// An origin-only entry covers every path on that exact custom origin;
+	// a path entry must match exactly (query parameters are handled separately).
+	return allowed.path === '' || allowed.path === actual.path;
 }
 
 async function externalAppHref(rawUrl: string, options: AppLinkOptions): Promise<string> {
-	if (!rawUrl.includes('$SESSION_TOKEN') || !options.mintToken) return rawUrl;
+	if (!rawUrl.includes(SESSION_TOKEN_PLACEHOLDER) || !options.mintToken) return rawUrl;
+	if (rawUrl.split(SESSION_TOKEN_PLACEHOLDER).length !== 2) return rawUrl;
 
-	let url: URL;
-	try {
-		url = new URL(rawUrl);
-	} catch {
+	const url = parseUrl(rawUrl);
+	if (
+		!url ||
+		url.protocol === 'http:' ||
+		url.protocol === 'https:' ||
+		!url.host ||
+		!isAscii(url.hostname) ||
+		hasUserinfo(rawUrl) ||
+		url.username ||
+		url.password ||
+		url.hash ||
+		hasUnsafeQueryEncoding(rawUrl)
+	) {
 		return rawUrl;
 	}
-	if (url.protocol === 'http:' || url.protocol === 'https:') return rawUrl;
 
-	const key = handlerKey(rawUrl);
-	const allowed = (options.tokenHandlerAllowlist ?? []).some(
-		(candidate) => handlerKey(candidate) === key
+	const tokens = url.searchParams.getAll('token');
+	const targets = url.searchParams.getAll('url');
+	const rawEntries = rawUrl.slice(rawUrl.indexOf('?') + 1).split('&');
+	if (
+		tokens.length !== 1 ||
+		tokens[0] !== SESSION_TOKEN_PLACEHOLDER ||
+		targets.length !== 1 ||
+		!rawEntries.includes(`token=${SESSION_TOKEN_PLACEHOLDER}`)
+	) {
+		return rawUrl;
+	}
+	const target = targets[0];
+	const expectedOrigin = options.deploymentUrl ? deploymentOrigin(options.deploymentUrl) : null;
+	const actualOrigin = target.includes('%') ? null : deploymentOrigin(target);
+	if (!expectedOrigin || actualOrigin !== expectedOrigin) return rawUrl;
+
+	const allowed = (options.tokenHandlerAllowlist ?? []).some((candidate) =>
+		handlerMatches(candidate, rawUrl)
 	);
-	if (!key || !allowed || !options.deploymentUrl) return rawUrl;
-	const target = url.searchParams.get('url');
-	if (!target || !sameUrl(target, options.deploymentUrl)) return rawUrl;
+	if (!allowed) return rawUrl;
 
-	return rawUrl.replaceAll('$SESSION_TOKEN', await options.mintToken());
+	return rawUrl.replace(SESSION_TOKEN_PLACEHOLDER, await options.mintToken());
 }
 
 /** Build an app link using the spec 09 command, wildcard, and path rules. */
 export async function getAppHref(
 	app: App,
-	workspace: Pick<Workspace, 'name' | 'owner_name'>,
+	workspace: Pick<Workspace, 'name' | 'owner'>,
 	agent: string,
 	options: AppLinkOptions = {}
 ): Promise<string> {
-	const ref: WorkspaceRef = { owner: workspace.owner_name, workspace: workspace.name, agent };
+	const ref: WorkspaceRef = { owner: workspace.owner.username, workspace: workspace.name, agent };
 
 	if (app.command) {
 		return terminalHref(ref, { app: app.slug });
@@ -144,7 +279,10 @@ export async function getAppHref(
 		return externalAppHref(app.url, options);
 	}
 
-	if (app.subdomain && options.wildcardHostname) {
+	if (app.subdomain) {
+		if (!options.wildcardHostname) {
+			throw new Error('Subdomain apps require a deployment wildcard hostname');
+		}
 		if (!app.subdomain_name) {
 			throw new Error('Subdomain app is missing the server-precomputed subdomain_name');
 		}
@@ -155,4 +293,57 @@ export async function getAppHref(
 		throw new Error('numeric path-port app slugs require a subdomain URL');
 	}
 	return appsHref(ref, app.slug);
+}
+
+export type AppOpenMode = 'tab' | 'window' | 'embed';
+
+/** How the dashboard opens an app link: same-tab navigation, a new browser
+ * window, or the slim-window embed route. Command apps always open in the
+ * terminal route and external apps always leave the dashboard, regardless
+ * of the declared `open_in` (spec 09 link rules).
+ *
+ * The parameter is structural (not the generated `App` union) and its
+ * nullable fields are widened to optional to match the snapshot's optional
+ * `command`/`url`: unknown `open_in` values from newer builds must degrade
+ * rather than miscompile. */
+export function appOpenMode(app: {
+	command?: string | null;
+	external: boolean;
+	url?: string | null;
+	open_in: string;
+}): AppOpenMode {
+	if (app.command) return 'tab';
+	if (app.external && app.url) return 'window';
+	switch (app.open_in) {
+		case 'tab':
+			return 'tab';
+		case 'window':
+			return 'window';
+		default:
+			// `slim_window` (the default) and unknown values stay embedded.
+			return 'embed';
+	}
+}
+
+/** The slim-window embed route that hosts the app's iframe (spec 12
+ * "/proxy not a route": the SPA route only embeds; the server serves). */
+export function appEmbedHref(
+	app: Pick<App, 'slug'>,
+	workspace: Pick<Workspace, 'name' | 'owner'>,
+	agent: string
+): `/${string}` {
+	return appsHref({ owner: workspace.owner.username, workspace: workspace.name, agent }, app.slug);
+}
+
+/**
+ * The API-origin authorization hop for a proxy-served app URL (spec 09
+ * "Reaching apps"). Navigating a click through this URL mints a single-use,
+ * host-bound sign-in token server-side; the wildcard proxy consumes
+ * `?libredev_token=` itself, sets the grant cookie, and redirects clean.
+ * `redirectUri` must be an absolute URL inside the deployment's wildcard
+ * zone (or the exact path-identity host when path apps are enabled).
+ */
+export function appAuthRedirectHref(host: string, redirectUri: string): string {
+	const search = new URLSearchParams({ host, redirect_uri: redirectUri, mode: 'query' });
+	return `/api/v1/apps/auth-redirect?${search.toString()}`;
 }

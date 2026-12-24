@@ -22,11 +22,13 @@ fn config() -> ProptestConfig {
     config
 }
 
-static PURPOSES: [Purpose; 4] = [
+static PURPOSES: [Purpose; 6] = [
     Purpose::VaultSecret,
     Purpose::WorkspaceSecret,
     Purpose::OauthToken,
     Purpose::AgentTokenHashPepper,
+    Purpose::AiProviderCredential,
+    Purpose::UserAiProviderCredential,
 ];
 
 /// (table name, row id, purpose): the full AAD domain the row binding

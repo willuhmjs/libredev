@@ -18,7 +18,7 @@ use libredev_crypto::ring::{self, FEATURE_TOKEN_HASH, FIRST_SEQUENCE, KeyEntry, 
 pub const TOKEN_PREFIX: &str = "ldv_";
 pub const ID_LEN: usize = 12;
 pub const SECRET_LEN: usize = 43;
-pub const TOKEN_TYPES: [&str; 6] = ["at", "pat", "ot", "ag", "pr", "dl"];
+pub const TOKEN_TYPES: [&str; 7] = ["at", "pat", "ot", "ag", "pr", "dl", "px"];
 
 const SECRET_BYTES: usize = 32;
 
@@ -144,10 +144,80 @@ fn decode_secret(secret: &str) -> Result<[u8; SECRET_BYTES], TokenError> {
 }
 
 /// Canonical peppered-HMAC hasher over the `token_hash` keyring
-/// (spec 35 section 3). Stateless apart from the ring snapshot.
+/// (spec 35 section 3). Stateless apart from the ring handle.
+///
+/// The handle is a [`SharedTokenRing`], so the hashers cloned from one
+/// service (authn store, OAuth2 minter, provisioner verifier, …) all observe
+/// the SAME live view: a rotation or retirement that swaps the ring through
+/// [`SharedTokenRing::swap`] changes every clone's behavior without
+/// reconstructing any consumer (spec 35 sections 3.2/3.3/6 P5 live-ring
+/// rule). Constructions that are handed a plain `KeyRing` snapshot start a
+/// fresh shared ring nobody publishes to, which behaves exactly like the
+/// old immutable `Arc<KeyRing>` field.
 #[derive(Debug, Clone)]
 pub struct TokenHasher {
-    ring: Arc<KeyRing>,
+    ring: Arc<SharedTokenRing>,
+}
+
+/// One mutable `token_hash` ring view shared by every clone of every
+/// consumer built on it. Readers take the short read lock only long enough
+/// to clone the inner `Arc<KeyRing>`, so hashing never holds a lock across
+/// work; writers (rotation apply, the `ring_sync` listener) swap in a fully
+/// formed ring, never mutate in place.
+#[derive(Debug)]
+pub struct SharedTokenRing {
+    current: std::sync::RwLock<Arc<KeyRing>>,
+}
+
+impl Default for SharedTokenRing {
+    fn default() -> Self {
+        Self {
+            current: std::sync::RwLock::new(Arc::new(KeyRing::default())),
+        }
+    }
+}
+
+impl SharedTokenRing {
+    /// Start a shared view over `ring`.
+    #[must_use]
+    pub fn new(ring: KeyRing) -> Arc<Self> {
+        Arc::new(Self {
+            current: std::sync::RwLock::new(Arc::new(ring)),
+        })
+    }
+
+    /// Current ring snapshot (cheap `Arc` clone).
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<KeyRing> {
+        self.read()
+    }
+
+    /// Replace the live ring and return the previous snapshot. Every
+    /// `TokenHasher` clone sharing this handle adopts from this call on.
+    pub fn swap(&self, ring: KeyRing) -> Arc<KeyRing> {
+        let mut guard = match self.current.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::replace(&mut *guard, Arc::new(ring))
+    }
+
+    /// Replace the live ring with an already-shared snapshot.
+    pub fn adopt(&self, ring: Arc<KeyRing>) -> Arc<KeyRing> {
+        let mut guard = match self.current.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::replace(&mut *guard, ring)
+    }
+
+    fn read(&self) -> Arc<KeyRing> {
+        let guard = match self.current.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        Arc::clone(&guard)
+    }
 }
 
 impl Default for TokenHasher {
@@ -186,12 +256,40 @@ impl TokenHasher {
         Self::with_ring(ring::first_boot_ring(root_key, SystemTime::now()))
     }
 
-    /// Full ring view, including rotation history, loaded by the store.
+    /// Full ring view, including rotation history, loaded by the store. The
+    /// ring becomes a private shared view: clones of this hasher share it,
+    /// but nothing outside adopts updates. Durable assemblies that must
+    /// adopt rotation without a restart hand the same [`SharedTokenRing`]
+    /// handle to every consumer through [`Self::with_shared_ring`].
     #[must_use]
     pub fn with_ring(ring: KeyRing) -> Self {
         Self {
-            ring: Arc::new(ring),
+            ring: SharedTokenRing::new(ring),
         }
+    }
+
+    /// Live-ring construction: the hasher reads through `ring` on every
+    /// operation, so a later [`SharedTokenRing::swap`] (rotation apply or
+    /// the epoch listener) reaches this hasher and every clone of it —
+    /// rotation and retirement adopt without reconstructing the consumer
+    /// (spec 35 section 6 P5 live-ring rule).
+    #[must_use]
+    pub fn with_shared_ring(ring: Arc<SharedTokenRing>) -> Self {
+        Self { ring }
+    }
+
+    /// The shared handle behind this hasher, for assemblies that publish
+    /// rotation/retirement updates into it.
+    #[must_use]
+    pub fn shared_ring(&self) -> Arc<SharedTokenRing> {
+        Arc::clone(&self.ring)
+    }
+
+    /// Current ring snapshot (cheap `Arc` clone), for store paths that
+    /// mirror hasher decisions outside the hash/verify helpers.
+    #[must_use]
+    pub fn ring_snapshot(&self) -> Arc<KeyRing> {
+        self.ring.snapshot()
     }
 
     /// Cheap deterministic hasher for tests. Test-only: never select this in
@@ -205,6 +303,7 @@ impl TokenHasher {
     #[must_use]
     pub fn active_sequence(&self) -> Option<u32> {
         self.ring
+            .snapshot()
             .active_entry(FEATURE_TOKEN_HASH, SystemTime::now())
             .map(KeyEntry::sequence)
     }
@@ -218,13 +317,13 @@ impl TokenHasher {
     /// [`TokenError::Hash`] when the ring has no active sequence or the MAC
     /// fails.
     pub fn hash_secret_bytes(&self, secret: &str) -> Result<Vec<u8>, TokenError> {
-        self.ring
-            .hash(
-                FEATURE_TOKEN_HASH,
-                &decode_secret(secret)?,
-                SystemTime::now(),
-            )
-            .map_err(|error| TokenError::Hash(error.to_string()))
+        let ring = self.ring.snapshot();
+        ring.hash(
+            FEATURE_TOKEN_HASH,
+            &decode_secret(secret)?,
+            SystemTime::now(),
+        )
+        .map_err(|error| TokenError::Hash(error.to_string()))
     }
 
     /// Text-column form `v1:<seq-hex>:<base64url hmac>` (spec 35 section
@@ -255,6 +354,7 @@ impl TokenHasher {
             return false;
         };
         self.ring
+            .snapshot()
             .verify(FEATURE_TOKEN_HASH, &secret, stored_hash, SystemTime::now())
             .unwrap_or(false)
     }
@@ -270,6 +370,7 @@ impl TokenHasher {
         let stored = ring::decode_text(stored_hash).ok()?;
         let rehashed = self
             .ring
+            .snapshot()
             .rehash_if_stale(FEATURE_TOKEN_HASH, &secret, &stored, SystemTime::now())
             .ok()??;
         ring::encode_text(&rehashed).ok()
@@ -450,5 +551,72 @@ mod tests {
         let stored = TokenHasher::new().hash_secret(SECRET).expect("hash");
         assert!(!TokenHasher::new().verify(SECRET, &stored));
         assert!(!TokenHasher::test_default().verify(SECRET, &stored));
+    }
+
+    #[test]
+    fn shared_ring_swaps_reach_every_clone_without_reconstruction() {
+        // One live handle, two independently cloned hashers (the minter and
+        // verifier roles of the live-ring contract): a swap must change the
+        // signing sequence of BOTH, and a retirement must make the retired
+        // sequence refuse verification in BOTH, with no hasher rebuilt.
+        let key_one: [u8; 32] = [0xA1; 32];
+        let key_two: [u8; 32] = [0xB2; 32];
+        let shared = SharedTokenRing::new(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one)]).expect("entry"),
+        );
+        let minter = TokenHasher::with_shared_ring(Arc::clone(&shared));
+        let verifier = minter.clone();
+        assert_eq!(minter.active_sequence(), Some(1));
+
+        let stored = minter.hash_secret(SECRET).expect("hash under sequence 1");
+        assert!(stored.starts_with("v1:00000001:"));
+
+        let mut rotated = KeyRing::new([
+            KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one),
+            KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two),
+        ])
+        .expect("rotated ring");
+        shared.swap(rotated);
+        assert_eq!(minter.active_sequence(), Some(2));
+        assert_eq!(verifier.active_sequence(), Some(2));
+        // Old row still verifies (retiring window) and slides upward.
+        assert!(verifier.verify(SECRET, &stored));
+        assert!(
+            minter
+                .rehash_if_stale(SECRET, &stored)
+                .expect("stale slides")
+                .starts_with("v1:00000002:")
+        );
+
+        // Retirement: drop sequence 1's entry from the live view; both
+        // clones refuse the old hash without any reconstruction.
+        let retired = KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two)]).expect("ring");
+        shared.swap(retired);
+        assert!(
+            !verifier.verify(SECRET, &stored),
+            "clone adopted the retirement"
+        );
+        assert!(!minter.verify(SECRET, &stored), "minter adopted too");
+    }
+
+    #[test]
+    fn snapshot_constructed_hashers_stay_frozen_when_their_ring_is_swapped_by_others() {
+        // with_ring starts a PRIVATE shared view: a clone sees the same
+        // object, but there is no external handle to swap, matching the
+        // historical immutable-snapshot behavior of boot code paths until
+        // the boot lane adopts SharedTokenRing wiring.
+        let hasher = TokenHasher::with_ring(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, [0xA1; 32])]).expect("entry"),
+        );
+        let stored = hasher.hash_secret(SECRET).expect("hash");
+        let same_view = hasher.clone();
+        same_view
+            .shared_ring()
+            .swap(KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 9, [0xB2; 32])]).expect("ring"));
+        // The clone shared the handle, so the swap is visible to the
+        // original as well: sequence 1 is gone and verification fails
+        // closed. This asserts clones and the handle are ONE view.
+        assert_eq!(hasher.active_sequence(), Some(9));
+        assert!(!hasher.verify(SECRET, &stored));
     }
 }

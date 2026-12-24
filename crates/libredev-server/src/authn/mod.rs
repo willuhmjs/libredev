@@ -1,11 +1,14 @@
 //! Authentication credentials, browser sessions, and HTTP mounts.
 
 pub mod cookies;
+pub(crate) mod account_credentials;
 mod handlers;
 pub mod middleware;
 pub mod passwords;
 pub mod pg_store;
 pub mod rotation;
+#[cfg(test)]
+mod scope_contract;
 pub mod service;
 pub mod store;
 pub mod tokens;
@@ -13,6 +16,7 @@ pub mod tokens;
 pub use handlers::auth_router;
 pub use middleware::{AuthContext, CredentialTransport, require_session};
 pub use service::AuthService;
+pub(crate) use store::MINTABLE_SCOPES;
 pub use store::{AuthStore, InMemoryAuthStore, StoreHandle};
 
 use async_trait::async_trait;

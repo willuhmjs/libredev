@@ -23,8 +23,9 @@ use super::model::{
 /// row from this projection cannot even attempt decryption
 /// (spec 18 section 1.6). Exposed so projection tests can execute the exact
 /// column list the store uses.
-pub const VAULT_METADATA_PROJECTION: &str =
-    "id, organization_id, owner_id, workspace_id, name, scope, expires_at, created_at";
+pub const VAULT_METADATA_PROJECTION: &str = "id, organization_id, owner_id, workspace_id, name, \
+    description, scope, env_name, file_path, enabled, expires_at, created_at, \
+    COALESCE(updated_at, created_at) AS updated_at";
 
 /// The complete metadata column list for `workspace_secrets`. Excludes
 /// `value` and the 0013 `key_version` mirror; `cleared` reports only whether
@@ -37,10 +38,22 @@ pub const WORKSPACE_METADATA_PROJECTION: &str = "id, workspace_id, workspace_bui
 /// stay private to their owner; workspace- and organization-scope rows are
 /// shared with organization members.
 const VAULT_VISIBILITY: &str = "organization_id = ANY($1::uuid[]) AND deleted_at IS NULL AND (scope <> 'owner' OR owner_id = $2)";
+/// Self-service lifecycle queries never expose shared rows to other members.
+const VAULT_OWNER_VISIBILITY: &str = "organization_id = ANY($1::uuid[]) AND deleted_at IS NULL \
+    AND owner_id = $2 AND scope = 'owner'";
+
+fn vault_visibility(access: &SecretAccess) -> &'static str {
+    if access.owner_only() {
+        VAULT_OWNER_VISIBILITY
+    } else {
+        VAULT_VISIBILITY
+    }
+}
 
 /// Count and stored-byte total for one owner bucket, encrypted bytes included.
 const VAULT_BUDGET_SQL: &str = "SELECT count(*)::bigint AS secret_count, \
-    COALESCE(SUM(octet_length(encrypted_value)), 0)::bigint AS stored_bytes \
+    COALESCE(SUM(octet_length(encrypted_value)), 0)::bigint AS stored_bytes, \
+    COALESCE(SUM(octet_length(encrypted_value)) FILTER (WHERE env_name <> ''), 0)::bigint AS env_bytes \
     FROM vault_secrets \
     WHERE organization_id = $1 AND deleted_at IS NULL AND owner_id IS NOT DISTINCT FROM $2";
 
@@ -48,6 +61,7 @@ const VAULT_BUDGET_SQL: &str = "SELECT count(*)::bigint AS secret_count, \
 pub(crate) struct VaultBudget {
     pub secret_count: i64,
     pub stored_bytes: i64,
+    pub env_bytes: i64,
 }
 
 pub(crate) async fn vault_budget(
@@ -70,6 +84,7 @@ pub(crate) async fn vault_budget(
     Ok(VaultBudget {
         secret_count: row.try_get("secret_count")?,
         stored_bytes: row.try_get("stored_bytes")?,
+        env_bytes: row.try_get("env_bytes")?,
     })
 }
 
@@ -84,25 +99,29 @@ pub(crate) async fn insert_vault(
     key_version: i32,
     blob: &[u8],
 ) -> Result<DateTime<Utc>, SecretsError> {
-    // vault_secrets_enabled_target (0004) rejects enabled rows without an
-    // injection target. The API does not carry targets yet, so rows land
-    // with the codebase-wide default: env target is the secret name.
     // key_version is the spec 18 item 12 mirror column (0013) of the version
-    // encoded at the front of the blob.
+    // encoded at the front of the blob. Targets and enabled state are part of
+    // the same write so the enabled-target CHECK always sees the final row.
     let row = sqlx::query(
-        "INSERT INTO vault_secrets (id, organization_id, owner_id, workspace_id, name, scope, \
-            encrypted_value, key_version, expires_at, env_name, file_path, enabled) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $5, '', true) RETURNING created_at",
+        "INSERT INTO vault_secrets (id, organization_id, owner_id, workspace_id, name, \
+            description, scope, encrypted_value, key_version, expires_at, env_name, file_path, \
+            enabled) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         RETURNING created_at, COALESCE(updated_at, created_at) AS updated_at",
     )
     .bind(id)
     .bind(input.organization_id)
     .bind(input.owner_id)
     .bind(input.workspace_id)
     .bind(&input.name)
+    .bind(&input.description)
     .bind(input.scope.as_str())
     .bind(blob)
     .bind(key_version)
     .bind(input.expires_at)
+    .bind(&input.env_name)
+    .bind(&input.file_path)
+    .bind(input.enabled)
     .fetch_one(conn)
     .await?;
     Ok(row.try_get("created_at")?)
@@ -118,9 +137,14 @@ fn map_vault_row(row: &sqlx::postgres::PgRow) -> Result<VaultSecret, SecretsErro
         owner_id: row.try_get("owner_id")?,
         workspace_id: row.try_get("workspace_id")?,
         name: row.try_get("name")?,
+        description: row.try_get("description")?,
         scope,
+        env_name: row.try_get("env_name")?,
+        file_path: row.try_get("file_path")?,
+        enabled: row.try_get("enabled")?,
         expires_at: row.try_get("expires_at")?,
         created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
 
@@ -132,7 +156,8 @@ pub(crate) async fn select_vault_metadata(
 ) -> Result<VaultSecret, SecretsError> {
     let sql = format!(
         "SELECT {VAULT_METADATA_PROJECTION} FROM vault_secrets \
-         WHERE {VAULT_VISIBILITY} AND organization_id = $3 AND name = $4"
+         WHERE {} AND organization_id = $3 AND name = $4",
+        vault_visibility(access),
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(access.organization_list())
@@ -152,7 +177,8 @@ pub(crate) async fn list_vault_metadata(
 ) -> Result<Vec<VaultSecret>, SecretsError> {
     let sql = format!(
         "SELECT {VAULT_METADATA_PROJECTION} FROM vault_secrets \
-         WHERE {VAULT_VISIBILITY} AND organization_id = $3 ORDER BY created_at, name"
+         WHERE {} AND organization_id = $3 ORDER BY created_at, name",
+        vault_visibility(access),
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(access.organization_list())
@@ -178,7 +204,8 @@ pub(crate) async fn select_vault_with_blob(
 ) -> Result<VaultCipherRow, SecretsError> {
     let sql = format!(
         "SELECT {VAULT_METADATA_PROJECTION}, key_version, encrypted_value FROM vault_secrets \
-         WHERE {VAULT_VISIBILITY} AND organization_id = $3 AND name = $4"
+         WHERE {} AND organization_id = $3 AND name = $4",
+        vault_visibility(access),
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(access.organization_list())
@@ -210,6 +237,10 @@ pub(crate) async fn update_vault(
     expires_at: Option<DateTime<Utc>>,
     owner_id: Option<Uuid>,
     workspace_id: Option<Uuid>,
+    description: Option<&str>,
+    env_name: Option<&str>,
+    file_path: Option<&str>,
+    enabled: Option<bool>,
 ) -> Result<(), SecretsError> {
     // A fresh blob always arrives with its mirror version; metadata-only
     // patches leave both the blob and the key_version column untouched.
@@ -220,8 +251,13 @@ pub(crate) async fn update_vault(
             expires_at = CASE WHEN $6::boolean THEN NULL ELSE COALESCE($7, expires_at) END, \
             owner_id = COALESCE($8, owner_id), \
             workspace_id = COALESCE($9, workspace_id), \
+            description = COALESCE($11, description), \
+            env_name = COALESCE($12, env_name), \
+            file_path = COALESCE($13, file_path), \
+            enabled = COALESCE($14, enabled), \
             updated_at = now() \
-         WHERE {VAULT_VISIBILITY} AND organization_id = $3 AND name = $4",
+         WHERE {} AND organization_id = $3 AND name = $4",
+        vault_visibility(access),
     )))
     .bind(access.organization_list())
     .bind(access.actor_id)
@@ -233,6 +269,10 @@ pub(crate) async fn update_vault(
     .bind(owner_id)
     .bind(workspace_id)
     .bind(key_version)
+    .bind(description)
+    .bind(env_name)
+    .bind(file_path)
+    .bind(enabled)
     .execute(conn)
     .await?;
     if result.rows_affected() == 0 {
@@ -249,7 +289,8 @@ pub(crate) async fn delete_vault(
 ) -> Result<(), SecretsError> {
     let result = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE vault_secrets SET deleted_at = now(), updated_at = now() \
-         WHERE {VAULT_VISIBILITY} AND organization_id = $3 AND name = $4",
+         WHERE {} AND organization_id = $3 AND name = $4",
+        vault_visibility(access),
     )))
     .bind(access.organization_list())
     .bind(access.actor_id)
@@ -320,17 +361,75 @@ pub(crate) async fn workspace_organization(
     Ok((row.try_get("organization_id")?, row.try_get("owner_id")?))
 }
 
+/// Resolve a workspace and build only when the build actually belongs to that
+/// workspace and the caller can access its organization. This prevents a
+/// caller from attaching secret rows to an unrelated build id.
+pub(crate) async fn workspace_build_organization(
+    conn: &mut PgConnection,
+    access: &SecretAccess,
+    workspace_id: Uuid,
+    workspace_build_id: Uuid,
+) -> Result<(Uuid, Uuid), SecretsError> {
+    let row = sqlx::query(
+        "SELECT w.organization_id, w.owner_id FROM workspaces w \
+         JOIN workspace_builds wb ON wb.workspace_id = w.id \
+         WHERE w.id = $1 AND wb.id = $2 \
+           AND w.organization_id = ANY($3::uuid[]) AND w.deleted_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(workspace_build_id)
+    .bind(access.organization_list())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(SecretsError::NotFound)?;
+    Ok((row.try_get("organization_id")?, row.try_get("owner_id")?))
+}
+
+/// Verify that an authenticated agent belongs to the exact build whose
+/// decrypted secrets are about to be returned, and that the build belongs to
+/// the workspace owner used for vault delivery.
+pub(crate) async fn verify_agent_build(
+    conn: &mut PgConnection,
+    access: &SecretAccess,
+    agent_id: Uuid,
+    workspace_build_id: Uuid,
+) -> Result<(Uuid, Uuid), SecretsError> {
+    let row = sqlx::query(
+        "SELECT w.id AS workspace_id, w.organization_id FROM workspace_agents a \
+         JOIN workspace_resources r ON r.id = a.resource_id \
+         JOIN workspace_builds wb ON wb.job_id = r.job_id \
+         JOIN workspaces w ON w.id = wb.workspace_id AND w.deleted_at IS NULL \
+         WHERE a.id = $1 AND wb.id = $2 AND a.deleted_at IS NULL \
+           AND w.owner_id = $3 AND w.organization_id = ANY($4::uuid[])",
+    )
+    .bind(agent_id)
+    .bind(workspace_build_id)
+    .bind(access.actor_id)
+    .bind(access.organization_list())
+    .fetch_optional(conn)
+    .await?
+    .ok_or(SecretsError::NotFound)?;
+    Ok((
+        row.try_get("workspace_id")?,
+        row.try_get("organization_id")?,
+    ))
+}
+
 pub(crate) async fn find_workspace_secret_id(
     conn: &mut PgConnection,
+    workspace_id: Uuid,
     workspace_build_id: Uuid,
     name: &str,
 ) -> Result<Option<Uuid>, SecretsError> {
-    let row =
-        sqlx::query("SELECT id FROM workspace_secrets WHERE workspace_build_id = $1 AND name = $2")
-            .bind(workspace_build_id)
-            .bind(name)
-            .fetch_optional(conn)
-            .await?;
+    let row = sqlx::query(
+        "SELECT id FROM workspace_secrets \
+         WHERE workspace_id = $1 AND workspace_build_id = $2 AND name = $3",
+    )
+    .bind(workspace_id)
+    .bind(workspace_build_id)
+    .bind(name)
+    .fetch_optional(conn)
+    .await?;
     Ok(row.map(|row| row.try_get("id")).transpose()?)
 }
 
@@ -388,11 +487,13 @@ pub(crate) async fn insert_carry_forward_if_absent(
     name: &str,
     value: &str,
     key_version: i32,
+    env_name: &str,
+    file_path: &str,
 ) -> Result<bool, SecretsError> {
     let result = sqlx::query(
         "INSERT INTO workspace_secrets (id, workspace_id, workspace_build_id, name, value, \
             env_name, file_path, ephemeral, source, key_version) \
-         SELECT $1, $2, $3, $4, $5, $4, '', false, 'carry_forward'::workspace_secret_source, $6 \
+         SELECT $1, $2, $3, $4, $5, $7, $8, false, 'carry_forward'::workspace_secret_source, $6 \
          WHERE NOT EXISTS (SELECT 1 FROM workspace_secrets s \
                            WHERE s.workspace_build_id = $3 AND s.name = $4)",
     )
@@ -402,6 +503,8 @@ pub(crate) async fn insert_carry_forward_if_absent(
     .bind(name)
     .bind(value)
     .bind(key_version)
+    .bind(env_name)
+    .bind(file_path)
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -495,9 +598,12 @@ fn map_workspace_row(row: &sqlx::postgres::PgRow) -> Result<WorkspaceSecret, Sec
     })
 }
 
-const WORKSPACE_BUILD_FILTER: &str = "workspace_build_id = $1 AND \
-    workspace_id IN (SELECT id FROM workspaces \
-                     WHERE organization_id = ANY($2::uuid[]) AND deleted_at IS NULL)";
+const WORKSPACE_BUILD_FILTER: &str = "workspace_build_id = $1 AND EXISTS ( \
+    SELECT 1 FROM workspace_builds wb \
+    JOIN workspaces w ON w.id = wb.workspace_id AND w.deleted_at IS NULL \
+    WHERE wb.id = workspace_secrets.workspace_build_id \
+      AND wb.workspace_id = workspace_secrets.workspace_id \
+      AND w.organization_id = ANY($2::uuid[]))";
 
 pub(crate) async fn list_workspace_metadata(
     conn: &mut PgConnection,
@@ -529,9 +635,35 @@ pub(crate) async fn select_workspace_values(
     access: &SecretAccess,
     workspace_build_id: Uuid,
 ) -> Result<Vec<WorkspaceCipherRow>, SecretsError> {
+    select_workspace_values_impl(conn, access, workspace_build_id, false).await
+}
+
+/// Request-origin rows only, for live agent resolution. Carried copies are
+/// excluded in SQL so their ciphertext is never decrypted or allowed to
+/// resurrect a disabled/deleted vault secret.
+pub(crate) async fn select_workspace_request_values(
+    conn: &mut PgConnection,
+    access: &SecretAccess,
+    workspace_build_id: Uuid,
+) -> Result<Vec<WorkspaceCipherRow>, SecretsError> {
+    select_workspace_values_impl(conn, access, workspace_build_id, true).await
+}
+
+async fn select_workspace_values_impl(
+    conn: &mut PgConnection,
+    access: &SecretAccess,
+    workspace_build_id: Uuid,
+    request_only: bool,
+) -> Result<Vec<WorkspaceCipherRow>, SecretsError> {
+    let source_filter = if request_only {
+        " AND source = 'request'::workspace_secret_source"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT {WORKSPACE_METADATA_PROJECTION}, key_version, value FROM workspace_secrets \
-         WHERE {WORKSPACE_BUILD_FILTER} AND value IS NOT NULL ORDER BY created_at, name"
+         WHERE {WORKSPACE_BUILD_FILTER} AND value IS NOT NULL{source_filter} \
+         ORDER BY created_at, name"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(workspace_build_id)

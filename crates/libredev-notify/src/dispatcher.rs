@@ -11,8 +11,9 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use crate::Method;
-use crate::channel::{Channel, DeliverError};
+use crate::channel::{Channel, DeliverError, ensure_delivery_allowed};
 use crate::error::NotifyError;
+use crate::retention::{NotificationPurgeOutcome, NotificationPurger};
 use crate::store::Store;
 
 /// Tuning knobs for [`Dispatcher`] (spec 14 "Deployment config").
@@ -63,6 +64,7 @@ pub struct Dispatcher {
     store: Store,
     channels: BTreeMap<Method, Arc<dyn Channel>>,
     config: DispatcherConfig,
+    retention: Option<Arc<NotificationPurger>>,
 }
 
 impl std::fmt::Debug for Dispatcher {
@@ -71,6 +73,10 @@ impl std::fmt::Debug for Dispatcher {
             .field("store", &self.store)
             .field("channels", &self.channels.keys().collect::<Vec<_>>())
             .field("config", &self.config)
+            .field(
+                "retention",
+                &self.retention.as_ref().map_or("off", |_| "attached"),
+            )
             .finish()
     }
 }
@@ -85,6 +91,7 @@ impl Dispatcher {
             store,
             channels: BTreeMap::new(),
             config,
+            retention: None,
         }
     }
 
@@ -92,6 +99,17 @@ impl Dispatcher {
     #[must_use]
     pub fn with_channel(mut self, channel: Arc<dyn Channel>) -> Self {
         self.channels.insert(channel.method(), channel);
+        self
+    }
+
+    /// Attaches a terminal-message retention purger: every [`tick`](Self::tick)
+    /// first runs one bounded, HA-coordinated purge pass before dispatching.
+    /// A purge failure is logged, never propagated — a retention outage must
+    /// not stall delivery — and a paused deployment still purges (retention
+    /// is independent of the delivery pause).
+    #[must_use]
+    pub fn with_retention(mut self, purger: Arc<NotificationPurger>) -> Self {
+        self.retention = Some(purger);
         self
     }
 
@@ -104,6 +122,28 @@ impl Dispatcher {
     /// [`NotifyError::Sqlx`], [`NotifyError::NotFound`], and
     /// [`NotifyError::Invalid`]. Channel outcomes are recorded, not returned.
     pub async fn tick(&self) -> Result<TickReport, NotifyError> {
+        // Retention runs before the pause gate: purging aged terminal rows is
+        // independent of delivery, and a paused deployment should still
+        // converge its backlog. Outcomes are logged, never propagated.
+        if let Some(purger) = &self.retention {
+            match purger.purge_once().await {
+                Ok(NotificationPurgeOutcome::Ran(report)) if report.messages > 0 => {
+                    tracing::debug!(
+                        messages = report.messages,
+                        "dispatcher retention pass purged terminal rows"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(%error, "dispatcher retention pass failed");
+                }
+            }
+        }
+        // Check before leasing so a paused deployment leaves queued messages
+        // pending and can deliver them after resume.
+        if self.store.notifier_paused().await? {
+            return Ok(TickReport::default());
+        }
         let claimed = self
             .store
             .claim_due(
@@ -119,7 +159,10 @@ impl Dispatcher {
         };
         for message in claimed {
             let outcome = match self.channels.get(&message.method) {
-                Some(channel) => channel.deliver(&message).await,
+                Some(channel) => match ensure_delivery_allowed(&self.store, &message).await {
+                    Ok(()) => channel.deliver(&message).await,
+                    Err(error) => Err(error),
+                },
                 None => Err(DeliverError::Temporary(format!(
                     "no channel registered for method `{}`",
                     message.method.as_str()
@@ -133,6 +176,13 @@ impl Dispatcher {
                 Err(DeliverError::Permanent(reason)) => {
                     self.record_failure(message.id, &reason, false).await?;
                     report.failed += 1;
+                }
+                Err(DeliverError::Deferred(reason)) => {
+                    tracing::debug!(%reason, message = %message.id, "notification delivery deferred");
+                    self.store.release_deferred(message.id).await?;
+                }
+                Err(DeliverError::Inhibited(reason)) => {
+                    self.store.mark_inhibited(message.id, &reason).await?;
                 }
                 Err(DeliverError::Temporary(reason)) => {
                     self.record_failure(message.id, &reason, true).await?;

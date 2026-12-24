@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { changePassword, redeemOneTimePasscode, requestOneTimePasscode } from './authn';
+import {
+	beginGithubConversion,
+	beginOidcConversion,
+	changePassword,
+	redeemOneTimePasscode,
+	requestOneTimePasscode,
+} from './authn';
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -95,5 +101,93 @@ describe('one-time passcode recovery', () => {
 			code: 'UNAUTHORIZED',
 			requestId: 'req-1',
 		});
+	});
+});
+
+describe('OIDC account conversion API', () => {
+	it('posts the current password and returns the browser handoff', async () => {
+		setCsrfCookie(undefined);
+		let request: { input: RequestInfo | URL; init?: RequestInit } | undefined;
+		const fetchMock = vi.fn<Fetch>(async (input, init) => {
+			request = { input, init };
+			return new Response(
+				JSON.stringify({
+					state: 'oidc-convert:state',
+					expires_at: '2026-12-23T12:05:00Z',
+					login_url: '/api/v1/auth/oidc/login?convert=oidc-convert%3Astate',
+					user_id: '11111111-1111-1111-1111-111111111111',
+					admin_initiated: false,
+				}),
+				{ status: 201, headers: { 'content-type': 'application/json' } }
+			);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await beginOidcConversion('current-password', '/@me/settings/security');
+
+		expect(request?.input).toBe('/api/v1/users/me/oidc/convert');
+		expect(request?.init?.method).toBe('POST');
+		expect(JSON.parse(String(request?.init?.body))).toEqual({
+			password: 'current-password',
+			redirect: '/@me/settings/security',
+		});
+		expect(result.state).toBe('oidc-convert:state');
+		expect(result.login_url).toContain('/api/v1/auth/oidc/login');
+	});
+});
+
+describe('GitHub account conversion API', () => {
+	it('posts password proof and returns the browser handoff', async () => {
+		setCsrfCookie(undefined);
+		let request: { input: RequestInfo | URL; init?: RequestInit } | undefined;
+		const fetchMock = vi.fn<Fetch>(async (input, init) => {
+			request = { input, init };
+			return new Response(
+				JSON.stringify({
+					state: 'github-convert:state',
+					expires_at: '2026-12-23T12:05:00Z',
+					login_url: '/api/v1/auth/github/login?convert=github-convert%3Astate',
+					user_id: '11111111-1111-1111-1111-111111111111',
+					admin_initiated: false,
+				}),
+				{ status: 201, headers: { 'content-type': 'application/json' } }
+			);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await beginGithubConversion('current-password', '/@me/settings/security');
+
+		expect(request?.input).toBe('/api/v1/users/me/github/convert');
+		expect(request?.init?.method).toBe('POST');
+		expect(JSON.parse(String(request?.init?.body))).toEqual({
+			password: 'current-password',
+			redirect: '/@me/settings/security',
+		});
+		expect(result.state).toBe('github-convert:state');
+		expect(result.login_url).toContain('/api/v1/auth/github/login');
+	});
+
+	it('supports an owner recovery target without a password', async () => {
+		setCsrfCookie(undefined);
+		let request: { input: RequestInfo | URL; init?: RequestInit } | undefined;
+		const fetchMock = vi.fn<Fetch>(async (input, init) => {
+			request = { input, init };
+			return new Response(
+				JSON.stringify({
+					state: 'github-convert:state',
+					expires_at: '2026-12-23T12:05:00Z',
+					login_url: '/api/v1/auth/github/login?convert=github-convert%3Astate',
+					user_id: '11111111-1111-1111-1111-111111111111',
+					admin_initiated: true,
+				}),
+				{ status: 201, headers: { 'content-type': 'application/json' } }
+			);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await beginGithubConversion(undefined, '/security', 'user id');
+
+		expect(request?.input).toBe('/api/v1/users/user%20id/github/convert');
+		expect(JSON.parse(String(request?.init?.body))).toEqual({ redirect: '/security' });
 	});
 });

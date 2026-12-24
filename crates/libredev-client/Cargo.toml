@@ -11,13 +11,17 @@ workspace = true
 
 [dependencies]
 libredev-types = { path = "../libredev-types", default-features = false }
+base64 = { workspace = true }
 reqwest = { workspace = true, features = ["query", "stream"] }
 futures-util = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
+axum = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"

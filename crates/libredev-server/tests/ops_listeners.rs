@@ -155,6 +155,8 @@ async fn health_listener_serves_the_cli_healthcheck_contract_without_a_session()
         state.mesh.clone(),
         None,
         None,
+        None,
+        state.config.health.clone(),
         stop.subscribe(),
     ));
     wait_until_serving(addr).await;
@@ -257,6 +259,8 @@ async fn ops_listener_report_equals_the_authenticated_route_report() {
         state.mesh.clone(),
         Some(state.realtime.clone()),
         None,
+        None,
+        state.config.health.clone(),
         stop.subscribe(),
     ));
     wait_until_serving(addr).await;
@@ -296,6 +300,8 @@ async fn readyz_variant_pings_the_real_pool_and_follows_the_drain_flag() {
         Arc::new(UnwiredMesh),
         None,
         None,
+        None,
+        libredev_config::HealthConfig::default(),
         stop.subscribe(),
     ));
     wait_until_serving(addr).await;
@@ -503,7 +509,9 @@ async fn public_binds_refuse_auth_free_and_honor_bearer_tokens() {
         state.drain.clone(),
         state.mesh.clone(),
         None,
+        None,
         Some(Arc::clone(&token)),
+        libredev_config::HealthConfig::default(),
         stop.subscribe(),
     ));
     wait_until_serving(metrics_addr).await;

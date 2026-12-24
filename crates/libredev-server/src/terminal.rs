@@ -149,6 +149,21 @@ pub trait PtyDial: Send + Sync + 'static {
     ///
     /// Returns an error when the agent or mesh transport is unavailable.
     async fn dial(&self, agent_id: Uuid) -> Result<PtyConnection, PtyDialError>;
+
+    /// Establish a terminal for an authenticated end user. Transports with
+    /// user-scoped grant minting override this; the default preserves the
+    /// existing in-process/test transport contract. `token_scope` carries
+    /// the redeeming credential's resource allow-list (when any) so the
+    /// dial mint enforces the same ceiling the ticket gate applied.
+    async fn dial_for_user(
+        &self,
+        user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
+        agent_id: Uuid,
+    ) -> Result<PtyConnection, PtyDialError> {
+        let _ = (user, token_scope);
+        self.dial(agent_id).await
+    }
 }
 
 /// Production default while no mesh dial adapter is installed.
@@ -207,6 +222,10 @@ pub struct TerminalGrant {
 #[async_trait]
 pub trait TerminalAuthorizer: Send + Sync + 'static {
     /// Authorize a user to connect to an agent's workspace terminal.
+    /// `token_scope` is the bearer credential's resource allow-list (see
+    /// [`crate::authn::middleware::AuthContext::authorization_scope`]): a
+    /// ceiling over the role decision, `None` when the credential carries
+    /// no allow-list.
     ///
     /// # Errors
     ///
@@ -214,6 +233,7 @@ pub trait TerminalAuthorizer: Send + Sync + 'static {
     async fn authorize_connect(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError>;
 
@@ -234,6 +254,7 @@ pub trait TerminalAuthorizer: Send + Sync + 'static {
     async fn authorize_container_connect(
         &self,
         _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
         _parent_agent_id: Uuid,
         _container: &str,
     ) -> Result<TerminalConnect, ApiError> {
@@ -261,6 +282,7 @@ impl TerminalAuthorizer for DenyTerminalAuthorizer {
     async fn authorize_connect(
         &self,
         _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
         _agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError> {
         Err(ApiError::from(libredev_common::Error::forbidden(
@@ -271,6 +293,7 @@ impl TerminalAuthorizer for DenyTerminalAuthorizer {
     async fn authorize_container_connect(
         &self,
         _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
         _parent_agent_id: Uuid,
         _container: &str,
     ) -> Result<TerminalConnect, ApiError> {
@@ -383,10 +406,11 @@ impl TerminalAuthorizer for RbacTerminalAuthorizer {
     async fn authorize_connect(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError> {
         let workspace = self.directory.workspace_for_agent(agent_id).await?;
-        self.evaluate_connect(user, &workspace).await?;
+        self.evaluate_connect(user, token_scope, &workspace).await?;
         Ok(TerminalGrant {
             workspace_id: workspace.workspace_id,
         })
@@ -395,6 +419,7 @@ impl TerminalAuthorizer for RbacTerminalAuthorizer {
     async fn authorize_container_connect(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         parent_agent_id: Uuid,
         container: &str,
     ) -> Result<TerminalConnect, ApiError> {
@@ -402,7 +427,7 @@ impl TerminalAuthorizer for RbacTerminalAuthorizer {
         // The parent `connect` action is the gate, evaluated before the
         // selector is resolved so a denied caller learns nothing about
         // which container values exist.
-        self.evaluate_connect(user, &workspace).await?;
+        self.evaluate_connect(user, token_scope, &workspace).await?;
         let child = self
             .directory
             .resolve_container(parent_agent_id, container)
@@ -428,11 +453,27 @@ impl TerminalAuthorizer for RbacTerminalAuthorizer {
 
 impl RbacTerminalAuthorizer {
     /// Evaluate the workspace `connect` action for one ownership fact set.
+    /// `token_scope` is the bearer credential's resource allow-list: a
+    /// ceiling evaluated before every role path, so an allow-listed token
+    /// cannot reach a workspace outside its list even through the
+    /// deployment- or workspace-owner floors.
     async fn evaluate_connect(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         workspace: &AgentWorkspace,
     ) -> Result<(), ApiError> {
+        if let Some(token_scope) = &token_scope {
+            if !token_scope.permits(
+                crate::authorization::resources::WORKSPACE,
+                crate::authorization::Action::Connect,
+                Some(workspace.workspace_id),
+            ) {
+                return Err(ApiError::from(libredev_common::Error::forbidden(
+                    "Workspace connect permission is required.",
+                )));
+            }
+        }
         if user.role == Role::Owner || workspace.owner_id == user.id {
             return Ok(());
         }
@@ -498,6 +539,23 @@ impl TerminalSelection {
     }
 }
 
+/// Facts describing one authorized terminal attach, plain or container.
+/// The identity here is server-side authenticated (the WebSocket's user),
+/// which is exactly what makes it the only trusted source for attributing
+/// agent-reported `connection_logs` rows. The organization is derived from
+/// the workspace row, not carried, so neither attach path has to plumb it.
+#[derive(Clone, Copy, Debug)]
+pub struct TerminalAttachFacts {
+    /// Workspace of the target agent.
+    pub workspace_id: Uuid,
+    /// Agent the terminal dialed (the container child when selected).
+    pub agent_id: Uuid,
+    /// End user who opened the terminal.
+    pub user_id: Uuid,
+    /// Terminal session id carried on the WebSocket.
+    pub session: Uuid,
+}
+
 /// Facts describing one authorized container terminal attach. Spec 38
 /// section 13: a terminal attach is not an audit row; it is a connection-log
 /// event that records the child agent id and the requested user.
@@ -521,17 +579,42 @@ pub struct ContainerAttachFacts<'a> {
     pub session: Uuid,
 }
 
-/// Connection-log seam for container terminal attaches. Recording happens
-/// after the attach is authorized and dialed, so implementations must never
-/// fail the terminal; a recording failure is logged, not surfaced.
-#[async_trait]
-pub trait TerminalConnectionLog: Send + Sync + 'static {
-    /// Record one container terminal attach.
-    async fn log_container_attach(&self, facts: &ContainerAttachFacts<'_>);
+impl ContainerAttachFacts<'_> {
+    /// The plain attach facts carried by a container attach.
+    #[must_use]
+    pub fn as_attach(&self) -> TerminalAttachFacts {
+        TerminalAttachFacts {
+            workspace_id: self.workspace_id,
+            agent_id: self.agent_id,
+            user_id: self.user_id,
+            session: self.session,
+        }
+    }
 }
 
-/// Default that touches no database: records the attach as a structured
-/// log line so unwired deployments still leave an operator-visible trail.
+/// Connection-log seam for terminal attaches. Recording happens after the
+/// attach is authorized and dialed, so implementations must never fail the
+/// terminal; a recording failure is logged, not surfaced.
+#[async_trait]
+pub trait TerminalConnectionLog: Send + Sync + 'static {
+    /// Record one container terminal attach. Implementations that attribute
+    /// end users should delegate to [`Self::record_attach`] rather than
+    /// write a second `connection_logs` row: the agent's own PTY lifecycle
+    /// report is the authoritative row, and the attach supplies its
+    /// end-user attribution.
+    async fn log_container_attach(&self, facts: &ContainerAttachFacts<'_>);
+
+    /// Correlate an authorized terminal attach (any kind) with the
+    /// agent-reported connection rows for its session, so `user_id` on
+    /// those rows reflects this authenticated end user. Default no-op for
+    /// stores without an attribution surface.
+    async fn record_attach(&self, facts: &TerminalAttachFacts) {
+        let _ = facts;
+    }
+}
+
+/// Default that touches no database: records attaches as structured log
+/// lines so unwired deployments still leave an operator-visible trail.
 #[derive(Debug, Default)]
 pub struct NoTerminalConnectionLog;
 
@@ -549,15 +632,34 @@ impl TerminalConnectionLog for NoTerminalConnectionLog {
             "container terminal attached"
         );
     }
+
+    async fn record_attach(&self, facts: &TerminalAttachFacts) {
+        tracing::info!(
+            workspace_id = %facts.workspace_id,
+            agent_id = %facts.agent_id,
+            user_id = %facts.user_id,
+            session = %facts.session,
+            "terminal attached"
+        );
+    }
 }
 
-/// Production connection-log writer: one `connection_logs` row with method
-/// `reconnecting_pty` attributing the container terminal to the actual end
-/// user. The agent-side report that also logs PTY connections attributes to
-/// the workspace owner (`agents::reports`), so the server-side row is the
-/// one with true end-user attribution. The requested `container_user` has
-/// no `connection_logs` column yet; until the schema grows one it is
-/// recorded on the structured log line beside the row.
+/// Rolling window an attach attribution stays correlatable with late
+/// agent-reported events. Terminal sessions outliving this window attribute
+/// as unknown rather than inheriting a stale grant.
+const ATTACH_ATTRIBUTION_RETENTION: Duration = Duration::from_secs(60 * 60 * 24);
+
+/// Production connection-log writer: the attach path is the attribution
+/// authority, not a row writer. `record_attach` stores the
+/// authenticated `(agent, session) -> user` correlation in
+/// `connection_log_attributions` (which the agent reporter reads when it
+/// inserts the PTY/forward rows) and back-fills already-landed unattributed
+/// rows for the same session — re-attaches therefore repair rows that
+/// raced ahead of the grant. It no longer inserts its own
+/// `reconnecting_pty` row: the agent-side PTY lifecycle report owns that
+/// row, and a second server-side row per attach was a duplicate. The
+/// requested `container_user` has no `connection_logs` column yet; until
+/// the schema grows one it is recorded on the structured log line.
 #[derive(Debug)]
 pub struct SqlTerminalConnectionLog {
     pool: sqlx::PgPool,
@@ -573,32 +675,76 @@ impl SqlTerminalConnectionLog {
 #[async_trait]
 impl TerminalConnectionLog for SqlTerminalConnectionLog {
     async fn log_container_attach(&self, facts: &ContainerAttachFacts<'_>) {
+        tracing::info!(
+            agent_id = %facts.agent_id,
+            user_id = %facts.user_id,
+            container = facts.container,
+            container_user = facts.container_user.unwrap_or(""),
+            "container terminal connection logged"
+        );
+        self.record_attach(&facts.as_attach()).await;
+    }
+
+    async fn record_attach(&self, facts: &TerminalAttachFacts) {
+        // The workspace row supplies the organization: attach paths that
+        // never loaded it (plain terminals) cannot get it wrong, and an
+        // unknown workspace silently records nothing (best-effort seam).
         let result = sqlx::query(
-            "INSERT INTO connection_logs \
-             (organization_id, workspace_id, agent_id, user_id, method, connect_time, client_session_id) \
-             VALUES ($1, $2, $3, $4, 'reconnecting_pty', now(), $5)",
+            "INSERT INTO connection_log_attributions \
+             (agent_id, client_session_id, user_id, organization_id, workspace_id) \
+             SELECT $1, $2, $3, w.organization_id, w.id FROM workspaces w \
+             WHERE w.id = $4 \
+             ON CONFLICT (agent_id, client_session_id) DO UPDATE \
+               SET user_id = EXCLUDED.user_id, \
+                   organization_id = EXCLUDED.organization_id, \
+                   workspace_id = EXCLUDED.workspace_id, \
+                   granted_at = now()",
         )
-        .bind(facts.organization_id)
-        .bind(facts.workspace_id)
         .bind(facts.agent_id)
+        .bind(facts.session.to_string())
         .bind(facts.user_id)
+        .bind(facts.workspace_id)
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(
+                error = %error,
+                agent_id = %facts.agent_id,
+                session = %facts.session,
+                "terminal attach attribution insert failed"
+            );
+        }
+        // Repair rows that landed before this (re-)attach supplied the
+        // correlation. Only unattributed rows for this exact agent+session
+        // match; the partial index from 0054 keeps the scan proportional.
+        let repair = sqlx::query(
+            "UPDATE connection_logs SET user_id = $1 \
+              WHERE agent_id = $2 AND client_session_id = $3 AND user_id IS NULL",
+        )
+        .bind(facts.user_id)
+        .bind(facts.agent_id)
         .bind(facts.session.to_string())
         .execute(&self.pool)
         .await;
-        match result {
-            Ok(_) => tracing::info!(
-                agent_id = %facts.agent_id,
-                user_id = %facts.user_id,
-                container = facts.container,
-                container_user = facts.container_user.unwrap_or(""),
-                "container terminal connection logged"
-            ),
-            Err(error) => tracing::warn!(
+        if let Err(error) = repair {
+            tracing::warn!(
                 error = %error,
                 agent_id = %facts.agent_id,
-                user_id = %facts.user_id,
-                "container terminal connection log insert failed"
-            ),
+                session = %facts.session,
+                "terminal attach attribution repair failed"
+            );
+        }
+        // Opportunistic TTL sweep: one indexed range delete per attach
+        // keeps the table bounded without a background worker.
+        let sweep = sqlx::query(
+            "DELETE FROM connection_log_attributions \
+              WHERE granted_at < now() - make_interval(secs => $1)",
+        )
+        .bind(f64::try_from(ATTACH_ATTRIBUTION_RETENTION.as_secs()).unwrap_or(86_400.0))
+        .execute(&self.pool)
+        .await;
+        if let Err(error) = sweep {
+            tracing::debug!(error = %error, "terminal attach attribution sweep failed");
         }
     }
 }
@@ -615,6 +761,10 @@ struct TicketEntry {
     /// same selection (or none).
     selection: Option<TerminalSelection>,
     workspace_id: Uuid,
+    /// The minting credential's resource allow-list, carried through to
+    /// redemption so the re-authorization and dial mint keep enforcing the
+    /// issuing token's ceiling (the WebSocket itself presents no bearer).
+    token_scope: Option<crate::authorization::model::Scope>,
     expires_at: Instant,
 }
 
@@ -697,9 +847,11 @@ impl TerminalService {
     pub async fn issue_ticket(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         agent_id: Uuid,
     ) -> Result<TerminalTicketResponse, ApiError> {
-        self.issue_ticket_with_selection(user, agent_id, None).await
+        self.issue_ticket_with_selection(user, token_scope, agent_id, None)
+            .await
     }
 
     /// Mint a terminal ticket for a request that presented the `container`
@@ -719,6 +871,7 @@ impl TerminalService {
     pub async fn issue_ticket_with_selection(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         agent_id: Uuid,
         selection: Option<TerminalSelection>,
     ) -> Result<TerminalTicketResponse, ApiError> {
@@ -729,12 +882,14 @@ impl TerminalService {
         {
             let connect = self
                 .authorizer
-                .authorize_container_connect(user, agent_id, container)
+                .authorize_container_connect(user, token_scope.clone(), agent_id, container)
                 .await?;
             (connect.grant, connect.target_agent_id)
         } else {
             (
-                self.authorizer.authorize_connect(user, agent_id).await?,
+                self.authorizer
+                    .authorize_connect(user, token_scope.clone(), agent_id)
+                    .await?,
                 agent_id,
             )
         };
@@ -757,6 +912,7 @@ impl TerminalService {
                 target_agent_id,
                 selection,
                 workspace_id: grant.workspace_id,
+                token_scope,
                 expires_at: now + TERMINAL_TICKET_TTL,
             },
         );
@@ -787,13 +943,17 @@ impl TerminalService {
     }
 
     /// Authorize a workspace connection through the same boundary used by
-    /// terminal tickets and `WebSockets`.
+    /// terminal tickets and `WebSockets`. `token_scope` is the bearer
+    /// credential's resource allow-list ceiling.
     pub(crate) async fn authorize_connect(
         &self,
         user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
         agent_id: Uuid,
     ) -> Result<TerminalGrant, ApiError> {
-        self.authorizer.authorize_connect(user, agent_id).await
+        self.authorizer
+            .authorize_connect(user, token_scope, agent_id)
+            .await
     }
 
     /// Acquire a slot in the existing terminal connection registry.
@@ -947,10 +1107,15 @@ async fn issue_ticket_inner(
     auth: &AuthContext,
     selection: Option<TerminalSelection>,
 ) -> Result<TerminalTicketResponse, ApiError> {
+    // Opening a terminal is a connection-plane action: every bearer token
+    // must carry `connection:use` (session tokens hold `libredev:all` and
+    // pass), and its resource allow-list is carried through the ticket so
+    // redemption and the dial mint enforce the same ceiling.
+    auth.require_scope("connection:use")?;
     let agent_id = parse_agent_id(raw_agent_id)?;
     state
         .terminal
-        .issue_ticket_with_selection(&auth.user, agent_id, selection)
+        .issue_ticket_with_selection(&auth.user, auth.authorization_scope(), agent_id, selection)
         .await
 }
 
@@ -987,14 +1152,24 @@ async fn terminal_websocket_inner(
     // principal the ticket was minted for; otherwise a leaked ticket URL
     // would let another signed-in user open the victim's terminal.
     let ambient = if presents_session_credential(&parts) {
-        Some(
-            require_session(&auth_service, &parts)
-                .await
-                .map_err(api_response)?,
-        )
+        let context = require_session(&auth_service, &parts)
+            .await
+            .map_err(api_response)?;
+        // A credential presented directly at the redemption entry (not via
+        // a ticket) is itself connection-plane traffic and must carry
+        // `connection:use`; session cookies hold `libredev:all` and pass.
+        context
+            .require_scope("connection:use")
+            .map_err(api_response)?;
+        Some(context)
     } else {
         None
     };
+    // An ambient bearer credential (rare on this route; normally the
+    // session cookie) carries its own allow-list on top of the ticket's.
+    let ambient_scope = ambient
+        .as_ref()
+        .and_then(|context| context.authorization_scope());
     let user = match (&ticket, ambient) {
         (Some(entry), Some(context)) if context.user.id != entry.user_id => {
             // The ticket was already consumed above; a mismatched principal
@@ -1019,6 +1194,11 @@ async fn terminal_websocket_inner(
         .into_response());
     }
     let selection = query.selection.clone();
+    // Re-authorization at redemption runs under the ticket's mint-time
+    // allow-list ceiling (the ticket, not a bearer, is this route's usual
+    // credential), so a ticket minted by a resource-scoped token can never
+    // be redeemed against another workspace.
+    let ticket_scope = ticket.as_ref().and_then(|entry| entry.token_scope.clone());
     let (grant, target_agent_id, container_organization_id) = if let Some(container) = selection
         .as_ref()
         .and_then(|selection| selection.container.as_deref())
@@ -1026,7 +1206,7 @@ async fn terminal_websocket_inner(
         let connect = state
             .terminal
             .authorizer
-            .authorize_container_connect(&user, agent_id, container)
+            .authorize_container_connect(&user, ticket_scope.clone(), agent_id, container)
             .await
             .map_err(api_response)?;
         (
@@ -1039,7 +1219,7 @@ async fn terminal_websocket_inner(
             state
                 .terminal
                 .authorizer
-                .authorize_connect(&user, agent_id)
+                .authorize_connect(&user, ticket_scope.clone(), agent_id)
                 .await
                 .map_err(api_response)?,
             agent_id,
@@ -1053,6 +1233,17 @@ async fn terminal_websocket_inner(
     {
         return Err(unauthorized().into_response());
     }
+    // An ambient bearer token's allow-list caps this dial too.
+    if let Some(ambient_scope) = &ambient_scope {
+        if !ambient_scope.permits(
+            crate::authorization::resources::WORKSPACE,
+            crate::authorization::Action::Connect,
+            Some(grant.workspace_id),
+        ) {
+            return Err(unauthorized().into_response());
+        }
+    }
+    let dial_scope = ticket_scope.or(ambient_scope);
     let init = query.init().map_err(api_response)?;
     let init_frame = encode_terminal_init(&init).map_err(|error| {
         ApiError::from(libredev_common::Error::validation(error.to_string())).into_response()
@@ -1068,7 +1259,7 @@ async fn terminal_websocket_inner(
     let connection = state
         .terminal
         .dial
-        .dial(target_agent_id)
+        .dial_for_user(&user, dial_scope, target_agent_id)
         .await
         .map_err(|error| {
             ApiError::from(
@@ -1076,15 +1267,15 @@ async fn terminal_websocket_inner(
             )
             .into_response()
         })?;
-    if let (Some(organization_id), Some(container)) = (
-        container_organization_id,
-        selection
-            .as_ref()
-            .and_then(|selection| selection.container.as_deref()),
-    ) {
+    let container = selection
+        .as_ref()
+        .and_then(|selection| selection.container.as_deref());
+    if let Some((organization_id, container)) = container_organization_id.zip(container) {
         // Spec 38 section 13: a terminal attach is a connection-log event
         // recording the child agent id and the requested user, not an
-        // audit row. Recording failures never fail the attach.
+        // audit row. The implementation records the end-user attribution
+        // for the agent-reported row rather than a second row. Recording
+        // failures never fail the attach.
         let facts = ContainerAttachFacts {
             organization_id,
             workspace_id: grant.workspace_id,
@@ -1102,7 +1293,37 @@ async fn terminal_websocket_inner(
             .connection_log
             .log_container_attach(&facts)
             .await;
+    } else {
+        // Every authorized attach is the attribution source for the
+        // agent-reported PTY row of this session (0054): the correlation
+        // must exist before the agent's connect event lands, so it is
+        // written here at the server's own authenticated boundary.
+        state
+            .terminal
+            .connection_log
+            .record_attach(&TerminalAttachFacts {
+                workspace_id: grant.workspace_id,
+                agent_id: target_agent_id,
+                user_id: user.id,
+                session: init.session,
+            })
+            .await;
     }
+    // Usage accounting: an authorized terminal attach (or container attach)
+    // is live usage — it extends the workspace's autostop deadline and
+    // dormancy clock so actively-worked-on sessions are never stopped as
+    // idle. The workspace id comes from the authorized grant. Best-effort:
+    // a degraded usage path never fails the already-authorized session.
+    crate::workspaces::usage::bump_best_effort(
+        state.db.as_ref(),
+        crate::workspaces::usage::ActivityFacts {
+            workspace_id: grant.workspace_id,
+            agent_id: Some(target_agent_id),
+            user_id: Some(user.id),
+        },
+        crate::workspaces::usage::ActivitySource::Terminal,
+    )
+    .await;
     let service = state.terminal.clone();
     Ok(upgrade
         .protocols([AUTH_PROTOCOL])
@@ -1906,6 +2127,7 @@ mod tests {
             async fn authorize_connect(
                 &self,
                 _user: &UserRecord,
+                _token_scope: Option<crate::authorization::model::Scope>,
                 _agent_id: Uuid,
             ) -> Result<TerminalGrant, ApiError> {
                 Ok(TerminalGrant {
@@ -1916,14 +2138,20 @@ mod tests {
         let service = TerminalService::new(Arc::new(UnavailablePtyDial), Arc::new(Allow));
         let user = user().await;
         let agent_id = Uuid::new_v4();
-        let issued = service.issue_ticket(&user, agent_id).await.expect("ticket");
+        let issued = service
+            .issue_ticket(&user, None, agent_id)
+            .await
+            .expect("ticket");
         assert!(issued.ticket.starts_with("ldv_dl_"));
         assert_eq!(issued.expires_in_seconds, 60);
         let consumed = service.consume_ticket(&issued.ticket).expect("first use");
         assert_eq!(consumed.agent_id, agent_id);
         assert!(service.consume_ticket(&issued.ticket).is_err());
 
-        let expiring = service.issue_ticket(&user, agent_id).await.expect("ticket");
+        let expiring = service
+            .issue_ticket(&user, None, agent_id)
+            .await
+            .expect("ticket");
         tokio::time::advance(TERMINAL_TICKET_TTL + Duration::from_secs(1)).await;
         assert!(service.consume_ticket(&expiring.ticket).is_err());
     }
@@ -1987,7 +2215,7 @@ mod tests {
         resident.id = workspace.owner_id;
         assert_eq!(
             authorizer
-                .authorize_connect(&resident, Uuid::max())
+                .authorize_connect(&resident, None, Uuid::max())
                 .await
                 .expect("workspace owner connect")
                 .workspace_id,
@@ -1996,7 +2224,7 @@ mod tests {
         // The deployment owner role connects in any organization.
         assert_eq!(
             authorizer
-                .authorize_connect(&owner, Uuid::max())
+                .authorize_connect(&owner, None, Uuid::max())
                 .await
                 .expect("role owner connect")
                 .workspace_id,
@@ -2005,7 +2233,7 @@ mod tests {
         // Everyone else gets the canonical forbidden error.
         assert_eq!(
             authorizer
-                .authorize_connect(&member, Uuid::max())
+                .authorize_connect(&member, None, Uuid::max())
                 .await
                 .expect_err("member without grant must be denied")
                 .status(),
@@ -2014,7 +2242,7 @@ mod tests {
         // Unknown agents are hidden, and so is every agent in the deny default.
         assert_eq!(
             authorizer
-                .authorize_connect(&owner, Uuid::nil())
+                .authorize_connect(&owner, None, Uuid::nil())
                 .await
                 .expect_err("unknown agent must be hidden")
                 .status(),
@@ -2022,7 +2250,7 @@ mod tests {
         );
         assert_eq!(
             DenyTerminalAuthorizer
-                .authorize_connect(&owner, Uuid::max())
+                .authorize_connect(&owner, None, Uuid::max())
                 .await
                 .expect_err("deny default must reject")
                 .status(),
@@ -2035,7 +2263,7 @@ mod tests {
         let service = TerminalService::builder().build();
         assert_eq!(
             service
-                .issue_ticket(&user().await, Uuid::new_v4())
+                .issue_ticket(&user().await, None, Uuid::new_v4())
                 .await
                 .expect_err("default authorizer must deny")
                 .status(),
@@ -2053,7 +2281,7 @@ mod tests {
         let transport_only = TerminalService::with_transport(Arc::new(UnavailablePtyDial));
         assert_eq!(
             transport_only
-                .issue_ticket(&user().await, Uuid::new_v4())
+                .issue_ticket(&user().await, None, Uuid::new_v4())
                 .await
                 .expect_err("transport alone must not mint tickets")
                 .status(),
@@ -2255,7 +2483,7 @@ mod tests {
         let (parent, authorizer) = rbac_with_children(workspace, vec![build.clone()]);
         let owner = user().await;
         let connect = authorizer
-            .authorize_container_connect(&owner, parent, "build")
+            .authorize_container_connect(&owner, None, parent, "build")
             .await
             .expect("owned child by name");
         assert_eq!(connect.target_agent_id, build.agent_id);
@@ -2263,14 +2491,14 @@ mod tests {
         assert_eq!(connect.organization_id, workspace.organization_id);
         // Case-insensitive names and child agent ids both resolve.
         let by_case = authorizer
-            .authorize_container_connect(&owner, parent, "BUILD")
+            .authorize_container_connect(&owner, None, parent, "BUILD")
             .await
             .expect("case-insensitive name");
         assert_eq!(by_case.target_agent_id, build.agent_id);
         let mut resident = member().await;
         resident.id = workspace.owner_id;
         let by_id = authorizer
-            .authorize_container_connect(&resident, parent, &build.agent_id.to_string())
+            .authorize_container_connect(&resident, None, parent, &build.agent_id.to_string())
             .await
             .expect("workspace owner resolves by child id");
         assert_eq!(by_id.target_agent_id, build.agent_id);
@@ -2293,7 +2521,7 @@ mod tests {
         let owner = user().await;
         assert_eq!(
             authorizer
-                .authorize_container_connect(&owner, parent, "nope")
+                .authorize_container_connect(&owner, None, parent, "nope")
                 .await
                 .expect_err("unknown selector must be hidden")
                 .status(),
@@ -2301,7 +2529,7 @@ mod tests {
         );
         assert_eq!(
             authorizer
-                .authorize_container_connect(&owner, parent, "foreign")
+                .authorize_container_connect(&owner, None, parent, "foreign")
                 .await
                 .expect_err("foreign child must be hidden as LDC20")
                 .status(),
@@ -2309,7 +2537,7 @@ mod tests {
         );
         assert_eq!(
             authorizer
-                .authorize_container_connect(&owner, parent, "dup")
+                .authorize_container_connect(&owner, None, parent, "dup")
                 .await
                 .expect_err("ambiguous selector must conflict")
                 .status(),
@@ -2326,7 +2554,7 @@ mod tests {
         // the selector is resolved, so denial reveals nothing about it.
         assert_eq!(
             authorizer
-                .authorize_container_connect(&member().await, parent, "build")
+                .authorize_container_connect(&member().await, None, parent, "build")
                 .await
                 .expect_err("member without grant must be denied")
                 .status(),
@@ -2338,7 +2566,7 @@ mod tests {
             RbacTerminalAuthorizer::new(directory(), crate::authorization::Authz::unwired());
         assert_eq!(
             unwired
-                .authorize_container_connect(&user().await, Uuid::max(), "build")
+                .authorize_container_connect(&user().await, None, Uuid::max(), "build")
                 .await
                 .expect_err("unwired child store must fail closed")
                 .status(),
@@ -2346,7 +2574,7 @@ mod tests {
         );
         assert_eq!(
             DenyTerminalAuthorizer
-                .authorize_container_connect(&user().await, Uuid::max(), "build")
+                .authorize_container_connect(&user().await, None, Uuid::max(), "build")
                 .await
                 .expect_err("deny default must refuse container connects")
                 .status(),
@@ -2365,6 +2593,7 @@ mod tests {
             async fn authorize_connect(
                 &self,
                 _user: &UserRecord,
+                _token_scope: Option<crate::authorization::model::Scope>,
                 _agent_id: Uuid,
             ) -> Result<TerminalGrant, ApiError> {
                 Ok(TerminalGrant {
@@ -2375,6 +2604,7 @@ mod tests {
             async fn authorize_container_connect(
                 &self,
                 _user: &UserRecord,
+                _token_scope: Option<crate::authorization::model::Scope>,
                 _parent_agent_id: Uuid,
                 _container: &str,
             ) -> Result<TerminalConnect, ApiError> {
@@ -2398,6 +2628,7 @@ mod tests {
         let issued = service
             .issue_ticket_with_selection(
                 &user,
+                None,
                 parent,
                 Some(TerminalSelection {
                     container: Some("build".to_owned()),
@@ -2415,7 +2646,7 @@ mod tests {
         assert_eq!(bound.container_user.as_deref(), Some("dev_1"));
         // An all-empty selection degrades to the plain agent ticket path.
         let plain = service
-            .issue_ticket_with_selection(&user, parent, Some(TerminalSelection::default()))
+            .issue_ticket_with_selection(&user, None, parent, Some(TerminalSelection::default()))
             .await
             .expect("plain ticket");
         let entry = service.consume_ticket(&plain.ticket).expect("entry");

@@ -19,8 +19,8 @@ use std::time::Duration;
 use clap::Parser as _;
 use libredev_cli::cli::{Cli, Command as CliCommand};
 use libredev_cli::{
-    EXIT_CANCELLED, EXIT_ERROR, EXIT_OK, Env, primary_listen_address, server_exit_code,
-    server_options_for, startup_migration_lines,
+    EXIT_CANCELLED, EXIT_ERROR, EXIT_OK, Env, primary_listen_address, redirect_listen_address,
+    server_exit_code, server_options_for, startup_migration_lines,
 };
 use libredev_db::MigrateOutcome;
 use libredev_server::{ServeOutcome, boot::ONE_TIME_SETUP_TOKEN_PREFIX};
@@ -273,6 +273,40 @@ fn primary_listen_address_follows_the_tls_remap() {
         tls_address,
         "the engine remaps legacy --address onto tls.address; that is the bind"
     );
+}
+
+#[test]
+fn dedicated_tls_address_gets_a_redirect_only_plain_listener() {
+    let tls_address: std::net::SocketAddr = "10.0.0.1:3443".parse().unwrap();
+    let plain_address: std::net::SocketAddr = "10.0.0.1:3001".parse().unwrap();
+    let deployment = libredev_config::Deployment {
+        http_address: plain_address,
+        access_url: Some("https://canonical.example".parse().unwrap()),
+        tls: Some(libredev_config::TlsConfig {
+            address: Some(tls_address),
+            ..libredev_config::TlsConfig::default()
+        }),
+        ..libredev_config::Deployment::default()
+    };
+    assert_eq!(redirect_listen_address(&deployment), Some(plain_address));
+
+    let no_redirect = libredev_config::Deployment {
+        tls: Some(libredev_config::TlsConfig {
+            redirect_http_to_https: false,
+            ..deployment.tls.clone().unwrap()
+        }),
+        ..deployment.clone()
+    };
+    assert_eq!(redirect_listen_address(&no_redirect), None);
+
+    let same_address = libredev_config::Deployment {
+        tls: Some(libredev_config::TlsConfig {
+            address: Some(plain_address),
+            ..deployment.tls.clone().unwrap()
+        }),
+        ..deployment
+    };
+    assert_eq!(redirect_listen_address(&same_address), None);
 }
 
 #[test]

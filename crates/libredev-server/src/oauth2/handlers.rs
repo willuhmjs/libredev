@@ -9,7 +9,8 @@
 //!   exclusively in RFC 6749 shapes (see [`super::error`]) with
 //!   `Cache-Control: no-store` on every response, success included.
 //!   Paths are the spec-02 spec-fixed set: `/authorize`, `/token`,
-//!   `/revoke`, `/register`.
+//!   `/revoke`, `/register`; `/consent` is the JSON data source for the
+//!   dedicated Svelte browser route, not a second authorization endpoint.
 //! - [`oauth2_wellknown_router`] serves the RFC 8414 discovery document
 //!   at the spec-fixed root path `/.well-known/oauth-authorization-server`
 //!   and nests at the listener root (mount line reported to the router
@@ -22,7 +23,7 @@
 //! rejection therefore surfaces as the guard's envelope, a documented
 //! deviation noted in the final report.
 
-use axum::extract::{Form, Query, Request, State};
+use axum::extract::{Form, OriginalUri, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -36,6 +37,7 @@ use crate::ApiError;
 use crate::AppState;
 use crate::audit::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
 use crate::authn::AuthContext;
+use crate::authorization::{Action, Authorizer, Resource, resources};
 use crate::middleware::{ClientIp, RateLimiter};
 
 use super::error::{OAuth2Error, json_headers};
@@ -51,6 +53,39 @@ pub fn oauth2_api_router() -> Router<AppState> {
             get(get_client).patch(update_client).delete(delete_client),
         )
         .route("/oauth2/clients/{client_id}/secret", post(rotate_secret))
+        .route(
+            "/oauth2/clients/{client_id}/secrets",
+            get(list_client_secrets),
+        )
+        .route(
+            "/oauth2/clients/{client_id}/secrets/{secret_id}",
+            delete(retire_client_secret),
+        )
+}
+
+/// Per-user grant surface, merged into the authenticated `/api/v1` tree
+/// next to the client CRUD (envelope errors, CSRF-guarded): the
+/// authorized-applications listing and its revocation routes.
+///
+/// Revocation is subject-scoped on both surfaces — callers always act on
+/// their own grants. The provider-tree purge (`DELETE /oauth2/token`) now
+/// REQUIRES `client_id` and removes exactly one application's
+/// codes/tokens/backing api keys; this router adds the per-app management
+/// alias plus the explicit all-apps purge. Every route here runs through
+/// the provider's subject-authorization helper
+/// ([`super::service::OAuth2Provider::authorize_subject`]) on the
+/// owner-scoped `oauth2_app_code_token` resource first: `GET` requires
+/// `Read` authority, revocations require `Delete`, so empty, narrowed, or
+/// allow-listed restricted credentials never mutate (or read) another
+/// posture's grant state.
+///
+/// Classification: `openapi_inventory` keeps this router `Excluded` until
+/// `xtask openapi --write` regenerates the snapshot (this lane may not
+/// touch generated files).
+pub fn oauth2_grants_router() -> Router<AppState> {
+    Router::new()
+        .route("/oauth2/grants", get(list_grants).delete(revoke_all_grants))
+        .route("/oauth2/grants/{client_id}", delete(revoke_app_grants))
 }
 
 /// Data-plane (protocol) routes, nested under `/oauth2`. `auth` is the
@@ -64,10 +99,26 @@ pub fn oauth2_api_router() -> Router<AppState> {
 /// `/oauth2/revoke`; removing it is a behavior deletion, so it is
 /// scheduled, not silently kept): the plural path no longer accepts the
 /// token POST, and the same purge verb is also exposed under the
-/// spec-fixed singular path.
-pub fn oauth2_provider_router(auth: crate::authn::AuthService) -> Router<AppState> {
+/// spec-fixed singular path. Both DELETE forms REQUIRE a `client_id`
+/// query parameter and revoke exactly that application's grants for the
+/// calling subject (codes, grant rows, and backing api keys); the silent
+/// revoke-everything default was removed in favor of the explicit
+/// `DELETE /api/v1/oauth2/grants`.
+///
+/// Gating: the whole tree hides behind a hidden `404` (settings gate,
+/// outermost) while the provider is disabled; rejected requests never
+/// reach the rate limiter and answer without cache headers, because a
+/// rejection carries no credential.
+pub fn oauth2_provider_router(
+    state: &AppState,
+    auth: crate::authn::AuthService,
+) -> Router<AppState> {
     Router::new()
         .route("/authorize", get(authorize_prompt).post(authorize))
+        // The browser-facing authorization GET redirects to the Svelte
+        // consent route. This JSON endpoint is only its data source; it is
+        // not the response a browser receives for /authorize itself.
+        .route("/consent", get(consent_details))
         .route("/token", post(tokens).delete(delete_user_tokens))
         .route("/tokens", delete(delete_user_tokens))
         .route("/register", post(register_client))
@@ -75,22 +126,48 @@ pub fn oauth2_provider_router(auth: crate::authn::AuthService) -> Router<AppStat
         .layer(AddExtensionLayer::new(auth))
         .layer(AddExtensionLayer::new(RateLimiter::per_minute(60)))
         .layer(axum::middleware::from_fn(no_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::settings::require_provider_enabled,
+        ))
 }
 
 /// RFC 8414 authorization-server metadata at the spec-fixed root path
 /// `/.well-known/oauth-authorization-server` (spec 02 "`OAuth2` provider"
-/// row; public). Public GET, so the route-layer CSRF check never fires;
-/// `no-store` matches the provider tree (spec 10 "Cookie and header
-/// matrix"). Merge into [`crate::router::base_router`] at the listener
-/// root.
-pub fn oauth2_wellknown_router(auth: crate::authn::AuthService) -> Router<AppState> {
+/// row; public), plus RFC 9728 protected-resource metadata at
+/// `/.well-known/oauth-protected-resource` and its path form (audit P2:
+/// RFC 9728 names this the discovery URL resource servers must answer;
+/// the surface lane still needs to classify the new route — see the
+/// handoff note in `reports/oauth2-security-lane.md`). Public GET, so
+/// the route-layer CSRF check never fires; `no-store` matches the
+/// provider tree (spec 10 "Cookie and header matrix"). Merge into
+/// [`crate::router::base_router`] at the listener root. The documents
+/// hide behind the same hidden `404` as the provider tree while the
+/// provider is disabled, and advertisement of `registration_endpoint`
+/// continues to track dynamic registration only.
+pub fn oauth2_wellknown_router(
+    state: &AppState,
+    auth: crate::authn::AuthService,
+) -> Router<AppState> {
     Router::new()
         .route(
             "/.well-known/oauth-authorization-server",
             get(authorization_server_metadata),
         )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/{*suffix}",
+            get(protected_resource_metadata),
+        )
         .layer(AddExtensionLayer::new(auth))
         .layer(axum::middleware::from_fn(no_store))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::settings::require_provider_enabled,
+        ))
 }
 
 async fn no_store(request: Request, next: Next) -> Response {
@@ -108,12 +185,21 @@ async fn no_store(request: Request, next: Next) -> Response {
 // Construction helpers
 // ----------------------------------------------------------------------
 
-fn provider(state: &AppState, auth: crate::authn::AuthService) -> Result<OAuth2Provider, ApiError> {
+async fn provider(
+    state: &AppState,
+    auth: crate::authn::AuthService,
+) -> Result<OAuth2Provider, ApiError> {
     let db = state.db.clone().ok_or_else(|| {
         ApiError::from(libredev_common::Error::unavailable(
             "OAuth2 provider requires the database.",
         ))
     })?;
+    // Management-plane gating: while the provider is disabled the tree
+    // answers the same hidden 404 as the protocol routes (checked in the
+    // handler rather than in a router layer so the inventory TRACE probe
+    // still observes the mounted methods; see the note in
+    // [`super::settings::require_provider_enabled_api`]).
+    super::settings::require_provider_enabled_api(state).await?;
     Ok(OAuth2Provider::new(db, auth))
 }
 
@@ -196,15 +282,16 @@ fn default_grant_types() -> Vec<String> {
         .collect()
 }
 
-/// Effective caller checks: `oauth2_app:manage` scope (or the session
-/// wildcard) plus either site-owner or organization membership, read
-/// from the same tables the audit lane trusts. Non-members get 404 on
-/// reads and 403 on writes so existence never leaks cross-org.
-async fn authorize_org_call(
+/// Read gate for organization-scoped client CRUD: the explicit
+/// management scope plus either the site-owner bit or organization
+/// membership, read from the same tables the audit lane trusts.
+/// Non-members answer the hidden `404` so cross-org existence never
+/// leaks. Mutations run through [`authorize_org_write`] instead —
+/// membership alone never edits the registry.
+async fn authorize_org_read(
     provider: &OAuth2Provider,
     auth: &AuthContext,
     organization_id: Uuid,
-    write: bool,
 ) -> Result<(), ApiError> {
     auth.require_scope("oauth2_app:manage")?;
     let store = provider.store();
@@ -222,24 +309,40 @@ async fn authorize_org_call(
     if member {
         return Ok(());
     }
-    if write {
-        Err(ApiError::from(libredev_common::Error::forbidden(
-            "Organization access denied.",
-        )))
-    } else {
-        Err(ApiError::from(libredev_common::Error::not_found()))
-    }
+    Err(ApiError::from(libredev_common::Error::not_found()))
+}
+
+/// Write gate for client mutations (create/update/delete/secret
+/// rotate): the explicit `oauth2_app:manage` scope PLUS an RBAC Allow
+/// from the platform engine for the action on the organization's
+/// `oauth2_app` resource. Organization administrative grants (e.g.
+/// `oauth2_app:*` at org level) fire for members of that org; the
+/// deployment owner votes through the site wildcard. A plain member is
+/// denied with the canonical `403` — existence in the organization no
+/// longer implies registry authority (audit P1).
+fn authorize_org_write(
+    authz: &Authorizer,
+    auth: &AuthContext,
+    organization_id: Uuid,
+    action: Action,
+) -> Result<(), ApiError> {
+    auth.require_scope("oauth2_app:manage")?;
+    authz.require(
+        action,
+        &Resource::new(resources::OAUTH2_APP).in_org(organization_id),
+    )
 }
 
 async fn create_client(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: AuthContext,
+    authz: Authorizer,
     Query(query): Query<OrgQuery>,
     Json(request): Json<CreateClientRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, true).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_write(&authz, &auth, query.organization_id, Action::Create)?;
     validate_redirects(&request.redirect_uris)?;
     if request.name.trim().is_empty() || request.name.chars().count() > 64 {
         return Err(ApiError::from(libredev_common::Error::validation(
@@ -259,7 +362,9 @@ async fn create_client(
         .await
         .map_err(api_from_rfc)?;
     record_audit(&state, &auth, AuditAction::Create, &client, &request.name).await;
-    // The secret is returned exactly once, here.
+    // The secret is returned exactly once, here. The response also names
+    // the inventory row (`client_secret_id`): metadata only, it is the
+    // handle the later inventory/retirement surfaces use.
     let mut body = serde_json::json!({
             "client_id": client.client_id,
             "organization_id": client.organization_id,
@@ -275,6 +380,7 @@ async fn create_client(
     });
     if let Some(secret) = secret {
         body["client_secret"] = serde_json::Value::String(secret.secret);
+        body["client_secret_id"] = serde_json::Value::String(secret.id.to_string());
     }
     Ok((StatusCode::CREATED, Json(body)))
 }
@@ -285,8 +391,8 @@ async fn list_clients(
     auth: AuthContext,
     Query(query): Query<OrgQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, false).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_read(&provider, &auth, query.organization_id).await?;
     let clients = provider
         .list_clients(query.organization_id)
         .await
@@ -302,8 +408,8 @@ async fn get_client(
     Query(query): Query<OrgQuery>,
     axum::extract::Path(client_id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, false).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_read(&provider, &auth, query.organization_id).await?;
     let client = provider
         .get_client(query.organization_id, &client_id)
         .await
@@ -315,12 +421,13 @@ async fn update_client(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: AuthContext,
+    authz: Authorizer,
     Query(query): Query<OrgQuery>,
     axum::extract::Path(client_id): axum::extract::Path<String>,
     Json(request): Json<UpdateClientRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, true).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_write(&authz, &auth, query.organization_id, Action::Update)?;
     validate_redirects(&request.redirect_uris)?;
     let client = provider
         .update_client(
@@ -342,11 +449,12 @@ async fn delete_client(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: AuthContext,
+    authz: Authorizer,
     Query(query): Query<OrgQuery>,
     axum::extract::Path(client_id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, true).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_write(&authz, &auth, query.organization_id, Action::Delete)?;
     let client = provider
         .get_client(query.organization_id, &client_id)
         .await
@@ -359,15 +467,24 @@ async fn delete_client(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /oauth2/clients/{client_id}/secret`: rotation is ADDITIVE. A
+/// replacement credential is minted and stored while every existing
+/// unexpired secret keeps verifying, so integrators can move without a
+/// cut-over outage. The predecessor is retired explicitly afterwards —
+/// through `DELETE .../secrets/{secret_id}` (which also revokes exactly
+/// the grants that credential issued) or when it expires. The response
+/// carries the new plaintext (once) plus the new row id; nothing else in
+/// the body or the audit trail ever sees the plaintext.
 async fn rotate_secret(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: AuthContext,
+    authz: Authorizer,
     Query(query): Query<OrgQuery>,
     axum::extract::Path(client_id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let provider = provider(&state, service)?;
-    authorize_org_call(&provider, &auth, query.organization_id, true).await?;
+    let provider = provider(&state, service).await?;
+    authorize_org_write(&authz, &auth, query.organization_id, Action::Update)?;
     let client = provider
         .get_client(query.organization_id, &client_id)
         .await
@@ -381,8 +498,88 @@ async fn rotate_secret(
         .issue_secret(client.id, None)
         .await
         .map_err(api_from_rfc)?;
-    record_audit(&state, &auth, AuditAction::Write, &client, "rotate secret").await;
-    Ok(Json(serde_json::json!({ "client_secret": secret.secret })))
+    record_audit(
+        &state,
+        &auth,
+        AuditAction::Write,
+        &client,
+        &format!("issue secret {}", secret.id),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "client_secret": secret.secret,
+        "client_secret_id": secret.id.to_string(),
+    })))
+}
+
+/// `GET /oauth2/clients/{client_id}/secrets`: the client's credential
+/// inventory — metadata-only rows (`id`, masked `display_secret`,
+/// `created_at`, `last_used_at`, `expires_at`), newest first. Hashes and
+/// usable secrets never enter this shape, so the listing can be logged
+/// and cached like any other metadata read.
+async fn list_client_secrets(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: AuthContext,
+    Query(query): Query<OrgQuery>,
+    axum::extract::Path(client_id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = provider(&state, service).await?;
+    authorize_org_read(&provider, &auth, query.organization_id).await?;
+    let secrets = provider
+        .list_secrets(query.organization_id, &client_id)
+        .await
+        .map_err(api_from_rfc)?;
+    let items: Vec<serde_json::Value> = secrets
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row.id.to_string(),
+                "display_secret": row.display_secret,
+                "created_at": row.created_at,
+                "last_used_at": row.last_used_at,
+                "expires_at": row.expires_at,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "secrets": items })))
+}
+
+/// `DELETE /oauth2/clients/{client_id}/secrets/{secret_id}`: retire ONE
+/// credential. Grants minted through that secret (its `app_secret_id`
+/// lineage, refresh successors included) are revoked with it in the same
+/// transaction; grants issued under the client's other credentials
+/// survive. This is the explicit half of rotation-with-grace.
+async fn retire_client_secret(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: AuthContext,
+    authz: Authorizer,
+    Query(query): Query<OrgQuery>,
+    (axum::extract::Path(client_id), axum::extract::Path(secret_id)): (
+        axum::extract::Path<String>,
+        axum::extract::Path<Uuid>,
+    ),
+) -> Result<StatusCode, ApiError> {
+    let provider = provider(&state, service).await?;
+    authorize_org_write(&authz, &auth, query.organization_id, Action::Delete)?;
+    let client = provider
+        .get_client(query.organization_id, &client_id)
+        .await
+        .map_err(api_from_rfc)?;
+    provider
+        .retire_secret(query.organization_id, &client_id, secret_id)
+        .await
+        .map_err(api_from_rfc)?;
+    record_audit(
+        &state,
+        &auth,
+        AuditAction::Write,
+        &client,
+        &format!("retire secret {secret_id}"),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn client_json(client: &super::store::OAuth2Client) -> serde_json::Value {
@@ -454,13 +651,13 @@ async fn record_audit(
 // Provider protocol tree (RFC tree)
 // ----------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct AuthorizeQuery {
-    client_id: String,
+#[derive(Deserialize, Default)]
+struct AuthorizeParams {
+    client_id: Option<String>,
     #[serde(default)]
     redirect_uri: Option<String>,
-    #[serde(default = "default_response_type")]
-    response_type: String,
+    #[serde(default)]
+    response_type: Option<String>,
     #[serde(default)]
     scope: Option<String>,
     #[serde(default)]
@@ -471,52 +668,125 @@ struct AuthorizeQuery {
     code_challenge_method: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl AuthorizeParams {
+    /// The browser puts the complete original authorization query on the
+    /// decision POST. Older API clients put those parameters in the form;
+    /// query values win when both are present.
+    fn merge(self, fallback: Self) -> Self {
+        Self {
+            client_id: self.client_id.or(fallback.client_id),
+            redirect_uri: self.redirect_uri.or(fallback.redirect_uri),
+            response_type: self.response_type.or(fallback.response_type),
+            scope: self.scope.or(fallback.scope),
+            state: self.state.or(fallback.state),
+            code_challenge: self.code_challenge.or(fallback.code_challenge),
+            code_challenge_method: self
+                .code_challenge_method
+                .or(fallback.code_challenge_method),
+        }
+    }
+
+    fn client_id(&self) -> Result<&str, OAuth2Error> {
+        self.client_id
+            .as_deref()
+            .ok_or_else(|| OAuth2Error::invalid_request("client_id is required."))
+    }
+
+    fn response_type(&self) -> &str {
+        self.response_type.as_deref().unwrap_or("code")
+    }
+}
+
+#[derive(Deserialize, Default)]
 struct AuthorizeForm {
-    client_id: String,
-    #[serde(default)]
-    redirect_uri: Option<String>,
-    #[serde(default = "default_response_type")]
-    response_type: String,
-    #[serde(default)]
-    scope: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    code_challenge: Option<String>,
-    #[serde(default)]
-    code_challenge_method: Option<String>,
-    /// `"true"` approves; `"false"` denies; absent returns the consent
-    /// payload (the SPA posts back after the human clicks).
+    #[serde(flatten)]
+    params: AuthorizeParams,
+    /// `"true"` approves and `"false"` denies. A decision is required so a
+    /// form-less browser POST can never fall back to the old JSON consent
+    /// payload.
     #[serde(default)]
     approve: Option<String>,
 }
 
-fn default_response_type() -> String {
-    "code".to_owned()
+async fn load_consent(
+    provider: &OAuth2Provider,
+    params: &AuthorizeParams,
+) -> Result<super::service::ConsentRequest, OAuth2Error> {
+    provider
+        .consent_request(
+            params.client_id()?,
+            params.redirect_uri.as_deref(),
+            params.response_type(),
+            params.scope.as_deref(),
+            params.code_challenge.as_deref(),
+            params.code_challenge_method.as_deref(),
+            params.state.as_deref(),
+        )
+        .await
+}
+
+/// Keep the raw query, including unknown and repeated parameters, when
+/// handing the browser to the dedicated Svelte route.
+fn consent_ui_location(uri: &axum::http::Uri) -> String {
+    let query = uri
+        .query()
+        .map_or_else(String::new, |query| format!("?{query}"));
+    format!("/consent{query}")
+}
+
+fn login_location(return_to: &str) -> String {
+    format!("/login?redirect_uri={}", percent_encode(return_to))
 }
 
 async fn authorize_prompt(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: Option<AuthContext>,
-    Query(query): Query<AuthorizeQuery>,
+    Query(query): Query<AuthorizeParams>,
+    OriginalUri(uri): OriginalUri,
+    Extension(limiter): Extension<RateLimiter>,
+    ClientIp(ip): ClientIp,
+) -> Result<Response, OAuth2Error> {
+    let consent_location = consent_ui_location(&uri);
+    if auth.is_none() {
+        // Return to the original authorization URL with its raw query. The
+        // login page's native fallback for a server-owned path then repeats
+        // this GET after the session has been established.
+        let return_to = uri
+            .path_and_query()
+            .map_or_else(|| uri.path().to_owned(), |path| path.as_str().to_owned());
+        return Ok(redirect_found(&login_location(&return_to)));
+    }
+    rate_limit(&limiter, ClientIp(ip))?;
+    let provider = provider_rfc(&state, service)?;
+    // Validate before rendering the UI. In particular, an unregistered
+    // callback must never become a redirect target in the consent page.
+    load_consent(&provider, &query).await?;
+    Ok(redirect_found(&consent_location))
+}
+
+/// JSON data source for the dedicated `/consent` Svelte route. The normal
+/// browser entry point is `/oauth2/authorize`, which redirects here first.
+async fn consent_details(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: Option<AuthContext>,
+    Query(query): Query<AuthorizeParams>,
     Extension(limiter): Extension<RateLimiter>,
     ClientIp(ip): ClientIp,
 ) -> Result<Response, OAuth2Error> {
     let auth = session(auth.as_ref())?;
     rate_limit(&limiter, ClientIp(ip))?;
     let provider = provider_rfc(&state, service)?;
-    let consent = provider
-        .consent_request(
-            &query.client_id,
-            query.redirect_uri.as_deref(),
-            &query.response_type,
-            query.scope.as_deref(),
-            query.code_challenge.as_deref(),
-            query.code_challenge_method.as_deref(),
-            query.state.as_deref(),
-        )
+    let consent = load_consent(&provider, &query).await?;
+    // Consent details are a read of the subject's grant surface: the
+    // subject-authorization helper requires `Read` authority on the
+    // owner-scoped `oauth2_app_code_token` and applies the same
+    // requested-scope comparison the approval path enforces (a narrowed
+    // restricted credential is refused at the details step too — it could
+    // not approve what it is being shown).
+    provider
+        .authorize_subject(&auth, Action::Read, auth.user.id, &consent.requested_scopes)
         .await?;
     Ok((
         json_headers(),
@@ -528,10 +798,13 @@ async fn authorize_prompt(
         .into_response())
 }
 
+#[allow(clippy::too_many_arguments)] // RFC 6749 authorization-request parameter surface
 async fn authorize(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: Option<AuthContext>,
+    headers: HeaderMap,
+    Query(query): Query<AuthorizeParams>,
     Extension(limiter): Extension<RateLimiter>,
     ClientIp(ip): ClientIp,
     form: Result<Form<AuthorizeForm>, axum::extract::rejection::FormRejection>,
@@ -539,62 +812,135 @@ async fn authorize(
     let auth = session(auth.as_ref())?;
     rate_limit(&limiter, ClientIp(ip))?;
     let form = form.map_err(|_| OAuth2Error::invalid_request("Malformed form body."))?;
+    let Form(AuthorizeForm {
+        params: form_params,
+        approve,
+    }) = form;
+    let params = query.merge(form_params);
     let provider = provider_rfc(&state, service)?;
-    let deny = match form.approve.as_deref() {
+    let deny = match approve.as_deref() {
         Some("true") => false,
         Some("false") => true,
         _ => {
-            let consent = provider
-                .consent_request(
-                    &form.client_id,
-                    form.redirect_uri.as_deref(),
-                    &form.response_type,
-                    form.scope.as_deref(),
-                    form.code_challenge.as_deref(),
-                    form.code_challenge_method.as_deref(),
-                    form.state.as_deref(),
-                )
-                .await?;
-            return Ok((
-                json_headers(),
-                Json(serde_json::json!({ "consent": consent })),
-            )
-                .into_response());
+            return Err(OAuth2Error::invalid_request(
+                "approve must be true or false.",
+            ));
         }
     };
+    let client_id = params.client_id()?;
+    let response_type = params.response_type();
     // Validate first so denial only ever redirects to a registered URI.
     let pending = provider
         .validate_authorization(
-            &form.client_id,
-            form.redirect_uri.as_deref(),
-            &form.response_type,
-            form.scope.as_deref(),
-            form.code_challenge.as_deref(),
-            form.code_challenge_method.as_deref(),
+            client_id,
+            params.redirect_uri.as_deref(),
+            response_type,
+            params.scope.as_deref(),
+            params.code_challenge.as_deref(),
+            params.code_challenge_method.as_deref(),
         )
         .await?;
     if deny {
-        let location = OAuth2Provider::denial_target(&pending.redirect_uri, form.state.as_deref());
-        return Ok(redirect_found(&location));
+        let mut response_params = vec![
+            ("error", "access_denied"),
+            ("error_description", "consent denied"),
+        ];
+        if let Some(state) = params.state.as_deref() {
+            response_params.push(("state", state));
+        }
+        let location = callback_location(&pending.redirect_uri, &response_params)?;
+        return Ok(decision_response(&headers, &location));
     }
+    // Subject authorization BEFORE the approval: the credential must hold
+    // Create authority on the subject-owner-scoped `oauth2_app_code_token`
+    // resource AND provably carry every requested scope, or no code is
+    // ever stored. Denials are RFC JSON — this runs before the code (and
+    // before `store_code`), so nothing is burned or redirected half-done.
+    provider
+        .authorize_subject(&auth, Action::Create, auth.user.id, &pending.scopes)
+        .await?;
     let (code, redirect_uri, state_param) = provider
         .approve(
             &auth.user,
-            &form.client_id,
-            form.redirect_uri.as_deref(),
-            &form.response_type,
-            form.scope.as_deref(),
-            form.code_challenge.as_deref(),
-            form.code_challenge_method.as_deref(),
-            form.state.as_deref(),
+            client_id,
+            params.redirect_uri.as_deref(),
+            response_type,
+            params.scope.as_deref(),
+            params.code_challenge.as_deref(),
+            params.code_challenge_method.as_deref(),
+            params.state.as_deref(),
         )
         .await?;
-    let mut location = format!("{redirect_uri}?code={}", percent_encode(&code));
-    if let Some(state_param) = state_param {
-        location.push_str("&state=");
-        location.push_str(&percent_encode(&state_param));
+    let mut response_params = vec![("code", code.as_str())];
+    if let Some(state) = state_param.as_deref() {
+        response_params.push(("state", state));
     }
-    Ok(redirect_found(&location))
+    let location = callback_location(&redirect_uri, &response_params)?;
+    Ok(decision_response(&headers, &location))
+}
+
+/// Add an `OAuth2` response to a registered callback without discarding its
+/// own query. Reserved response fields are replaced so a stored `code` or
+/// `error` cannot shadow the fresh authorization result.
+fn callback_location(redirect_uri: &str, response: &[(&str, &str)]) -> Result<String, OAuth2Error> {
+    let mut url = url::Url::parse(redirect_uri).map_err(|_| {
+        OAuth2Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "One of the application's registered redirect URIs is not usable.",
+        )
+    })?;
+    if url.fragment().is_some() {
+        return Err(OAuth2Error::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "One of the application's registered redirect URIs is not usable.",
+        ));
+    }
+    let retained: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            let key = key.as_ref();
+            key != "code" && key != "error" && key != "error_description" && key != "state"
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_query(None);
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in retained {
+            query.append_pair(&key, &value);
+        }
+        for (key, value) in response {
+            query.append_pair(key, value);
+        }
+    }
+    Ok(url.to_string())
+}
+
+fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|value| value.trim().starts_with("application/json"))
+        })
+}
+
+/// The Svelte page asks for JSON so it can navigate itself instead of having
+/// fetch follow a cross-origin OAuth callback. Existing API clients retain
+/// the protocol's ordinary 302 response.
+fn decision_response(headers: &HeaderMap, location: &str) -> Response {
+    if wants_json(headers) {
+        return (
+            json_headers(),
+            Json(serde_json::json!({ "redirect": location })),
+        )
+            .into_response();
+    }
+    redirect_found(location)
 }
 
 fn redirect_found(location: &str) -> Response {
@@ -641,8 +987,11 @@ async fn tokens(
         form.client_id.as_deref(),
         form.client_secret.as_deref(),
     )?;
-    let client = provider
-        .authenticate_client(&client_id, secret.as_deref())
+    // The credential row that authenticated the call is threaded into the
+    // issuance so the grant carries its `app_secret_id` lineage: retiring
+    // that secret later revokes exactly these tokens.
+    let (client, app_secret_id) = provider
+        .authenticate_client_with_secret(&client_id, secret.as_deref())
         .await?;
     let response: TokenResponse = match form.grant_type.as_str() {
         "authorization_code" => {
@@ -656,6 +1005,7 @@ async fn tokens(
                     &code,
                     form.redirect_uri.as_deref(),
                     form.code_verifier.as_deref(),
+                    app_secret_id,
                 )
                 .await?
         }
@@ -664,7 +1014,7 @@ async fn tokens(
                 .refresh_token
                 .clone()
                 .ok_or_else(|| OAuth2Error::invalid_request("refresh_token is required."))?;
-            provider.refresh(&client, &refresh).await?
+            provider.refresh(&client, &refresh, app_secret_id).await?
         }
         other => {
             let _ = other;
@@ -716,15 +1066,246 @@ async fn delete_user_tokens(
     state: State<AppState>,
     service: crate::authn::AuthService,
     auth: Option<AuthContext>,
+    Query(query): Query<DeleteTokensQuery>,
 ) -> Result<Response, OAuth2Error> {
     let auth = session(auth.as_ref())?;
     let provider = provider_rfc(&state, service)?;
-    let revoked = provider.revoke_user_tokens(auth.user.id).await?;
+    // Revocation is a `Delete` operation on the subject's own grant
+    // surface: the subject-authorization helper rejects restricted
+    // credentials that cannot prove that authority before anything is
+    // revoked.
+    provider
+        .authorize_subject(&auth, Action::Delete, auth.user.id, &[])
+        .await?;
+    // `client_id` is REQUIRED: this endpoint removes one application's
+    // grants (codes + tokens + backing api keys) for the calling subject.
+    // The old no-argument form purged every grant the subject held, which
+    // silently destroyed unrelated applications' credentials; the explicit
+    // all-apps purge lives on the management tree
+    // (`DELETE /api/v1/oauth2/grants`).
+    let client_id = query
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            OAuth2Error::invalid_request(
+                "client_id is required; this endpoint revokes one application's grants.",
+            )
+        })?;
+    let summary = provider.revoke_user_app(auth.user.id, client_id).await?;
     Ok((
         json_headers(),
-        Json(serde_json::json!({ "revoked": revoked })),
+        Json(serde_json::json!({
+            "revoked": summary.grants,
+            "codes": summary.codes,
+        })),
     )
         .into_response())
+}
+
+/// `GET /oauth2/grants` (management tree): the caller's authorized
+/// applications. `user_id` selects another subject (`me`, a user id, or an
+/// exact username); reading another user's grants requires the site-owner
+/// bit (the same tables the client CRUD authorization reads). Unknown
+/// subjects 404; non-owner callers asking for someone else 403.
+async fn list_grants(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: AuthContext,
+    Query(query): Query<GrantsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = provider(&state, service).await?;
+    let subject = resolve_grant_subject(&provider, &auth, query.user_id.as_deref()).await?;
+    // Read authority on the SUBJECT-owner-scoped resource: the subject's
+    // own floor covers `me`; naming another subject only fires through an
+    // actual role grant (the site wildcard), and every restricted
+    // credential is intersected with its own scope.
+    provider
+        .authorize_subject(&auth, Action::Read, subject, &[])
+        .await
+        .map_err(api_from_rfc)?;
+    let grants = provider
+        .list_user_apps(subject)
+        .await
+        .map_err(api_from_rfc)?;
+    let items: Vec<serde_json::Value> = grants.iter().map(grant_json).collect();
+    Ok(Json(serde_json::json!({ "grants": items })))
+}
+
+/// `DELETE /oauth2/grants/{client_id}` (management tree): revoke the
+/// calling subject's grants to one application — its codes, grant rows,
+/// and backing api keys. Subject-scoped by construction: there is no
+/// `user_id` parameter; cross-user cleanup goes through the fleet token
+/// API or client deletion.
+async fn revoke_app_grants(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: AuthContext,
+    axum::extract::Path(client_id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = provider(&state, service).await?;
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err(ApiError::from(libredev_common::Error::validation(
+            "client_id is required.",
+        )));
+    }
+    provider
+        .authorize_subject(&auth, Action::Delete, auth.user.id, &[])
+        .await
+        .map_err(api_from_rfc)?;
+    let summary = provider
+        .revoke_user_app(auth.user.id, client_id)
+        .await
+        .map_err(api_from_rfc)?;
+    record_grant_audit(
+        &state,
+        &auth,
+        client_id,
+        "application",
+        summary.grants,
+        summary.codes,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "revoked": summary.grants,
+        "codes": summary.codes,
+    })))
+}
+
+/// `DELETE /oauth2/grants` (management tree): the explicit all-apps purge
+/// for the calling subject (the behavior the provider-tree endpoint used
+/// to have as a silent default). No body, no parameters — the route itself
+/// is the confirmation; the UI keeps the destructive action behind a
+/// dialog.
+async fn revoke_all_grants(
+    state: State<AppState>,
+    service: crate::authn::AuthService,
+    auth: AuthContext,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let provider = provider(&state, service).await?;
+    provider
+        .authorize_subject(&auth, Action::Delete, auth.user.id, &[])
+        .await
+        .map_err(api_from_rfc)?;
+    let summary = provider
+        .store()
+        .revoke_user_tokens(auth.user.id)
+        .await
+        .map_err(ApiError::from)?;
+    record_grant_audit(
+        &state,
+        &auth,
+        "all",
+        "all-applications",
+        summary.grants,
+        summary.codes,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "revoked": summary.grants,
+        "codes": summary.codes,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeleteTokensQuery {
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GrantsQuery {
+    /// `me` (default), a user id, or an exact username. Only the site
+    /// owner may name a subject other than themselves.
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+async fn resolve_grant_subject(
+    provider: &OAuth2Provider,
+    auth: &AuthContext,
+    user_id: Option<&str>,
+) -> Result<Uuid, ApiError> {
+    let principal = user_id.map(str::trim).filter(|value| !value.is_empty());
+    let Some(principal) = principal else {
+        return Ok(auth.user.id);
+    };
+    if principal.eq_ignore_ascii_case("me") {
+        return Ok(auth.user.id);
+    }
+    let subject = provider
+        .store()
+        .user_id_by_principal(principal)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::from(libredev_common::Error::not_found()))?;
+    if subject == auth.user.id {
+        return Ok(subject);
+    }
+    let site_owner = provider
+        .store()
+        .is_site_owner(auth.user.id)
+        .await
+        .map_err(ApiError::from)?;
+    if site_owner {
+        return Ok(subject);
+    }
+    // The subject exists (checked above) but the caller may not read their
+    // grants: a refusal, not a 404 that would pretend otherwise.
+    Err(ApiError::from(libredev_common::Error::forbidden(
+        "Only the subject or a site owner may list their authorized applications.",
+    )))
+}
+
+fn grant_json(grant: &super::store::GrantView) -> serde_json::Value {
+    serde_json::json!({
+        "client_id": grant.client_id,
+        "organization_id": grant.organization_id,
+        "name": grant.name,
+        "icon": grant.icon,
+        "client_type": grant.client_type,
+        "scopes": grant.scopes,
+        "granted_at": grant.granted_at,
+        "last_used_at": grant.last_used_at,
+        "access_expires_at": grant.access_expires_at,
+        "refresh_expires_at": grant.refresh_expires_at,
+        "active_grants": grant.active_grants,
+        "pending_codes": grant.pending_codes,
+    })
+}
+
+/// Grant revocations name the affected application (or `all`) and carry the
+/// counts; no secrets or token material ever enters the trail.
+#[allow(clippy::too_many_arguments)]
+async fn record_grant_audit(
+    state: &AppState,
+    auth: &AuthContext,
+    client_id: &str,
+    scope: &str,
+    grants: u64,
+    codes: u64,
+) {
+    let resource = AuditResource::new(AuditResourceType::Oauth2App, client_id)
+        .with_target(format!("revoke-grants:{scope}"))
+        .deleted(true);
+    let event = AuditEvent::background(AuditAction::Delete, resource)
+        .with_actor(crate::audit::AuditUser {
+            id: auth.user.id,
+            username: auth.user.username.clone(),
+            name: auth.user.username.clone(),
+            avatar_url: String::new(),
+            email: auth.user.email.clone(),
+            status: format!("{:?}", auth.user.status).to_lowercase(),
+        })
+        .with_additional(serde_json::json!({
+            "subject_user_id": auth.user.id,
+            "scope": scope,
+            "revoked_grants": grants,
+            "consumed_codes": codes,
+        }));
+    let _ = state.audit.record(&event).await;
 }
 
 /// `GET /.well-known/oauth-authorization-server` (RFC 8414): discovery
@@ -736,11 +1317,78 @@ async fn authorization_server_metadata(
     headers: HeaderMap,
 ) -> Result<Response, OAuth2Error> {
     let provider = provider_rfc(&state, service)?;
+    // Discovery advertises registration only when it actually answers;
+    // token/revocation metadata stays unconditionally (existing clients
+    // keep exchanging tokens when new registrations are turned off).
+    let registration_enabled =
+        super::settings::dynamic_registration_enabled(state.db.as_ref()).await?;
     Ok((
         json_headers(),
-        Json(provider.discovery(&issuer_of(&state, &headers))),
+        Json(provider.discovery(&issuer_of(&state, &headers), registration_enabled)),
     )
         .into_response())
+}
+
+/// RFC 9728 protected-resource metadata tree prefix. Both the bare
+/// document and the path form (`{prefix}/{resource-path}`) are the
+/// spec-defined discovery URLs for a resource server reachable at a
+/// path below the origin.
+const PROTECTED_RESOURCE_PREFIX: &str = "/.well-known/oauth-protected-resource";
+
+/// `GET /.well-known/oauth-protected-resource[/{resource-path}]`:
+/// RFC 9728 Protected Resource Metadata. Provider-gated (the router
+/// layer hides the whole tree as the ordinary `404` while the provider
+/// is disabled). The suffix is validated strictly: only conservative
+/// path characters are accepted, and anything malformed or unexpected
+/// answers the same hidden `404` as an unknown route rather than
+/// reflecting attacker-controlled bytes into the document.
+async fn protected_resource_metadata(
+    state: State<AppState>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let issuer = issuer_of(&state, &headers);
+    let resource = protected_resource_uri(uri.path(), &issuer)?;
+    Ok((
+        json_headers(),
+        Json(super::service::protected_resource_metadata(
+            &resource, &issuer,
+        )),
+    )
+        .into_response())
+}
+
+/// Derive the documented `resource` from the request path. The bare
+/// prefix documents the origin itself; a path suffix documents
+/// `{issuer}{suffix}`. Rejects empty segments, dot segments, encoded
+/// separators, and any character outside the conservative unreserved
+/// path vocabulary (`A-Za-z0-9-._~@:`) plus `/` — an invalid suffix is
+/// not a known resource, so it answers the hidden `404`.
+fn protected_resource_uri(path: &str, issuer: &str) -> Result<String, ApiError> {
+    let hidden = || ApiError::from(libredev_common::Error::not_found());
+    let Some(suffix) = path.strip_prefix(PROTECTED_RESOURCE_PREFIX) else {
+        return Err(hidden());
+    };
+    if suffix.is_empty() {
+        return Ok(issuer.to_owned());
+    }
+    let Some(tail) = suffix.strip_prefix('/') else {
+        return Err(hidden());
+    };
+    if tail.is_empty()
+        || tail.split('/').any(|segment| {
+            segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'@' | b':')
+                })
+        })
+    {
+        return Err(hidden());
+    }
+    Ok(format!("{issuer}/{tail}"))
 }
 
 /// RFC 7591 dynamic client registration request (the subset of client
@@ -766,13 +1414,17 @@ struct RegistrationRequest {
 
 /// `POST /oauth2/register`: RFC 7591 Dynamic Client Registration.
 ///
-/// Gating decision: registration is enabled unconditionally. The spec
-/// corpus carries no gate: spec 02 lists this route with auth class
-/// `pub` and names it in the spec-fixed path set, and spec 10 enumerates
-/// it among the always-mounted provider routes alongside token and
-/// revoke. Coder's product posture (registration only when an `OAuth2`
-/// auth app enables it) appears nowhere in the corpus, and spec text
-/// wins, so the endpoint is public like `POST /oauth2/revoke`.
+/// Gating decision: registration is public but admission-controlled.
+/// The spec corpus carries no gate (spec 02 lists this route with auth
+/// class `pub` and names it in the spec-fixed path set), so the endpoint
+/// stays mounted with the provider tree — but a deployment switch gates
+/// admission ([`super::settings`], off by default): with
+/// `allow_dynamic_registration` off the endpoint answers the RFC-shaped
+/// `403 invalid_request`, and discovery stops advertising it. An
+/// always-open anonymous client factory is the safety gap the switch
+/// exists to close; the reference implementation carries the same
+/// posture. Turning it off never touches token exchange: existing
+/// clients keep using `/oauth2/token` and `/oauth2/revoke`.
 ///
 /// Registered clients land in the deployment's default organization,
 /// the same landing organization the login flows give new subjects, and
@@ -789,6 +1441,13 @@ async fn register_client(
 ) -> Result<Response, OAuth2Error> {
     rate_limit(&limiter, ClientIp(ip))?;
     let provider = provider_rfc(&state, auth)?;
+    if !super::settings::dynamic_registration_enabled(state.db.as_ref()).await? {
+        return Err(OAuth2Error::new(
+            StatusCode::FORBIDDEN,
+            "invalid_request",
+            "Dynamic client registration is disabled on this deployment.",
+        ));
+    }
     let request = body.map_err(|_| OAuth2Error::invalid_request("Malformed JSON body."))?;
     // Only the authorization-code flow exists on this provider (spec 10).
     if let Some(response_types) = &request.response_types
@@ -954,4 +1613,43 @@ fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod consent_handler_tests {
+    use super::*;
+
+    #[test]
+    fn consent_redirect_keeps_the_raw_query() {
+        let uri: axum::http::Uri =
+            "/oauth2/authorize?client_id=client_x&custom=one&custom=two&state=a%20b"
+                .parse()
+                .expect("uri");
+        assert_eq!(
+            consent_ui_location(&uri),
+            "/consent?client_id=client_x&custom=one&custom=two&state=a%20b"
+        );
+    }
+
+    #[test]
+    fn callback_preserves_registered_query_and_replaces_reserved_fields() {
+        let location = callback_location(
+            "https://app.example.com/callback?tenant=one&code=old&error=old",
+            &[("code", "new"), ("state", "a b")],
+        )
+        .expect("callback");
+        let url = url::Url::parse(&location).expect("callback URL");
+        let query: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert!(query.contains(&("tenant".to_owned(), "one".to_owned())));
+        assert!(query.contains(&("code".to_owned(), "new".to_owned())));
+        assert!(query.contains(&("state".to_owned(), "a b".to_owned())));
+        assert!(
+            !query
+                .iter()
+                .any(|(key, value)| key == "error" && value == "old")
+        );
+    }
 }

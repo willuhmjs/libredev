@@ -129,14 +129,17 @@
 		<p class="text-content-muted mt-1 text-sm">
 			This second-factor step lasts five minutes. Sign in again to start a new one.
 		</p>
-		<a class="text-action mt-6 inline-block text-sm hover:underline" href={resolve('/(auth)/login')}
-			>Back to sign in</a
+		<a
+			class="text-action mt-6 inline-block text-sm hover:underline"
+			href={resolve('/(auth)/login')}
 		>
+			Back to sign in
+		</a>
 	{:else if completionCodes}
 		<h1 class="text-content text-base font-semibold">Authenticator enrolled</h1>
 		<p class="text-content-muted mt-1 text-sm" role="status">
-			Your sign-in is complete. Save these {completionCodes.length} recovery codes; each one works
-			once if you lose the authenticator. They are shown now and cannot be retrieved later.
+			Your sign-in is complete. Save these {completionCodes.length} recovery codes; each one works once
+			if you lose the authenticator. They are shown now and cannot be retrieved later.
 		</p>
 		<ul
 			class="border-line bg-canvas text-content font-code mt-3 grid gap-1 rounded-md border p-4 text-xs"
@@ -195,8 +198,8 @@
 						required
 					/>
 					<span class="text-content-faint text-xs">
-						Codes change every 30 seconds. If this code was just rejected, wait for the next one
-						and submit again; each code works once.
+						Codes change every 30 seconds. If this code was just rejected, wait for the next one and
+						submit again; each code works once.
 					</span>
 				</label>
 
@@ -248,9 +251,9 @@
 					</li>
 				{/if}
 				<li>
-					<a class="text-content-muted hover:underline" href={resolve('/(auth)/login')}
-						>Start over</a
-					>
+					<a class="text-content-muted hover:underline" href={resolve('/(auth)/login')}>
+						Start over
+					</a>
 				</li>
 			</ul>
 		{:else if noFactor || enrollDraft}

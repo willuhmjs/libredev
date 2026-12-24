@@ -528,7 +528,8 @@ enum StepOutcome {
 
 /// Fail a workspace build, attaching whatever state the provisioner
 /// committed so partial applies survive the terminal write. An empty state
-/// stores no oneof type: there is nothing for the projector to persist.
+/// still retains a oneof type when timings are present so failed-build
+/// diagnostics are not discarded.
 fn failed_workspace_build(
     job_id: &str,
     error: String,
@@ -539,9 +540,12 @@ fn failed_workspace_build(
         job_id: job_id.to_string(),
         error,
         error_code: String::new(),
-        r#type: (!state.is_empty()).then_some(pb::failed_job::Type::WorkspaceBuild(
-            pb::FailedWorkspaceBuild { state, timings },
-        )),
+        // Timings are useful even when apply committed no state. Keep the
+        // workspace-build payload whenever either diagnostic payload exists;
+        // the projector reads them independently of partial state.
+        r#type: (!state.is_empty() || !timings.is_empty()).then_some(
+            pb::failed_job::Type::WorkspaceBuild(pb::FailedWorkspaceBuild { state, timings }),
+        ),
     }
 }
 
@@ -569,6 +573,7 @@ async fn run_steps(
         template_version_id: meta
             .as_ref()
             .map_or_else(String::new, |m| m.template_version_id.clone()),
+        external_auth_providers: job.external_auth_providers.clone(),
     };
     let mut session = provisioner.session(session_cfg).await;
     let send = |log_tx: &LogSink, stage: &str, output: &str| {
@@ -598,7 +603,16 @@ async fn run_steps(
         )
         .await?;
     if !init.error.is_empty() {
-        return Err(ProvisionerError::job(init.error));
+        let error = init.error.clone();
+        if matches!(&job.r#type, Some(pb::acquired_job::Type::WorkspaceBuild(_))) {
+            return Ok(StepOutcome::Failed(failed_workspace_build(
+                job_id,
+                error,
+                Vec::new(),
+                init.timings.clone(),
+            )));
+        }
+        return Err(ProvisionerError::job(error));
     }
 
     match job.r#type.clone() {
@@ -753,7 +767,14 @@ async fn run_steps(
                 )
                 .await?;
             if !plan.error.is_empty() {
-                return Err(ProvisionerError::job(plan.error));
+                let mut timings = init.timings.clone();
+                timings.extend(plan.timings.clone());
+                return Ok(StepOutcome::Failed(failed_workspace_build(
+                    job_id,
+                    plan.error.clone(),
+                    Vec::new(),
+                    timings,
+                )));
             }
             let stage = match build.transition() {
                 pb::WorkspaceTransition::Start => "Starting workspace",
@@ -1114,5 +1135,25 @@ mod tests {
         ] {
             assert!(!is_fatal(&Status::new(code, "later")), "{code} must retry");
         }
+    }
+
+    #[test]
+    fn failed_workspace_build_retains_timings_when_state_is_empty() {
+        let failed = failed_workspace_build(
+            "job-id",
+            "apply failed".into(),
+            Vec::new(),
+            vec![pb::Timing {
+                stage: "apply".into(),
+                duration_ms: 25,
+                ..Default::default()
+            }],
+        );
+        let Some(pb::failed_job::Type::WorkspaceBuild(build)) = failed.r#type else {
+            panic!("failed workspace build payload was discarded");
+        };
+        assert!(build.state.is_empty());
+        assert_eq!(build.timings.len(), 1);
+        assert_eq!(build.timings[0].stage, "apply");
     }
 }

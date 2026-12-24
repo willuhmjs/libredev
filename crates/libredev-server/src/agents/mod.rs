@@ -23,22 +23,42 @@
 //! tables.
 
 mod auth;
+pub mod debug_proxy;
+pub mod local_api_dial;
+mod detail;
+// CLI dotfiles lifecycle ingestion lane (reports/dotfiles-lifecycle-ingestion.md):
+// owns `agents/dotfiles.rs` and the `/dotfiles-state` route registration.
+mod dotfiles;
 mod handlers;
+mod instance_identity;
 mod keyring;
 mod lifecycle;
+pub mod log_retention;
 mod logs;
 mod manifest;
 mod reports;
+mod resource_stats;
+mod startup_logs;
 mod store;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use libredev_agent_api::{HeartbeatControl, LogLimits};
 use uuid::Uuid;
 
-pub use auth::AuthenticatedAgent;
-pub use keyring::{EphemeralKeyRing, KeyRing, RingEntry};
+pub use auth::{AGENT_TOKEN_LOOKUP_SQL, AuthenticatedAgent};
+pub use detail::agent_detail_routes;
+pub use instance_identity::{
+    AgentIdentityToken, AwsInstanceIdentityToken, AwsInstanceIdentityVerifier,
+    AzureInstanceIdentityToken, AzureInstanceIdentityVerifier, GoogleInstanceIdentityToken,
+    GoogleInstanceIdentityVerifier, IdentityReject, IdentityVerifiers,
+    InstanceIdentityExchangeResponse, InstanceIdentityService, RealAwsVerifier, RealAzureVerifier,
+    RealGoogleVerifier,
+};
+pub use keyring::{DurableAgentKeyRing, EphemeralKeyRing, KeyRing, RingEntry};
+pub use startup_logs::startup_log_routes;
 
 pub(crate) use handlers::agent_api_routes;
 
@@ -97,6 +117,10 @@ type ControlQueues = Mutex<BTreeMap<Uuid, VecDeque<(HeartbeatControl, Option<ser
 pub struct AgentService {
     /// Token-hash keyring seam (spec 35 section 3).
     pub keyring: Arc<dyn KeyRing>,
+    /// Lifetime stamped onto freshly minted/rotated agent credentials
+    /// (`agent.token_ttl`, migration 0060 `auth_token_expires_at`).
+    /// Minting paths consult this; authentication refuses expired rows.
+    token_ttl: Duration,
     epochs: Mutex<BTreeMap<Uuid, EpochRecord>>,
     control: ControlQueues,
     log_seq: Mutex<BTreeMap<(Uuid, Uuid), u64>>,
@@ -113,6 +137,7 @@ impl AgentService {
     pub fn new(keyring: Arc<dyn KeyRing>) -> Self {
         Self {
             keyring,
+            token_ttl: libredev_config::AgentConfig::default().token_ttl,
             epochs: Mutex::new(BTreeMap::new()),
             control: Mutex::new(BTreeMap::new()),
             log_seq: Mutex::new(BTreeMap::new()),
@@ -122,6 +147,25 @@ impl AgentService {
             limits: LogLimits::default(),
             max_agent_log_bytes: DEFAULT_MAX_AGENT_LOG_BYTES,
         }
+    }
+
+    /// Stamp the deployment's `agent.token_ttl` onto every credential this
+    /// service mints (bootstrap upgrade, instance-id exchange). The boot
+    /// assembly passes `Deployment::agent.token_ttl`; the default matches
+    /// `AgentConfig::default()` so unconfigured assemblies keep the
+    /// advertised meta value honest.
+    #[must_use]
+    pub fn with_token_ttl(mut self, token_ttl: Duration) -> Self {
+        self.token_ttl = token_ttl;
+        self
+    }
+
+    /// The credential lifetime new minting/rotation stamps. Handlers bind
+    /// it as a `::interval` parameter (`chrono::TimeDelta::from_std`), so
+    /// the UPDATE statements stay static strings.
+    #[must_use]
+    pub fn token_ttl(&self) -> Duration {
+        self.token_ttl
     }
 
     /// Override the negotiated heartbeat/stats cadence.
@@ -292,13 +336,32 @@ impl AgentService {
 }
 
 /// The agent control routes, mounted at `/agent/*` relative to `/api/v1`.
-/// `service` carries the token keyring seam; production wiring currently
-/// passes [`EphemeralKeyRing::dev`] (durable `encryption_keys` resolution is
-/// part of the spec 35 cutover).
+/// `service` carries the token keyring seam; the boot assembly passes a
+/// [`DurableAgentKeyRing`] over the durable `encryption_keys` ring, so every
+/// credential this nest mints verifies through the shared live view
+/// (spec 35 section 6 P5). The public cloud instance-identity exchange
+/// routes (`/agent/exchange/{aws,azure,google}-instance-identity`) share the
+/// nest, the keyring, and the service's `agent.token_ttl` through their own
+/// service handle.
 pub fn agent_routes(service: Arc<AgentService>) -> axum::Router<crate::AppState> {
+    agent_routes_with_verifiers(service, Arc::new(IdentityVerifiers::production()))
+}
+
+/// Same mount as [`agent_routes`] but with injected provider verifiers;
+/// tests drive the exchange routes against fakes through this seam.
+pub fn agent_routes_with_verifiers(
+    service: Arc<AgentService>,
+    verifiers: Arc<IdentityVerifiers>,
+) -> axum::Router<crate::AppState> {
+    let identity = Arc::new(
+        InstanceIdentityService::with_verifiers(service.keyring.clone(), verifiers)
+            .with_token_ttl(service.token_ttl()),
+    );
     axum::Router::new().nest(
         "/agent",
-        agent_api_routes().layer(tower_http::add_extension::AddExtensionLayer::new(service)),
+        agent_api_routes()
+            .merge(instance_identity::instance_identity_routes(identity))
+            .layer(tower_http::add_extension::AddExtensionLayer::new(service)),
     )
 }
 
@@ -313,6 +376,18 @@ pub fn agent_routes_default() -> axum::Router<crate::AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_ttl_defaults_to_the_advertised_config_and_builder_overrides() {
+        let service = AgentService::new(Arc::new(EphemeralKeyRing::dev()));
+        assert_eq!(
+            service.token_ttl(),
+            libredev_config::AgentConfig::default().token_ttl,
+            "an unconfigured service must match the value /api/v1/config advertises"
+        );
+        let service = service.with_token_ttl(Duration::from_secs(5));
+        assert_eq!(service.token_ttl(), Duration::from_secs(5));
+    }
 
     #[test]
     fn epochs_are_monotone_and_replacing_drops_queued_control() {

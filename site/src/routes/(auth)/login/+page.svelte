@@ -5,9 +5,15 @@
 	import { page } from '$app/stores';
 	import type { HTMLFormAttributes } from 'svelte/elements';
 	import { ApiError } from '$lib/api/client';
-	import { authMethodsQueryOptions, login, loginWithOneTimeCode } from '$lib/api/queries/auth';
+	import {
+		authMethodsQueryOptions,
+		login,
+		loginWithOneTimeCode,
+		setupStatusQueryOptions,
+	} from '$lib/api/queries/auth';
 	import { beginPasskeyLogin, finishPasskeyLogin } from '$lib/api/mfa';
 	import { loginRequiresMfa, oidcSignInHref, showOidcSignIn } from '$lib/auth/mfa-flow';
+	import { githubSignInHref, showGithubSignIn } from '$lib/github-signin';
 	import { loginRedirectTarget } from '$lib/guard';
 	import { runPasskeyAssertion, WebauthnError } from '$lib/webauthn/adapter';
 	import { recordSignIn } from '$lib/stores/session.svelte';
@@ -20,6 +26,7 @@
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
 	const methods = createQuery(() => authMethodsQueryOptions());
+	const setup = createQuery(() => setupStatusQueryOptions());
 
 	let email = $state('');
 	let password = $state('');
@@ -199,6 +206,18 @@
 			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		{/if}
 
+		{#if showGithubSignIn(methods.data)}
+			<!-- eslint-disable svelte/no-navigation-without-resolve -- GitHub sign-in entry point is a server route, not a SvelteKit page -->
+			<a
+				class="border-line bg-surface text-content hover:bg-canvas mt-2 inline-flex h-9 w-full items-center justify-center rounded-md border text-sm font-medium transition-colors"
+				href={githubSignInHref(target)}
+				data-sveltekit-reload
+			>
+				Continue with GitHub
+			</a>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+		{/if}
+
 		{#if methods.data?.mfa}
 			<Button
 				variant="outline"
@@ -224,10 +243,28 @@
 		{/if}
 	{/if}
 
-	<p class="text-content-muted mt-6 text-center text-xs">
-		First run?
-		<a class="text-action hover:underline" href={resolve('/(auth)/create-user')}
-			>Create the admin account</a
-		>
-	</p>
+	{#if setup.isPending}
+		<p class="text-content-muted mt-6 text-center text-xs" role="status">Checking initial setup…</p>
+	{:else if setup.error}
+		<p class="text-content-muted mt-6 text-center text-xs" role="alert">
+			Initial setup status unavailable. You can still sign in.
+		</p>
+	{:else if setup.data && !setup.data.has_first_user && setup.data.password_enabled}
+		<p class="text-content-muted mt-6 text-center text-xs">
+			First run?
+			<a class="text-action hover:underline" href={resolve('/(auth)/create-user')}>
+				Create the admin account
+			</a>
+		</p>
+	{:else if setup.data && setup.data.has_first_user}
+		<p class="text-content-muted mt-6 text-center text-xs">Initial setup is complete.</p>
+	{:else if setup.data && !setup.data.password_enabled}
+		<p class="text-content-muted mt-6 text-center text-xs">
+			Password-based initial setup is disabled.
+		</p>
+	{:else}
+		<p class="text-content-muted mt-6 text-center text-xs" role="alert">
+			Initial setup status unavailable.
+		</p>
+	{/if}
 </Card>

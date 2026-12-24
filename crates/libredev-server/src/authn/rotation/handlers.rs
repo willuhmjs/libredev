@@ -13,12 +13,13 @@
 //! `"deployment"` resource type: the keyring is deployment infrastructure,
 //! not an org-owned row, and deployment owners pass through the site-wide
 //! wildcard grant (spec 03 resolve rules) while everyone else is refused
-//! with the canonical 403. Audit rows are written through the committed
-//! recorder right after the rotation transaction commits: the rotate/retire
-//! transaction is the service's, and fusing them would mean passing
-//! connections through the service, so the recorder's own transaction
-//! follows (a crash between commit and audit insert loses the audit row but
-//! never the key change; this gap is called out in HANDOFFS.md).
+//! with the canonical 403. Audit rows are written ON the rotation/retire
+//! transaction itself: the handlers build the event from a context the
+//! service provides after the key insert, and the service writes it (with
+//! its export-outbox entry) through `AuditRecorder::record_tx` before the
+//! commit — a committed key change always carries its audit row, and an
+//! audit failure rolls the key mutation back (spec 18 section 2; this
+//! closes the post-commit audit gap this module used to document).
 
 use std::{sync::Arc, time::Duration};
 
@@ -190,25 +191,31 @@ async fn rotate(
 ) -> Result<Json<RotateResponse>, ApiError> {
     gate(&authorizer, Action::Update)?;
     let service = service_for(&state, &parts)?;
+    let keep_old_seconds = request.keep_old_seconds;
+    // The audit event is built (and written) INSIDE the rotation
+    // transaction: `build_event` runs after the key insert succeeded, and
+    // an audit failure rolls the key mutation back with it.
     let outcome = service
-        .rotate(Duration::from_secs(request.keep_old_seconds))
+        .rotate(Duration::from_secs(keep_old_seconds), |context| {
+            keyring_event(
+                &parts,
+                &auth,
+                AuditAction::Create,
+                &format!("token_hash/{}", context.signing_sequence),
+                "rotation",
+                &json!({
+                    "signing_sequence": context.signing_sequence,
+                    "superseded": context.superseded,
+                    "superseded_deletes_at": context
+                        .superseded_deletes_at
+                        .map(super::store::from_system_time)
+                        .map(|at| at.to_rfc3339()),
+                    "keep_old_seconds": keep_old_seconds,
+                }),
+            )
+        })
         .await?;
-    let response = RotateResponse::from(outcome);
-    let event = keyring_event(
-        &parts,
-        &auth,
-        AuditAction::Create,
-        &format!("token_hash/{}", response.signing_sequence),
-        "rotation",
-        &json!({
-            "signing_sequence": response.signing_sequence,
-            "superseded": response.superseded,
-            "superseded_deletes_at": response.superseded_deletes_at,
-            "keep_old_seconds": request.keep_old_seconds,
-        }),
-    );
-    record(&state, &event).await?;
-    Ok(Json(response))
+    Ok(Json(RotateResponse::from(outcome)))
 }
 
 async fn retire(
@@ -220,21 +227,23 @@ async fn retire(
 ) -> Result<Json<RetireResponse>, ApiError> {
     gate(&authorizer, Action::Update)?;
     let service = service_for(&state, &parts)?;
-    let outcome = service.retire(request.sequence).await?;
-    let response = RetireResponse::from(outcome);
-    let event = keyring_event(
-        &parts,
-        &auth,
-        AuditAction::Delete,
-        &format!("token_hash/{}", response.sequence),
-        "retirement",
-        &json!({
-            "sequence": response.sequence,
-            "deletes_at": response.deletes_at,
-        }),
-    );
-    record(&state, &event).await?;
-    Ok(Json(response))
+    let outcome = service
+        .retire(request.sequence, |deletes_at| {
+            keyring_event(
+                &parts,
+                &auth,
+                AuditAction::Delete,
+                &format!("token_hash/{sequence}", sequence = request.sequence),
+                "retirement",
+                &json!({
+                    "sequence": request.sequence,
+                    "deletes_at": deletes_at.to_rfc3339(),
+                    "key_material_cleared": true,
+                }),
+            )
+        })
+        .await?;
+    Ok(Json(RetireResponse::from(outcome)))
 }
 
 async fn read_state(
@@ -290,18 +299,29 @@ fn gate(authorizer: &Authorizer, action: Action) -> Result<(), ApiError> {
     authorizer.require(action, &Resource::new(DEPLOYMENT_RESOURCE))
 }
 
-/// Build the rotation service for this request: the durable pool plus the
-/// installed re-hash counters, discovered through the request extensions
-/// (the boot wiring layer inserts [`axum::Extension<Arc<RotationMetrics>>>`;
-/// see HANDOFFS.md). Without that layer the state view simply omits the
-/// live counters.
+/// Build the rotation service for this request: the durable pool, the
+/// installed re-hash counters (discovered through the request extensions —
+/// the boot wiring layer inserts [`axum::Extension<Arc<RotationMetrics>>`]),
+/// the deployment envelope keyring and live ring handle (installed on
+/// [`AppState`] by boot; absent in state-only assemblies, which then keep
+/// the legacy write format and cannot publish to consumer hashers), and the
+/// audit recorder the apply transaction writes through. Without the audit
+/// recorder the mutation refuses ([`RotationError::Audit`]) rather than
+/// writing an unaudited key change.
 fn service_for(state: &AppState, parts: &Parts) -> Result<RotationService, ApiError> {
     let pool = state
         .db
         .clone()
         .ok_or(ApiError::from(RotationError::NoDurableAuth))?;
     let metrics = parts.extensions.get::<Arc<RotationMetrics>>().cloned();
-    Ok(RotationService::new(pool, metrics))
+    let mut service = RotationService::new(pool, metrics).with_audit(Arc::clone(&state.audit));
+    if let Some(keyring) = &state.rotation_keyring {
+        service = service.with_envelope_keyring(Arc::clone(keyring));
+    }
+    if let Some(ring) = &state.token_ring {
+        service = service.with_shared_ring(Arc::clone(ring));
+    }
+    Ok(service)
 }
 
 fn keyring_event(
@@ -334,15 +354,6 @@ fn keyring_event(
     .with_diff_map(diff)
 }
 
-async fn record(state: &AppState, event: &AuditEvent) -> Result<(), ApiError> {
-    state.audit.record(event).await.map_err(|error| {
-        ApiError::from(libredev_common::Error::internal_detail(
-            "Token keyring audit write failed.",
-            error,
-        ))
-    })
-}
-
 impl From<RotationError> for ApiError {
     fn from(error: RotationError) -> Self {
         match error {
@@ -365,6 +376,17 @@ impl From<RotationError> for ApiError {
                 )))
             }
             RotationError::Validation(error) => Self::from(error),
+            // The apply transaction rolls back on audit failure, so the
+            // keyring is untouched and the operator can retry.
+            RotationError::Audit(error) => Self::from(libredev_common::Error::internal_detail(
+                "Token keyring audit write failed; the keyring mutation rolled back.",
+                error,
+            )),
+            // Assembly bug, not a runtime condition: durable boot must
+            // install the recorder alongside the rotation surface.
+            RotationError::NotWired => Self::from(libredev_common::Error::internal(
+                "Token keyring rotation is not wired for transactional audit.",
+            )),
             RotationError::Store(error) => Self::from(error),
         }
     }

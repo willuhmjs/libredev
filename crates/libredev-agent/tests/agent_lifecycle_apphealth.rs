@@ -63,9 +63,78 @@ fn app(id: &str, url: &str, interval_ms: i64) -> AppSpec {
             url: url.to_owned(),
             interval_ms,
             failure_threshold: 1,
+            ..AppHealthcheck::default()
         }),
         ..AppSpec::default()
     }
+}
+
+#[tokio::test]
+async fn probes_carry_declared_headers_and_reasons_never_leak_them() {
+    let harness = harness("apphealth-headers");
+    let (url, server) = capture_server(503).await;
+    let apps = vec![AppSpec {
+        id: "authed".to_owned(),
+        healthcheck: Some(AppHealthcheck {
+            url,
+            interval_ms: 200,
+            failure_threshold: 1,
+            headers: std::collections::BTreeMap::from([
+                ("X-Health".to_owned(), "probe-secret-value".to_owned()),
+                // Rejected at request build (invalid name characters); the
+                // probe must still run with the valid header only.
+                ("bad name".to_owned(), "must-not-appear".to_owned()),
+            ]),
+        }),
+        ..AppSpec::default()
+    }];
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(apphealth::run(
+        harness.dyn_api.clone(),
+        http_client(),
+        apps,
+        stop_rx,
+    ));
+
+    let reports = wait_for_health(&harness, &[("authed", AppHealth::Unhealthy)]).await;
+    let report = latest(&reports, "authed");
+    let reason = report.reason.as_deref().unwrap_or("");
+    assert!(reason.contains("503"), "{reason}");
+    // The failure reason is safe to surface on the dashboard: it quotes the
+    // status, never the credentials that were attached to the request.
+    assert!(
+        !reason.contains("probe-secret-value") && !reason.contains("must-not-appear"),
+        "{reason}"
+    );
+
+    let request = server.await.unwrap();
+    assert!(
+        request.contains("x-health: probe-secret-value"),
+        "the declared header must ride the probe: {request}"
+    );
+    assert!(
+        !request.contains("must-not-appear") && !request.contains("bad name"),
+        "the malformed pair must be skipped, not sent or split: {request}"
+    );
+    stop_task(&stop_tx, task).await;
+}
+
+/// Serves `status` to the first request and yields its raw request head.
+async fn capture_server(status: u16) -> (String, JoinHandle<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/health", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let read = socket.read(&mut request).await.unwrap();
+        let head = String::from_utf8_lossy(&request[..read]).into_owned();
+        let body = format!(
+            "HTTP/1.1 {status} Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(body.as_bytes()).await;
+        head
+    });
+    (url, task)
 }
 
 fn http_client() -> reqwest::Client {

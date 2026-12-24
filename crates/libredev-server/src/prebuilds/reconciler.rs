@@ -31,13 +31,14 @@
 //! pool traffic never bypasses the builds lane.
 
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use libredev_crypto::envelope::Keyring;
 use libredev_types::templates::BuildParameter;
 
 use crate::audit::event::AuditAction;
@@ -45,8 +46,9 @@ use crate::authorization::model::{Action, resources};
 use crate::authorization::system::{DbActor, as_system_restricted, authorize_system};
 
 use super::SAVEPOINT_MEMBER_CREATE;
-use super::cron::CronSpec;
-use super::store::{self, PoolTarget};
+use super::cron::{CronSpec, ScheduleWindow, schedule_window};
+use super::metrics::{EventKind, PendingEvents, PoolGaugeSample, PoolLabels, PrebuildMetrics};
+use super::store::{self, MemberRow, PoolTarget};
 use super::{
     DEFAULT_BACKOFF_TICK, DEFAULT_SWEEP_INTERVAL, HARD_FAILURE_LIMIT, SWEEP_ADVISORY_KEY,
     member_state, pool_status,
@@ -114,9 +116,15 @@ pub struct SweepReport {
 pub struct PrebuildReconciler {
     pool: PgPool,
     access_url: Arc<str>,
+    parameter_keyring: Option<Arc<Keyring>>,
     interval: StdDuration,
     backoff_tick: StdDuration,
     hard_failure_limit: i32,
+    /// Prometheus collector (lane report handoff: boot installs it into
+    /// `Metrics::registry()` and passes it here). `None` keeps the sweep
+    /// byte-for-byte the pre-metrics behavior: collection observes commits,
+    /// it never gates them.
+    metrics: Option<Arc<PrebuildMetrics>>,
 }
 
 /// One raw savepoint control statement inside the sweep transaction. Names
@@ -138,10 +146,29 @@ impl PrebuildReconciler {
         Self {
             pool,
             access_url: Arc::from(access_url.into()),
+            parameter_keyring: None,
             interval: DEFAULT_SWEEP_INTERVAL,
             backoff_tick: DEFAULT_BACKOFF_TICK,
             hard_failure_limit: HARD_FAILURE_LIMIT,
+            metrics: None,
         }
+    }
+
+    /// Attach the prebuild Prometheus collector ([`PrebuildMetrics::install`]).
+    /// Sweep outcomes (created/failed counters, pool gauges, sweep duration)
+    /// are applied exactly once per committed tick; a rollback applies
+    /// nothing. Pool decisions are unchanged by attachment.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<PrebuildMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Install the deployment envelope keyring for sensitive build inputs.
+    #[must_use]
+    pub fn with_parameter_keyring(mut self, keyring: Option<Arc<Keyring>>) -> Self {
+        self.parameter_keyring = keyring;
+        self
     }
 
     /// Override the sweep cadence and backoff unit (tests and knobs).
@@ -198,7 +225,14 @@ impl PrebuildReconciler {
     /// One full sweep. `Ok` with an all-zero [`SweepReport`] means nothing
     /// needed doing (or a peer held the lock); storage errors abort the tick
     /// transaction for a clean retry.
+    ///
+    /// With a collector attached ([`Self::with_metrics`]) metrics move only
+    /// on durable outcomes: the pause return updates the pause gauge and
+    /// duration; every other early `Err` (or a failed commit) leaves both
+    /// counters and gauges untouched; only the successful `tx.commit()`
+    /// flushes the tick's event tally and installs the fresh gauge snapshot.
     pub async fn sweep_once(&self) -> Result<SweepReport, libredev_common::Error> {
+        let started = Instant::now();
         let mut tx = self
             .pool
             .begin()
@@ -210,37 +244,75 @@ impl PrebuildReconciler {
                 ..SweepReport::default()
             });
         }
+        // Durable global pause, checked before any pool target is loaded:
+        // while paused the sweep neither observes nor mutates the warm
+        // fleet (claims and admin pool writes keep working; only this
+        // reconciler's decisions stop). Metrics mirror that: the pause
+        // gauge flips, the fleet snapshot stays as last observed.
+        if store::reconciliation_paused(&self.pool).await? {
+            if let Some(metrics) = &self.metrics {
+                metrics.set_reconciliation_paused(true);
+                metrics.observe_reconcile_duration(started.elapsed());
+            }
+            return Ok(SweepReport::default());
+        }
         let targets = store::list_pool_targets(&self.pool).await?;
         let mut report = SweepReport {
             pools: targets.len(),
             ..SweepReport::default()
         };
         let now = Utc::now();
+        let mut pending = PendingEvents::default();
+        let mut samples = Vec::with_capacity(targets.len());
         for target in &targets {
-            let outcome = self
-                .reconcile_pool(&mut tx, target, now)
-                .await
-                .map_err(|error| {
-                    error.with_detail(format!("reconciling prebuild pool {}", target.id))
-                })?;
+            let (outcome, sample) =
+                self.reconcile_pool(&mut tx, target, now)
+                    .await
+                    .map_err(|error| {
+                        error.with_detail(format!("reconciling prebuild pool {}", target.id))
+                    })?;
             report.members_ready += outcome.members_ready;
             report.members_deleted += outcome.members_deleted;
             report.members_created += outcome.members_created;
             report.failures_counted += outcome.failures_counted;
+            // Pending until the tick commits: dropped on any error path,
+            // flushed exactly once below.
+            pending.add(
+                sample.labels.clone(),
+                EventKind::Created,
+                u64::try_from(outcome.members_created).unwrap_or(u64::MAX),
+            );
+            pending.add(
+                sample.labels.clone(),
+                EventKind::Failed,
+                u64::try_from(outcome.failures_counted).unwrap_or(u64::MAX),
+            );
+            samples.push(sample);
         }
         tx.commit()
             .await
             .map_err(|error| store::db_err("commit prebuild sweep", error))?;
+        // Commit boundary: everything durable this tick happened here.
+        if let Some(metrics) = &self.metrics {
+            metrics.record_sweep_events(pending);
+            metrics.record_snapshot(&samples, false);
+            metrics.observe_reconcile_duration(started.elapsed());
+        }
         Ok(report)
     }
 
     /// One pool's tick; see the module docs for the order.
+    ///
+    /// The second tuple element is the pool's row of the tick's gauge
+    /// snapshot (see [`super::metrics`]): the desired decision plus the
+    /// post-mutation member view, assembled from data this tick already
+    /// read. Collection adds no queries and changes no decision.
     async fn reconcile_pool(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         target: &PoolTarget,
         now: DateTime<Utc>,
-    ) -> Result<SweepReport, libredev_common::Error> {
+    ) -> Result<(SweepReport, PoolGaugeSample), libredev_common::Error> {
         let mut outcome = SweepReport::default();
 
         // 1. Resolve the build target version (active-version binding).
@@ -264,7 +336,8 @@ impl PrebuildReconciler {
                 )
                 .await?;
             }
-            return Ok(outcome);
+            // Drained and frozen: zero fleet, validation gauge lit.
+            return Ok((outcome, gauge_sample(target, 0, 0, 0, false, true)));
         }
         let active_version = target
             .active_version_id
@@ -272,6 +345,7 @@ impl PrebuildReconciler {
         if target.preset_version_id != active_version {
             // Version follow: prefer re-pointing at the same-named preset of
             // the new active version; otherwise the pool is stale.
+            let mut validation_now = false;
             if let Some(follow_id) =
                 store::find_version_preset(&self.pool, active_version, &target.preset_name).await?
             {
@@ -314,15 +388,100 @@ impl PrebuildReconciler {
                     )
                     .await?;
                 }
+                validation_now = true;
             }
-            return Ok(outcome);
+            // Members drained either way; health is the follow branch's
+            // unchanged status, or validation failure after a stale preset.
+            let (hard_limited, validation_failed) = if validation_now {
+                (false, true)
+            } else {
+                status_flags(&target.status)
+            };
+            return Ok((
+                outcome,
+                gauge_sample(target, 0, 0, 0, hard_limited, validation_failed),
+            ));
         }
-        if target.status == pool_status::VALIDATION_FAILED {
-            // The condition is gone (version ready again); heal.
+
+        // A stored zone that no longer resolves is a validation failure, not
+        // permission to evaluate the cron as UTC. Persist the existing
+        // validation_failed health value and select zero desired candidates;
+        // normal out-of-window trimming retires ready members without killing
+        // an in-flight build. The admin status view discloses the same state.
+        let window = schedule_window(&target.schedule_cron, &target.schedule_timezone, now);
+        let degraded_status = degraded_pool_status(window);
+        if degraded_status.is_some() {
+            tracing::warn!(
+                pool_id = %target.id,
+                timezone = %target.schedule_timezone,
+                "invalid prebuild pool schedule timezone; pool is validation_failed (no UTC fallback)"
+            );
+        }
+        if window == ScheduleWindow::InvalidCron {
+            if let Err(error) = CronSpec::parse(&target.schedule_cron) {
+                tracing::warn!(
+                    pool_id = %target.id,
+                    cron = %target.schedule_cron,
+                    reason = %error.0,
+                    "invalid prebuild pool schedule; treating the window as open"
+                );
+            }
+        }
+
+        if degraded_status.is_none() && target.status == pool_status::VALIDATION_FAILED {
+            // The condition is gone (version ready again); heal. An invalid
+            // stored zone must not be re-armed into a UTC/static schedule.
             store::rearm_pool_tx(tx, target.id).await?;
         }
 
         let mut members = store::list_members_tx(tx, target.id).await?;
+
+        // 2a. Drain members invalidated through their preset's stamp (an
+        // admin invalidation or a template republish that stamped the
+        // preset). Members created before the stamp go through the standard
+        // delete-build path; claimed members belong to users and are never
+        // touched, and the deficit refills below with members created after
+        // the stamp.
+        if let Some(stamp) = target.preset_invalidated_at {
+            let mut drained = 0usize;
+            for member in &mut members {
+                if member.created_at < stamp
+                    && member.state != member_state::CLAIMED
+                    && member.state != member_state::DISCARDED
+                {
+                    store::discard_member_tx(tx, member.member_id).await?;
+                    store::delete_member_workspace_tx(
+                        tx,
+                        target,
+                        member.workspace_id,
+                        &self.access_url,
+                        self.parameter_keyring.clone(),
+                    )
+                    .await?;
+                    member_state::DISCARDED.clone_into(&mut member.state);
+                    drained += 1;
+                }
+            }
+            if drained > 0 {
+                outcome.members_deleted += drained;
+                store::insert_event_tx(
+                    tx,
+                    &store::pool_event(
+                        AuditAction::Write,
+                        target.id,
+                        target.organization_id,
+                        "prebuild pool drained members invalidated through its preset",
+                        json!({
+                            "kind": "prebuild_preset_drain",
+                            "preset_id": target.preset_id.to_string(),
+                            "invalidated_at": stamp.to_rfc3339(),
+                            "members_drained": drained,
+                        }),
+                    ),
+                )
+                .await?;
+            }
+        }
 
         // Pool health as observed this tick (failure observation can flip it
         // mid-sweep; the create gate below must see the fresh value).
@@ -393,6 +552,7 @@ impl PrebuildReconciler {
                         target,
                         member.workspace_id,
                         &self.access_url,
+                        self.parameter_keyring.clone(),
                     )
                     .await?;
                     member_state::DISCARDED.clone_into(&mut member.state);
@@ -407,6 +567,7 @@ impl PrebuildReconciler {
                         target,
                         member.workspace_id,
                         &self.access_url,
+                        self.parameter_keyring.clone(),
                     )
                     .await?;
                     member_state::DISCARDED.clone_into(&mut member.state);
@@ -427,6 +588,7 @@ impl PrebuildReconciler {
                     target,
                     member.workspace_id,
                     &self.access_url,
+                    self.parameter_keyring.clone(),
                 )
                 .await?;
                 member_state::DISCARDED.clone_into(&mut member.state);
@@ -434,13 +596,35 @@ impl PrebuildReconciler {
             }
         }
 
-        // 4. Desired count, gated by the schedule window.
-        let status_now = status_now.unwrap_or_else(|| target.status.clone());
-        let desired = if Self::in_window(target, now) {
-            i64::from(target.min_ready)
-        } else {
-            0
-        };
+        // 4. Desired count, gated by the schedule window. Invalid timezones
+        // select zero; invalid cron retains the static-count fallback.
+        let mut status_now = status_now.unwrap_or_else(|| target.status.clone());
+        if let Some(status) = degraded_status {
+            // Member failure observation can change backoff health during this
+            // sweep. Re-assert the timezone degradation after that observation
+            // so the durable state cannot silently return to a schedulable one.
+            if target.status != status || status_now != status {
+                store::set_pool_status_tx(tx, target.id, status).await?;
+                if target.status != status {
+                    store::insert_event_tx(
+                        tx,
+                        &store::pool_event(
+                            AuditAction::Write,
+                            target.id,
+                            target.organization_id,
+                            "prebuild pool has an invalid stored schedule timezone",
+                            json!({
+                                "kind": "prebuild_invalid_timezone",
+                                "timezone": target.schedule_timezone.clone(),
+                            }),
+                        ),
+                    )
+                    .await?;
+                }
+                status_now = status.to_owned();
+            }
+        }
+        let desired = desired_instances(target.min_ready, window);
         let ready = i64::try_from(
             members
                 .iter()
@@ -466,6 +650,7 @@ impl PrebuildReconciler {
                         target,
                         member.workspace_id,
                         &self.access_url,
+                        self.parameter_keyring.clone(),
                     )
                     .await?;
                     member_state::DISCARDED.clone_into(&mut member.state);
@@ -479,16 +664,36 @@ impl PrebuildReconciler {
         // window re-arms once `last_failure_at + failure_count * tick` has
         // passed (linear backoff), and a healed validation failure rearmed
         // above.
+        // Snapshot row for this pool. Counts are the settled post-mutation
+        // member view plus members this tick created (passed at the final
+        // return; every early return created nothing).
+        let snapshot_row = |created: u64| -> PoolGaugeSample {
+            let (running, eligible) = live_counts(&members);
+            let (hard_limited, validation_failed) = status_flags(&status_now);
+            let mut sample = gauge_sample(
+                target,
+                desired,
+                running,
+                eligible,
+                hard_limited,
+                validation_failed,
+            );
+            sample.running = sample
+                .running
+                .saturating_add(i64::try_from(created).unwrap_or(i64::MAX));
+            sample
+        };
+
         if desired == 0 {
-            return Ok(outcome);
+            return Ok((outcome, snapshot_row(0)));
         }
         match status_now.as_str() {
-            s if s == pool_status::HARD_LIMITED => return Ok(outcome),
-            s if s == pool_status::VALIDATION_FAILED => return Ok(outcome),
+            s if s == pool_status::HARD_LIMITED => return Ok((outcome, snapshot_row(0))),
+            s if s == pool_status::VALIDATION_FAILED => return Ok((outcome, snapshot_row(0))),
             s if s == pool_status::BACKOFF => {
                 if failed_this_tick {
                     // Window opened this very tick: never due yet.
-                    return Ok(outcome);
+                    return Ok((outcome, snapshot_row(0)));
                 }
                 let due = target.last_failure_at.is_none_or(|last| {
                     let ticks = i64::from(target.failure_count.max(1));
@@ -497,7 +702,7 @@ impl PrebuildReconciler {
                     last + step * i32::try_from(ticks).unwrap_or(i32::MAX) <= now
                 });
                 if !due {
-                    return Ok(outcome);
+                    return Ok((outcome, snapshot_row(0)));
                 }
                 store::rearm_pool_tx(tx, target.id).await?;
             }
@@ -526,8 +731,15 @@ impl PrebuildReconciler {
             // (sqlx 0.9 has no begin_nested; plain SAVEPOINT statements are
             // the Postgres-native spelling).
             savepoint(tx, format!("SAVEPOINT {SAVEPOINT_MEMBER_CREATE}")).await?;
-            match store::create_member_tx(tx, target, active_version, &parameters, &self.access_url)
-                .await
+            match store::create_member_tx(
+                tx,
+                target,
+                active_version,
+                &parameters,
+                &self.access_url,
+                self.parameter_keyring.clone(),
+            )
+            .await
             {
                 Ok(_) => {
                     sqlx::query(AssertSqlSafe(format!(
@@ -565,7 +777,10 @@ impl PrebuildReconciler {
                 }
             }
         }
-        Ok(outcome)
+        // Creates committed on the sweep transaction land in `running` (the
+        // member rows exist once the savepoints are released).
+        let created = u64::try_from(outcome.members_created).unwrap_or(u64::MAX);
+        Ok((outcome, snapshot_row(created)))
     }
 
     /// Delete every live (building/ready) member's workspace through the
@@ -583,8 +798,14 @@ impl PrebuildReconciler {
             member.state != member_state::DISCARDED && member.state != member_state::CLAIMED
         }) {
             store::discard_member_tx(tx, member.member_id).await?;
-            store::delete_member_workspace_tx(tx, target, member.workspace_id, &self.access_url)
-                .await?;
+            store::delete_member_workspace_tx(
+                tx,
+                target,
+                member.workspace_id,
+                &self.access_url,
+                self.parameter_keyring.clone(),
+            )
+            .await?;
             deleted += 1;
         }
         Ok(deleted)
@@ -602,36 +823,212 @@ impl PrebuildReconciler {
             .map(|(name, value)| BuildParameter { name, value })
             .collect())
     }
+}
 
-    /// True when the pool's schedule window covers `now`. Empty cron means
-    /// always; an unparseable cron logs once per occurrence and stays open
-    /// (the reference's graceful fallback to the static desired count), and
-    /// a non-UTC zone resolves as UTC with a warning until a timezone
-    /// database joins the tree.
-    fn in_window(target: &PoolTarget, now: DateTime<Utc>) -> bool {
-        if target.schedule_cron.is_empty() {
-            return true;
+/// Map an invalid stored zone to the existing visible degraded health value.
+/// Other schedule outcomes leave the reconciler's current health untouched.
+fn degraded_pool_status(window: ScheduleWindow) -> Option<&'static str> {
+    (window == ScheduleWindow::InvalidTimezone).then_some(pool_status::VALIDATION_FAILED)
+}
+
+/// Which frozen-health gauge families a pool status lights:
+/// `(hard_limited, validation_failed)`. Backoff and healthy light neither;
+/// backoff visibility stays event-driven (`failed` counter rate).
+fn status_flags(status: &str) -> (bool, bool) {
+    (
+        status == pool_status::HARD_LIMITED,
+        status == pool_status::VALIDATION_FAILED,
+    )
+}
+
+/// `(running, eligible)` over the sweep's live member view: live is
+/// `building + ready`, eligible is `ready` (what a claim can take).
+fn live_counts(members: &[MemberRow]) -> (i64, i64) {
+    let mut ready = 0i64;
+    let mut building = 0i64;
+    for member in members {
+        match member.state.as_str() {
+            s if s == member_state::READY => ready += 1,
+            s if s == member_state::BUILDING => building += 1,
+            _ => {}
         }
-        if !target.schedule_timezone.eq_ignore_ascii_case("UTC")
-            && !target.schedule_timezone.is_empty()
-        {
-            tracing::warn!(
-                pool_id = %target.id,
-                timezone = %target.schedule_timezone,
-                "prebuild pool schedule resolves as UTC (no timezone database yet)"
-            );
+    }
+    (ready.saturating_add(building), ready)
+}
+
+/// Assemble one pool's gauge snapshot row from the sweep's own reads.
+fn gauge_sample(
+    target: &PoolTarget,
+    desired: i64,
+    running: i64,
+    eligible: i64,
+    hard_limited: bool,
+    validation_failed: bool,
+) -> PoolGaugeSample {
+    PoolGaugeSample {
+        labels: PoolLabels {
+            organization: target.organization_id,
+            template: target.template_id,
+            preset: target.preset_id,
+        },
+        desired,
+        running,
+        eligible,
+        hard_limited,
+        validation_failed,
+        updated_at: target.updated_at.into(),
+    }
+}
+
+/// Select the desired ready count for an already validated schedule window.
+/// Invalid cron deliberately keeps the historical static-count fallback;
+/// invalid timezones are handled as a degraded pool before this function is
+/// used for creation, and also select zero as a defensive fail-closed default.
+fn desired_instances(min_ready: i32, window: ScheduleWindow) -> i64 {
+    match window {
+        ScheduleWindow::Open | ScheduleWindow::InvalidCron => i64::from(min_ready),
+        ScheduleWindow::Closed | ScheduleWindow::InvalidTimezone => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    }
+
+    #[test]
+    fn candidate_selection_uses_the_configured_zone() {
+        let now = at(2026, 12, 21, 8, 0); // 09:00 in Amsterdam
+        let window = schedule_window("0 9 * * *", "Europe/Amsterdam", now);
+        assert_eq!(window, ScheduleWindow::Open);
+        assert_eq!(desired_instances(3, window), 3);
+
+        let window = schedule_window("0 9 * * *", "Europe/Amsterdam", at(2026, 12, 21, 9, 0));
+        assert_eq!(window, ScheduleWindow::Closed);
+        assert_eq!(desired_instances(3, window), 0);
+
+        let window = schedule_window("0 9 * * *", "Etc/GMT+2", at(2026, 12, 21, 11, 0));
+        assert_eq!(window, ScheduleWindow::Open);
+        assert_eq!(desired_instances(3, window), 3);
+    }
+
+    #[test]
+    fn invalid_stored_zone_selects_no_candidates_and_invalid_cron_stays_open() {
+        let now = at(2026, 12, 21, 8, 0);
+        let invalid = schedule_window("0 9 * * *", "Not/AZone", now);
+        assert_eq!(invalid, ScheduleWindow::InvalidTimezone);
+        assert_eq!(degraded_pool_status(invalid), Some("validation_failed"));
+        assert_eq!(desired_instances(3, invalid), 0);
+        assert_eq!(degraded_pool_status(ScheduleWindow::Open), None);
+
+        let invalid_cron = schedule_window("not a cron", "UTC", now);
+        assert_eq!(invalid_cron, ScheduleWindow::InvalidCron);
+        assert_eq!(desired_instances(3, invalid_cron), 3);
+    }
+
+    #[test]
+    fn dst_boundaries_drive_candidate_selection_deterministically() {
+        let gap = schedule_window(
+            "30 2 * * *",
+            "Europe/Amsterdam",
+            at(2026, 3, 29, 1, 30), // 03:30 after the spring-forward gap
+        );
+        assert_eq!(gap, ScheduleWindow::Closed);
+        assert_eq!(desired_instances(2, gap), 0);
+
+        let first_overlap =
+            schedule_window("30 2 * * *", "Europe/Amsterdam", at(2026, 10, 25, 0, 30));
+        assert_eq!(first_overlap, ScheduleWindow::Open);
+        assert_eq!(desired_instances(2, first_overlap), 2);
+        let second_overlap =
+            schedule_window("30 2 * * *", "Europe/Amsterdam", at(2026, 10, 25, 1, 30));
+        assert_eq!(second_overlap, ScheduleWindow::Closed);
+        assert_eq!(desired_instances(2, second_overlap), 0);
+    }
+
+    fn member(state: &str) -> MemberRow {
+        MemberRow {
+            member_id: Uuid::now_v7(),
+            workspace_id: Uuid::now_v7(),
+            state: state.to_owned(),
+            created_at: at(2026, 12, 20, 0, 0),
+            expires_at: None,
+            build_id: Some(Uuid::now_v7()),
+            job_status: Some("succeeded".to_owned()),
+            agent_total: 1,
+            agent_ready: 1,
         }
-        match CronSpec::parse(&target.schedule_cron) {
-            Ok(spec) => spec.matches(now),
-            Err(error) => {
-                tracing::warn!(
-                    pool_id = %target.id,
-                    cron = %target.schedule_cron,
-                    reason = %error.0,
-                    "invalid prebuild pool schedule; treating the window as open"
-                );
-                true
-            }
+    }
+
+    fn target(status: &str) -> PoolTarget {
+        PoolTarget {
+            id: Uuid::now_v7(),
+            organization_id: Uuid::nil(),
+            template_id: Uuid::nil(),
+            preset_id: Uuid::nil(),
+            min_ready: 3,
+            max_ready: 5,
+            schedule_cron: "* * * * *".to_owned(),
+            schedule_timezone: "UTC".to_owned(),
+            status: status.to_owned(),
+            failure_count: 0,
+            last_failure_at: None,
+            updated_at: at(2026, 12, 21, 0, 0),
+            preset_name: "default".to_owned(),
+            preset_version_id: Uuid::nil(),
+            invalidate_after_ms: 0,
+            preset_invalidated_at: None,
+            template_name: "dev".to_owned(),
+            provisioner: "docker".to_owned(),
+            active_version_id: Some(Uuid::nil()),
+            active_version_ready: Some(true),
         }
+    }
+
+    #[test]
+    fn status_flags_light_only_the_frozen_health_values() {
+        assert_eq!(status_flags("backoff"), (false, false));
+        assert_eq!(status_flags("schedulable"), (false, false));
+        assert_eq!(status_flags("hard_limited"), (true, false));
+        assert_eq!(status_flags("validation_failed"), (false, true));
+    }
+
+    #[test]
+    fn live_counts_split_running_and_eligible_and_ignore_terminal_members() {
+        let members = vec![
+            member(member_state::READY),
+            member(member_state::READY),
+            member(member_state::BUILDING),
+            member(member_state::CLAIMED),
+            member(member_state::DISCARDED),
+        ];
+        // running = building + ready (live fleet); eligible = ready (claimable).
+        assert_eq!(live_counts(&members), (3, 2));
+        assert_eq!(live_counts(&[]), (0, 0));
+    }
+
+    #[test]
+    fn gauge_sample_labels_the_pool_by_stable_ids_and_carries_row_freshness() {
+        let sample = gauge_sample(&target("hard_limited"), 3, 2, 1, true, false);
+        // Labels are entity UUIDs (stable under renames), taken from the
+        // pool row, not from the mutable display names.
+        assert_eq!(sample.labels.organization, Uuid::nil());
+        assert_eq!(sample.labels.template, Uuid::nil());
+        assert_eq!(sample.labels.preset, Uuid::nil());
+        assert_eq!((sample.desired, sample.running, sample.eligible), (3, 2, 1));
+        assert!(sample.hard_limited && !sample.validation_failed);
+        // updated_at crosses into SystemTime losslessly at second precision.
+        assert_eq!(
+            sample
+                .updated_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("post-epoch")
+                .as_secs(),
+            u64::try_from(at(2026, 12, 21, 0, 0).timestamp()).expect("post-epoch")
+        );
     }
 }

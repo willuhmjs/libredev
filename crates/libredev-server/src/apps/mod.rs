@@ -11,10 +11,10 @@
 //!   the leftmost label of `*.wildcard_domain`. Canonical form is
 //!   `{slug}--{workspace}--{owner}` and `{port}{s?}--{agent}--{workspace}--{owner}`
 //!   (spec 26 U1, spec 22 §3.7).
-//! * **Tokens** ([`tokens`]): ephemeral ES256 grants and sign-in tokens,
-//!   minted on the same pattern as the terminal dial token
-//!   ([`crate::terminal_auth`]) with distinct audiences and single-use
-//!   sign-in state (spec 09 "App tokens", spec 18 §1.18).
+//! * **Tokens** ([`tokens`]): deployment-shared ES256 grants and sign-in
+//!   tokens, derived from the deployment root and a rotatable app-key epoch.
+//!   Sign-in JTI claims use the shared durable replay ledger (spec 09 "App
+//!   tokens", spec 18 §1.18).
 //! * **The proxy surface** ([`proxy`], [`listener`], [`serve`]): the
 //!   wildcard-domain hop. `listener` classifies requests and owns the
 //!   forwarded header/cookie contract; `serve` authorizes the open, mints
@@ -33,15 +33,18 @@
 //! `sharing_level` on the app row is the grant: `owner` (default),
 //! `authenticated`, `organization`, `public`. Visibility is evaluated in
 //! SQL ([`store`]): owner fast-path, then subdomain level rules, then
-//! explicit `workspace_app_shares` rows. RBAC from
-//! [`crate::authorization`] additionally gates `owner`-level opens through
-//! `connect` on the workspace (so administrators and grant holders pass
-//! without changing the sharing level), and management operations require
-//! `update` on the workspace. Path-based access below the owner level is
-//! forced to owner level so path checks cannot be bypassed through direct
-//! subdomain access (spec 09 "Access control"); the enforcement point is
-//! the visibility predicate behind the grant mint in
-//! [`handlers::host_token`].
+//! explicit `workspace_app_shares` rows. Deliberate sharing restriction
+//! (spec 37 scoped dial grants): RBAC `connect` on the workspace gates
+//! EVERY open, not just `owner`-level ones, so shares only decide
+//! visibility/entry while `connect` decides every mesh dial; management
+//! operations require `update` on the workspace. Path-based access below
+//! the owner level is forced to owner level so path checks cannot be
+//! bypassed through direct subdomain access (spec 09 "Access control");
+//! the enforcement points are the visibility predicate plus the uniform
+//! `connect` gate in [`handlers::host_token`] and
+//! `serve::authorize_open`. Mesh dials additionally require an active
+//! authenticated subject at scoped-grant mint; public/share-only rows
+//! never authorize an anonymous or unrelated dial.
 
 mod handlers;
 mod listener;
@@ -65,8 +68,8 @@ pub use serve::proxy_guard;
 pub use subdomain::{AppTarget, ParsedAppHost, parse_app_host, parse_app_target, parse_subdomain};
 pub use tokens::{
     APP_GRANT_AUDIENCE, APP_SIGNIN_AUDIENCE, APP_TOKEN_TTL, APP_TOKEN_TTL_MAX, AppGrantClaims,
-    AppJtiSet, AppJwk, AppJwks, AppSigninClaims, AppTokenError, AppTokenSigner, parse_audience,
-    verify_app_grant, verify_app_signin,
+    AppJtiSet, AppJwk, AppJwks, AppSigninClaims, AppTokenError, AppTokenRing, AppTokenSigner,
+    parse_audience, verify_app_grant, verify_app_signin, verify_app_signin_shared,
 };
 
 /// The apps API, relative to `/api/v1` (the caller merges it under that

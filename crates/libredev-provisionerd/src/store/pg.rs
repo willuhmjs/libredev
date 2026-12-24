@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
+use libredev_db::coord::{self, LockSection};
 use libredev_proto::provisioner::v1 as pb;
 use prost::Message;
 use serde_json::{Value, json};
@@ -14,17 +15,27 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{
-    Claim, DaemonInfo, DaemonRegistration, DaemonStatus, DbStore, Initiator, JobClaim, JobKind,
-    JobRecord, JobStatus, LOG_CAP_BYTES, LOG_OVERFLOW_LINE, NewJob, StoreError, StoreResult,
-    UpdateOutcome, dead_daemon_error, missing_required_variables, redacted,
+    Claim, DaemonInfo, DaemonRegistration, DaemonRetention, DaemonRetentionReport, DaemonStatus,
+    DbStore, Initiator, JobClaim, JobKind, JobRecord, JobStatus, JobTimeouts, LOG_CAP_BYTES,
+    LOG_OVERFLOW_LINE, NewJob, StoreError, StoreResult, TimeoutFailure, TimeoutReason,
+    UpdateOutcome, daemonless_pending_error, dead_daemon_error, hung_daemon_error,
+    missing_required_variables, redacted,
 };
-use crate::tags::Tags;
+use crate::tags::{Tags, normalize_daemon_tags, normalize_tags, session_user_id};
 
 pub const JOB_POSTED_CHANNEL: &str = "provisioner_job_posted";
 pub const JOB_LOG_CHANNEL: &str = "provisioner_job_log";
 pub const JOB_CANCELED_CHANNEL: &str = "provisioner_job_canceled";
 const NOTIFY_CHANNELS: &[&str] = &[JOB_POSTED_CHANNEL, JOB_LOG_CHANNEL, JOB_CANCELED_CHANNEL];
 const MODULE_ARCHIVE_MIMETYPE: &str = "application/vnd.libredev.module-archive";
+
+fn job_tag_error(error: crate::tags::TagError) -> StoreError {
+    StoreError::Other(format!("invalid provisioner job tags: {error}"))
+}
+
+fn daemon_tag_error(error: crate::tags::TagError) -> StoreError {
+    StoreError::PermissionDenied(format!("invalid provisioner daemon tags: {error}"))
+}
 
 const JOB_COLUMNS: &str = "
     id, organization_id, initiator_id, initiator_kind, initiator_name,
@@ -315,6 +326,28 @@ struct DaemonRow {
     last_seen_at: DateTime<Utc>,
 }
 
+/// Locked recheck row for a started job candidate of the timeout detector.
+#[derive(Debug, FromRow)]
+struct HungRecheck {
+    completed_at: Option<DateTime<Utc>>,
+    started_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    lease_expires_at: Option<DateTime<Utc>>,
+    lease_ttl_ms: i64,
+    worker_id: Option<Uuid>,
+}
+
+/// Locked recheck row for a queued job candidate of the timeout detector.
+#[derive(Debug, FromRow)]
+struct PendingRecheck {
+    completed_at: Option<DateTime<Utc>>,
+    started_at: Option<DateTime<Utc>>,
+    updated_at: DateTime<Utc>,
+    organization_id: Uuid,
+    provisioner: String,
+    tags: Value,
+}
+
 fn job_kind(value: &str) -> StoreResult<JobKind> {
     match value {
         "workspace_build" => Ok(JobKind::WorkspaceBuild),
@@ -460,7 +493,9 @@ impl DbStore for PgStore {
         let organization_id = Self::parse_uuid(&job.organization_id, "organization_id")?;
         let initiator_id = Self::parse_uuid(&job.initiator_id, "initiator_id")?;
         let kind = job_type(job.kind)?;
-        let tags = serde_json::to_value(&job.tags)?;
+        let owner_id = initiator_id.to_string();
+        let tags = normalize_tags(&job.tags, Some(&owner_id)).map_err(job_tag_error)?;
+        let tags = serde_json::to_value(&tags)?;
         let initiator_kind = match job.initiator {
             Initiator::Human => "human",
             Initiator::Automation => "automation",
@@ -511,11 +546,15 @@ impl DbStore for PgStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| StoreError::PermissionDenied("daemon is not registered".into()))?;
-        let daemon = Self::decode_daemon(daemon)?;
+        let mut daemon = Self::decode_daemon(daemon)?;
+        daemon.tags =
+            normalize_daemon_tags(&daemon.tags, &daemon.key_id).map_err(daemon_tag_error)?;
+        let claim_tags = normalize_tags(&claim.tags, session_user_id(&daemon.key_id))
+            .map_err(daemon_tag_error)?;
         let claim_provisioners: BTreeSet<_> = claim.provisioners.iter().collect();
         let daemon_provisioners: BTreeSet<_> = daemon.provisioners.iter().collect();
         if daemon.organization_id != claim.organization_id
-            || daemon.tags != claim.tags
+            || daemon.tags != claim_tags
             || daemon_provisioners != claim_provisioners
         {
             return Err(StoreError::PermissionDenied(
@@ -538,23 +577,39 @@ impl DbStore for PgStore {
             return Ok(None);
         }
 
-        let tags = serde_json::to_value(&claim.tags)?;
+        let tags = serde_json::to_value(&claim_tags)?;
         let lease_ttl_ms = claim.lease_ttl.num_milliseconds();
         if lease_ttl_ms <= 0 {
             return Err(StoreError::Other("lease TTL must be positive".into()));
         }
-        // jsonb containment (`tags <@ $3`) reads "every key/value pair on the
-        // left also appears on the right", so a job enqueued with an empty
-        // tag set (`'{}'`, what the server writes for organization-scoped
-        // work) is vacuously contained by any daemon tag set, while a job
-        // with tags only claimable by daemons that carry those tags.
+        // Compare reserved tags after their legacy defaults, then apply
+        // jsonb containment only to ordinary tags. This keeps old `{}` rows
+        // organization-only while preventing a user-scoped job with a missing
+        // or spoofed owner from matching a user daemon. Present non-string
+        // reserved values fail closed instead of being coalesced into a valid
+        // organization scope. Untagged organization jobs additionally require
+        // an exact ordinary-tag match, as in the acquirer contract.
         let sql = format!(
             "WITH candidate AS (
                  SELECT id FROM provisioner_jobs
                  WHERE started_at IS NULL AND completed_at IS NULL
+                   AND canceled_at IS NULL
                    AND organization_id = $1
                    AND provisioner::text = ANY($2)
-                   AND tags <@ $3
+                   AND jsonb_typeof(tags) = 'object'
+                   AND CASE WHEN tags ? 'scope'
+                            THEN jsonb_typeof(tags->'scope') = 'string' ELSE TRUE END
+                   AND CASE WHEN tags ? 'owner'
+                            THEN jsonb_typeof(tags->'owner') = 'string' ELSE TRUE END
+                   AND COALESCE(tags->>'scope', 'organization') = $3->>'scope'
+                   AND COALESCE(tags->>'owner', '') = $3->>'owner'
+                   AND (tags - 'scope' - 'owner') <@ ($3 - 'scope' - 'owner')
+                   AND (
+                       (tags - 'scope' - 'owner') <> '{{}}'::jsonb
+                       OR COALESCE(tags->>'scope', 'organization') <> 'organization'
+                       OR COALESCE(tags->>'owner', '') <> ''
+                       OR ($3 - 'scope' - 'owner') = '{{}}'::jsonb
+                   )
                  ORDER BY (initiator_kind = 'automation'), created_at, queue_seq
                  FOR UPDATE SKIP LOCKED
                  LIMIT 1
@@ -807,6 +862,9 @@ impl DbStore for PgStore {
         .bind(job.encode_to_vec())
         .execute(&mut *tx)
         .await?;
+        if let Some(pb::completed_job::Type::TemplateImport(import)) = &job.r#type {
+            persist_version_presets(&mut tx, row.id, import).await?;
+        }
         commit_with_log_notification(tx, &job.job_id, 0, true).await
     }
 
@@ -839,12 +897,18 @@ impl DbStore for PgStore {
         if row.completed_at.is_some() {
             return Err(StoreError::AlreadyCompleted);
         }
+        // An unclaimed job has no daemon that could cooperatively observe the
+        // cancellation, so terminate it here. A claimed/running job stays in
+        // `canceling` until its owner reports a terminal result.
         sqlx::query(
             "UPDATE provisioner_jobs
-             SET canceled_at = COALESCE(canceled_at, now()), updated_at = now()
+             SET canceled_at = COALESCE(canceled_at, now()),
+                 completed_at = CASE WHEN $2 THEN now() ELSE completed_at END,
+                 updated_at = now()
              WHERE id = $1",
         )
         .bind(row.id)
+        .bind(row.started_at.is_none())
         .execute(&mut *tx)
         .await?;
         Self::notify(&mut tx, JOB_CANCELED_CHANNEL, json!({"job_id": job_id})).await?;
@@ -927,7 +991,8 @@ impl DbStore for PgStore {
 
     async fn register_daemon(&self, reg: &DaemonRegistration) -> StoreResult<DaemonInfo> {
         let organization_id = Self::parse_uuid(&reg.organization_id, "organization_id")?;
-        let tags = serde_json::to_value(&reg.tags)?;
+        let tags = normalize_daemon_tags(&reg.tags, &reg.key_id).map_err(daemon_tag_error)?;
+        let tags = serde_json::to_value(&tags)?;
         let sql = format!(
             "INSERT INTO provisioners (
                  organization_id, key_id, name, provisioners, tags, version,
@@ -1070,9 +1135,16 @@ impl DbStore for PgStore {
         now: DateTime<Utc>,
         stale_after: TimeDelta,
     ) -> StoreResult<()> {
+        // The liveness clock is `COALESCE(last_seen_at, created_at)`: a
+        // never-connected row (NULL `last_seen_at`, possible for legacy
+        // or hand-seeded rows even though registration always stamps
+        // contact) ages on its registration time, exactly as the
+        // inventory display and the retention pass read it. Without the
+        // fallback such a row would stay online forever and also never
+        // satisfy the retention pass's `status = 'offline'` gate.
         sqlx::query(
             "UPDATE provisioners SET status = 'offline', updated_at = now()
-             WHERE status <> 'offline' AND last_seen_at <= $1",
+             WHERE status <> 'offline' AND COALESCE(last_seen_at, created_at) <= $1",
         )
         .bind(now - stale_after)
         .execute(&self.pool)
@@ -1116,6 +1188,68 @@ impl DbStore for PgStore {
         Ok(failed)
     }
 
+    async fn reap_timed_out_jobs(
+        &self,
+        now: DateTime<Utc>,
+        timeouts: &JobTimeouts,
+    ) -> StoreResult<Vec<TimeoutFailure>> {
+        if !timeouts.enabled() {
+            return Ok(Vec::new());
+        }
+        // HA election: exactly one provisionerd replica runs the detector
+        // per tick (`coord::acquire` is the clean-skip election). A peer
+        // holding the section means this replica no-ops and retries next
+        // interval; the lock is transaction-scoped, so a crashed winner
+        // strands nothing.
+        let Some(mut guard) =
+            coord::acquire(&self.pool, LockSection::Leader(JobTimeouts::ELECTION_JOB)).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let tx = guard.tx();
+        let mut failures = Vec::new();
+        let mut budget = timeouts.batch_limit;
+        if timeouts.hung_after > TimeDelta::zero() {
+            reap_hung_jobs(&mut *tx, now, timeouts.hung_after, &mut budget, &mut failures).await?;
+        }
+        if budget > 0 && timeouts.pending_after > TimeDelta::zero() {
+            reap_daemonless_pending(&mut *tx, now, timeouts.pending_after, &mut budget, &mut failures)
+                .await?;
+        }
+        guard.commit().await?;
+        Ok(failures)
+    }
+
+    async fn prune_offline_daemons(
+        &self,
+        now: DateTime<Utc>,
+        retention: &DaemonRetention,
+    ) -> StoreResult<DaemonRetentionReport> {
+        if !retention.enabled() {
+            return Ok(DaemonRetentionReport::default());
+        }
+        // HA election: exactly one provisionerd replica reclaims rows
+        // per tick (`coord::acquire` is the clean-skip election, the
+        // same pattern the timeout detector uses under its own section).
+        // A peer holding the section means this replica no-ops and
+        // retries next interval; the lock is transaction-scoped, so a
+        // crashed winner strands nothing.
+        let Some(mut guard) =
+            coord::acquire(&self.pool, LockSection::Leader(DaemonRetention::ELECTION_DAEMONS))
+                .await?
+        else {
+            return Ok(DaemonRetentionReport::default());
+        };
+        let (scanned, purged) = prune_offline_daemon_rows(
+            &mut *guard.tx(),
+            now - retention.window,
+            retention.batch_limit,
+        )
+        .await?;
+        guard.commit().await?;
+        Ok(DaemonRetentionReport { scanned, purged })
+    }
+
     async fn put_file(&self, kind: i32, sha256: &[u8], data: Vec<u8>) -> StoreResult<()> {
         let mimetype = file_mimetype(kind)?;
         if sha256.len() != 32 {
@@ -1126,7 +1260,7 @@ impl DbStore for PgStore {
         sqlx::query(
             "INSERT INTO files (hash, kind, created_by, mimetype, data)
              VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (hash, kind) DO UPDATE SET
+             ON CONFLICT (hash, kind, created_by) DO UPDATE SET
                  mimetype = EXCLUDED.mimetype, data = EXCLUDED.data",
         )
         .bind(hex::encode(sha256))
@@ -1146,13 +1280,15 @@ impl DbStore for PgStore {
                 "file SHA-256 must contain 32 bytes".into(),
             ));
         }
-        Ok(
-            sqlx::query_scalar("SELECT data FROM files WHERE hash = $1 AND kind = $2")
-                .bind(hex::encode(sha256))
-                .bind(kind)
-                .fetch_optional(&self.pool)
-                .await?,
+        Ok(sqlx::query_scalar(
+            "SELECT data FROM files
+                 WHERE hash = $1 AND kind = $2 AND created_by = $3",
         )
+        .bind(hex::encode(sha256))
+        .bind(kind)
+        .bind(Uuid::nil())
+        .fetch_optional(&self.pool)
+        .await?)
     }
 }
 
@@ -1175,4 +1311,490 @@ async fn insert_log(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// One hung-arm pass of the timeout detector, running inside the election
+/// transaction.
+///
+/// Candidates are queued-then-locked per row: the snapshot `SELECT` bounds
+/// the pass (`LIMIT budget`), and each candidate is re-locked
+/// (`FOR UPDATE SKIP LOCKED`) with its status, lease renewal time, and
+/// `updated_at` rechecked before it terminalizes. A row a daemon renews,
+/// claims, or completes concurrently is skipped, never forced. The last
+/// daemon progress is the lease renewal (`expires - ttl`), falling back to
+/// `started_at`; daemon liveness is not progress — that is the whole point
+/// of this detector.
+async fn reap_hung_jobs(
+    tx: &mut Transaction<'_, Postgres>,
+    now: DateTime<Utc>,
+    hung_after: TimeDelta,
+    budget: &mut i64,
+    failures: &mut Vec<TimeoutFailure>,
+) -> StoreResult<()> {
+    let floor = now - hung_after;
+    let candidates = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM provisioner_jobs
+         WHERE completed_at IS NULL AND started_at IS NOT NULL
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at <= $2
+           AND lease_expires_at - (lease_ttl_ms * interval '1 millisecond') <= $1
+         ORDER BY lease_expires_at
+         LIMIT $3",
+    )
+    .bind(floor)
+    .bind(now)
+    .bind(*budget)
+    .fetch_all(&mut **tx)
+    .await?;
+    for id in candidates {
+        if *budget <= 0 {
+            break;
+        }
+        let row = sqlx::query_as::<_, HungRecheck>(
+            "SELECT completed_at, started_at, updated_at,
+                    lease_expires_at, lease_ttl_ms, worker_id
+             FROM provisioner_jobs WHERE id = $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        // No row: a concurrent claim/terminalization holds the lock.
+        let Some(row) = row else { continue };
+        if row.completed_at.is_some() || row.started_at.is_none() {
+            continue;
+        }
+        let Some(last_progress) = row
+            .lease_expires_at
+            .map(|expires| expires - TimeDelta::milliseconds(row.lease_ttl_ms))
+        else {
+            continue;
+        };
+        // Recheck under the row lock: the lease must still be un-renewed
+        // and inactive (a live lease is daemon progress by definition),
+        // and nothing may have written the row inside the hung window (a
+        // late UpdateJob sets both lease and updated_at).
+        if row.lease_expires_at.is_some_and(|expires| expires > now)
+            || last_progress > floor
+            || row.updated_at > floor
+        {
+            continue;
+        }
+        let (daemon_name, daemon_offline) = match row.worker_id {
+            Some(worker) => {
+                let worker_row =
+                    sqlx::query_as::<_, (String, String)>("SELECT name, status FROM provisioners WHERE id = $1")
+                        .bind(worker)
+                        .fetch_optional(&mut **tx)
+                        .await?;
+                match worker_row {
+                    Some((name, status)) => (name, status == "offline"),
+                    None => (format!("worker {worker}"), true),
+                }
+            }
+            None => ("unknown".to_string(), true),
+        };
+        // An offline owner keeps the precise crash wording; the online-
+        // but-stuck case gets the timeout wording.
+        let error = if daemon_offline {
+            dead_daemon_error(&daemon_name)
+        } else {
+            hung_daemon_error(&daemon_name, hung_after)
+        };
+        if !terminalize_timed_out_job(tx, id, now, &error, false).await? {
+            continue;
+        }
+        failures.push(TimeoutFailure {
+            job_id: id.to_string(),
+            reason: TimeoutReason::HungWorker,
+            error,
+        });
+        *budget -= 1;
+    }
+    Ok(())
+}
+
+/// One daemonless-pending pass of the timeout detector, running inside the
+/// election transaction.
+///
+/// A queued job fails only when it is older than `pending_after`, nothing
+/// has written its row inside that window, and no *online* daemon matches
+/// its claim domain (organization, provisioner membership, and the same
+/// reserved-scope/tagset containment rules as claiming) with contact
+/// inside the window. A busy-but-online fleet never loses queued work:
+/// eligibility means the queue can still drain.
+async fn reap_daemonless_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    now: DateTime<Utc>,
+    pending_after: TimeDelta,
+    budget: &mut i64,
+    failures: &mut Vec<TimeoutFailure>,
+) -> StoreResult<()> {
+    let floor = now - pending_after;
+    let candidates = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM provisioner_jobs
+         WHERE completed_at IS NULL AND started_at IS NULL AND created_at <= $1
+         ORDER BY created_at
+         LIMIT $2",
+    )
+    .bind(floor)
+    .bind(*budget)
+    .fetch_all(&mut **tx)
+    .await?;
+    for id in candidates {
+        if *budget <= 0 {
+            break;
+        }
+        let row = sqlx::query_as::<_, PendingRecheck>(
+            "SELECT completed_at, started_at, updated_at,
+                    organization_id, provisioner::text AS provisioner, tags
+             FROM provisioner_jobs WHERE id = $1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else { continue };
+        // Recheck status and update time under the row lock: a concurrent
+        // claim or a control-plane write inside the window defers this job.
+        if row.completed_at.is_some() || row.started_at.is_some() || row.updated_at > floor {
+            continue;
+        }
+        let served = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM provisioners p
+                 WHERE p.organization_id = $1
+                   AND p.status <> 'offline'
+                   AND p.last_seen_at > $2
+                   AND p.provisioners @> ARRAY[$3::provisioner_type]
+                   AND jsonb_typeof(p.tags) = 'object'
+                   AND CASE WHEN p.tags ? 'scope'
+                            THEN jsonb_typeof(p.tags->'scope') = 'string' ELSE TRUE END
+                   AND CASE WHEN p.tags ? 'owner'
+                            THEN jsonb_typeof(p.tags->'owner') = 'string' ELSE TRUE END
+                   AND jsonb_typeof($4) = 'object'
+                   AND CASE WHEN $4 ? 'scope'
+                            THEN jsonb_typeof($4->'scope') = 'string' ELSE TRUE END
+                   AND CASE WHEN $4 ? 'owner'
+                            THEN jsonb_typeof($4->'owner') = 'string' ELSE TRUE END
+                   AND p.tags->>'scope' = COALESCE($4->>'scope', 'organization')
+                   AND p.tags->>'owner' = COALESCE($4->>'owner', '')
+                   AND (p.tags - 'scope' - 'owner') @> ($4 - 'scope' - 'owner')
+                   AND (
+                       ($4 - 'scope' - 'owner') <> '{}'::jsonb
+                       OR COALESCE($4->>'scope', 'organization') <> 'organization'
+                       OR COALESCE($4->>'owner', '') <> ''
+                       OR (p.tags - 'scope' - 'owner') = '{}'::jsonb
+                   )
+             )",
+        )
+        .bind(row.organization_id)
+        .bind(floor)
+        .bind(&row.provisioner)
+        .bind(&row.tags)
+        .fetch_one(&mut **tx)
+        .await?;
+        if served {
+            continue;
+        }
+        let error = daemonless_pending_error().to_owned();
+        if !terminalize_timed_out_job(tx, id, now, &error, true).await? {
+            continue;
+        }
+        failures.push(TimeoutFailure {
+            job_id: id.to_string(),
+            reason: TimeoutReason::DaemonlessPending,
+            error,
+        });
+        *budget -= 1;
+    }
+    Ok(())
+}
+
+/// Fail one timed-out job inside the caller's transaction: terminal write
+/// (never requeue), the terminal ERROR log line, and the projection wake
+/// on `provisioner_job_log`. The `WHERE` recheck is a belt-and-suspenders
+/// guard; the candidate row is already locked by the calling pass. Returns
+/// whether the row was actually terminalized.
+async fn terminalize_timed_out_job(
+    tx: &mut Transaction<'_, Postgres>,
+    job_id: Uuid,
+    now: DateTime<Utc>,
+    error: &str,
+    pending: bool,
+) -> StoreResult<bool> {
+    let pending_guard = if pending {
+        " AND started_at IS NULL"
+    } else {
+        " AND started_at IS NOT NULL"
+    };
+    let sql = format!(
+        "UPDATE provisioner_jobs
+         SET completed_at = $2, error = $3, error_code = '', updated_at = now()
+         WHERE id = $1 AND completed_at IS NULL{pending_guard}"
+    );
+    let updated = sqlx::query(AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(now)
+        .bind(error)
+        .execute(&mut **tx)
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    insert_log(
+        &mut *tx,
+        job_id,
+        &pb::Log {
+            source: pb::LogSource::ProvisionerDaemon as i32,
+            level: pb::LogLevel::Error as i32,
+            created_at_ms: now.timestamp_millis(),
+            stage: "Timing out".to_string(),
+            output: error.to_string(),
+        },
+    )
+    .await?;
+    PgStore::notify(
+        &mut **tx,
+        JOB_LOG_CHANNEL,
+        json!({"job_id": job_id, "created_after": 0, "end_of_logs": true}),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// One bounded daemon-row reclamation pass inside the retention
+/// election transaction.
+///
+/// Candidates are offline rows whose liveness clock
+/// (`COALESCE(last_seen_at, created_at)` — a never-connected row ages on
+/// its registration time) has aged past `floor` and that own no open
+/// job; the pass selects at most `batch_limit` of them oldest-clock
+/// first, row-locking each (`FOR UPDATE SKIP LOCKED`) so a concurrent
+/// registration upsert or heartbeat touch is never raced — locked rows
+/// are simply skipped this tick. The `DELETE` then re-checks offline
+/// status, the aged clock, and the absence of incomplete jobs inside its
+/// own `WHERE`: a daemon that reconnected between candidate selection and
+/// the delete (its upsert flipped the row back to idle) keeps its row,
+/// never forced. Historical `provisioner_jobs` rows are deliberately
+/// untouched — the queue and its history outlive the daemon row (the
+/// schema carries no foreign key), and `worker_id` remains as the
+/// historical attribution. Returns `(scanned, purged)` counts only.
+async fn prune_offline_daemon_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    floor: DateTime<Utc>,
+    batch_limit: i64,
+) -> StoreResult<(u64, u64)> {
+    if batch_limit <= 0 {
+        return Err(StoreError::Other(
+            "daemon retention batch limit must be positive".into(),
+        ));
+    }
+    let candidates = sqlx::query_scalar::<_, Uuid>(
+        "SELECT p.id FROM provisioners p
+         WHERE p.status = 'offline'
+           AND COALESCE(p.last_seen_at, p.created_at) <= $1
+           AND NOT EXISTS (
+               SELECT 1 FROM provisioner_jobs j
+               WHERE j.worker_id = p.id AND j.completed_at IS NULL
+           )
+         ORDER BY COALESCE(p.last_seen_at, p.created_at), p.id
+         LIMIT $2
+         FOR UPDATE OF p SKIP LOCKED",
+    )
+    .bind(floor)
+    .bind(batch_limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    let scanned = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+    let result = sqlx::query(
+        "DELETE FROM provisioners p
+         WHERE p.id = ANY($1)
+           AND p.status = 'offline'
+           AND COALESCE(p.last_seen_at, p.created_at) <= $2
+           AND NOT EXISTS (
+               SELECT 1 FROM provisioner_jobs j
+               WHERE j.worker_id = p.id AND j.completed_at IS NULL
+           )",
+    )
+    .bind(&candidates)
+    .bind(floor)
+    .execute(&mut **tx)
+    .await?;
+    Ok((scanned, result.rows_affected()))
+}
+
+/// Projects the preset declarations of a successful template import into
+/// `template_presets`/`template_preset_parameters` (decision F4). The
+/// projection is fully derived from the terminal payload, so it replays
+/// deterministically through delete-then-insert.
+async fn persist_version_presets(
+    tx: &mut Transaction<'_, Postgres>,
+    job_id: Uuid,
+    import: &pb::CompletedTemplateImport,
+) -> StoreResult<()> {
+    if import.presets.is_empty() {
+        return Ok(());
+    }
+    let Some(version_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM template_versions WHERE import_job_id = $1")
+            .bind(job_id)
+            .fetch_optional(&mut **tx)
+            .await?
+    else {
+        // A terminal payload whose version row is gone has nothing to
+        // project into; never fail the job over it.
+        return Ok(());
+    };
+    sqlx::query(
+        "DELETE FROM template_preset_parameters
+         WHERE preset_id IN (SELECT id FROM template_presets WHERE template_version_id = $1)",
+    )
+    .bind(version_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("DELETE FROM template_presets WHERE template_version_id = $1")
+        .bind(version_id)
+        .execute(&mut **tx)
+        .await?;
+    // Keep the single-default invariant even if a provisioner shipped two:
+    // the first in name order wins and the rest are demoted, so a metadata
+    // disagreement cannot fail the whole import.
+    let mut presets = import.presets.iter().collect::<Vec<_>>();
+    presets.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut default_taken = false;
+    for preset in presets {
+        let mut is_default = preset.default;
+        if is_default && default_taken {
+            is_default = false;
+            warn!(
+                preset = %preset.name,
+                %version_id,
+                "duplicate default preset demoted during import projection"
+            );
+        }
+        default_taken |= is_default;
+        let invalidate_after_ms = parse_invalidate_after_ms(&preset.prebuild_expiration_policy)
+            .map_err(|error| {
+                StoreError::Other(format!(
+                    "preset {:?} has an invalid prebuild expiration policy: {error}",
+                    preset.name
+                ))
+            })?;
+        let desired_instances = (preset.desired_instances > 0).then_some(preset.desired_instances);
+        let preset_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO template_presets
+                 (id, template_version_id, name, description, icon, is_default,
+                  desired_instances, invalidate_after_ms, schedule_cron, schedule_timezone)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '')",
+        )
+        .bind(preset_id)
+        .bind(version_id)
+        .bind(&preset.name)
+        .bind(&preset.description)
+        .bind(&preset.icon)
+        .bind(is_default)
+        .bind(desired_instances)
+        .bind(invalidate_after_ms)
+        .bind(&preset.prebuild_scheduling)
+        .execute(&mut **tx)
+        .await?;
+        for parameter in &preset.parameters {
+            sqlx::query(
+                "INSERT INTO template_preset_parameters (preset_id, name, value)
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(preset_id)
+            .bind(&parameter.name)
+            .bind(&parameter.value)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a preset `prebuild.expiration_policy` duration into the
+/// `template_presets.invalidate_after_ms` unit. Empty, `never`, and `off`
+/// mean "members do not expire" (0). Anything else is a sum of positive
+/// `<number><unit>` segments with unit `ms`, `s`, `m`, `h`, or `d`
+/// (for example `90m`, `24h`, `1h30m`).
+fn parse_invalidate_after_ms(policy: &str) -> Result<i64, String> {
+    let trimmed = policy.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("never")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return Ok(0);
+    }
+    fn unit_ms(unit: &str) -> Option<i64> {
+        match unit.to_ascii_lowercase().as_str() {
+            "ms" => Some(1),
+            "s" => Some(1_000),
+            "m" => Some(60_000),
+            "h" => Some(3_600_000),
+            "d" => Some(86_400_000),
+            _ => None,
+        }
+    }
+    let mut total: i64 = 0;
+    let bytes = trimmed.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let digits_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == digits_start {
+            return Err(format!("{policy:?} is not a duration"));
+        }
+        let number: i64 = trimmed[digits_start..index]
+            .parse()
+            .map_err(|_| format!("{policy:?} has an out-of-range duration segment"))?;
+        let unit_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let unit = &trimmed[unit_start..index];
+        let factor = unit_ms(unit).ok_or_else(|| format!("unknown duration unit {unit:?}"))?;
+        let contribution = number
+            .checked_mul(factor)
+            .ok_or_else(|| format!("duration {policy:?} overflows"))?;
+        total = total
+            .checked_add(contribution)
+            .ok_or_else(|| format!("duration {policy:?} overflows"))?;
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::parse_invalidate_after_ms;
+
+    #[test]
+    fn no_expiration_spellings_read_as_zero() {
+        for policy in ["", "   ", "never", "NEVER", "off", "Off"] {
+            assert_eq!(
+                parse_invalidate_after_ms(policy).unwrap_or(-1),
+                0,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn durations_parse_to_milliseconds() {
+        assert_eq!(parse_invalidate_after_ms("45s").unwrap(), 45_000);
+        assert_eq!(parse_invalidate_after_ms("90m").unwrap(), 5_400_000);
+        assert_eq!(parse_invalidate_after_ms("24h").unwrap(), 86_400_000);
+        assert_eq!(parse_invalidate_after_ms("1h30m").unwrap(), 5_400_000);
+        assert_eq!(parse_invalidate_after_ms("7d").unwrap(), 604_800_000);
+        assert_eq!(parse_invalidate_after_ms("500ms").unwrap(), 500);
+    }
+
+    #[test]
+    fn malformed_durations_are_rejected() {
+        for policy in ["30 min", "1w", "abc", "-5m", "m", "1.5h", "10"] {
+            assert!(parse_invalidate_after_ms(policy).is_err(), "{policy:?}");
+        }
+    }
 }

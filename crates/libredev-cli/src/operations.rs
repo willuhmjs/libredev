@@ -11,6 +11,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use libredev_common::buildinfo::BuildInfo;
@@ -386,9 +387,14 @@ async fn health_checks(cp: &dyn ControlPlane, ctx: &Context) -> Vec<Check> {
 /// envelope otherwise. Both branches are safe to serialize: `ClientError`
 /// Display carries the URL and status, never the token.
 async fn probe_json(cp: &dyn ControlPlane, ctx: &Context, path: &str) -> Value {
-    match client::remote(cp, ctx, "GET", path, None).await {
-        Ok(body) => body,
-        Err(error) => json!({ "error": format!("{error:#}") }),
+    const MAX_BYTES: usize = 1024 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    match tokio::time::timeout(TIMEOUT, cp.get_bytes(ctx, path, MAX_BYTES, TIMEOUT)).await {
+        Ok(Ok(bytes)) if bytes.is_empty() => Value::Null,
+        Ok(Ok(bytes)) => serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| json!({ "error": format!("invalid JSON response: {error}") })),
+        Ok(Err(error)) => json!({ "error": error.to_string() }),
+        Err(_) => json!({ "error": format!("request timed out after {}s", TIMEOUT.as_secs()) }),
     }
 }
 

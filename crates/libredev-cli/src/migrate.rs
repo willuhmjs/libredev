@@ -24,6 +24,13 @@
 //! Unknown `api/<name>.json` captures are not guessed at: each one becomes
 //! a loud refusal naming the spec gap (spec 24 section 3 is the mapping
 //! table, and anything outside it is unmappable by definition).
+//!
+//! Template archives do not cross the provider boundary unchanged. Before any
+//! upload, `migrate/template_compatibility.rs` applies the reviewed deterministic
+//! Coder-to-libredev transformation in `reports/coder-template-compatibility.md`;
+//! unsupported constructs refuse the version instead of being dropped or
+//! approximated. The plan and mapping record the transformed archive hash for
+//! idempotent reconciliation.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,6 +45,9 @@ use serde_json::{Value, json};
 use crate::cli::{FromCoderArgs, PasswordPolicyChoice, TemplateVersionScope};
 use crate::client::{self, ControlPlane};
 use crate::{Context, ok_status};
+
+mod template_compatibility;
+pub use template_compatibility::{TransformedArchive, transform_archive};
 
 /// `manifest.format` value this build accepts.
 pub const BUNDLE_FORMAT: &str = "libredev-import/coder-bundle/1";
@@ -137,7 +147,9 @@ pub struct UserRow {
     /// `active` or `suspended`.
     #[serde(default)]
     pub status: String,
-    /// Quiet-hours schedule name; the target has no route for it.
+    /// Quiet-hours schedule captured from Coder. The planner retains the raw
+    /// value and applies supported daily-cron schedules after user
+    /// reconciliation; unsupported values produce an explicit refusal.
     #[serde(default)]
     pub quiet_hours_schedule: String,
     /// Coder organization ids the user belongs to.
@@ -191,8 +203,8 @@ pub struct GroupRow {
     /// Owning coder organization id.
     #[serde(default)]
     pub organization_id: String,
-    /// Per-member auto-stop allowance as a Go duration string.
-    #[serde(default)]
+    /// Generic whole credits/day, captured as either a JSON string or number.
+    #[serde(default, deserialize_with = "deserialize_string_or_number")]
     pub quota_allowance: String,
     /// Group source (`user`, `oidc`, `github`, ...).
     #[serde(default)]
@@ -615,40 +627,32 @@ fn read_json(path: &Path) -> Result<Value> {
     serde_json::from_str(&text).map_err(Into::into)
 }
 
-/// Parse a Go duration string (the subset coder stores: `h`, `m`, `s`,
-/// `ms` sequences). Empty input means "unset".
-fn parse_go_duration_ms(raw: &str) -> Option<i64> {
+/// Parse Coder's generic whole-credit group allowance. Duration strings are
+/// rejected rather than converted: quota-v1 milliseconds are not credits.
+fn parse_credit_allowance(raw: &str) -> Option<i64> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
-    let mut total: i64 = 0;
-    let mut digits = String::new();
-    let mut unit = String::new();
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else {
-            unit.push(ch);
-            if !matches!(chars.peek(), Some(next) if next.is_ascii_alphabetic()) {
-                let value: i64 = digits.parse().ok()?;
-                total = total.checked_add(match unit.as_str() {
-                    "ms" => value,
-                    "s" => value.checked_mul(1_000)?,
-                    "m" => value.checked_mul(60_000)?,
-                    "h" => value.checked_mul(3_600_000)?,
-                    _ => return None,
-                })?;
-                digits.clear();
-                unit.clear();
-            }
-        }
+    match raw.parse::<i64>() {
+        Ok(value) if value >= 0 => Some(value),
+        _ => None,
     }
-    if digits.is_empty() && unit.is_empty() {
-        Some(total)
-    } else {
-        None
+}
+
+/// Accept either JSON strings or numbers in captured Coder group responses.
+fn deserialize_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    match value {
+        Value::String(value) => Ok(value),
+        Value::Number(value) => Ok(value.to_string()),
+        Value::Null => Ok(String::new()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a string or number, got {other}"
+        ))),
     }
 }
 
@@ -842,8 +846,19 @@ pub fn build_plan(bundle: &Bundle, sel: &Selection) -> Result<Plan> {
         plan_orgs(&orgs, sel, &mut plan);
     }
     let users: Vec<UserRow> = bundle.rows("users", "users")?;
+    let preferences = notification_preferences(bundle)?;
     if sel.entities.users {
         plan_users(&users, &mut plan);
+        plan_user_settings(&users, &preferences, &mut plan);
+    } else if users
+        .iter()
+        .any(|user| !user.quiet_hours_schedule.is_empty())
+        || preferences.values().any(|prefs| !prefs.rows.is_empty())
+    {
+        plan.notes.push(
+            "user quiet-hours or notification preferences were captured but are not planned because the entity selection excludes users; no settings were applied"
+                .to_owned(),
+        );
     }
     let members: Vec<MemberRow> = bundle.rows("organization_members", "members")?;
     if sel.entities.members {
@@ -950,7 +965,7 @@ fn plan_users(users: &[UserRow], plan: &mut Plan) {
         }
         if !row.quiet_hours_schedule.is_empty() {
             notes.push(format!(
-                "quiet_hours_schedule {:?} dropped: the target has no quiet-hours route",
+                "quiet_hours_schedule {:?} is retained for post-reconciliation application through /users/{{user}}/quiet-hours",
                 row.quiet_hours_schedule
             ));
         }
@@ -978,9 +993,97 @@ fn plan_users(users: &[UserRow], plan: &mut Plan) {
                 "suspended": suspended,
                 "roles": roles,
                 "organization_ids": row.organization_ids,
+                "quiet_hours_schedule": row.quiet_hours_schedule,
             }),
             notes,
         });
+    }
+}
+
+/// Per-user settings are separate actions so they run only after every user
+/// create/reconcile action. The raw quiet-hours value remains on the user action
+/// even when the target cannot represent it; no value is silently discarded.
+fn plan_user_settings(
+    users: &[UserRow],
+    preferences: &BTreeMap<String, UserPreferences>,
+    plan: &mut Plan,
+) {
+    for user in users {
+        if !user.quiet_hours_schedule.is_empty() {
+            match normalize_quiet_hours(&user.quiet_hours_schedule) {
+                Ok(schedule) => plan.actions.push(Action {
+                    phase: "users".to_owned(),
+                    kind: "quiet-hours".to_owned(),
+                    key: user.username.clone(),
+                    org: None,
+                    body: json!({
+                        "coder_id": user.id,
+                        "username": user.username,
+                        "schedule": schedule,
+                        "source_schedule": user.quiet_hours_schedule,
+                    }),
+                    notes: vec![
+                        "applied after user creation/reconciliation; deployment policy and current settings are checked before writing"
+                            .to_owned(),
+                    ],
+                }),
+                Err(error) => plan.refusals.push(Refusal {
+                    phase: "quiet-hours".to_owned(),
+                    entity: format!("user {} quiet hours", user.username),
+                    reason: format!(
+                        "source schedule {:?} cannot be represented by the target daily-cron route: {error:#}; the raw value remains in the user action and is not applied",
+                        user.quiet_hours_schedule
+                    ),
+                    advice: "re-capture or explicitly rewrite the schedule as a daily cron with day-of-month, month, and day-of-week set to *; do not treat the source value as migrated".to_owned(),
+                }),
+            }
+        }
+        if let Some(preferences) = preferences.get(&user.id)
+            && !preferences.rows.is_empty()
+        {
+            if let Some(invalid) = preferences
+                .rows
+                .iter()
+                .find(|row| row.identifier().is_empty())
+            {
+                plan.refusals.push(Refusal {
+                    phase: "notification-preferences".to_owned(),
+                    entity: format!("user {} notification preferences", user.username),
+                    reason: format!(
+                        "preference {:?} has no source notification-template identifier; no preferences for this user will be applied",
+                        invalid.disabled
+                    ),
+                    advice: "re-capture the template_name or notification-template UUID and re-run; unknown or ambiguous target mappings also refuse before any preference write".to_owned(),
+                });
+                continue;
+            }
+            plan.actions.push(Action {
+                phase: "users".to_owned(),
+                kind: "notification-preferences".to_owned(),
+                key: user.username.clone(),
+                org: None,
+                body: json!({
+                    "coder_id": user.id,
+                    "username": user.username,
+                    "preferences": preferences.rows,
+                    "map_shape": preferences.shape.as_str(),
+                }),
+                notes: vec![
+                    "source template identifiers resolve through GET /notifications/templates; zero or multiple target matches refuse before any preference write"
+                        .to_owned(),
+                ],
+            });
+        }
+    }
+    for owner in preferences.keys() {
+        if !users.iter().any(|user| &user.id == owner) {
+            plan.refusals.push(Refusal {
+                phase: "notification-preferences".to_owned(),
+                entity: format!("source user {owner} notification preferences"),
+                reason: "preference capture names a user absent from api/users.json; no target mapping was invented".to_owned(),
+                advice: "re-capture the owning user or remove the orphaned capture explicitly after reviewing its values".to_owned(),
+            });
+        }
     }
 }
 
@@ -1038,8 +1141,8 @@ fn plan_members(
     }
 }
 
-/// Groups, including the Go-duration quota conversion and the synced
-/// source note.
+/// Groups, including generic credit allowances and the synced source note.
+/// Legacy duration values are dropped with an explicit migration note.
 fn plan_groups(
     groups: &[GroupRow],
     org_names: &BTreeMap<&str, &str>,
@@ -1056,11 +1159,11 @@ fn plan_groups(
         let mut notes = Vec::new();
         let quota = if row.quota_allowance.is_empty() {
             None
-        } else if let Some(ms) = parse_go_duration_ms(&row.quota_allowance) {
-            Some(ms)
+        } else if let Some(credits) = parse_credit_allowance(&row.quota_allowance) {
+            Some(credits)
         } else {
             notes.push(format!(
-                "quota_allowance {:?} is not a Go h/m/s duration; dropped",
+                "quota_allowance {:?} is not a non-negative whole credit/day value; dropped (durations and milliseconds are never converted to credits)",
                 row.quota_allowance
             ));
             None
@@ -1093,7 +1196,7 @@ fn plan_groups(
                 "name": row.name,
                 "display_name": row.display_name,
                 "avatar_url": row.avatar_url,
-                "quota_allowance_ms": quota,
+                "quota_allowance_credits": quota,
                 "source": row.source,
                 "members": members,
             }),
@@ -1183,13 +1286,160 @@ struct AppRow {
     client_id: String,
 }
 
-/// One `notification_preferences.json` entry.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// One `notification_preferences.json` entry. Coder captures normally use
+/// `template_name`; the UUID spellings are accepted for bundles whose capture
+/// tooling already recorded a notification-template identifier.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 struct PrefRow {
     #[serde(default)]
     template_name: String,
     #[serde(default)]
+    template_id: String,
+    #[serde(default)]
+    notification_template_id: String,
+    #[serde(default)]
     disabled: bool,
+}
+
+impl PrefRow {
+    fn identifier(&self) -> &str {
+        if !self.template_name.is_empty() {
+            &self.template_name
+        } else if !self.notification_template_id.is_empty() {
+            &self.notification_template_id
+        } else {
+            &self.template_id
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreferenceMapShape {
+    Disabled,
+    TemplateDisabledMap,
+}
+
+impl PreferenceMapShape {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::TemplateDisabledMap => "template_disabled_map",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UserPreferences {
+    rows: Vec<PrefRow>,
+    shape: PreferenceMapShape,
+}
+
+/// Normalize the daily-cron subset accepted by the target quiet-hours route.
+/// Named Coder schedules and weekday-specific expressions are deliberately not
+/// approximated: callers receive an error and retain the raw source value.
+fn normalize_quiet_hours(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts: Vec<&str> = raw.split_whitespace().collect();
+    let timezone = if let Some(zone) = parts.first().and_then(|part| part.strip_prefix("CRON_TZ="))
+    {
+        if zone.is_empty() {
+            bail!("quiet-hours CRON_TZ prefix is empty");
+        }
+        parts.remove(0);
+        zone
+    } else {
+        "UTC"
+    };
+    if parts.len() != 5 || parts[2..] != ["*", "*", "*"] {
+        bail!("expected a daily cron with day-of-month, month, and day-of-week set to *");
+    }
+    let parse = |value: &str, maximum: u32, field: &str| -> Result<u32> {
+        let parsed = value.parse::<u32>().with_context(|| {
+            format!("quiet-hours {field} must be a whole number from 0 to {maximum}")
+        })?;
+        if parsed > maximum {
+            bail!("quiet-hours {field} must be from 0 to {maximum}");
+        }
+        Ok(parsed)
+    };
+    let minute = parse(parts[0], 59, "minute")?;
+    let hour = parse(parts[1], 23, "hour")?;
+    Ok(format!("CRON_TZ={timezone} {minute} {hour} * * *"))
+}
+
+fn preference_map(value: &Value, field: &str) -> Result<BTreeMap<String, bool>> {
+    serde_json::from_value(value.clone())
+        .with_context(|| format!("notification preference {field} must be a string-to-bool map"))
+}
+
+/// Read both the row-array capture and the two preference map shapes accepted
+/// by the target route. When both maps are present, `template_disabled_map`
+/// wins, matching the existing notification route's merge semantics.
+fn notification_preferences(bundle: &Bundle) -> Result<BTreeMap<String, UserPreferences>> {
+    let Some(body) = bundle.capture("notification_preferences") else {
+        return Ok(BTreeMap::new());
+    };
+    let object = body
+        .as_object()
+        .ok_or_else(|| anyhow!("capture api/notification_preferences.json is not a JSON object"))?;
+    let mut out = BTreeMap::new();
+    for (owner, value) in object {
+        if let Value::Array(_) = value {
+            let rows = serde_json::from_value(value.clone()).with_context(|| {
+                format!("notification preferences for source user {owner} are unreadable")
+            })?;
+            out.insert(
+                owner.clone(),
+                UserPreferences {
+                    rows,
+                    shape: PreferenceMapShape::TemplateDisabledMap,
+                },
+            );
+            continue;
+        }
+        let Value::Object(fields) = value else {
+            bail!(
+                "notification preferences for source user {owner} must be an array or map object"
+            );
+        };
+        let disabled = fields.get("disabled");
+        let template_disabled = fields.get("template_disabled_map");
+        if disabled.is_none() && template_disabled.is_none() {
+            bail!(
+                "notification preferences for source user {owner} contain neither disabled nor template_disabled_map"
+            );
+        }
+        let mut merged = disabled
+            .map(|value| preference_map(value, "disabled"))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(value) = template_disabled {
+            merged.extend(preference_map(value, "template_disabled_map")?);
+        }
+        let rows = merged
+            .into_iter()
+            .map(|(template_name, disabled)| PrefRow {
+                template_name,
+                disabled,
+                ..PrefRow::default()
+            })
+            .collect();
+        out.insert(
+            owner.clone(),
+            UserPreferences {
+                rows,
+                shape: if template_disabled.is_some() {
+                    PreferenceMapShape::TemplateDisabledMap
+                } else {
+                    PreferenceMapShape::Disabled
+                },
+            },
+        );
+    }
+    Ok(out)
 }
 
 /// Templates plus per-version source-file pre-flight. A version whose
@@ -1283,14 +1533,40 @@ fn plan_templates(
                         version.job.file_id
                     ),
                 }),
-                ArchiveOutcome::Clean(_) => importable.push(json!({
-                    "coder_version_id": version.id,
-                    "coder_version": version.name,
-                    "message": format!("import from coder version {}", version.name),
-                    "file_id": version.job.file_id,
-                    "archived": version.archived,
-                    "active": version.id == template.default_active_version_id,
-                })),
+                ArchiveOutcome::Clean(_) => {
+                    let transformed = fs::read(&path)
+                        .with_context(|| format!("cannot read source archive {}", path.display()))
+                        .and_then(|bytes| transform_archive(&bytes));
+                    match transformed {
+                        Ok(transformed) => {
+                            if transformed.provider_rewrite {
+                                notes.push(format!(
+                                    "version {} uses the reviewed Coder-to-libredev provider transformation; unsupported constructs were refused before upload",
+                                    version.name
+                                ));
+                            }
+                            importable.push(json!({
+                                "coder_version_id": version.id,
+                                "coder_version": version.name,
+                                "message": format!("import from coder version {}", version.name),
+                                "file_id": version.job.file_id,
+                                "archive_sha256": transformed.sha256,
+                                "provider_rewrite": transformed.provider_rewrite,
+                                "archived": version.archived,
+                                "active": version.id == template.default_active_version_id,
+                            }));
+                        }
+                        Err(error) => plan.refusals.push(Refusal {
+                            phase: "templates".to_owned(),
+                            entity: entity.clone(),
+                            reason: format!(
+                                "source file {} failed the reviewed Coder compatibility contract: {error:#}; no transformed archive was produced",
+                                version.job.file_id
+                            ),
+                            advice: "remove the unsupported construct or rewrite it explicitly using the documented provider mapping, then re-run; original archive bytes will not be uploaded".to_owned(),
+                        }),
+                    }
+                }
                 ArchiveOutcome::Disallowed(violations) => plan.refusals.push(Refusal {
                     phase: "templates".to_owned(),
                     entity,
@@ -1449,7 +1725,8 @@ fn plan_workspace_refusals(bundle: &Bundle, plan: &mut Plan) -> Result<()> {
 }
 
 /// The remaining spec 24 section 8 manual inventory plus the whole-system
-/// refusals (audit, notifications, build states).
+/// refusals (audit and build states). Per-user notification preferences are
+/// planned separately instead of being misreported as manual-only data.
 fn plan_manual_sections(
     bundle: &Bundle,
     users: &[UserRow],
@@ -1551,36 +1828,6 @@ fn plan_manual_sections(
             });
         }
     }
-    let prefs: BTreeMap<String, Vec<PrefRow>> = bundle.map_rows("notification_preferences")?;
-    if !prefs.is_empty() {
-        let entries: usize = prefs.values().map(Vec::len).sum();
-        plan.refusals.push(Refusal {
-            phase: "notification-preferences".to_owned(),
-            entity: format!(
-                "notification preferences ({} users, {entries} preferences)",
-                prefs.len()
-            ),
-            reason: "the target exposes no notification-preference routes to import into \
-                     (spec 24 section 8 lists preferences as manual)"
-                .to_owned(),
-            advice: "have each owner re-apply preferences in the target UI after cutover"
-                .to_owned(),
-        });
-        for (owner, rows) in &prefs {
-            let disabled: Vec<&str> = rows
-                .iter()
-                .filter(|pref| pref.disabled)
-                .map(|pref| pref.template_name.as_str())
-                .collect();
-            if !disabled.is_empty() {
-                plan.notes.push(format!(
-                    "notification preferences to re-apply for {}: {}",
-                    resolve(owner),
-                    disabled.join(", ")
-                ));
-            }
-        }
-    }
     if let Some(states) = bundle.capture("build_states") {
         let count = states.as_object().map_or(0, serde_json::Map::len);
         if count > 0 {
@@ -1608,6 +1855,9 @@ pub enum ActionStatus {
     Updated,
     /// The target row already matched; nothing was written.
     Skipped,
+    /// Deployment policy prevented the write; this is reported separately from
+    /// both a successful no-op and an authorization/storage failure.
+    PolicySkipped,
 }
 
 impl ActionStatus {
@@ -1616,6 +1866,7 @@ impl ActionStatus {
             Self::Created => "created",
             Self::Updated => "updated",
             Self::Skipped => "skipped",
+            Self::PolicySkipped => "policy-skipped",
         }
     }
 }
@@ -1640,6 +1891,11 @@ pub struct MappingRow {
     pub status: String,
     /// Unix seconds when the row last changed.
     pub updated_at: i64,
+    /// SHA-256 of the deterministic transformed archive already imported for
+    /// this source version. Missing on mapping files written before the
+    /// compatibility contract, which causes one safe reconciliation upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<String>,
 }
 
 /// The whole mapping file (`--mapping`).
@@ -1711,6 +1967,16 @@ impl Mapping {
             .map(|row| row.libredev_id.as_str())
     }
 
+    fn set_archive_hash(&mut self, entity: &str, coder_id: &str, hash: &str) {
+        if let Some(row) = self
+            .rows
+            .iter_mut()
+            .find(|row| row.entity == entity && row.coder_id == coder_id)
+        {
+            row.archive_sha256 = Some(hash.to_owned());
+        }
+    }
+
     fn set(
         &mut self,
         entity: &str,
@@ -1728,6 +1994,7 @@ impl Mapping {
             phase: phase.to_owned(),
             status: status.label().to_owned(),
             updated_at: now_epoch(),
+            archive_sha256: None,
         };
         if let Some(existing) = self
             .rows
@@ -1798,6 +2065,117 @@ fn str_list(body: &Value) -> Vec<String> {
     })
 }
 
+/// Resolve every source preference before any target write. A source name (or
+/// an already-target UUID) must identify exactly one live catalog row. Duplicate
+/// source rows that resolve to conflicting states are also refused.
+fn resolve_notification_map(
+    rows: &[Value],
+    catalog: &[Value],
+    username: &str,
+) -> Result<BTreeMap<String, bool>> {
+    let mut resolved = BTreeMap::new();
+    for row in rows {
+        let identifiers: Vec<&str> = ["template_name", "notification_template_id", "template_id"]
+            .iter()
+            .filter_map(|field| {
+                row.get(*field)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            })
+            .collect();
+        if identifiers.is_empty() {
+            bail!("notification preference for {username} has no template identifier");
+        }
+        let mut target_ids = Vec::new();
+        for identifier in identifiers {
+            let matches: Vec<&Value> = catalog
+                .iter()
+                .filter(|candidate| {
+                    str_field(candidate, "name") == identifier
+                        || str_field(candidate, "id") == identifier
+                })
+                .collect();
+            if matches.is_empty() {
+                bail!(
+                    "notification template {identifier:?} for {username} is unknown in the target catalog; no preferences were written"
+                );
+            }
+            if matches.len() != 1 {
+                let ids = matches
+                    .iter()
+                    .map(|row| str_field(row, "id"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "notification template {identifier:?} for {username} is ambiguous in the target catalog ({} matches: {ids}); no preferences were written",
+                    matches.len()
+                );
+            }
+            let target_id = str_field(matches[0], "id");
+            uuid::Uuid::parse_str(&target_id).with_context(|| {
+                format!(
+                    "target notification template {identifier:?} has invalid UUID {target_id:?}"
+                )
+            })?;
+            if !target_ids.contains(&target_id) {
+                target_ids.push(target_id);
+            }
+        }
+        if target_ids.len() != 1 {
+            bail!(
+                "source notification-template identifiers for {username} resolve to multiple target UUIDs ({}); no preferences were written",
+                target_ids.join(", ")
+            );
+        }
+        let target_id = target_ids.remove(0);
+        let disabled = row
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                anyhow!("notification preference {target_id} has no boolean disabled value")
+            })?;
+        if let Some(previous) = resolved.insert(target_id.clone(), disabled)
+            && previous != disabled
+        {
+            bail!(
+                "source preferences for {username} map another identifier to target template {target_id} with conflicting disabled values; no preferences were written"
+            );
+        }
+    }
+    Ok(resolved)
+}
+
+/// Check the sparse desired map against a route response without treating
+/// unrelated explicit preferences as drift.
+fn preferences_match(body: &Value, desired: &BTreeMap<String, bool>) -> Result<bool> {
+    let rows = body
+        .as_array()
+        .ok_or_else(|| anyhow!("notification-preference route returned a non-array response"))?;
+    for (template_id, wanted) in desired {
+        let mut matches = rows.iter().filter(|row| {
+            str_field(row, "notification_template_id") == *template_id
+                || (str_field(row, "notification_template_id").is_empty()
+                    && str_field(row, "id") == *template_id)
+        });
+        let Some(row) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some() {
+            bail!("notification-preference route returned ambiguous rows for {template_id}");
+        }
+        let disabled = row
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                anyhow!("notification preference {template_id} has no boolean disabled value")
+            })?;
+        if disabled != *wanted {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Applies a plan against the live control plane (the write half of spec
 /// 24 section 5). Each action reconciles by natural key first: exists and
 /// equal skips, exists and differs updates, absent creates.
@@ -1811,6 +2189,7 @@ struct Executor<'a> {
     created: usize,
     updated: usize,
     skipped: usize,
+    policy_skipped: usize,
     statuses: Vec<Value>,
     failures: Vec<Value>,
 }
@@ -1877,6 +2256,7 @@ impl Executor<'_> {
             ActionStatus::Created => self.created += 1,
             ActionStatus::Updated => self.updated += 1,
             ActionStatus::Skipped => self.skipped += 1,
+            ActionStatus::PolicySkipped => self.policy_skipped += 1,
         }
         self.statuses.push(json!({
             "phase": a.phase, "kind": a.kind, "key": a.key,
@@ -1944,7 +2324,9 @@ impl Executor<'_> {
         let existing = users
             .iter()
             .find(|row| str_field(row, "username") == username);
-        let Some(row) = existing else {
+        let (id, row, mut status) = if let Some(row) = existing {
+            (str_field(row, "id"), row.clone(), ActionStatus::Skipped)
+        } else {
             let mut body = json!({
                 "username": username,
                 "email": a.body["email"],
@@ -1963,20 +2345,33 @@ impl Executor<'_> {
                 body["organization_ids"] =
                     Value::Array(org_ids.into_iter().map(Value::String).collect::<Vec<_>>());
             }
-            let (status, resp) = self.request("POST", "/api/v1/users", Some(body)).await?;
-            if !ok_status(status) {
-                return Err(api_error(&format!("create user {username}"), status, &resp));
+            let (code, resp) = self.request("POST", "/api/v1/users", Some(body)).await?;
+            if ok_status(code) {
+                return Ok((ActionStatus::Created, str_field(&resp, "id")));
             }
-            return Ok((ActionStatus::Created, str_field(&resp, "id")));
+            if code != 409 {
+                return Err(api_error(&format!("create user {username}"), code, &resp));
+            }
+            // A concurrent create won. Reconcile the row that now exists instead
+            // of failing the user action or skipping its settings.
+            let users = self.all_users().await?;
+            let mut matches = users
+                .iter()
+                .filter(|row| str_field(row, "username") == username);
+            let row = matches.next().cloned().ok_or_else(|| {
+                anyhow!("user {username} create returned 409 but reconciliation found no row")
+            })?;
+            if matches.next().is_some() {
+                bail!("user {username} reconciliation found ambiguous duplicate rows");
+            }
+            (str_field(&row, "id"), row, ActionStatus::Skipped)
         };
-        let id = str_field(row, "id");
-        let mut status = ActionStatus::Skipped;
         let want_name = str_field(&a.body, "name");
         let want_email = str_field(&a.body, "email");
         if (want_name.as_str(), want_email.as_str())
             != (
-                str_field(row, "name").as_str(),
-                str_field(row, "email").as_str(),
+                str_field(&row, "name").as_str(),
+                str_field(&row, "email").as_str(),
             )
         {
             let body = json!({ "name": want_name, "email": want_email });
@@ -1988,10 +2383,10 @@ impl Executor<'_> {
             }
             status = ActionStatus::Updated;
         }
-        if self.sync_user_roles(&id, &username, a, row).await? {
+        if self.sync_user_roles(&id, &username, a, &row).await? {
             status = ActionStatus::Updated;
         }
-        if self.sync_user_status(&id, &username, a, row).await? {
+        if self.sync_user_status(&id, &username, a, &row).await? {
             status = ActionStatus::Updated;
         }
         Ok((status, id))
@@ -2066,6 +2461,151 @@ impl Executor<'_> {
 }
 
 impl Executor<'_> {
+    async fn settings_user_id(&self, a: &Action) -> Result<String> {
+        let username = str_field(&a.body, "username");
+        let coder_id = str_field(&a.body, "coder_id");
+        if let Some(id) = self.map.id_for("user", &coder_id) {
+            return Ok(id.to_owned());
+        }
+        // The normal plan commits the user mapping first. Reconcile by the
+        // unique username as a resume safeguard, but never guess when zero or
+        // multiple rows match.
+        let users = self.all_users().await?;
+        let mut matches = users
+            .iter()
+            .filter(|row| str_field(row, "username") == username);
+        let row = matches.next().ok_or_else(|| {
+            anyhow!("user {username} has no target mapping after user reconciliation")
+        })?;
+        if matches.next().is_some() {
+            bail!("user {username} target lookup is ambiguous");
+        }
+        Ok(str_field(row, "id"))
+    }
+
+    async fn apply_quiet_hours(&mut self, a: &Action) -> Result<(ActionStatus, String)> {
+        let user_id = self.settings_user_id(a).await?;
+        let username = str_field(&a.body, "username");
+        let schedule = str_field(&a.body, "schedule");
+        let path = format!("/api/v1/users/{username}/quiet-hours");
+        let current = self.get(&path).await?;
+        let user_can_set = current
+            .get("user_can_set")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                anyhow!("quiet-hours response for {username} has no boolean user_can_set")
+            })?;
+        if !user_can_set {
+            return Ok((ActionStatus::PolicySkipped, user_id));
+        }
+        let current_user_set = current
+            .get("user_set")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                anyhow!("quiet-hours response for {username} has no boolean user_set")
+            })?;
+        let current_schedule = str_field(&current, "raw_schedule");
+        let same = if schedule.is_empty() {
+            !current_user_set
+        } else {
+            current_user_set && current_schedule == schedule
+        };
+        if same {
+            return Ok((ActionStatus::Skipped, user_id));
+        }
+        let (code, response) = self
+            .request("PUT", &path, Some(json!({ "schedule": schedule })))
+            .await?;
+        let policy_denied = code == 403
+            && response
+                .get("message")
+                .or_else(|| response.get("detail"))
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("does not allow custom quiet hours"));
+        if policy_denied {
+            // Policy changed between the preflight read and the write. Require
+            // both the specific server denial and a fresh policy read so an
+            // RBAC 403 is never mislabeled as a policy-driven skip.
+            let current = self.get(&path).await?;
+            if current.get("user_can_set").and_then(Value::as_bool) == Some(false) {
+                return Ok((ActionStatus::PolicySkipped, user_id));
+            }
+        }
+        if !ok_status(code) {
+            return Err(api_error(
+                &format!("update quiet hours for {username}"),
+                code,
+                &response,
+            ));
+        }
+        let response_user_set = response
+            .get("user_set")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow!("quiet-hours update for {username} has no boolean user_set"))?;
+        let preserved = if schedule.is_empty() {
+            !response_user_set
+        } else {
+            response_user_set && str_field(&response, "raw_schedule") == schedule
+        };
+        if !preserved {
+            bail!(
+                "target quiet-hours conflict for {username}: update response did not preserve {schedule:?}"
+            );
+        }
+        Ok((ActionStatus::Updated, user_id))
+    }
+
+    async fn apply_notification_preferences(
+        &mut self,
+        a: &Action,
+    ) -> Result<(ActionStatus, String)> {
+        let user_id = self.settings_user_id(a).await?;
+        let username = str_field(&a.body, "username");
+        let rows = a.body["preferences"].as_array().ok_or_else(|| {
+            anyhow!("notification-preference action for {username} has no row array")
+        })?;
+        let catalog_body = self.get("/api/v1/notifications/templates").await?;
+        let catalog = catalog_body.as_array().ok_or_else(|| {
+            anyhow!("notification template catalog returned a non-array response")
+        })?;
+        // Resolve the complete map first: an unknown, ambiguous, or conflicting
+        // identifier must not leave a partially migrated preference set.
+        let updates = resolve_notification_map(rows, catalog, &username)?;
+        let path = format!("/api/v1/users/{username}/notifications/preferences");
+        let current = self.get(&path).await?;
+        if preferences_match(&current, &updates)? {
+            return Ok((ActionStatus::Skipped, user_id));
+        }
+        let shape = a
+            .body
+            .get("map_shape")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow!("notification-preference action for {username} has no map shape")
+            })?;
+        if !matches!(shape, "disabled" | "template_disabled_map") {
+            bail!(
+                "notification-preference action for {username} has unsupported map shape {shape:?}"
+            );
+        }
+        let mut body = json!({});
+        body[shape] = serde_json::to_value(&updates)?;
+        let (code, response) = self.request("PUT", &path, Some(body)).await?;
+        if !ok_status(code) {
+            return Err(api_error(
+                &format!("update notification preferences for {username}"),
+                code,
+                &response,
+            ));
+        }
+        if !preferences_match(&response, &updates)? {
+            bail!(
+                "target notification-preference conflict for {username}: update response did not preserve the resolved map"
+            );
+        }
+        Ok((ActionStatus::Updated, user_id))
+    }
+
     async fn apply_member(&mut self, a: &Action) -> Result<(ActionStatus, String)> {
         let org = a
             .org
@@ -2149,8 +2689,8 @@ impl Executor<'_> {
                 .find(|row| str_field(row, "name") == name)
                 .cloned()
                 .unwrap_or(Value::Null);
-            let want_quota = a.body["quota_allowance_ms"].as_i64().unwrap_or(0);
-            let same = row["quota_allowance_ms"].as_i64().unwrap_or(0) == want_quota
+            let want_quota = a.body["quota_allowance_credits"].as_i64().unwrap_or(0);
+            let same = row["quota_allowance_credits"].as_i64().unwrap_or(0) == want_quota
                 && str_field(&row, "display_name") == str_field(&a.body, "display_name")
                 && str_field(&row, "avatar_url") == str_field(&a.body, "avatar_url");
             status = if same {
@@ -2159,7 +2699,7 @@ impl Executor<'_> {
                 let body = json!({
                     "display_name": a.body["display_name"],
                     "avatar_url": a.body["avatar_url"],
-                    "quota_allowance_ms": a.body["quota_allowance_ms"],
+                    "quota_allowance_credits": a.body["quota_allowance_credits"],
                 });
                 let (code, resp) = self
                     .request("PATCH", &format!("/api/v1/groups/{id}"), Some(body))
@@ -2179,7 +2719,7 @@ impl Executor<'_> {
                 "name": name,
                 "display_name": a.body["display_name"],
                 "avatar_url": a.body["avatar_url"],
-                "quota_allowance_ms": a.body["quota_allowance_ms"],
+                "quota_allowance_credits": a.body["quota_allowance_credits"],
             });
             let (code, resp) = self.request("POST", &list_path, Some(body)).await?;
             if code == 409 {
@@ -2295,55 +2835,97 @@ impl Executor<'_> {
         for version in &versions {
             let file_id = str_field(version, "file_id");
             let path = self.bundle.file_path(&file_id);
-            let bytes = fs::read(&path)
+            let source = fs::read(&path)
                 .with_context(|| format!("cannot read source archive {}", path.display()))?;
-            let (code, file) = self
-                .cp
-                .upload_file(self.ctx, "/api/v1/files", "file", "template.tar", bytes)
-                .await?;
-            if !ok_status(code) {
-                return Err(api_error(
-                    &format!("upload template file {file_id}"),
-                    code,
-                    &file,
-                ));
+            // This is the only archive byte path to /api/v1/files. Recompute
+            // the reviewed transformation and bind it to the offline plan so a
+            // stale plan cannot upload different bytes.
+            let transformed = transform_archive(&source)
+                .with_context(|| format!("template compatibility refused {}", path.display()))?;
+            let expected_hash = version["archive_sha256"].as_str().ok_or_else(|| {
+                anyhow!("planned version {file_id} has no transformed archive hash")
+            })?;
+            if expected_hash != transformed.sha256 {
+                bail!(
+                    "planned archive hash {expected_hash} does not match deterministic transformation {}: {file_id}",
+                    transformed.sha256
+                );
             }
-            let new_file_id = str_field(&file, "id");
+            let coder_version = str_field(version, "coder_version");
+            let coder_version_id = str_field(version, "coder_version_id");
+            let mapped = self
+                .map
+                .rows
+                .iter()
+                .find(|row| row.entity == "template-version" && row.coder_id == coder_version_id)
+                .map(|row| (row.libredev_id.clone(), row.archive_sha256.clone()));
             let list = items_of(
                 &self
                     .get(&format!("/api/v1/templates/{template_id}/versions"))
                     .await?,
                 "items",
             );
-            let coder_version = str_field(version, "coder_version");
-            let coder_version_id = str_field(version, "coder_version_id");
-            let (version_id, created) = if let Some(row) = list
-                .iter()
-                .find(|row| row["source_file_id"].as_str() == Some(new_file_id.as_str()))
-            {
-                (str_field(row, "id"), false)
+            let reconciled = mapped.as_ref().and_then(|(id, hash)| {
+                (hash.as_deref() == Some(transformed.sha256.as_str()))
+                    .then(|| {
+                        list.iter()
+                            .find(|row| row["id"].as_str() == Some(id.as_str()))
+                            .map(|row| str_field(row, "id"))
+                    })
+                    .flatten()
+            });
+            let (version_id, created) = if let Some(version_id) = reconciled {
+                // Same mapping hash and same target version: do not upload or
+                // create anything on an idempotent rerun.
+                (version_id, false)
             } else {
-                let body = json!({
-                    "file_id": new_file_id,
-                    "message": version["message"],
-                });
-                let (code, resp) = self
-                    .request(
-                        "POST",
-                        &format!("/api/v1/templates/{template_id}/versions"),
-                        Some(body),
+                let (code, file) = self
+                    .cp
+                    .upload_file(
+                        self.ctx,
+                        "/api/v1/files",
+                        "file",
+                        "template.tar",
+                        transformed.bytes,
                     )
                     .await?;
                 if !ok_status(code) {
                     return Err(api_error(
-                        &format!("create version {org}/{name}@{coder_version}"),
+                        &format!("upload template file {file_id}"),
                         code,
-                        &resp,
+                        &file,
                     ));
                 }
-                let resp = crate::wait_for_template_version(self.cp, self.ctx, &template_id, &resp)
-                    .await?;
-                (str_field(&resp, "id"), true)
+                let new_file_id = str_field(&file, "id");
+                if let Some(row) = list
+                    .iter()
+                    .find(|row| row["source_file_id"].as_str() == Some(new_file_id.as_str()))
+                {
+                    (str_field(row, "id"), false)
+                } else {
+                    let body = json!({
+                        "file_id": new_file_id,
+                        "message": version["message"],
+                    });
+                    let (code, resp) = self
+                        .request(
+                            "POST",
+                            &format!("/api/v1/templates/{template_id}/versions"),
+                            Some(body),
+                        )
+                        .await?;
+                    if !ok_status(code) {
+                        return Err(api_error(
+                            &format!("create version {org}/{name}@{coder_version}"),
+                            code,
+                            &resp,
+                        ));
+                    }
+                    let resp =
+                        crate::wait_for_template_version(self.cp, self.ctx, &template_id, &resp)
+                            .await?;
+                    (str_field(&resp, "id"), true)
+                }
             };
             if version["active"].as_bool().unwrap_or(false) && active_id != version_id {
                 let body = json!({ "version_id": version_id });
@@ -2366,13 +2948,28 @@ impl Executor<'_> {
             }
             if created {
                 any_created = true;
+            }
+            let mapping_changed = created
+                || mapped.as_ref().is_none_or(|(id, hash)| {
+                    id != &version_id || hash.as_deref() != Some(transformed.sha256.as_str())
+                });
+            if mapping_changed {
                 self.map.set(
                     "template-version",
                     &coder_version_id,
                     &version_id,
                     &format!("{org}/{name}@{coder_version}"),
                     "templates",
-                    ActionStatus::Created,
+                    if created {
+                        ActionStatus::Created
+                    } else {
+                        ActionStatus::Skipped
+                    },
+                );
+                self.map.set_archive_hash(
+                    "template-version",
+                    &coder_version_id,
+                    &transformed.sha256,
                 );
             }
         }
@@ -2391,6 +2988,8 @@ impl Executor<'_> {
         match a.kind.as_str() {
             "organization" => self.apply_organization(a).await,
             "user" => self.apply_user(a).await,
+            "quiet-hours" => self.apply_quiet_hours(a).await,
+            "notification-preferences" => self.apply_notification_preferences(a).await,
             "member" => self.apply_member(a).await,
             "group" => self.apply_group(a).await,
             "template" => self.apply_template(a).await,
@@ -2404,7 +3003,12 @@ impl Executor<'_> {
             let outcome = self.apply(action).await;
             match outcome {
                 Ok((status, id)) => {
-                    self.commit(action, &entity_for(action), &id, status)?;
+                    if !matches!(
+                        action.kind.as_str(),
+                        "quiet-hours" | "notification-preferences"
+                    ) {
+                        self.commit(action, &entity_for(action), &id, status)?;
+                    }
                     self.record(action, &id, status);
                     writeln!(
                         self.out,
@@ -2580,6 +3184,7 @@ pub async fn from_coder(
         created: 0,
         updated: 0,
         skipped: 0,
+        policy_skipped: 0,
         statuses: Vec::new(),
         failures: Vec::new(),
     };
@@ -2590,6 +3195,7 @@ pub async fn from_coder(
         "created": exec.created,
         "updated": exec.updated,
         "skipped": exec.skipped,
+        "policy_skipped": exec.policy_skipped,
         "refused": plan.refusals.len(),
         "manual": plan.manual.len(),
         "failed": exec.failures.len(),
@@ -2600,16 +3206,17 @@ pub async fn from_coder(
     write_json_atomic(&sel.workdir.join("report.json"), &report)?;
     // Snapshot the counters and release the executor's borrow of `out`
     // before writing the summary through it again.
-    let (created, updated, skipped, failed) = (
+    let (created, updated, skipped, policy_skipped, failed) = (
         exec.created,
         exec.updated,
         exec.skipped,
+        exec.policy_skipped,
         exec.failures.len(),
     );
     drop(exec);
     writeln!(
         out,
-        "summary: {created} created, {updated} updated, {skipped} skipped, {} refused, \
+        "summary: {created} created, {updated} updated, {skipped} skipped, {policy_skipped} policy-skipped, {} refused, \
          {} manual, {failed} failed",
         plan.refusals.len(),
         plan.manual.len(),
@@ -2627,13 +3234,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_durations_parse_to_milliseconds() {
-        assert_eq!(parse_go_duration_ms("720h0m0s"), Some(2_592_000_000));
-        assert_eq!(parse_go_duration_ms("48h"), Some(172_800_000));
-        assert_eq!(parse_go_duration_ms("1h30m"), Some(5_400_000));
-        assert_eq!(parse_go_duration_ms("250ms"), Some(250));
-        assert_eq!(parse_go_duration_ms(""), None);
-        assert_eq!(parse_go_duration_ms("7d"), None);
+    fn whole_credits_parse_and_legacy_durations_are_rejected() {
+        assert_eq!(parse_credit_allowance("30"), Some(30));
+        assert_eq!(parse_credit_allowance("0"), Some(0));
+        assert_eq!(parse_credit_allowance(" 42 "), Some(42));
+        for legacy in ["720h0m0s", "48h", "1h30m", "250ms", "1.5", "-1", "7d", ""] {
+            assert_eq!(parse_credit_allowance(legacy), None, "accepted {legacy}");
+        }
     }
 
     #[test]
@@ -2644,5 +3251,90 @@ mod tests {
         let err = Entities::parse("orgs,widgets").unwrap_err().to_string();
         assert!(err.contains("widgets"), "{err}");
         assert!(err.contains("templates"), "{err}");
+    }
+
+    #[test]
+    fn quiet_hours_are_normalized_without_approximating_named_schedules() {
+        assert_eq!(
+            normalize_quiet_hours(" 0 18 * * * ").unwrap(),
+            "CRON_TZ=UTC 0 18 * * *"
+        );
+        assert_eq!(
+            normalize_quiet_hours("CRON_TZ=Europe/Amsterdam 05 22 * * *").unwrap(),
+            "CRON_TZ=Europe/Amsterdam 5 22 * * *"
+        );
+        for unsupported in [
+            "weeknights",
+            "CRON_TZ=UTC 0 18 * * 1-5",
+            "CRON_TZ=UTC 60 18 * * *",
+        ] {
+            assert!(normalize_quiet_hours(unsupported).is_err(), "{unsupported}");
+        }
+    }
+
+    #[test]
+    fn notification_template_resolution_refuses_unknown_and_ambiguous_rows() {
+        let rows = json!([{
+            "template_name": "workspace-build-failed",
+            "disabled": true
+        }]);
+        let rows = rows.as_array().unwrap();
+        let one = json!([{
+            "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40c",
+            "name": "workspace-build-failed"
+        }]);
+        let resolved = resolve_notification_map(rows, one.as_array().unwrap(), "alice").unwrap();
+        assert_eq!(
+            resolved.get("01890a5c-45d7-7e89-8f3a-bcf4c924f40c"),
+            Some(&true)
+        );
+
+        let unknown = json!([{
+            "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40d",
+            "name": "another-template"
+        }]);
+        let error = resolve_notification_map(rows, unknown.as_array().unwrap(), "alice")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown"), "{error}");
+
+        let ambiguous = json!([
+            {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40c",
+                "name": "workspace-build-failed"
+            },
+            {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40d",
+                "name": "workspace-build-failed"
+            }
+        ]);
+        let error = resolve_notification_map(rows, ambiguous.as_array().unwrap(), "alice")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+
+        let conflicting = json!([{
+            "template_name": "workspace-build-failed",
+            "notification_template_id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40d",
+            "disabled": true
+        }]);
+        let catalog = json!([
+            {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40c",
+                "name": "workspace-build-failed"
+            },
+            {
+                "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f40d",
+                "name": "another-template"
+            }
+        ]);
+        let error = resolve_notification_map(
+            conflicting.as_array().unwrap(),
+            catalog.as_array().unwrap(),
+            "alice",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("multiple target UUIDs"), "{error}");
     }
 }

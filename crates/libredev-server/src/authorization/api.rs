@@ -148,13 +148,16 @@ async fn check(
         None => None,
     };
 
-    let resolved = Authz::from_state(state)
+    let mut resolved = Authz::from_state(state)
         .resolve_user(
             auth.user.id,
             auth.user.role == crate::authn::store::Role::Owner,
         )
         .await
         .map_err(super::resolve::ResolveError::into_api_error)?;
+    // Same intersection as the request guard: an allow-listed PAT answering a
+    // check about its own reach must see the scope refuse outside the list.
+    resolved.actor.scope = auth.authorization_scope();
 
     // Without an id this is a type-set / "any org" check (UI gating:
     // "may I do this somewhere?"). With an id, fetch-then-authorize needs

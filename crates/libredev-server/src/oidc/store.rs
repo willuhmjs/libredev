@@ -147,6 +147,12 @@ pub trait OidcStore: Send + Sync {
         external_id: &str,
     ) -> Result<Option<IdpTokens>, StoreError>;
 
+    /// Read only the merged claims for the OIDC identity owned by `user_id`.
+    /// `None` means no OIDC identity is linked; a linked identity with no
+    /// stored claims returns `Some({})`. No token or credential columns are
+    /// part of this projection.
+    async fn identity_claims_by_user(&self, user_id: Uuid) -> Result<Option<Value>, StoreError>;
+
     /// Bind a new identity to an existing user (the admin "bind identity to
     /// existing user" action; audited by the caller). Fails with
     /// [`StoreError::Conflict`] when either the identity or the user is
@@ -203,6 +209,7 @@ struct MemoryInner {
     identities: HashMap<(String, String), IdentityRecord>,
     by_user: HashMap<Uuid, IdentityRecord>,
     tokens: HashMap<(String, String), IdpTokens>,
+    claims: HashMap<Uuid, Value>,
     usernames: HashSet<String>,
     emails: HashSet<String>,
     users: HashMap<Uuid, UserRecord>,
@@ -296,18 +303,36 @@ impl OidcStore for InMemoryOidcStore {
         Ok(Some(inner.tokens.get(&key).cloned().unwrap_or_default()))
     }
 
+    async fn identity_claims_by_user(&self, user_id: Uuid) -> Result<Option<Value>, StoreError> {
+        let inner = self.inner.lock().expect("oidc store lock");
+        if !inner.by_user.contains_key(&user_id) {
+            return Ok(None);
+        }
+        let claims = inner
+            .claims
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        Ok(Some(if claims.is_null() {
+            serde_json::json!({})
+        } else {
+            claims
+        }))
+    }
+
     async fn bind_identity(
         &self,
         user_id: Uuid,
         issuer: &str,
         external_id: &str,
         tokens: &IdpTokens,
-        _claims: &Value,
+        claims: &Value,
     ) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().expect("oidc store lock");
         let key = (issuer.to_owned(), external_id.to_owned());
         if inner.identities.contains_key(&key)
-            || inner.by_user.values().any(|row| row.user_id == user_id)
+            || inner.identities.values().any(|row| row.user_id == user_id)
+            || inner.by_user.contains_key(&user_id)
         {
             return Err(StoreError::Conflict(
                 "identity or account is already linked".to_owned(),
@@ -322,6 +347,7 @@ impl OidcStore for InMemoryOidcStore {
         inner.identities.insert(key.clone(), record.clone());
         inner.by_user.insert(user_id, record);
         inner.tokens.insert(key, tokens.clone());
+        inner.claims.insert(user_id, claims.clone());
         Ok(())
     }
 
@@ -330,13 +356,13 @@ impl OidcStore for InMemoryOidcStore {
         issuer: &str,
         external_id: &str,
         tokens: &IdpTokens,
-        _claims: &Value,
+        claims: &Value,
     ) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().expect("oidc store lock");
         let key = (issuer.to_owned(), external_id.to_owned());
-        if !inner.identities.contains_key(&key) {
+        let Some(user_id) = inner.identities.get(&key).map(|row| row.user_id) else {
             return Err(StoreError::Internal("identity not found".to_owned()));
-        }
+        };
         // Same "None keeps the previous token" merge the Postgres store
         // implements with its empty-string CASE sentinels.
         let stored = inner.tokens.entry(key).or_default();
@@ -349,6 +375,7 @@ impl OidcStore for InMemoryOidcStore {
         if tokens.expiry.is_some() {
             stored.expiry = tokens.expiry;
         }
+        inner.claims.insert(user_id, claims.clone());
         Ok(())
     }
 
@@ -360,7 +387,7 @@ impl OidcStore for InMemoryOidcStore {
         issuer: &str,
         external_id: &str,
         tokens: &IdpTokens,
-        _claims: &Value,
+        claims: &Value,
     ) -> Result<UserRecord, ProvisionError> {
         {
             let inner = self.inner.lock().expect("oidc store lock");
@@ -423,6 +450,7 @@ impl OidcStore for InMemoryOidcStore {
         inner
             .tokens
             .insert((issuer.to_owned(), external_id.to_owned()), tokens.clone());
+        inner.claims.insert(user.id, claims.clone());
         Ok(user)
     }
 }
@@ -550,6 +578,12 @@ const SELECT_IDENTITY_TOKENS: &str = "
        AND external_id <> ''
      LIMIT 1";
 
+const SELECT_IDENTITY_CLAIMS_BY_USER: &str = "
+    SELECT claims
+      FROM user_identities
+     WHERE method = 'oidc' AND user_id = $1 AND external_id <> ''
+     LIMIT 1";
+
 const SELECT_IDENTITY_ROW_ID: &str = "
     SELECT id
       FROM user_identities
@@ -619,6 +653,14 @@ impl OidcStore for PgOidcStore {
         let mut tx = self
             .pool
             .begin()
+            .await
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        // Serialize first-time links for one user across processes. The
+        // subject unique index alone does not prevent two different subjects
+        // from being linked to the same user concurrently.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(user_id.to_string())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|error| StoreError::Internal(error.to_string()))?;
         let existing = sqlx::query(SELECT_IDENTITY_BY_USER)
@@ -698,6 +740,25 @@ impl OidcStore for PgOidcStore {
             refresh_token: (!refresh.is_empty()).then_some(refresh),
             expiry,
         }))
+    }
+
+    async fn identity_claims_by_user(&self, user_id: Uuid) -> Result<Option<Value>, StoreError> {
+        let row = sqlx::query(SELECT_IDENTITY_CLAIMS_BY_USER)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let claims: Option<Value> = row
+            .try_get("claims")
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        Ok(Some(
+            claims
+                .filter(|claims| !claims.is_null())
+                .unwrap_or_else(|| serde_json::json!({})),
+        ))
     }
 
     async fn refresh_identity(

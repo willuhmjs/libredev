@@ -2,7 +2,11 @@
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { page } from '$app/stores';
 	import type { Snippet } from 'svelte';
-	import { followWorkspace, workspaceKeys } from '$lib/api/queries/workspaces';
+	import {
+		followWorkspace,
+		followWorkspaceAgentEvents,
+		workspaceKeys,
+	} from '$lib/api/queries/workspaces';
 	import type { WorkspaceView } from '$lib/api/workspaces';
 	import type { User } from '$lib/api/types.gen';
 	import AppShell from '$lib/components/app-shell.svelte';
@@ -25,6 +29,13 @@
 	// detects unmounted routes and degrades to polling, making this a no-op
 	// against servers that predate the realtime lane.
 	const queryClient = useQueryClient();
+	const followAll = (target: string | null): void => {
+		followWorkspace(target, queryClient);
+		// Agent connection watch (lane: agent-connection-watch): per-agent
+		// hello/heartbeat/close/lease-expiry frames invalidate the same
+		// workspace cache; an unmounted route degrades to polling.
+		followWorkspaceAgentEvents(target, queryClient);
+	};
 	$effect(() => {
 		const [, ownerSegment, workspaceSegment] = $page.url.pathname.split('/');
 		const followTarget = (): string | null => {
@@ -37,10 +48,10 @@
 			const cached = queryClient.getQueryData<WorkspaceView>(workspaceKeys.byName(owner, name));
 			return cached?.id ?? null;
 		};
-		followWorkspace(followTarget(), queryClient);
+		followAll(followTarget());
 		// Re-resolve once the page's own query lands in the cache.
 		return queryClient.getQueryCache().subscribe(() => {
-			followWorkspace(followTarget(), queryClient);
+			followAll(followTarget());
 		});
 	});
 </script>

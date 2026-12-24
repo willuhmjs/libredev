@@ -42,6 +42,9 @@ message Config {
   LogLevel provisioner_log_level = 1;
   string template_id = 2;
   string template_version_id = 3;
+  // Authorized per-user credentials resolved by the control plane for this
+  // exact acquired workspace job. Empty during template import.
+  repeated ExternalAuthProvider external_auth_providers = 4;
 }
 
 message ConfigComplete {

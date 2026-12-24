@@ -25,11 +25,12 @@
 //! running because the marker itself, not a grant row, is the authorization
 //! for these control-plane paths.
 //!
-//! Deferred by lane scope (see `HANDOFFS.md`): cron recompute of
-//! `next_start_at` (this sweep only consumes it; a NULL value simply is
-//! never due), autostop reminder stamping (no `notified_autostop_deadline`
-//! column exists), notification enqueue for dormancy/warning, job reaper,
-//! and quiet-hours `max_deadline` caps.
+//! Cron cursors are initialized by this sweep when missing and advanced by
+//! every successful start enqueue. The autostop reminder (`WarnAutostop`
+//! writing the per-build `notified_autostop_deadline` ledger) and the
+//! post-commit owner notifications for automatic transitions (dormancy,
+//! automatic upgrade) run here. Deferred by lane scope (see `HANDOFFS.md`):
+//! job reaper, non-UTC cron zones, and quiet-hours `max_deadline` caps.
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -42,6 +43,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use libredev_crypto::envelope::Keyring;
 use libredev_types::builds::{BuildReason, Transition};
 
 use crate::audit::event::{AuditAction, AuditEvent, AuditResource, AuditResourceType};
@@ -50,10 +52,12 @@ use crate::authorization::model::{Action, Resource, resources};
 use crate::authorization::system::{DbActor, as_system_restricted, authorize_system};
 use crate::builds::enqueue::{self, EnqueuedBuild, NewBuild};
 use crate::builds::store::{build_guard_state, parse_job_status, parse_transition};
+use crate::builds::{VersionSource, choose_version_source, ready_upgrade_target};
 use crate::quotas;
+use crate::workspaces::schedule_policy;
 use crate::workspaces::store::{
     fetch_version, latest_build_pin, latest_version_for_template, mark_workspace_deleting_tx,
-    mark_workspace_started_tx,
+    mark_workspace_started_tx, update_workspace_dormancy_tx,
 };
 
 use super::rules::{
@@ -155,7 +159,7 @@ pub trait WorkspaceActions: Send + Sync + 'static {
         tx: &mut Transaction<'_, Postgres>,
         row: &WorkspaceScheduleRow,
         now: DateTime<Utc>,
-    ) -> Result<bool, libredev_common::Error>;
+    ) -> Result<StartOutcome, libredev_common::Error>;
 
     /// Stamp `dormant_at = now`, compute `deleting_at` from the template
     /// autodelete duration, null `next_start_at` (the spec-05 "trigger or
@@ -179,6 +183,20 @@ pub trait WorkspaceActions: Send + Sync + 'static {
         now: DateTime<Utc>,
     ) -> Result<bool, libredev_common::Error>;
 
+    /// Deliver the autostop reminder for the effective deadline, stamping the
+    /// per-build ledger (`workspace_builds.notified_autostop_deadline`) inside
+    /// this transaction so delivery is at-most-once per deadline value (spec
+    /// 05 `time_til_autostop_notify`). `Ok(false)` is the benign no-op (a
+    /// replica already stamped this exact deadline, or the owner's
+    /// notification preference gates it).
+    async fn warn_autostop(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        row: &WorkspaceScheduleRow,
+        deadline: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error>;
+
     /// Mark `deleting_at` and enqueue a delete build (`autodelete` reason).
     async fn delete(
         &self,
@@ -186,6 +204,19 @@ pub trait WorkspaceActions: Send + Sync + 'static {
         row: &WorkspaceScheduleRow,
         now: DateTime<Utc>,
     ) -> Result<bool, libredev_common::Error>;
+}
+
+/// Result of the scheduled `Start` action: whether the sweep enqueued the
+/// build, and the version the automatic-update policy moved onto when the
+/// start rode `VersionSource::AutomaticUpgrade` (the sweep notifies the
+/// owner post-commit; spec 05 automatic updates + spec 14 events).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StartOutcome {
+    /// `false` is the benign no-op (active-build guard, quota, peer claim).
+    pub acted: bool,
+    /// Set only when this start was an automatic upgrade; names the template
+    /// version the new build pins.
+    pub automatic_upgrade: Option<Uuid>,
 }
 
 /// What one workspace's tick resolved to.
@@ -247,7 +278,8 @@ const CANDIDATES_SQL: &str = "
     JOIN templates t ON t.id = w.template_id
     JOIN users u ON u.id = w.owner_id
     JOIN LATERAL (
-        SELECT b.transition::text AS transition, b.deadline_at,
+        SELECT b.transition::text AS transition, b.deadline_at, b.max_deadline_at,
+               b.notified_autostop_deadline,
                j.status::text AS job_status, j.completed_at AS job_completed_at
         FROM workspace_builds b
         JOIN provisioner_jobs j ON j.id = b.job_id
@@ -262,9 +294,23 @@ const CANDIDATES_SQL: &str = "
              AND lb.transition = 'start' AND lb.job_status = 'succeeded'
              AND lb.deadline_at IS NOT NULL AND lb.deadline_at <= $1)
          OR (w.dormant_at IS NULL
+             AND u.status = 'suspended'
+             AND lb.transition = 'start' AND lb.job_status = 'succeeded')
+         OR (w.dormant_at IS NULL
+             AND lb.transition = 'start' AND lb.job_status = 'succeeded'
+             AND lb.deadline_at IS NOT NULL
+             AND GREATEST(t.autostop_warn_ms, COALESCE($4, 0)) > 0
+             AND LEAST(lb.deadline_at, COALESCE(lb.max_deadline_at, lb.deadline_at)) > $1
+             AND LEAST(lb.deadline_at, COALESCE(lb.max_deadline_at, lb.deadline_at))
+                   - GREATEST(t.autostop_warn_ms, COALESCE($4, 0)) * interval '1 millisecond' <= $1
+             AND lb.notified_autostop_deadline IS DISTINCT FROM
+                   LEAST(lb.deadline_at, COALESCE(lb.max_deadline_at, lb.deadline_at)))
+         OR (w.dormant_at IS NULL
              AND w.autostart_cron IS NOT NULL
              AND w.next_start_at IS NOT NULL AND w.next_start_at <= $1
              AND lb.transition = 'stop' AND lb.job_status = 'succeeded')
+         OR (w.dormant_at IS NULL
+             AND w.autostart_cron IS NOT NULL AND w.next_start_at IS NULL)
          OR (t.failure_ttl_ms > 0
              AND lb.job_status = 'failed' AND lb.transition <> 'delete'
              AND lb.job_completed_at + t.failure_ttl_ms * interval '1 millisecond' <= $1)
@@ -290,20 +336,25 @@ const SNAPSHOT_SQL: &str = "
     SELECT w.id, w.organization_id, w.owner_id, w.template_id, w.name,
            u.username AS owner_username,
            (u.status = 'active') AS owner_active,
+           (u.status = 'suspended') AS owner_suspended,
            (w.autostart_cron IS NOT NULL) AS autostart_enabled,
-           w.next_start_at, w.last_used_at, w.dormant_at, w.deleting_at,
+           w.autostart_cron, w.next_start_at, w.last_used_at, w.dormant_at, w.deleting_at,
            w.lock_autostart, w.lock_autostop, w.is_prebuild,
-           t.allow_user_autostart,
+           t.allow_user_autostart, t.autostart_block_days_of_week,
            t.dormant_after_ms, t.auto_delete_when_dormant_ms, t.failure_ttl_ms,
+           t.autostop_warn_ms,
            lb.transition AS latest_transition,
            lb.job_status AS latest_job_status,
            lb.job_completed_at AS latest_completed_at,
-           lb.deadline_at AS latest_deadline_at
+           lb.deadline_at AS latest_deadline_at,
+            lb.max_deadline_at AS latest_max_deadline_at,
+           lb.notified_autostop_deadline AS latest_autostop_notified
     FROM workspaces w
     JOIN templates t ON t.id = w.template_id
     JOIN users u ON u.id = w.owner_id
     LEFT JOIN LATERAL (
-        SELECT b.transition::text AS transition, b.deadline_at,
+        SELECT b.transition::text AS transition, b.deadline_at, b.max_deadline_at,
+               b.notified_autostop_deadline,
                j.status::text AS job_status, j.completed_at AS job_completed_at
         FROM workspace_builds b
         JOIN provisioner_jobs j ON j.id = b.job_id
@@ -315,12 +366,15 @@ const SNAPSHOT_SQL: &str = "
     FOR UPDATE OF w";
 
 fn snapshot_from_row(row: &PgRow) -> Result<WorkspaceScheduleRow, sqlx::Error> {
+    let autostart_block_days_of_week: i16 = row.try_get("autostart_block_days_of_week")?;
     let latest = match row.try_get::<Option<String>, _>("latest_transition")? {
         Some(transition) => Some(LatestBuild {
             transition: parse_transition(&transition),
             status: parse_job_status(&row.try_get::<String, _>("latest_job_status")?),
             completed_at: row.try_get("latest_completed_at")?,
             deadline_at: row.try_get("latest_deadline_at")?,
+            max_deadline_at: row.try_get("latest_max_deadline_at")?,
+            autostop_deadline_notified: row.try_get("latest_autostop_notified")?,
         }),
         None => None,
     };
@@ -332,7 +386,10 @@ fn snapshot_from_row(row: &PgRow) -> Result<WorkspaceScheduleRow, sqlx::Error> {
         name: row.try_get("name")?,
         owner_username: row.try_get("owner_username")?,
         owner_active: row.try_get("owner_active")?,
+        owner_suspended: row.try_get("owner_suspended")?,
         autostart_enabled: row.try_get("autostart_enabled")?,
+        autostart_blocked: false,
+        autostart_cron: row.try_get("autostart_cron")?,
         next_start_at: row.try_get("next_start_at")?,
         last_used_at: row.try_get("last_used_at")?,
         dormant_at: row.try_get("dormant_at")?,
@@ -342,8 +399,10 @@ fn snapshot_from_row(row: &PgRow) -> Result<WorkspaceScheduleRow, sqlx::Error> {
         is_prebuild: row.try_get("is_prebuild")?,
         template: TemplateSchedule {
             allow_user_autostart: row.try_get("allow_user_autostart")?,
+            autostart_block_days_of_week: autostart_block_days_of_week as u8,
             dormant_after: ms_to_duration(row.try_get("dormant_after_ms")?),
             dormant_warn_lead: None, // filled in by the scheduler from its knob
+            autostop_warn_lead: ms_to_duration(row.try_get("autostop_warn_ms")?),
             auto_delete_when_dormant: ms_to_duration(row.try_get("auto_delete_when_dormant_ms")?),
             failure_ttl: ms_to_duration(row.try_get("failure_ttl_ms")?),
         },
@@ -360,6 +419,10 @@ pub struct Scheduler {
     /// Dormancy warning lead time; `None` disables `WarnDormant` (the knob
     /// config handoff names it `schedules_dormant_warn_lead`).
     dormant_warn_lead: Option<Duration>,
+    /// Deployment fallback for the autostop reminder lead window, used only
+    /// for templates whose `autostop_warn_ms` column is 0 (the column is the
+    /// source of truth; `None` keeps reminder scope template-only).
+    autostop_warn_lead: Option<Duration>,
 }
 
 impl Scheduler {
@@ -370,6 +433,7 @@ impl Scheduler {
             actions,
             telemetry: Arc::new(NoopTelemetry),
             dormant_warn_lead: None,
+            autostop_warn_lead: None,
         }
     }
 
@@ -378,6 +442,14 @@ impl Scheduler {
     #[must_use]
     pub fn with_dormancy_warning(mut self, lead: StdDuration) -> Self {
         self.dormant_warn_lead = Duration::from_std(lead).ok();
+        self
+    }
+
+    /// Deployment fallback for the autostop reminder lead window; the
+    /// per-template `autostop_warn_ms` column always wins when non-zero.
+    #[must_use]
+    pub fn with_autostop_warning(mut self, lead: StdDuration) -> Self {
+        self.autostop_warn_lead = Duration::from_std(lead).ok();
         self
     }
 
@@ -437,10 +509,12 @@ impl Scheduler {
     ) -> Result<SweepReport, libredev_common::Error> {
         let now = minute_clock(now);
         let warn_lead_ms = self.dormant_warn_lead.map(|lead| lead.num_milliseconds());
+        let autostop_warn_ms = self.autostop_warn_lead.map(|lead| lead.num_milliseconds());
         let ids = sqlx::query_scalar::<_, Uuid>(CANDIDATES_SQL)
             .bind(now)
             .bind(batch)
             .bind(warn_lead_ms)
+            .bind(autostop_warn_ms)
             .fetch_all(&self.pool)
             .await
             .map_err(|error| db_err("find due workspaces", error))?;
@@ -510,27 +584,92 @@ impl Scheduler {
         // Dormancy warning lead is a knob, not a column: inject it before
         // planning so the rules see the same shape either way.
         row.template.dormant_warn_lead = self.dormant_warn_lead;
+        // Autostop reminder lead: the template column is authoritative (set
+        // by the snapshot); the deployment knob only fills the gap for
+        // templates whose column is 0.
+        row.template.autostop_warn_lead =
+            row.template.autostop_warn_lead.or(self.autostop_warn_lead);
+        row.autostart_blocked = match (row.autostart_cron.as_deref(), row.next_start_at) {
+            (Some(cron), Some(next)) => schedule_policy::autostart_blocked(
+                cron,
+                next,
+                row.template.autostart_block_days_of_week,
+            )
+            .unwrap_or(false),
+            _ => false,
+        };
+        let cursor_recomputed = recompute_autostart_cursor(&mut tx, &mut row, now).await?;
         let Some(&action) = plan(&row, now).first() else {
+            // Maintenance is a real mutation even when no lifecycle action is
+            // due; an early return would otherwise roll back the new cursor.
+            if cursor_recomputed {
+                tx.commit().await.map_err(|error| db_err("commit", error))?;
+                crate::realtime::wake::workspace_local(
+                    row.owner_id,
+                    &crate::realtime::wake::workspace_status(row.id),
+                )
+                .await;
+            }
             return Ok(SweepOutcome::NoAction);
         };
+        let mut upgraded_to: Option<Uuid> = None;
         let mutated = match action {
             ScheduledAction::Stop { reason } => {
                 self.actions.stop(&mut tx, &row, reason, now).await?
             }
-            ScheduledAction::Start => self.actions.start(&mut tx, &row, now).await?,
+            ScheduledAction::Start => {
+                let outcome = self.actions.start(&mut tx, &row, now).await?;
+                upgraded_to = outcome.automatic_upgrade;
+                outcome.acted
+            }
             ScheduledAction::Dormant => self.actions.mark_dormant(&mut tx, &row, now).await?,
             ScheduledAction::WarnDormant => self.actions.warn_dormant(&mut tx, &row, now).await?,
+            ScheduledAction::WarnAutostop => match effective_autostop_deadline(&row) {
+                Some(deadline) => {
+                    self.actions
+                        .warn_autostop(&mut tx, &row, deadline, now)
+                        .await?
+                }
+                None => false,
+            },
             ScheduledAction::Delete => self.actions.delete(&mut tx, &row, now).await?,
         };
         if !mutated {
             return Ok(SweepOutcome::Superseded);
         }
         tx.commit().await.map_err(|error| db_err("commit", error))?;
+        // Post-commit, best-effort owner notifications for the automatic
+        // transitions (spec 14): they never roll back or fail the committed
+        // lifecycle action, and each writer dedupes on its own ledger.
+        if action == ScheduledAction::Dormant {
+            let deleting_at = row.template.auto_delete_when_dormant.map(|lead| now + lead);
+            crate::notify::service::record(
+                &self.pool,
+                crate::notify::service::NotifyEvent::DormantAutomatic {
+                    workspace_id: row.id,
+                    deleting_at,
+                },
+            )
+            .await;
+        }
+        if let Some(version_id) = upgraded_to {
+            crate::notify::service::record(
+                &self.pool,
+                crate::notify::service::NotifyEvent::AutomaticUpgrade {
+                    workspace_id: row.id,
+                    template_version_id: version_id,
+                },
+            )
+            .await;
+        }
         // Post-commit status re-wake (memory transports): Stop/Start also
         // carry a build through `enqueue_build_tx`, whose own post-commit
         // build wake makes this a coalesced no-op there; Dormant on an
         // unstarted workspace is status-only and depends on this one.
-        if !matches!(action, ScheduledAction::Delete) {
+        if !matches!(
+            action,
+            ScheduledAction::Delete | ScheduledAction::WarnAutostop
+        ) {
             crate::realtime::wake::workspace_local(
                 row.owner_id,
                 &crate::realtime::wake::workspace_status(row.id),
@@ -547,8 +686,62 @@ impl Scheduler {
     }
 }
 
+/// Initialize a missing cron cursor for rows written before the scheduling API
+/// existed (and for workspace creation, which stores the cron immediately).
+/// The strictly-future result means maintenance itself never fires a start.
+async fn recompute_autostart_cursor(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &mut WorkspaceScheduleRow,
+    now: DateTime<Utc>,
+) -> Result<bool, libredev_common::Error> {
+    if !row.autostart_enabled
+        || (row.next_start_at.is_some() && !row.autostart_blocked)
+        || row.dormant_at.is_some()
+    {
+        return Ok(false);
+    }
+    let Some(cron) = row.autostart_cron.as_deref() else {
+        return Ok(false);
+    };
+    let next = match schedule_policy::next_start_after(
+        cron,
+        now,
+        row.template.autostart_block_days_of_week,
+    ) {
+        Ok(next) => Some(next),
+        Err(error) => {
+            tracing::warn!(workspace_id = %row.id, %error, "invalid or fully blocked autostart cron");
+            None
+        }
+    };
+    let updated: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE workspaces
+         SET next_start_at = $2, updated_at = now()
+         WHERE id = $1 AND deleted_at IS NULL
+         RETURNING id",
+    )
+    .bind(row.id)
+    .bind(next)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|error| db_err("recompute autostart cursor", error))?;
+    if updated.is_some() {
+        row.next_start_at = next;
+        row.autostart_blocked = false;
+        crate::realtime::wake::workspace_in_tx(
+            tx,
+            row.owner_id,
+            &crate::realtime::wake::workspace_status(row.id),
+        )
+        .await?;
+    }
+    Ok(updated.is_some())
+}
+
 /// Locked snapshot for one live workspace; `None` when gone/deleted.
-async fn fetch_snapshot(
+/// The dormant HTTP mutation uses the same snapshot and transition as the
+/// scheduler, so it cannot drift into a separate lifecycle implementation.
+pub(crate) async fn fetch_snapshot(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: Uuid,
 ) -> Result<Option<WorkspaceScheduleRow>, libredev_common::Error> {
@@ -563,6 +756,18 @@ async fn fetch_snapshot(
         .map_err(|error| db_err("decode workspace schedule", error))
 }
 
+/// The effective autostop deadline [`plan`] gated the reminder on: the build
+/// deadline capped by `max_deadline_at` when present. The reminder arm
+/// guarantees `Some`; this keeps the executor honest if the arms drift.
+fn effective_autostop_deadline(row: &WorkspaceScheduleRow) -> Option<DateTime<Utc>> {
+    let latest = row.latest_build?;
+    latest.deadline_at.map(|deadline| {
+        latest
+            .max_deadline_at
+            .map_or(deadline, |maximum| deadline.min(maximum))
+    })
+}
+
 /// The production [`WorkspaceActions`]: enqueue through the S2 build path,
 /// stamp dormancy/deletion columns, and audit automatic mutations. Build
 /// rows carry `initiator_id = owner` (spec 26: initiator stays the baseline
@@ -572,6 +777,7 @@ async fn fetch_snapshot(
 pub struct DbWorkspaceActions {
     pool: PgPool,
     access_url: String,
+    parameter_keyring: Option<Arc<Keyring>>,
 }
 
 impl DbWorkspaceActions {
@@ -580,8 +786,60 @@ impl DbWorkspaceActions {
         Self {
             pool,
             access_url: access_url.into(),
+            parameter_keyring: None,
         }
     }
+
+    /// Install the same envelope keyring used by interactive build requests.
+    /// This is dependency wiring only; scheduling decisions are unchanged.
+    #[must_use]
+    pub fn with_parameter_keyring(mut self, keyring: Option<Arc<Keyring>>) -> Self {
+        self.parameter_keyring = keyring;
+        self
+    }
+}
+
+/// Execute the scheduler's dormancy transition without recording an audit
+/// event. The scheduler records its automatic-actor event after this helper;
+/// the interactive dormant route records its own actor event on the same
+/// transaction. Both paths therefore share the column update, wake, and
+/// conditional dormancy stop build rather than maintaining two versions.
+///
+/// # Errors
+///
+/// Returns storage, build-enqueue, quota, or realtime failures.
+pub(crate) async fn mark_dormant_transition(
+    tx: &mut Transaction<'_, Postgres>,
+    pool: &PgPool,
+    row: &WorkspaceScheduleRow,
+    now: DateTime<Utc>,
+    access_url: &str,
+    parameter_keyring: Option<Arc<Keyring>>,
+) -> Result<bool, libredev_common::Error> {
+    if !update_workspace_dormancy_tx(tx, row.id, true, now).await? {
+        return Ok(false);
+    }
+    crate::realtime::wake::workspace_in_tx(
+        tx,
+        row.owner_id,
+        &crate::realtime::wake::workspace_status(row.id),
+    )
+    .await?;
+    if row.is_started() {
+        // Spec 05: dormancy issues the stop build only if started. The shared
+        // enqueue path retains the active-build guard and dormancy reason.
+        enqueue_schedule_build(
+            tx,
+            pool,
+            row,
+            Transition::Stop,
+            BuildReason::Dormancy,
+            access_url,
+            parameter_keyring,
+        )
+        .await?;
+    }
+    Ok(true)
 }
 
 #[async_trait]
@@ -604,6 +862,7 @@ impl WorkspaceActions for DbWorkspaceActions {
             Transition::Stop,
             reason,
             &self.access_url,
+            self.parameter_keyring.clone(),
         )
         .await?;
         Ok(enqueued.is_some())
@@ -614,7 +873,7 @@ impl WorkspaceActions for DbWorkspaceActions {
         tx: &mut Transaction<'_, Postgres>,
         row: &WorkspaceScheduleRow,
         _now: DateTime<Utc>,
-    ) -> Result<bool, libredev_common::Error> {
+    ) -> Result<StartOutcome, libredev_common::Error> {
         let enqueued = enqueue_schedule_build(
             tx,
             &self.pool,
@@ -622,9 +881,16 @@ impl WorkspaceActions for DbWorkspaceActions {
             Transition::Start,
             BuildReason::Autostart,
             &self.access_url,
+            self.parameter_keyring.clone(),
         )
         .await?;
-        Ok(enqueued.is_some())
+        let Some((_, automatic_upgrade)) = enqueued else {
+            return Ok(StartOutcome::default());
+        };
+        Ok(StartOutcome {
+            acted: true,
+            automatic_upgrade,
+        })
     }
 
     async fn mark_dormant(
@@ -633,52 +899,17 @@ impl WorkspaceActions for DbWorkspaceActions {
         row: &WorkspaceScheduleRow,
         now: DateTime<Utc>,
     ) -> Result<bool, libredev_common::Error> {
-        // deleting_at = dormant_at + time_til_dormant_autodelete, computed
-        // atomically with the dormant stamp (spec 05
-        // UpdateWorkspaceDormantDeletingAt); next_start_at nulls on
-        // dormancy so autostart stops firing until a recompute lands.
-        let deleting_at = row
-            .template
-            .auto_delete_when_dormant
-            .map(|window| now + window);
-        let marked: Option<Uuid> = sqlx::query_scalar(
-            "UPDATE workspaces
-             SET dormant_at = $2,
-                 deleting_at = COALESCE($3, deleting_at),
-                 next_start_at = NULL,
-                 updated_at = now()
-             WHERE id = $1 AND dormant_at IS NULL
-             RETURNING id",
-        )
-        .bind(row.id)
-        .bind(now)
-        .bind(deleting_at)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| db_err("mark workspace dormant", error))?;
-        let Some(_marked) = marked else {
-            return Ok(false); // a replica beat us; not dormant, not our stop
-        };
-        // Status wake for the dormancy stamp: an unstarted workspace
-        // dorming moves no build row, so this is the only signal (the
-        // stop-build path below adds its own build wake).
-        crate::realtime::wake::workspace_in_tx(
+        if !mark_dormant_transition(
             tx,
-            row.owner_id,
-            &crate::realtime::wake::workspace_status(row.id),
+            &self.pool,
+            row,
+            now,
+            &self.access_url,
+            self.parameter_keyring.clone(),
         )
-        .await?;
-        if row.is_started() {
-            // Spec 05: dormancy issues the stop build only if started.
-            enqueue_schedule_build(
-                tx,
-                &self.pool,
-                row,
-                Transition::Stop,
-                BuildReason::Dormancy,
-                &self.access_url,
-            )
-            .await?;
+        .await?
+        {
+            return Ok(false); // a replica beat us; not dormant, not our stop
         }
         record_audit(
             tx,
@@ -729,6 +960,16 @@ impl WorkspaceActions for DbWorkspaceActions {
         Ok(true)
     }
 
+    async fn warn_autostop(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        row: &WorkspaceScheduleRow,
+        deadline: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        crate::notify::service::record_autostop_reminder(&self.pool, tx, row.id, deadline).await
+    }
+
     async fn delete(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -743,6 +984,7 @@ impl WorkspaceActions for DbWorkspaceActions {
             Transition::Delete,
             BuildReason::Autodelete,
             &self.access_url,
+            self.parameter_keyring.clone(),
         )
         .await?;
         Ok(enqueued.is_some())
@@ -760,13 +1002,17 @@ struct TemplateRow {
 }
 
 /// Build + job enqueue shared by every transition the sweep triggers.
-/// Mirrors `BuildService::create_build`'s version pinning (pinned version,
-/// else template active, else newest) and tag copying, with the S2
-/// active-build guard as a *benign no-op* instead of the API's 409: a
+/// Mirrors `BuildService::create_build`'s shared version policy (explicit pin,
+/// automatic upgrade, pinned version, then template active) and tag copying,
+/// with the S2 active-build guard as a *benign no-op* instead of the API's 409: a
 /// racing enqueue (manual build, peer replica) means the scheduled action
 /// was already accomplished or superseded.
 ///
-/// `Ok(None)` is that no-op; `Ok(Some)` names the inserted rows.
+/// `Ok(None)` is that no-op; `Ok(Some((build, automatic_upgrade)))` names
+/// the inserted rows and, when the start rode the automatic-update policy
+/// onto a newer ready active version (`VersionSource::AutomaticUpgrade`),
+/// that version so the sweep can notify the owner post-commit (spec 05
+/// `automaticUpdates`, spec 14 `workspace-auto-upgraded`).
 async fn enqueue_schedule_build(
     tx: &mut Transaction<'_, Postgres>,
     pool: &PgPool,
@@ -774,7 +1020,8 @@ async fn enqueue_schedule_build(
     transition: Transition,
     reason: BuildReason,
     access_url: &str,
-) -> Result<Option<EnqueuedBuild>, libredev_common::Error> {
+    parameter_keyring: Option<Arc<Keyring>>,
+) -> Result<Option<(EnqueuedBuild, Option<Uuid>)>, libredev_common::Error> {
     let (active, latest_number) = build_guard_state(tx, row.id).await?;
     if active {
         tracing::debug!(
@@ -796,19 +1043,58 @@ async fn enqueue_schedule_build(
     .await
     .map_err(|error| db_err("load template for scheduled build", error))?
     .ok_or_else(libredev_common::Error::not_found)?;
-    let version = if let Some((version_id, _)) = pin.as_ref() {
-        fetch_version(pool, *version_id)
-            .await?
-            .ok_or_else(libredev_common::Error::not_found)?
-    } else if let Some(active_id) = template.active_version_id {
-        fetch_version(pool, active_id)
-            .await?
-            .ok_or_else(libredev_common::Error::not_found)?
-    } else {
-        latest_version_for_template(pool, row.template_id)
-            .await?
-            .ok_or_else(libredev_common::Error::not_found)?
+    // Scheduled actions have no caller-supplied template pin. Passing `None`
+    // here is intentional: a durable pin is reused, never a new non-admin
+    // version selection. The shared resolver applies the same explicit-pin >
+    // automatic-upgrade > pinned > template-active policy as manual starts.
+    let (update_policy, lock_updates): (String, bool) = sqlx::query_as(
+        "SELECT update_policy::text AS update_policy, lock_updates
+         FROM workspaces WHERE id = $1",
+    )
+    .bind(row.id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| db_err("load scheduled update policy", error))?;
+    let automatic_ready =
+        if transition == Transition::Start && update_policy == "automatic" && !lock_updates {
+            ready_upgrade_target(pool, template.id, template.active_version_id).await?
+        } else {
+            None
+        };
+    let (source, version_id) = match choose_version_source(
+        transition,
+        None,
+        pin.as_ref().map(|(version_id, _)| *version_id),
+        automatic_ready,
+        template.active_version_id,
+        &update_policy,
+        lock_updates,
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if transition != Transition::Start
+                && pin.is_none()
+                && template.active_version_id.is_none()
+            {
+                // Preserve the scheduler's historical stop/delete fallback for
+                // a template with no active version. Autostart deliberately
+                // uses the manual-start resolver and does not invent a newest
+                // version. Tagged `TemplateActive` because the caller only
+                // inspects the source for `AutomaticUpgrade`.
+                let fallback = latest_version_for_template(pool, row.template_id)
+                    .await?
+                    .ok_or_else(libredev_common::Error::not_found)?
+                    .id;
+                (VersionSource::TemplateActive, fallback)
+            } else {
+                return Err(error);
+            }
+        }
     };
+    let version = fetch_version(pool, version_id)
+        .await?
+        .filter(|version| version.template_id == Some(template.id))
+        .ok_or_else(libredev_common::Error::not_found)?;
     let prior_state = pin.map_or_default(|(_, state)| state);
     let tags = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT workspace_tags FROM provisioner_jobs WHERE id = $1",
@@ -819,9 +1105,9 @@ async fn enqueue_schedule_build(
     .map_err(|error| db_err("load version import job tags", error))?
     .filter(serde_json::Value::is_object)
     .unwrap_or_else(|| json!({}));
-    let mut reservation: Option<i64> = None;
+    let mut reservation: Option<Option<i64>> = None;
     if transition == Transition::Start {
-        // R3.2 quota enforcement for scheduled autostarts, on the claim
+        // Credit-quota enforcement for scheduled autostarts, on the claim
         // transaction: an exhausted budget is a benign skip (like the
         // active-build guard above), not a sweep failure, and the rollback
         // discards the dormancy clear below together with the build.
@@ -837,8 +1123,8 @@ async fn enqueue_schedule_build(
             Err(error) => return Err(error),
         }
     } else {
-        // Stop and delete settle the active reservation to actual uptime
-        // and are never budget-rejected (spec 05 scheduler paths included).
+        // Stop and delete release the current credit contribution and are
+        // never budget-rejected (spec 05 scheduler paths included).
         quotas::enforce::settle_stop_tx(tx, row.id, &row.name).await?;
     }
     if transition == Transition::Start {
@@ -864,10 +1150,16 @@ async fn enqueue_schedule_build(
         parameters: &[],
         access_url,
         complete_now: false,
+        // Automation-driven builds carry the workspace's live secrets
+        // forward exactly like user-driven ones (autostart after autostop
+        // must not silently drop a stored secret); they never add new ones.
+        secrets: &[],
+        carry_secrets: true,
     };
-    let enqueued = enqueue::enqueue_build_tx(tx, &new).await?;
-    if let Some(cost_ms) = reservation {
-        quotas::enforce::stamp_reservation_tx(tx, enqueued.build_id, cost_ms).await?;
+    let enqueued =
+        enqueue::enqueue_build_tx_with_options(tx, &new, parameter_keyring, None).await?;
+    if let Some(cost_credits) = reservation {
+        quotas::enforce::stamp_reservation_tx(tx, enqueued.build_id, cost_credits).await?;
     }
     // The insert path stamps 'human'; scheduled jobs are automatic (queue
     // fairness, 0003 initiator_kind). Same transaction, so no claimer ever
@@ -877,7 +1169,8 @@ async fn enqueue_schedule_build(
         .execute(&mut **tx)
         .await
         .map_err(|error| db_err("stamp automation initiator", error))?;
-    Ok(Some(enqueued))
+    let automatic_upgrade = (source == VersionSource::AutomaticUpgrade).then_some(version_id);
+    Ok(Some((enqueued, automatic_upgrade)))
 }
 
 /// One automatic-actor audit event for `row`.

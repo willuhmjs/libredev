@@ -372,7 +372,24 @@ fn no_user_input_interpolation_in_sql_builders() {
     //   from fixed `"column = $N"` fragments; only the bind index number is
     //   interpolated, and the final query carries AssertSqlSafe. MIG lane
     //   owns these files; this baseline exists so any *other* offender still
-    //   fails the gate.
+    //   fails the gate. Count 3: the UPDATE SET join, plus the two fixed
+    //   `EXISTS (SELECT ... $N)` organization-membership conditions (the
+    //   tenant-visibility one landed with the backfill list-users work,
+    //   same posture, membership ids bound).
+    // - scim/store.rs: `{predicate}` is the compiled SCIM filter from
+    //   scim/filter.rs, which emits only closed-set column expressions and
+    //   operator literals around `$n` placeholders; every user value travels
+    //   in `binds` (LIKE wildcards escaped before binding) and the fallback
+    //   is the literal `"true"`. The `{}` pair is the numeric LIMIT/OFFSET
+    //   bind index computed from `binds.len()` (same shape as backfill/users).
+    // - secrets/store.rs: each `{}` site interpolates `vault_visibility()`,
+    //   which returns one of the two fixed `&'static` visibility predicates
+    //   (VAULT_VISIBILITY / VAULT_OWNER_VISIBILITY), both fully `$1`/`$2`
+    //   parameterized; `{source_filter}` is one of two fixed literal
+    //   fragments selected by a bool (backfill/insights posture).
+    // - templates/store.rs: `{guard}` is one of two fixed literal guard
+    //   fragments selected by the `archived` bool (backfill/insights
+    //   posture), protecting the active-version race inside the UPDATE.
     let baseline: BTreeMap<&str, (usize, BTreeSet<&str>)> = BTreeMap::from([
         (
             "crates/libredev-db/src/testutil.rs",
@@ -387,7 +404,19 @@ fn no_user_input_interpolation_in_sql_builders() {
         ),
         (
             "crates/libredev-server/src/backfill/users.rs",
-            (2, BTreeSet::from(["", "index"])),
+            (3, BTreeSet::from(["", "index"])),
+        ),
+        (
+            "crates/libredev-server/src/scim/store.rs",
+            (4, BTreeSet::from(["", "predicate"])),
+        ),
+        (
+            "crates/libredev-server/src/secrets/store.rs",
+            (6, BTreeSet::from(["", "source_filter"])),
+        ),
+        (
+            "crates/libredev-server/src/templates/store.rs",
+            (1, BTreeSet::from(["guard"])),
         ),
     ]);
 
@@ -537,6 +566,11 @@ fn no_seedable_rng_outside_test_fixtures() {
     // consumers live in several crates (agent jitter, mesh identities), so
     // the enforced invariant is the deterministic-seeding ban: nothing in
     // production code may seed an RNG or derive keys from fixed seeds.
+    // The ban spells the RNG constructors literally: deterministic
+    // key-*derivation* APIs from secret root material (ha/dial_keys,
+    // ha mesh_tokens, git_ssh wire rendering) must therefore not carry RNG
+    // constructor names — `from_seed`/`from_entropy` are reserved for
+    // `SeedableRng`-shaped seeding so any sighting stays a real finding.
     const BANNED: &[&str] = &["SeedableRng", "from_seed(", "from_entropy("];
     let root = workspace_root();
     let mut violations: Vec<String> = Vec::new();

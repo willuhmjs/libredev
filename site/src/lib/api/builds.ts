@@ -6,13 +6,14 @@
  *   POST /workspaces/{workspaceId}/builds   (201, BuildView; 409 active guard)
  *   GET  /workspaces/{workspaceId}/builds   (BuildView[], newest first, uncursored)
  *   GET  /builds/{buildId}                  (BuildView)
+ *   GET  /builds/{buildId}/parameters       (BuildParameter[], redacted)
  *   GET  /builds/{buildId}/logs             (SSE: JobLog frames, final terminal event)
  *
  * Wire contract notes (spec 16 section 2.1): snake_case JSON; optional fields
  * are omitted, not null, when the server marks them `skip_serializing_if`.
- * The delivered `BuildView` embeds only the stable `JobView` subset and does
- * NOT yet carry `resources`, `initiator` (UserRef), `matched_provisioners`, or
- * `daily_cost_credits`; the resources fan-out is a deferred separate endpoint.
+ * `BuildView` embeds the stable `JobView` subset. `GET /builds/{id}` also
+ * projects `resources` and their agents; list and mutation views may omit them.
+ * `daily_cost_credits` is generic credits/day and null for unknown/legacy costs.
  */
 
 import { API_BASE, ApiError, api } from './client';
@@ -41,9 +42,8 @@ export interface JobView {
 }
 
 /**
- * One workspace build (`builds/store.rs BuildView`). `resources` is absent on
- * the delivered DTO; the field is typed optional so the resource table lights
- * up when the fan-out endpoint lands without touching call sites.
+ * One workspace build (`builds/store.rs BuildView`). `resources` is populated
+ * by `GET /builds/{id}` and omitted from bare list and mutation views.
  */
 export interface BuildView {
 	id: string;
@@ -59,12 +59,16 @@ export interface BuildView {
 	job: JobView;
 	/** Derived (transition x job status) workspace status, spec 05. */
 	status: WorkspaceStatus;
-	/** Daily cost in milliseconds of runtime, not credits. */
-	daily_cost_ms: number;
+	/** Generic whole credits/day; null means unknown or legacy, not zero. */
+	daily_cost_credits: number | null;
+	/** Deprecated quota-v1 uptime milliseconds; null for new credit-only rows. */
+	daily_cost_ms: number | null;
 	deadline?: string;
 	max_deadline?: string;
 	created_at: string;
 	updated_at: string;
+	/** True when the build projected `libredev_external_agent` resources. */
+	has_external_agent?: boolean;
 	resources?: Resource[];
 }
 
@@ -76,7 +80,10 @@ export interface BuildView {
 export interface CreateBuildRequest {
 	transition: 'start' | 'stop' | 'delete';
 	template_version_id?: string;
+	/** Explicit overrides; omitted/empty inherits on follow-up builds. */
 	rich_parameter_values?: BuildParameter[];
+	/** Optional classic-variable overrides; individual entries win. */
+	variable_values?: Record<string, string>;
 	preset_id?: string;
 	dry_run?: boolean;
 	/** Custom prior provisioner state, standard base64. */
@@ -98,9 +105,29 @@ export function listBuilds(workspaceId: string): Promise<BuildView[]> {
 	return api<BuildView[]>(`/workspaces/${encodeURIComponent(workspaceId)}/builds`);
 }
 
-/** `GET /builds/{id}`. */
+/** `GET /builds/{id}`, including projected resources and agents when available. */
 export function getBuild(buildId: string): Promise<BuildView> {
 	return api<BuildView>(`/builds/${encodeURIComponent(buildId)}`);
+}
+
+/**
+ * `GET /builds/{id}/parameters`: the build's durable rich inputs. The route
+ * applies build/workspace authorization and replaces sensitive values with
+ * `<redacted>`; callers must not turn that marker into an override.
+ */
+export function getBuildParameters(buildId: string): Promise<BuildParameter[]> {
+	return api<BuildParameter[]>(`/builds/${encodeURIComponent(buildId)}/parameters`);
+}
+
+/** `POST /builds/{id}/cancel`; requires workspace update/cancel RBAC. */
+export function cancelBuild(
+	buildId: string,
+	expectStatus?: 'pending' | 'running'
+): Promise<BuildView> {
+	const query = expectStatus ? `?expect_status=${encodeURIComponent(expectStatus)}` : '';
+	return api<BuildView>(`/builds/${encodeURIComponent(buildId)}/cancel${query}`, {
+		method: 'POST',
+	});
 }
 
 /** Walk a workspace's builds (one array) for a build number. */
@@ -222,8 +249,16 @@ export function parseTerminalEventData(data: string): { status: string } | null 
 	}
 }
 
-export function buildLogsUrl(buildId: string): string {
-	return `${API_BASE}/builds/${encodeURIComponent(buildId)}/logs`;
+export function buildLogsUrl(buildId: string, after = 0): string {
+	const cursor = after > 0 ? `?after=${Math.floor(after)}` : '';
+	return `${API_BASE}/builds/${encodeURIComponent(buildId)}/logs${cursor}`;
+}
+
+/** One non-following log page for CLI/polling consumers. */
+export function getBuildLogs(buildId: string, after = 0): Promise<JobLog[]> {
+	return api<JobLog[]>(
+		`/builds/${encodeURIComponent(buildId)}/logs?follow=false&after=${Math.floor(after)}`
+	);
 }
 
 export interface BuildLogStreamHandlers {
@@ -233,6 +268,8 @@ export interface BuildLogStreamHandlers {
 	onTerminal(status: string): void;
 	/** Transport or envelope failure (including the spec-17 error envelope). */
 	onError(error: unknown): void;
+	/** A reconnect is pending; cursor is the next resume position. */
+	onReconnect?(error: unknown, cursor: number): void;
 }
 
 export interface BuildLogStreamHandle {
@@ -241,6 +278,17 @@ export interface BuildLogStreamHandle {
 }
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export interface LogStreamOptions {
+	fetch?: FetchLike;
+	signal?: AbortSignal;
+	/** Resume strictly after this log id. */
+	after?: number;
+	/** Reconnect transport failures and continue from the last delivered id. */
+	reconnect?: boolean;
+	reconnectDelayMs?: number;
+	sleep?: (ms: number) => Promise<void>;
+}
 
 /**
  * Tail `GET /builds/{id}/logs` over fetch-stream SSE (the site has no
@@ -252,10 +300,24 @@ type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respo
 export function streamBuildLogs(
 	buildId: string,
 	handlers: BuildLogStreamHandlers,
-	options: { fetch?: FetchLike; signal?: AbortSignal } = {}
+	options: LogStreamOptions = {}
+): BuildLogStreamHandle {
+	return streamLogsFromUrl((after) => buildLogsUrl(buildId, after), handlers, options);
+}
+
+/** Stream any job-log endpoint with id-based reconnect/resume behavior. */
+export function streamLogsFromUrl(
+	urlForCursor: (after: number) => string,
+	handlers: BuildLogStreamHandlers,
+	options: LogStreamOptions = {}
 ): BuildLogStreamHandle {
 	const doFetch = options.fetch ?? globalThis.fetch;
 	const controller = new AbortController();
+	const reconnect = options.reconnect ?? false;
+	const reconnectDelayMs = options.reconnectDelayMs ?? 1_000;
+	const sleep =
+		options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+	let cursor = Math.max(0, Math.floor(options.after ?? 0));
 	let closed = false;
 
 	const abort = () => controller.abort();
@@ -263,56 +325,77 @@ export function streamBuildLogs(
 
 	void (async () => {
 		try {
-			const response = await doFetch(buildLogsUrl(buildId), {
-				method: 'GET',
-				credentials: 'include',
-				headers: { Accept: 'text/event-stream' },
-				signal: controller.signal,
-			});
-			if (!response.ok) {
-				let body: { message?: string; code?: string; detail?: string } = {
-					message: response.statusText,
-				};
-				try {
-					body = (await response.json()) as typeof body;
-				} catch {
-					// Non-JSON error body keeps the statusText fallback.
-				}
-				throw new ApiError(response.status, {
-					message: body.message ?? `Log stream failed with status ${response.status}`,
-					detail: body.detail,
-					code: body.code,
-				});
-			}
-			if (!response.body) throw new ApiError(0, { message: 'Log stream has no body' });
-
-			const reader = response.body.getReader();
-			const decoder = new TextDecoder();
-			let buffer = '';
 			while (!closed) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				buffer += decoder.decode(value, { stream: true });
-				const { frames, rest } = parseSseFrames(buffer);
-				buffer = rest;
-				for (const frame of frames) {
-					if (frame.event === BUILD_LOG_TERMINAL_EVENT) {
-						const terminal = parseTerminalEventData(frame.data);
-						closed = true;
-						handlers.onTerminal(terminal?.status ?? 'unknown');
-						reader.cancel().catch(() => undefined);
+				try {
+					const response = await doFetch(urlForCursor(cursor), {
+						method: 'GET',
+						credentials: 'include',
+						headers: { Accept: 'text/event-stream' },
+						signal: controller.signal,
+					});
+					if (!response.ok) {
+						let body: { message?: string; code?: string; detail?: string } = {
+							message: response.statusText,
+						};
+						try {
+							body = (await response.json()) as typeof body;
+						} catch {
+							// Non-JSON error body keeps the statusText fallback.
+						}
+						throw new ApiError(response.status, {
+							message: body.message ?? `Log stream failed with status ${response.status}`,
+							detail: body.detail,
+							code: body.code,
+						});
+					}
+					if (!response.body) throw new ApiError(0, { message: 'Log stream has no body' });
+
+					const reader = response.body.getReader();
+					const decoder = new TextDecoder();
+					let buffer = '';
+					while (!closed) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						buffer += decoder.decode(value, { stream: true });
+						const { frames, rest } = parseSseFrames(buffer);
+						buffer = rest;
+						for (const frame of frames) {
+							if (frame.event === BUILD_LOG_TERMINAL_EVENT) {
+								const terminal = parseTerminalEventData(frame.data);
+								closed = true;
+								handlers.onTerminal(terminal?.status ?? 'unknown');
+								reader.cancel().catch(() => undefined);
+								return;
+							}
+							try {
+								const log = JSON.parse(frame.data) as JobLog;
+								if (Number.isFinite(log.id)) {
+									if (log.id <= cursor) continue;
+									cursor = log.id;
+								}
+								handlers.onLog(log);
+							} catch {
+								// A frame that is not JobLog JSON is skipped, not fatal.
+							}
+						}
+					}
+					if (closed) return;
+					if (!reconnect) {
+						handlers.onTerminal('unknown');
 						return;
 					}
-					try {
-						handlers.onLog(JSON.parse(frame.data) as JobLog);
-					} catch {
-						// A frame that is not JobLog JSON is skipped, not fatal.
+					handlers.onReconnect?.(new Error('Log stream ended before a terminal event'), cursor);
+				} catch (error) {
+					if (closed || (error as Error)?.name === 'AbortError') return;
+					const permanent = error instanceof ApiError && error.status >= 400 && error.status < 500;
+					if (!reconnect || permanent) {
+						handlers.onError(error);
+						return;
 					}
+					handlers.onReconnect?.(error, cursor);
 				}
+				if (!closed && reconnect) await sleep(reconnectDelayMs);
 			}
-			if (!closed) handlers.onTerminal('unknown');
-		} catch (error) {
-			if (!closed && (error as Error)?.name !== 'AbortError') handlers.onError(error);
 		} finally {
 			options.signal?.removeEventListener('abort', abort);
 		}

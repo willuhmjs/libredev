@@ -25,7 +25,10 @@ use chrono::{DateTime, Utc};
 use libredev_db::{MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_server::authn::passwords::{Argon2Params, PasswordHasher};
 use libredev_server::authn::tokens::TokenHasher;
-use libredev_server::authn::{AuthService, InMemoryAuthStore};
+use libredev_server::authn::{
+    AuthService, InMemoryAuthStore,
+    store::{Amr, AuthMethod, AuthStore, Role},
+};
 use libredev_server::middleware::csrf::csrf_guard;
 use libredev_server::shutdown::NoopRegistry;
 use serde_json::{Value, json};
@@ -37,7 +40,7 @@ use uuid::Uuid;
 // Shim for the `#[path]`-included module: its `use crate::{...}` lines
 // resolve against this crate root.
 #[allow(unused_imports)]
-use libredev_server::{ApiError, ApiResult, AppState, authn};
+use libredev_server::{ApiError, ApiResult, AppState, authn, authorization, workspaces};
 
 #[path = "../src/backfill/mod.rs"]
 mod backfill;
@@ -52,6 +55,8 @@ struct Ctx {
     _pg: TestPg,
     pool: PgPool,
     app: Router,
+    auth: AuthService,
+    auth_store: Arc<InMemoryAuthStore>,
     session: String,
     csrf_pair: String,
     csrf_token: String,
@@ -82,8 +87,9 @@ impl Ctx {
         // fixture configures the one it presents.
         config.initial_setup.setup_token =
             Some(libredev_config::SecretString::new("backfill-setup-token"));
+        let auth_store = Arc::new(InMemoryAuthStore::new());
         let service = AuthService::with_hashers(
-            Arc::new(InMemoryAuthStore::new()),
+            auth_store.clone(),
             &config,
             PasswordHasher::new(Argon2Params::test_default()),
             TokenHasher::test_default(),
@@ -102,7 +108,7 @@ impl Ctx {
         ));
         let app = Router::new()
             .nest("/api/v1", api)
-            .layer(AddExtensionLayer::new(service))
+            .layer(AddExtensionLayer::new(service.clone()))
             .layer(from_fn(csrf_guard))
             .with_state(state);
 
@@ -140,6 +146,8 @@ impl Ctx {
             _pg: pg,
             pool,
             app,
+            auth: service,
+            auth_store,
             session,
             csrf_pair,
             csrf_token,
@@ -168,6 +176,48 @@ impl Ctx {
         .await;
         let status = response.status();
         (status, body_json(response).await)
+    }
+
+    async fn get_token(&self, token: &str, uri: &str) -> (StatusCode, Value) {
+        let authorization = format!("Bearer {token}");
+        let response = send(
+            &self.app,
+            Method::GET,
+            uri,
+            Value::Null,
+            &[("authorization", &authorization)],
+        )
+        .await;
+        let status = response.status();
+        (status, body_json(response).await)
+    }
+
+    async fn add_member(&self, username: &str) -> (Uuid, String) {
+        let user = self
+            .auth_store
+            .create_user(
+                &format!("{username}@example.com"),
+                username,
+                "not-a-password-hash",
+                Role::Member,
+            )
+            .await
+            .expect("create member auth user");
+        let issued = self
+            .auth
+            .issue_session(&user, AuthMethod::Password, Amr::PWD, false)
+            .await
+            .expect("issue member session");
+        seed_user_row(
+            &self.pool,
+            user.id,
+            username,
+            &format!("{username}@example.com"),
+            "active",
+            None,
+        )
+        .await;
+        (user.id, issued.token)
     }
 
     async fn send_auth(&self, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
@@ -310,6 +360,45 @@ async fn seed_site_role(pool: &PgPool, user_id: Uuid, scope_org: Uuid) {
     .execute(pool)
     .await
     .expect("seed role assignment");
+}
+
+async fn seed_grant(
+    pool: &PgPool,
+    user_id: Uuid,
+    organization: Option<Uuid>,
+    level: &'static str,
+    resource_type: &'static str,
+    action: &'static str,
+) {
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO roles (id, organization_id, name) VALUES ($1, $2, $3)")
+        .bind(role_id)
+        .bind(organization)
+        .bind(format!("insights-{role_id}"))
+        .execute(pool)
+        .await
+        .expect("seed insights role");
+    sqlx::query(
+        "INSERT INTO role_grants (role_id, level, effect, resource_type, action)
+         VALUES ($1, $2, 'allow', $3, $4)",
+    )
+    .bind(role_id)
+    .bind(level)
+    .bind(resource_type)
+    .bind(action)
+    .execute(pool)
+    .await
+    .expect("seed insights grant");
+    sqlx::query(
+        "INSERT INTO role_assignments (role_id, user_id, organization_id) VALUES ($1, $2, $3)",
+    )
+    .bind(role_id)
+    .bind(user_id)
+    .bind(organization.unwrap_or(Uuid::nil()))
+    .execute(pool)
+    .await
+    .expect("seed insights assignment");
+    libredev_server::authorization::invalidate_role_cache();
 }
 
 async fn seed_inbox_row(
@@ -829,6 +918,14 @@ async fn bf_05_insights_usage_aggregates() {
     assert_eq!(body["period_end"], "2026-10-02T00:00:00Z");
     assert_eq!(body["active_user_count"], 0, "activity is now()-based");
 
+    let (status, body) = ctx.get_auth("/api/v1/insights/usage?width_days=1").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let start =
+        DateTime::parse_from_rfc3339(body["period_start"].as_str().unwrap()).expect("period start");
+    let end =
+        DateTime::parse_from_rfc3339(body["period_end"].as_str().unwrap()).expect("period end");
+    assert_eq!(end.signed_duration_since(start).num_seconds(), 86_400);
+
     let (status, body) = ctx.get_auth("/api/v1/insights/usage?offset=nope").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "VALIDATION_FAILED");
@@ -837,4 +934,1004 @@ async fn bf_05_insights_usage_aggregates() {
     assert_eq!(body["validations"][0]["field"], "width_days");
 
     ctx.close().await;
+}
+
+/// BF-06: deployment-wide usage requires deployment-config read, and an
+/// explicit organization filter additionally requires organization read.
+#[tokio::test]
+async fn bf_06_insights_usage_denies_insufficient_and_foreign_scope() {
+    let Some(ctx) = Ctx::start("bf06").await else {
+        return;
+    };
+    let org_a = Uuid::now_v7();
+    let org_b = Uuid::now_v7();
+    seed_org(&ctx.pool, org_a, "bf06-a").await;
+    seed_org(&ctx.pool, org_b, "bf06-b").await;
+    let (member_id, member_token) = ctx.add_member("insights-member").await;
+    seed_membership(&ctx.pool, org_a, member_id).await;
+
+    let (status, body) = ctx.get_token(&member_token, "/api/v1/insights/usage").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/usage?organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    seed_grant(
+        &ctx.pool,
+        member_id,
+        None,
+        "site",
+        "deployment_config",
+        "read",
+    )
+    .await;
+    let (status, body) = ctx.get_token(&member_token, "/api/v1/insights/usage").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    // Deployment-config read does not imply access to every organization.
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/usage?organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    seed_grant(
+        &ctx.pool,
+        member_id,
+        Some(org_a),
+        "org",
+        "organization",
+        "read",
+    )
+    .await;
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/usage?organization_id={org_a}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/usage?organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    ctx.close().await;
+}
+
+/// BF-07: Core reports are computed from recorded activity, latency, app,
+/// parameter, and user-status rows.
+#[tokio::test]
+async fn bf_07_core_insights_reports_use_recorded_activity() {
+    let Some(ctx) = Ctx::start("bf07").await else {
+        return;
+    };
+    let organization = Uuid::now_v7();
+    let template = Uuid::now_v7();
+    let workspace = Uuid::now_v7();
+    seed_org(&ctx.pool, organization, "bf07-org").await;
+    seed_template_row(
+        &ctx.pool,
+        template,
+        organization,
+        "bf07-template",
+        ctx.user_id,
+    )
+    .await;
+    seed_core_activity(&ctx.pool, organization, template, workspace, ctx.user_id).await;
+    let window = "start_time=2026-01-01T00:00:00Z&end_time=2026-01-08T00:00:00Z";
+
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/daus?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let entries = body["entries"].as_array().expect("DAU entries");
+    assert_eq!(entries.len(), 7);
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry["date"] == "2026-01-02")
+            .expect("January 2")["amount"],
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry["date"] == "2026-01-01")
+            .expect("January 1")["amount"],
+        0
+    );
+
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/user-activity?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["report"]["users"].as_array().unwrap().len(), 1);
+    assert_eq!(body["report"]["users"][0]["seconds"], 5_400);
+    assert_eq!(body["report"]["template_ids"][0], template.to_string());
+
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/user-latency?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let latency = &body["report"]["users"][0]["latency_ms"];
+    assert_eq!(latency["p50"].as_f64(), Some(15.0));
+    assert_eq!(latency["p95"].as_f64(), Some(19.5));
+
+    let (status, body) = ctx
+        .get_auth(&format!(
+            "/api/v1/insights/templates?{window}&template_ids={template}&interval=day&sections=report,interval_reports"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["report"]["active_users"], 1);
+    assert_eq!(body["report"]["usage_total_seconds"], 5_400);
+    assert_eq!(body["report"]["apps_usage"][0]["seconds"], 1_800);
+    assert_eq!(body["report"]["apps_usage"][0]["times_used"], 1);
+    assert_eq!(
+        body["report"]["parameters_usage"][0]["values"][0]["value"],
+        "us"
+    );
+    assert_eq!(body["interval_reports"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        body["interval_reports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["start_time"]
+                .as_str()
+                .is_some_and(|time| time.starts_with("2026-01-02")))
+            .expect("January 2 interval")["active_users"],
+        1
+    );
+
+    sqlx::query("UPDATE users SET created_at = $1, status = 'active' WHERE id = $2")
+        .bind(report_time("2026-01-01T00:00:00Z"))
+        .bind(ctx.user_id)
+        .execute(&ctx.pool)
+        .await
+        .expect("set status fixture creation time");
+    for (status_name, changed_at) in [
+        ("suspended", "2026-01-02T00:00:00Z"),
+        ("active", "2026-01-04T00:00:00Z"),
+    ] {
+        sqlx::query(
+            "INSERT INTO user_status_changes (user_id, new_status, changed_at) \
+             VALUES ($1, $2::user_status, $3)",
+        )
+        .bind(ctx.user_id)
+        .bind(status_name)
+        .bind(report_time(changed_at))
+        .execute(&ctx.pool)
+        .await
+        .expect("seed status change");
+    }
+    let (status, body) = ctx
+        .get_auth(&format!(
+            "/api/v1/insights/user-status-counts?{window}&timezone=UTC"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let suspended = body["status_counts"]["suspended"].as_array().unwrap();
+    assert!(suspended.iter().any(|entry| {
+        entry["date"]
+            .as_str()
+            .is_some_and(|date| date.starts_with("2026-01-02"))
+            && entry["count"] == 1
+    }));
+    let active = body["status_counts"]["active"].as_array().unwrap();
+    assert!(active.iter().any(|entry| {
+        entry["date"]
+            .as_str()
+            .is_some_and(|date| date.starts_with("2026-01-04"))
+            && entry["count"] == 1
+    }));
+
+    let (status, body) = ctx
+        .get_auth(&format!(
+            "/api/v1/insights/user-status-counts?{window}&timezone=America/New_York"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body["status_counts"]["active"].is_array());
+
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/daus?{window}&tz_offset=2"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["tz_hour_offset"], 2);
+
+    ctx.close().await;
+}
+
+/// BF-08: Core reports retain deployment, organization, and per-template RBAC.
+#[tokio::test]
+async fn bf_08_core_insights_enforce_rbac_and_org_scope() {
+    let Some(ctx) = Ctx::start("bf08").await else {
+        return;
+    };
+    let org_a = Uuid::now_v7();
+    let org_b = Uuid::now_v7();
+    let template_a = Uuid::now_v7();
+    let template_b = Uuid::now_v7();
+    seed_org(&ctx.pool, org_a, "bf08-a").await;
+    seed_org(&ctx.pool, org_b, "bf08-b").await;
+    seed_template_row(&ctx.pool, template_a, org_a, "bf08-a-template", ctx.user_id).await;
+    seed_template_row(&ctx.pool, template_b, org_b, "bf08-b-template", ctx.user_id).await;
+    seed_core_activity(&ctx.pool, org_a, template_a, Uuid::now_v7(), ctx.user_id).await;
+    seed_core_activity(&ctx.pool, org_b, template_b, Uuid::now_v7(), ctx.user_id).await;
+    let (member_id, member_token) = ctx.add_member("core-insights-member").await;
+    seed_membership(&ctx.pool, org_a, member_id).await;
+    let window = "start_time=2026-01-01T00:00:00Z&end_time=2026-01-08T00:00:00Z";
+
+    let (status, body) = ctx
+        .get_token(&member_token, &format!("/api/v1/insights/daus?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    seed_grant(
+        &ctx.pool,
+        member_id,
+        None,
+        "site",
+        "deployment_config",
+        "read",
+    )
+    .await;
+    for (resource, organization) in [
+        ("organization", org_a),
+        ("template", org_a),
+        ("user", org_a),
+    ] {
+        seed_grant(
+            &ctx.pool,
+            member_id,
+            Some(organization),
+            "org",
+            resource,
+            "read",
+        )
+        .await;
+    }
+
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/daus?{window}&organization_id={org_a}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/daus?{window}&organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!(
+                "/api/v1/insights/templates?{window}&template_ids={template_a}&organization_id={org_a}&sections=report"
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!(
+                "/api/v1/insights/templates?{window}&template_ids={template_b}&organization_id={org_a}&sections=report"
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!(
+                "/api/v1/insights/templates?{window}&template_ids={template_b}&sections=report"
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-status-counts?{window}&organization_id={org_a}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-status-counts?{window}&organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    // Deployment-wide reports are narrowed to readable templates rather than
+    // widening an org-local grant to every organization.
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let visible_templates = body["report"]["template_ids"].as_array().unwrap();
+    assert!(visible_templates.contains(&json!(template_a.to_string())));
+    assert!(!visible_templates.contains(&json!(template_b.to_string())));
+
+    ctx.close().await;
+}
+
+/// BF-09: 0054 unknown end-user rows group NULL-tolerantly into one
+/// explicit `user_id: null` bucket for site-scope callers. Named rows stay
+/// byte-identical; the unknown bucket keeps its own recorded total (never
+/// an owner fallback); count-style reports skip unknowns; rows reconcile to
+/// the template totals; and an empty window never grows a phantom bucket.
+#[tokio::test]
+async fn bf_09_core_insights_emits_unknown_bucket_for_site_scope() {
+    let Some(ctx) = Ctx::start("bf09").await else {
+        return;
+    };
+    let organization = Uuid::now_v7();
+    let template = Uuid::now_v7();
+    let workspace = Uuid::now_v7();
+    seed_org(&ctx.pool, organization, "bf09-org").await;
+    seed_template_row(
+        &ctx.pool,
+        template,
+        organization,
+        "bf09-template",
+        ctx.user_id,
+    )
+    .await;
+    seed_workspace_row(&ctx.pool, workspace, organization, template, ctx.user_id).await;
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        Some(ctx.user_id),
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T01:00:00Z",
+    )
+    .await;
+    // Unknown end-user rows (0054): no `connection_log_attributions`
+    // grant exists for them, and one lands on a later day.
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        None,
+        "2026-01-02T02:00:00Z",
+        "2026-01-02T04:00:00Z",
+    )
+    .await;
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        None,
+        "2026-01-05T00:00:00Z",
+        "2026-01-05T03:00:00Z",
+    )
+    .await;
+    // Latency samples stay on the owner-semantics usage lane
+    // (`agent_stats`), so they are named-only.
+    for latency in [10.0_f32, 20.0] {
+        sqlx::query(
+            "INSERT INTO agent_stats
+                 (user_id, agent_id, workspace_id, template_id, connections, latency_ms, created_at)
+             VALUES ($1, $2, $3, $4, 1, $5, $6)",
+        )
+        .bind(ctx.user_id)
+        .bind(Uuid::now_v7())
+        .bind(workspace)
+        .bind(template)
+        .bind(latency)
+        .bind(report_time("2026-01-04T12:00:00Z"))
+        .execute(&ctx.pool)
+        .await
+        .expect("seed agent latency");
+    }
+    let window = "start_time=2026-01-01T00:00:00Z&end_time=2026-01-08T00:00:00Z";
+
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/user-activity?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let users = body["report"]["users"].as_array().expect("activity users");
+    assert_eq!(users.len(), 2, "named row plus unknown bucket: {users}");
+    // The named row is byte-identical to the pre-0054 projection.
+    assert_eq!(
+        users[0],
+        json!({
+            "template_ids": [template.to_string()],
+            "user_id": ctx.user_id.to_string(),
+            "username": "owner",
+            "avatar_url": "",
+            "seconds": 3600,
+        })
+    );
+    // The unknown rows are one explicit null bucket carrying their own
+    // recorded sum, never the owner's id, username, or avatar.
+    let unknown = &users[1];
+    assert_eq!(unknown["user_id"], Value::Null);
+    assert_eq!(unknown["username"], Value::Null);
+    assert_eq!(unknown["avatar_url"], Value::Null);
+    assert_eq!(unknown["seconds"], 18_000);
+    assert_eq!(unknown["template_ids"], json!([template.to_string()]));
+
+    // Row-versus-count consistency: the emitted rows sum exactly to the
+    // template report's usage total, while `active_users` counts named
+    // identities only.
+    let (status, body) = ctx
+        .get_auth(&format!(
+            "/api/v1/insights/templates?{window}&template_ids={template}&sections=report"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["report"]["usage_total_seconds"], 3_600 + 18_000);
+    assert_eq!(body["report"]["active_users"], 1);
+
+    // Count-style reports skip unknowns: January 5 holds only unknown
+    // activity and stays at zero daily users; named days are unchanged.
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/daus?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let entries = body["entries"].as_array().expect("DAU entries");
+    let amount = |date: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["date"] == date)
+            .expect("day entry")["amount"]
+            .clone()
+    };
+    assert_eq!(amount("2026-01-02"), 1);
+    assert_eq!(amount("2026-01-05"), 0, "unknown activity is not a daily user");
+
+    // Latency keeps its named-only projection: `agent_stats.user_id` is
+    // the owner-semantics lane, so no unknown bucket materializes.
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/user-latency?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let latency_users = body["report"]["users"]
+        .as_array()
+        .expect("latency users");
+    assert_eq!(latency_users.len(), 1);
+    assert_eq!(latency_users[0]["user_id"], ctx.user_id.to_string());
+    assert_eq!(latency_users[0]["username"], "owner");
+    assert_eq!(latency_users[0]["latency_ms"]["p50"].as_f64(), Some(15.0));
+    assert_eq!(latency_users[0]["latency_ms"]["p95"].as_f64(), Some(19.5));
+
+    // Empty reports: a window with no recorded activity stays empty and
+    // never grows a phantom unknown bucket.
+    let (status, body) = ctx
+        .get_auth(
+            "/api/v1/insights/user-activity?start_time=2026-02-01T00:00:00Z&end_time=2026-02-02T00:00:00Z",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["report"]["users"], json!([]));
+    assert_eq!(body["report"]["template_ids"], json!([]));
+
+    ctx.close().await;
+}
+
+/// BF-10: the unknown bucket is auditor/site-scope-only. Plain members get
+/// exactly the pre-0054 named-row set, an organization `audit_log/read`
+/// grant reveals unknown rows only for reports pinned to that
+/// organization, and a deployment-wide report requires the site-level
+/// grant. Organization B's unknown totals never join organization A's
+/// auditor reports.
+#[tokio::test]
+async fn bf_10_unknown_buckets_follow_audit_visibility() {
+    let Some(ctx) = Ctx::start("bf10").await else {
+        return;
+    };
+    let org_a = Uuid::now_v7();
+    let org_b = Uuid::now_v7();
+    let template_a = Uuid::now_v7();
+    let template_b = Uuid::now_v7();
+    let workspace_a = Uuid::now_v7();
+    let workspace_b = Uuid::now_v7();
+    seed_org(&ctx.pool, org_a, "bf10-a").await;
+    seed_org(&ctx.pool, org_b, "bf10-b").await;
+    seed_template_row(&ctx.pool, template_a, org_a, "bf10-a-template", ctx.user_id).await;
+    seed_template_row(&ctx.pool, template_b, org_b, "bf10-b-template", ctx.user_id).await;
+    seed_workspace_row(&ctx.pool, workspace_a, org_a, template_a, ctx.user_id).await;
+    seed_workspace_row(&ctx.pool, workspace_b, org_b, template_b, ctx.user_id).await;
+    // Org A: a named ten-minute session plus a fifteen-minute unknown.
+    seed_closed_connection(
+        &ctx.pool,
+        org_a,
+        workspace_a,
+        Some(ctx.user_id),
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T00:10:00Z",
+    )
+    .await;
+    seed_closed_connection(
+        &ctx.pool,
+        org_a,
+        workspace_a,
+        None,
+        "2026-01-02T01:00:00Z",
+        "2026-01-02T01:15:00Z",
+    )
+    .await;
+    // Org B: a five-minute unknown that must never join org-A reports.
+    seed_closed_connection(
+        &ctx.pool,
+        org_b,
+        workspace_b,
+        None,
+        "2026-01-02T02:00:00Z",
+        "2026-01-02T02:05:00Z",
+    )
+    .await;
+    let (member_id, member_token) = ctx.add_member("audit-visibility-member").await;
+    seed_membership(&ctx.pool, org_a, member_id).await;
+    for (resource, organization) in [("organization", org_a), ("template", org_a)] {
+        seed_grant(
+            &ctx.pool,
+            member_id,
+            Some(organization),
+            "org",
+            resource,
+            "read",
+        )
+        .await;
+    }
+    let window = "start_time=2026-01-01T00:00:00Z&end_time=2026-01-08T00:00:00Z";
+
+    // A plain member (template read, no audit grant) sees exactly the
+    // named rows, org-pinned and deployment-wide alike.
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}&organization_id={org_a}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let member_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(member_users.len(), 1, "named rows only: {member_users}");
+    assert_eq!(member_users[0]["user_id"], ctx.user_id.to_string());
+    assert_eq!(member_users[0]["seconds"], 600);
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let deployment_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(deployment_users.len(), 1, "named rows only: {deployment_users}");
+    assert!(!deployment_users.iter().any(|user| user["user_id"].is_null()));
+
+    // An org-scoped auditor sees org A's unknown bucket in org-pinned
+    // reports — and only org A's totals.
+    seed_grant(&ctx.pool, member_id, Some(org_a), "org", "audit_log", "read").await;
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}&organization_id={org_a}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let auditor_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(auditor_users.len(), 2, "named plus unknown: {auditor_users}");
+    assert_eq!(auditor_users[0]["user_id"], ctx.user_id.to_string());
+    assert_eq!(auditor_users[0]["seconds"], 600);
+    assert_eq!(auditor_users[1]["user_id"], Value::Null);
+    assert_eq!(auditor_users[1]["seconds"], 900, "org B stays excluded");
+
+    // The org grant does not answer the bare (site-level) question, so a
+    // deployment-wide report still suppresses unknowns.
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let scoped_users = body["report"]["users"].as_array().expect("users");
+    assert!(
+        !scoped_users.iter().any(|user| user["user_id"].is_null()),
+        "org auditor must not see deployment-wide unknowns: {scoped_users}"
+    );
+
+    // A site-level audit grant reveals the bucket deployment-wide —
+    // still narrowed to the caller's readable templates, so org B's
+    // unknown stays out (cross-tenant isolation holds via template scope).
+    seed_grant(&ctx.pool, member_id, None, "site", "audit_log", "read").await;
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let site_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(site_users.len(), 2, "named plus unknown: {site_users}");
+    assert_eq!(site_users[1]["user_id"], Value::Null);
+    assert_eq!(site_users[1]["seconds"], 900, "org B stays excluded");
+    let (status, body) = ctx
+        .get_token(
+            &member_token,
+            &format!("/api/v1/insights/user-activity?{window}&organization_id={org_b}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+    // The deployment owner (site wildcard) sees every organization's
+    // unknown rows pooled in one bucket.
+    let (status, body) = ctx
+        .get_auth(&format!("/api/v1/insights/user-activity?{window}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let owner_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(owner_users.len(), 2, "named plus unknown: {owner_users}");
+    assert_eq!(owner_users[1]["user_id"], Value::Null);
+    assert_eq!(owner_users[1]["seconds"], 900 + 300);
+
+    ctx.close().await;
+}
+
+/// BF-11: legacy owner-attributed rows (not rewritten by 0054) keep their
+/// named bucket while post-0054 unattributed rows stay unknown — there is
+/// no owner fallback in either direction. Report windows and template
+/// filters apply identically to both buckets, and an auditor's rows
+/// reconcile to the template report totals exactly.
+#[tokio::test]
+async fn bf_11_unknown_rows_have_no_owner_fallback_across_windows() {
+    let Some(ctx) = Ctx::start("bf11").await else {
+        return;
+    };
+    let organization = Uuid::now_v7();
+    let template = Uuid::now_v7();
+    let other_template = Uuid::now_v7();
+    let workspace = Uuid::now_v7();
+    let other_workspace = Uuid::now_v7();
+    seed_org(&ctx.pool, organization, "bf11-org").await;
+    seed_template_row(
+        &ctx.pool,
+        template,
+        organization,
+        "bf11-template",
+        ctx.user_id,
+    )
+    .await;
+    seed_template_row(
+        &ctx.pool,
+        other_template,
+        organization,
+        "bf11-other",
+        ctx.user_id,
+    )
+    .await;
+    seed_workspace_row(&ctx.pool, workspace, organization, template, ctx.user_id).await;
+    seed_workspace_row(
+        &ctx.pool,
+        other_workspace,
+        organization,
+        other_template,
+        ctx.user_id,
+    )
+    .await;
+    // Legacy posture: pre-0054 rows carry (owner) attribution and 0054
+    // deliberately does not rewrite them — they stay in the named bucket.
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        Some(ctx.user_id),
+        "2026-01-02T00:00:00Z",
+        "2026-01-02T00:10:00Z",
+    )
+    .await;
+    // Post-0054 rows without any attribution grant stay unknown on every
+    // day they land, and never move into the workspace owner's row.
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        None,
+        "2026-01-02T01:00:00Z",
+        "2026-01-02T01:12:00Z",
+    )
+    .await;
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        workspace,
+        None,
+        "2026-01-03T00:00:00Z",
+        "2026-01-03T00:13:00Z",
+    )
+    .await;
+    // Unknown activity on another template: filtered out with its template.
+    seed_closed_connection(
+        &ctx.pool,
+        organization,
+        other_workspace,
+        None,
+        "2026-01-02T02:00:00Z",
+        "2026-01-02T02:30:00Z",
+    )
+    .await;
+    let (member_id, member_token) = ctx.add_member("no-fallback-member").await;
+    seed_membership(&ctx.pool, organization, member_id).await;
+    seed_grant(
+        &ctx.pool,
+        member_id,
+        Some(organization),
+        "org",
+        "template",
+        "read",
+    )
+    .await;
+    let window = "start_time=2026-01-01T00:00:00Z&end_time=2026-01-08T00:00:00Z";
+    let filtered = format!("/api/v1/insights/user-activity?{window}&template_ids={template}");
+
+    let (status, body) = ctx.get_auth(&filtered).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(users.len(), 2, "named row plus unknown bucket: {users}");
+    // No owner fallback: the owner's row holds only the owner-attributed
+    // legacy session; the unknown rows keep 720 + 780 (the other
+    // template's 1800 is filtered out with its template).
+    assert_eq!(users[0]["user_id"], ctx.user_id.to_string());
+    assert_eq!(users[0]["seconds"], 600);
+    assert_eq!(users[1]["user_id"], Value::Null);
+    assert_eq!(users[1]["seconds"], 1_500);
+    assert_eq!(body["report"]["template_ids"], json!([template.to_string()]));
+
+    // Row-versus-count consistency for the auditor: rows reconcile to the
+    // template report; `active_users` counts named identities only, which
+    // matches the member's named-row count.
+    let (status, totals) = ctx
+        .get_auth(&format!(
+            "/api/v1/insights/templates?{window}&template_ids={template}&sections=report"
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {totals}");
+    assert_eq!(totals["report"]["usage_total_seconds"], 600 + 1_500);
+    assert_eq!(totals["report"]["active_users"], 1);
+    let (status, body) = ctx.get_token(&member_token, &filtered).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let member_users = body["report"]["users"].as_array().expect("users");
+    assert_eq!(member_users.len(), 1, "named rows only: {member_users}");
+    assert_eq!(member_users[0]["seconds"], 600);
+
+    // Window stability: shrinking the window past January 3 drops that
+    // day's unknown session (780s) while the named row stays identical.
+    let (status, body) = ctx
+        .get_auth(
+            "/api/v1/insights/user-activity?start_time=2026-01-01T00:00:00Z&end_time=2026-01-03T00:00:00Z",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let shrunken = body["report"]["users"].as_array().expect("users");
+    assert_eq!(shrunken.len(), 2);
+    assert_eq!(shrunken[0], users[0]);
+    assert_eq!(shrunken[1]["user_id"], Value::Null);
+    assert_eq!(shrunken[1]["seconds"], 720 + 1_800);
+
+    // Empty report: an activity-free window emits no rows for anyone.
+    let (status, body) = ctx
+        .get_auth(
+            "/api/v1/insights/user-activity?start_time=2026-02-01T00:00:00Z&end_time=2026-02-02T00:00:00Z",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["report"]["users"], json!([]));
+
+    ctx.close().await;
+}
+
+fn report_time(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .expect("report timestamp")
+        .with_timezone(&Utc)
+}
+
+async fn seed_template_row(pool: &PgPool, id: Uuid, organization: Uuid, name: &str, creator: Uuid) {
+    sqlx::query(
+        "INSERT INTO templates (id, organization_id, name, provisioner, created_by) \
+         VALUES ($1, $2, $3, 'echo', $4)",
+    )
+    .bind(id)
+    .bind(organization)
+    .bind(name)
+    .bind(creator)
+    .execute(pool)
+    .await
+    .expect("seed template");
+}
+
+async fn seed_core_activity(
+    pool: &PgPool,
+    organization: Uuid,
+    template: Uuid,
+    workspace: Uuid,
+    user: Uuid,
+) {
+    sqlx::query(
+        "INSERT INTO workspaces (id, organization_id, owner_id, template_id, name) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(workspace)
+    .bind(organization)
+    .bind(user)
+    .bind(template)
+    .bind(format!("core-workspace-{workspace}"))
+    .execute(pool)
+    .await
+    .expect("seed core workspace");
+    sqlx::query(
+        "INSERT INTO connection_logs
+             (organization_id, workspace_id, user_id, method, connect_time, disconnect_time)
+         VALUES ($1, $2, $3, 'ssh', $4, $5)",
+    )
+    .bind(organization)
+    .bind(workspace)
+    .bind(user)
+    .bind(report_time("2026-01-02T00:00:00Z"))
+    .bind(report_time("2026-01-02T01:00:00Z"))
+    .execute(pool)
+    .await
+    .expect("seed closed connection");
+    sqlx::query(
+        "INSERT INTO workspace_app_stats
+             (user_id, workspace_id, access_method, slug_or_port, session_id,
+              session_started_at, session_ended_at, requests)
+         VALUES ($1, $2, 'workspace_app', 'vscode', $3, $4, $5, 1)",
+    )
+    .bind(user)
+    .bind(workspace)
+    .bind(Uuid::now_v7())
+    .bind(report_time("2026-01-03T00:00:00Z"))
+    .bind(report_time("2026-01-03T00:30:00Z"))
+    .execute(pool)
+    .await
+    .expect("seed closed app session");
+    for (day, latency) in [(4, 10.0), (5, 20.0)] {
+        sqlx::query(
+            "INSERT INTO agent_stats
+                 (user_id, agent_id, workspace_id, template_id, connections, latency_ms, created_at)
+             VALUES ($1, $2, $3, $4, 1, $5, $6)",
+        )
+        .bind(user)
+        .bind(Uuid::now_v7())
+        .bind(workspace)
+        .bind(template)
+        .bind(latency as f32)
+        .bind(report_time(&format!("2026-01-{day:02}T12:00:00Z")))
+        .execute(pool)
+        .await
+        .expect("seed agent latency");
+    }
+
+    let version = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO template_versions (id, template_id, organization_id, name, created_by, import_job_id) \
+         VALUES ($1, $2, $3, 'v1', $4, $5)",
+    )
+    .bind(version)
+    .bind(template)
+    .bind(organization)
+    .bind(user)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await
+    .expect("seed template version");
+    sqlx::query(
+        "INSERT INTO template_version_parameters (template_version_id, name, display_name, description, schema) \
+         VALUES ($1, 'region', 'Region', 'Deployment region', $2::jsonb)",
+    )
+    .bind(version)
+    .bind(serde_json::json!({
+        "type": "string",
+        "description": "Deployment region",
+        "options": ["us", "eu"],
+        "x-libredev": {"sensitive": false}
+    }))
+    .execute(pool)
+    .await
+    .expect("seed parameter schema");
+    let build = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workspace_builds
+             (id, workspace_id, template_version_id, build_number, transition, initiator_id, job_id, created_at)
+         VALUES ($1, $2, $3, 1, 'start', $4, $5, $6)",
+    )
+    .bind(build)
+    .bind(workspace)
+    .bind(version)
+    .bind(user)
+    .bind(Uuid::now_v7())
+    .bind(report_time("2026-01-05T00:00:00Z"))
+    .execute(pool)
+    .await
+    .expect("seed parameter build");
+    sqlx::query(
+        "INSERT INTO workspace_build_parameters (workspace_build_id, name, value) \
+         VALUES ($1, 'region', 'us')",
+    )
+    .bind(build)
+    .execute(pool)
+    .await
+    .expect("seed parameter value");
+}
+
+/// Insert a live `workspaces` row owned by `owner` on `template`.
+async fn seed_workspace_row(
+    pool: &PgPool,
+    id: Uuid,
+    organization: Uuid,
+    template: Uuid,
+    owner: Uuid,
+) {
+    sqlx::query(
+        "INSERT INTO workspaces (id, organization_id, owner_id, template_id, name) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(organization)
+    .bind(owner)
+    .bind(template)
+    .bind(format!("null-agg-workspace-{id}"))
+    .execute(pool)
+    .await
+    .expect("seed workspace");
+}
+
+/// Insert a closed `connection_logs` row. `user = None` records the 0054
+/// unknown-end-user state (NULL `user_id`, and no
+/// `connection_log_attributions` grant is ever written, so the row stays
+/// honestly unattributed).
+async fn seed_closed_connection(
+    pool: &PgPool,
+    organization: Uuid,
+    workspace: Uuid,
+    user: Option<Uuid>,
+    connect: &str,
+    disconnect: &str,
+) {
+    sqlx::query(
+        "INSERT INTO connection_logs
+             (organization_id, workspace_id, user_id, method, connect_time, disconnect_time)
+         VALUES ($1, $2, $3, 'ssh', $4, $5)",
+    )
+    .bind(organization)
+    .bind(workspace)
+    .bind(user)
+    .bind(report_time(connect))
+    .bind(report_time(disconnect))
+    .execute(pool)
+    .await
+    .expect("seed closed connection");
 }

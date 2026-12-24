@@ -41,7 +41,7 @@
           "provider_name": "registry.opentofu.org/libredev/libredev",
           "values": {
             "resource_id": "docker_container.dev",
-            "daily_cost": 0.25,
+            "daily_cost": 1.0,
             "items": [
               {
                 "key": "cpu",

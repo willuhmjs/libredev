@@ -160,7 +160,21 @@ fn health_interval(healthcheck: &AppHealthcheck) -> Duration {
 
 async fn probe(http: &reqwest::Client, healthcheck: &AppHealthcheck) -> Result<(), String> {
     let interval = health_interval(healthcheck);
-    match tokio::time::timeout(interval, http.get(&healthcheck.url).send()).await {
+    let mut request = http.get(&healthcheck.url);
+    for (name, value) in &healthcheck.headers {
+        // Typed header construction is the last injection guard: names or
+        // values the HTTP library rejects are skipped, and the log line
+        // names the header without ever quoting its value.
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            request = request.header(name, value);
+        } else {
+            tracing::debug!(header = %name, "skipping malformed healthcheck header");
+        }
+    }
+    match tokio::time::timeout(interval, request.send()).await {
         Ok(Ok(response)) if response.status().is_success() => Ok(()),
         Ok(Ok(response)) => Err(format!("healthcheck returned {}", response.status())),
         Ok(Err(error)) => Err(format!("healthcheck request failed: {error}")),

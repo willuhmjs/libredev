@@ -153,6 +153,271 @@ fn defaults_are_loopback_and_relay_v1_uses_websockets() {
 }
 
 #[test]
+fn oidc_group_sync_defaults_off_and_flags_wire_through() {
+    let sync = OidcConfig::default().group_sync;
+    assert!(!sync.enabled, "reconciliation is opt-in");
+    assert!(sync.group_mapping.is_none());
+    assert!(sync.role_mapping.is_none());
+    assert!(sync.organization_field.is_none());
+    assert!(sync.default_organization.is_none());
+    assert!(sync.auto_create_groups);
+    assert!(!sync.suspend_unassigned);
+
+    let config = ConfigLoader::new()
+        .env("LIBREDEV_OIDC_ISSUER", "https://idp.example.com")
+        .env("LIBREDEV_OIDC_CLIENT_ID", "libredev")
+        .env("LIBREDEV_OIDC_GROUP_SYNC", "true")
+        .env(
+            "LIBREDEV_OIDC_GROUP_SYNC_GROUP_MAPPING",
+            "devs=eng:developers",
+        )
+        .env(
+            "LIBREDEV_OIDC_GROUP_SYNC_ROLE_MAPPING",
+            "devs=eng:member+auditor",
+        )
+        .env("LIBREDEV_OIDC_ORGANIZATION_FIELD", "orgs")
+        .env(
+            "LIBREDEV_OIDC_ORGANIZATION_MAPPING",
+            "Engineering=eng, Operations=ops",
+        )
+        .env("LIBREDEV_OIDC_DEFAULT_ORGANIZATION", "eng")
+        .env("LIBREDEV_OIDC_GROUP_SYNC_AUTO_CREATE_GROUPS", "false")
+        .env("LIBREDEV_OIDC_GROUP_SYNC_SUSPEND_UNASSIGNED", "true")
+        .load()
+        .expect("flags resolve");
+    let sync = &config.oidc.expect("oidc section").group_sync;
+    assert!(sync.enabled);
+    assert_eq!(sync.group_mapping.as_deref(), Some("devs=eng:developers"));
+    assert_eq!(
+        sync.role_mapping.as_deref(),
+        Some("devs=eng:member+auditor")
+    );
+    assert_eq!(sync.organization_field.as_deref(), Some("orgs"));
+    assert_eq!(
+        sync.organization_mapping.as_deref(),
+        Some("Engineering=eng, Operations=ops")
+    );
+    assert_eq!(sync.default_organization.as_deref(), Some("eng"));
+    assert!(!sync.auto_create_groups);
+    assert!(sync.suspend_unassigned);
+}
+
+#[test]
+fn retention_defaults_zero_and_custom_durations() {
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.retention.audit_logs, Duration::from_hours(90 * 24));
+    assert_eq!(defaults.retention.connection_logs, Duration::ZERO);
+    assert!(defaults.retention.enabled());
+
+    let custom = ConfigLoader::new()
+        .env("LIBREDEV_AUDIT_LOGS_RETENTION", "30d")
+        .env("LIBREDEV_CONNECTION_LOGS_RETENTION", "45d")
+        .load()
+        .expect("custom retention durations");
+    assert_eq!(custom.retention.audit_logs, Duration::from_hours(30 * 24));
+    assert_eq!(
+        custom.retention.connection_logs,
+        Duration::from_hours(45 * 24)
+    );
+
+    let flags = ConfigLoader::new()
+        .flag("audit-logs-retention", "15d")
+        .flag("connection-logs-retention", "0")
+        .load()
+        .expect("retention flags");
+    assert_eq!(flags.retention.audit_logs, Duration::from_hours(15 * 24));
+    assert_eq!(flags.retention.connection_logs, Duration::ZERO);
+
+    let zero = ConfigLoader::new()
+        .env("LIBREDEV_AUDIT_LOGS_RETENTION", "0")
+        .env("LIBREDEV_CONNECTION_LOGS_RETENTION", "0")
+        .load()
+        .expect("zero disables both retention windows");
+    assert_eq!(zero.retention.audit_logs, Duration::ZERO);
+    assert_eq!(zero.retention.connection_logs, Duration::ZERO);
+    assert!(!zero.retention.enabled());
+
+    let from_toml = ServerConfig::from_toml_str(
+        "[retention]\naudit_logs = 0\nconnection_logs = 5184000\n",
+        None,
+    )
+    .expect("retention TOML");
+    assert_eq!(from_toml.retention.audit_logs, Duration::ZERO);
+    assert_eq!(
+        from_toml.retention.connection_logs,
+        Duration::from_hours(60 * 24)
+    );
+    assert!(from_toml.retention.enabled());
+}
+
+#[test]
+fn expired_api_key_grace_defaults_off_and_parses_all_layers() {
+    // Zero (the default) disables the purge sweep, and log retention never
+    // implies credential deletion in either direction.
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.retention.expired_api_keys_grace, Duration::ZERO);
+    assert!(!defaults.retention.expired_api_keys_enabled());
+    let logs_only = RetentionConfig {
+        audit_logs: Duration::from_hours(90 * 24),
+        ..RetentionConfig::default()
+    };
+    assert!(logs_only.enabled());
+    assert!(!logs_only.expired_api_keys_enabled());
+
+    let custom = ConfigLoader::new()
+        .env("LIBREDEV_EXPIRED_API_KEYS_GRACE", "14d")
+        .load()
+        .expect("expired-key grace env");
+    assert_eq!(
+        custom.retention.expired_api_keys_grace,
+        Duration::from_hours(14 * 24)
+    );
+    assert!(custom.retention.expired_api_keys_enabled());
+
+    let flags = ConfigLoader::new()
+        .flag("expired-api-keys-grace", "7d")
+        .load()
+        .expect("expired-key grace flag");
+    assert_eq!(
+        flags.retention.expired_api_keys_grace,
+        Duration::from_hours(7 * 24)
+    );
+
+    let from_toml = ServerConfig::from_toml_str(
+        "[retention]\naudit_logs = 0\nexpired_api_keys_grace = 86400\n",
+        None,
+    )
+    .expect("expired-key grace TOML");
+    assert_eq!(
+        from_toml.retention.expired_api_keys_grace,
+        Duration::from_secs(24 * 60 * 60)
+    );
+    assert!(from_toml.retention.expired_api_keys_enabled());
+
+    // Zero re-disables even when the log windows stay enabled.
+    let off = ConfigLoader::new()
+        .env("LIBREDEV_AUDIT_LOGS_RETENTION", "30d")
+        .env("LIBREDEV_EXPIRED_API_KEYS_GRACE", "0")
+        .load()
+        .expect("zero grace keeps log retention");
+    assert!(off.retention.enabled());
+    assert!(!off.retention.expired_api_keys_enabled());
+}
+
+#[test]
+fn activity_dormancy_defaults_off_and_parses_all_layers() {
+    // The sweeper is off by default; the cadence default is only meaningful
+    // once an operator sets a non-zero threshold.
+    let defaults = ServerConfig::default();
+    assert_eq!(defaults.activity.inactive_after, Duration::ZERO);
+    assert_eq!(
+        defaults.activity.sweep_interval,
+        Duration::from_hours(6 * 60)
+    );
+    assert!(!defaults.activity.enabled());
+
+    let custom = ConfigLoader::new()
+        .env("LIBREDEV_USER_INACTIVITY_THRESHOLD", "180d")
+        .env("LIBREDEV_USER_INACTIVITY_SWEEP_INTERVAL", "12h")
+        .load()
+        .expect("activity env");
+    assert_eq!(
+        custom.activity.inactive_after,
+        Duration::from_hours(180 * 24)
+    );
+    assert_eq!(custom.activity.sweep_interval, Duration::from_hours(12));
+    assert!(custom.activity.enabled());
+
+    let flags = ConfigLoader::new()
+        .flag("user-inactivity-threshold", "90d")
+        .flag("user-inactivity-sweep-interval", "1h")
+        .load()
+        .expect("activity flags");
+    assert_eq!(
+        flags.activity.inactive_after,
+        Duration::from_hours(90 * 24)
+    );
+    assert_eq!(flags.activity.sweep_interval, Duration::from_secs(3600));
+
+    let from_toml = ServerConfig::from_toml_str(
+        "[activity]\ninactive_after = 7776000\nsweep_interval = 3600\n",
+        None,
+    )
+    .expect("activity TOML");
+    assert_eq!(
+        from_toml.activity.inactive_after,
+        Duration::from_hours(90 * 24)
+    );
+    assert_eq!(from_toml.activity.sweep_interval, Duration::from_secs(3600));
+    assert!(from_toml.activity.enabled());
+
+    let off = ConfigLoader::new()
+        .env("LIBREDEV_USER_INACTIVITY_THRESHOLD", "0")
+        .load()
+        .expect("zero threshold disables the sweeper");
+    assert!(!off.activity.enabled());
+}
+
+#[test]
+fn identity_lifecycle_sweeps_enforce_their_safety_floors() {
+    fn validated(envs: &[(&str, &str)]) -> Result<ServerConfig, String> {
+        let mut loader = ConfigLoader::new().env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev");
+        for (key, value) in envs {
+            loader = loader.env(key, value);
+        }
+        loader.load_validated().map_err(|error| match error {
+            ConfigError::Validation { problems } => problems.join("\n"),
+            other => other.to_string(),
+        })
+    }
+
+    // Defaults are the disabled state and always validate.
+    validated(&[]).expect("defaults validate");
+
+    // Dormancy threshold: sub-day values are refused so daily users cannot
+    // be swept on a typo; exactly the floor and above are accepted.
+    let error = validated(&[("LIBREDEV_USER_INACTIVITY_THRESHOLD", "23h")])
+        .expect_err("sub-day threshold must be refused");
+    assert!(error.contains("activity.inactive_after"), "{error}");
+    validated(&[("LIBREDEV_USER_INACTIVITY_THRESHOLD", "24h")])
+        .expect("exactly the floor validates");
+    validated(&[("LIBREDEV_USER_INACTIVITY_THRESHOLD", "90d")])
+        .expect("typical threshold validates");
+
+    // Cadence floor only applies while the sweeper is enabled.
+    let error = validated(&[
+        ("LIBREDEV_USER_INACTIVITY_THRESHOLD", "90d"),
+        ("LIBREDEV_USER_INACTIVITY_SWEEP_INTERVAL", "10s"),
+    ])
+    .expect_err("sub-minute cadence must be refused while enabled");
+    assert!(error.contains("activity.sweep_interval"), "{error}");
+    validated(&[
+        ("LIBREDEV_USER_INACTIVITY_THRESHOLD", "90d"),
+        ("LIBREDEV_USER_INACTIVITY_SWEEP_INTERVAL", "60s"),
+    ])
+    .expect("exactly the cadence floor validates");
+    validated(&[("LIBREDEV_USER_INACTIVITY_SWEEP_INTERVAL", "10s")])
+        .expect("fast cadence is inert while the sweeper is disabled");
+
+    // Expired-key grace: below the one-hour floor the helpful
+    // expired-credential window would not survive, so it is refused; zero
+    // stays legal (disabled) even with log retention on.
+    let error = validated(&[("LIBREDEV_EXPIRED_API_KEYS_GRACE", "59m")])
+        .expect_err("sub-hour grace must be refused");
+    assert!(
+        error.contains("retention.expired_api_keys_grace"),
+        "{error}"
+    );
+    validated(&[("LIBREDEV_EXPIRED_API_KEYS_GRACE", "3600")])
+        .expect("exactly the grace floor validates");
+    validated(&[
+        ("LIBREDEV_AUDIT_LOGS_RETENTION", "30d"),
+        ("LIBREDEV_EXPIRED_API_KEYS_GRACE", "0"),
+    ])
+    .expect("zero grace validates beside log retention");
+}
+
+#[test]
 fn precedence_and_provenance_cover_all_four_layers() {
     let file = TempFile::new(
         "precedence",
@@ -1427,6 +1692,110 @@ fn oidc_flow_cookie_key_precedence_and_masking() {
 }
 
 #[test]
+fn github_signin_defaults_absent_and_flags_wire_through() {
+    // The section is opt-in: an unconfigured deployment has none.
+    let config = ConfigLoader::new().load().expect("defaults resolve");
+    assert!(
+        config.github_signin.is_none(),
+        "github_signin must stay absent until configured"
+    );
+
+    let config = ConfigLoader::new()
+        .env("LIBREDEV_GITHUB_SIGNIN_CLIENT_ID", "gh-client")
+        .env("LIBREDEV_GITHUB_SIGNIN_CLIENT_SECRET", "gh-secret")
+        .env(
+            "LIBREDEV_GITHUB_SIGNIN_ENTERPRISE_BASE_URL",
+            "https://ghe.example.com",
+        )
+        .env(
+            "LIBREDEV_GITHUB_SIGNIN_REDIRECT_URL",
+            "https://libredev.test/api/v1/auth/github/callback",
+        )
+        .env("LIBREDEV_GITHUB_SIGNIN_ALLOW_SIGNUPS", "false")
+        .env("LIBREDEV_GITHUB_SIGNIN_ALLOW_EVERYONE", "true")
+        .env(
+            "LIBREDEV_GITHUB_SIGNIN_ALLOWED_ORGANIZATIONS",
+            "acme, other",
+        )
+        .env("LIBREDEV_GITHUB_SIGNIN_ALLOWED_TEAMS", "acme/devs")
+        .env("LIBREDEV_GITHUB_SIGNIN_DEVICE_AUTHORIZATION", "true")
+        .load()
+        .expect("github_signin flags resolve");
+    let github = config
+        .github_signin
+        .as_ref()
+        .expect("github_signin section");
+    assert_eq!(github.client_id, "gh-client");
+    assert_eq!(github.client_secret.reveal(), "gh-secret");
+    assert_eq!(
+        github.enterprise_base_url.as_deref(),
+        Some("https://ghe.example.com")
+    );
+    assert_eq!(
+        github.redirect_url.as_deref(),
+        Some("https://libredev.test/api/v1/auth/github/callback")
+    );
+    assert!(!github.allow_signups, "default-true knob must accept false");
+    assert!(github.allow_everyone);
+    assert_eq!(github.allowed_organizations, ["acme", "other"]);
+    assert_eq!(github.allowed_teams, ["acme/devs"]);
+    assert!(github.device_authorization);
+    assert!(github.flow_cookie_key.is_none());
+}
+
+#[test]
+fn github_signin_secret_files_load_and_secrets_stay_masked() {
+    const SECRET: &str = "flag-github-client-secret";
+    let file_secret = secret_file("github-signin-secret-file", "file-gh-secret\n", 0o600);
+
+    // Flag secret wins over the `_FILE` env form; the flow key has its own
+    // file flag.
+    let resolved = ConfigLoader::new()
+        .flag("github-signin-client-id", "gh-client")
+        .flag("github-signin-client-secret", SECRET)
+        .env(
+            "LIBREDEV_GITHUB_SIGNIN_CLIENT_SECRET_FILE",
+            file_secret.display().to_string(),
+        )
+        .flag(
+            "github-signin-flow-cookie-key-file",
+            file_secret.display().to_string(),
+        )
+        .resolve()
+        .expect("github_signin resolve");
+    let github = resolved
+        .config
+        .github_signin
+        .as_ref()
+        .expect("github_signin section");
+    assert_eq!(github.client_secret.reveal(), SECRET);
+    assert_eq!(
+        source(&resolved, "github-signin-client-secret").source,
+        ValueSource::Flag
+    );
+    assert_eq!(
+        github
+            .flow_cookie_key
+            .as_ref()
+            .expect("flow cookie key")
+            .reveal(),
+        "file-gh-secret",
+        "the `_FILE` form reads trimmed file contents"
+    );
+
+    // No surface renders the secret material.
+    let toml = resolved.config.to_toml_string().expect("render toml");
+    assert!(toml.contains("client_secret = \"***\""), "{toml}");
+    assert!(toml.contains("flow_cookie_key = \"***\""), "{toml}");
+    let debug = format!("{:?}", resolved.config);
+    for surface in [&debug, &toml, &resolved.debug_options()] {
+        for secret in [SECRET, "file-gh-secret"] {
+            assert!(!surface.contains(secret), "secret leaked into a surface");
+        }
+    }
+}
+
+#[test]
 fn oidc_use_userinfo_parses_and_rejects_unknown_modes() {
     let config = ConfigLoader::new()
         .env("LIBREDEV_OIDC_USE_USERINFO", "always")
@@ -1938,4 +2307,702 @@ fn devcontainers_validation_names_the_knobs() {
             .any(|problem| problem.contains("devcontainers_child_memory_max_mb")),
         "{problems:?}"
     );
+}
+
+#[test]
+fn audit_webhook_knobs_layer_across_file_env_and_flags() {
+    let file = TempFile::new(
+        "audit_webhook_layers",
+        r#"
+[audit]
+disable_stdout = true
+
+[audit.webhook]
+endpoint = "https://file.example/hook"
+signing_key = "file-signing-key"
+batch_size = 7
+max_attempts = 4
+initial_backoff = 250
+allow_private_networks = true
+"#,
+    );
+    let resolved = ConfigLoader::new()
+        .config_path(file.path())
+        .env(
+            "LIBREDEV_AUDIT_WEBHOOK_ENDPOINT",
+            "https://env.example/hook",
+        )
+        .flag("audit-webhook-max-attempts", "6")
+        .resolve()
+        .expect("audit webhook layering resolves");
+    let webhook = resolved
+        .config
+        .audit
+        .webhook
+        .as_ref()
+        .expect("webhook configured");
+    assert!(resolved.config.audit.disable_stdout);
+    assert_eq!(webhook.endpoint.reveal(), "https://env.example/hook");
+    assert_eq!(webhook.signing_key.reveal(), "file-signing-key");
+    assert_eq!(webhook.batch_size, 7);
+    assert_eq!(webhook.max_attempts, 6);
+    assert_eq!(
+        webhook.initial_backoff,
+        std::time::Duration::from_millis(250)
+    );
+    assert!(webhook.allow_private_networks);
+    assert_eq!(
+        source(&resolved, "audit-disable-stdout").source,
+        ValueSource::File
+    );
+    assert_eq!(
+        source(&resolved, "audit-webhook-endpoint").source,
+        ValueSource::Env
+    );
+    assert_eq!(
+        source(&resolved, "audit-webhook-signing-key").source,
+        ValueSource::File
+    );
+    assert_eq!(
+        source(&resolved, "audit-webhook-max-attempts").source,
+        ValueSource::Flag
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_webhook_secret_files_load_and_direct_env_wins() {
+    let key_file = secret_file("audit-signing-key", "file-read-key\n", 0o600);
+    let endpoint_file = secret_file("audit-endpoint", "https://file-read.example/hook\n", 0o600);
+    let config = ConfigLoader::new()
+        .env(
+            "LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY_FILE",
+            key_file.to_str().expect("utf-8 path"),
+        )
+        .env(
+            "LIBREDEV_AUDIT_WEBHOOK_ENDPOINT_FILE",
+            endpoint_file.to_str().expect("utf-8 path"),
+        )
+        .load()
+        .expect("audit webhook secret files load");
+    let webhook = config.audit.webhook.as_ref().expect("webhook configured");
+    assert_eq!(webhook.signing_key.reveal(), "file-read-key");
+    assert_eq!(webhook.endpoint.reveal(), "https://file-read.example/hook");
+
+    // A direct environment value outranks the file, per the secret-file contract.
+    let preferred = ConfigLoader::new()
+        .env(
+            "LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY_FILE",
+            key_file.to_str().expect("utf-8 path"),
+        )
+        .env("LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY", "direct-wins")
+        .load()
+        .expect("direct value wins");
+    assert_eq!(
+        preferred
+            .audit
+            .webhook
+            .as_ref()
+            .expect("webhook configured")
+            .signing_key
+            .reveal(),
+        "direct-wins"
+    );
+
+    // World-readable secret files are rejected, and the rejection never
+    // echoes the secret content.
+    let loose = secret_file("audit-signing-key-loose", "loose-secret-value", 0o644);
+    let error = ConfigLoader::new()
+        .env(
+            "LIBREDEV_AUDIT_WEBHOOK_SIGNING_KEY_FILE",
+            loose.to_str().expect("utf-8 path"),
+        )
+        .load()
+        .expect_err("loose permissions must fail");
+    assert!(
+        !error.to_string().contains("loose-secret-value"),
+        "secret file error echoes file content: {error}"
+    );
+}
+
+#[test]
+fn audit_webhook_validation_covers_url_key_and_retry_fields() {
+    fn base() -> ServerConfig {
+        ConfigLoader::new()
+            .env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev")
+            .load()
+            .expect("base config")
+    }
+    fn webhook() -> AuditWebhookConfig {
+        AuditWebhookConfig {
+            endpoint: SecretString::new("https://audit.example/hook"),
+            signing_key: SecretString::new("signing-key"),
+            ..AuditWebhookConfig::default()
+        }
+    }
+
+    // An unconfigured deployment still validates (audit export stays optional).
+    base().validate().expect("defaults validate");
+    let mut complete = base();
+    complete.audit.webhook = Some(webhook());
+    complete.validate().expect("complete webhook validates");
+
+    let cases: &[(&str, fn(&mut AuditWebhookConfig), &str)] = &[
+        (
+            "non-http scheme",
+            |w| w.endpoint = SecretString::new("ftp://audit.example/hook"),
+            "audit.webhook.endpoint must be a valid HTTP(S) URL",
+        ),
+        (
+            "userinfo credentials",
+            |w| w.endpoint = SecretString::new("https://user:pass@audit.example/hook"),
+            "audit.webhook.endpoint must not contain userinfo credentials",
+        ),
+        (
+            "missing signing key",
+            |w| w.signing_key = SecretString::new("  "),
+            "audit.webhook.signing_key is required when [audit.webhook] is set",
+        ),
+        (
+            "zero batch size",
+            |w| w.batch_size = 0,
+            "audit.webhook.batch_size must be greater than 0",
+        ),
+        (
+            "zero attempts",
+            |w| w.max_attempts = 0,
+            "audit.webhook.max_attempts must be greater than 0",
+        ),
+    ];
+    for (name, break_it, expected) in cases {
+        let mut config = base();
+        let mut broken = webhook();
+        break_it(&mut broken);
+        config.audit.webhook = Some(broken);
+        let ConfigError::Validation { problems } = config.validate().unwrap_err() else {
+            panic!("expected validation failure for {name}");
+        };
+        assert_eq!(problems, vec![expected.to_owned()], "{name}");
+    }
+}
+
+#[test]
+fn audit_webhook_renders_canonical_toml_with_masked_secrets() {
+    let mut config = ServerConfig::default();
+    config.audit = AuditConfig {
+        disable_stdout: true,
+        webhook: Some(AuditWebhookConfig {
+            endpoint: SecretString::new("https://audit.example/hook"),
+            signing_key: SecretString::new("render-me-not"),
+            batch_size: 20,
+            max_attempts: 5,
+            initial_backoff: std::time::Duration::from_millis(250),
+            allow_private_networks: true,
+        }),
+    };
+    let rendered = config.to_toml_string().expect("render");
+    assert!(rendered.contains("[audit]"), "{rendered}");
+    assert!(rendered.contains("disable_stdout = true"), "{rendered}");
+    assert!(rendered.contains("[audit.webhook]"), "{rendered}");
+    assert!(rendered.contains("batch_size = 20"), "{rendered}");
+    assert!(rendered.contains("max_attempts = 5"), "{rendered}");
+    assert!(rendered.contains("initial_backoff = 250"), "{rendered}");
+    assert!(
+        rendered.contains("allow_private_networks = true"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("render-me-not"),
+        "render leaked key:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("audit.example"),
+        "render leaked endpoint:\n{rendered}"
+    );
+
+    // The rendered file passes the schema gate and reparses (secrets arrive
+    // masked, exactly like every other secret knob).
+    let reparsed = ServerConfig::from_toml_str(&rendered, None).expect("reparses");
+    assert!(reparsed.audit.disable_stdout);
+    let webhook = reparsed
+        .audit
+        .webhook
+        .as_ref()
+        .expect("webhook survives render");
+    assert_eq!(webhook.batch_size, 20);
+    assert_eq!(webhook.max_attempts, 5);
+    assert_eq!(
+        webhook.initial_backoff,
+        std::time::Duration::from_millis(250)
+    );
+
+    // Unknown knobs inside the section are rejected, like everywhere else.
+    let bogus = TempFile::new("audit_webhook_bogus", "[audit.webhook]\nbogus = 1\n");
+    assert!(
+        ConfigLoader::new()
+            .config_path(bogus.path())
+            .load()
+            .is_err(),
+        "unknown audit.webhook key must be rejected"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Deployment policy switches (config root): `disable_password_auth` and
+// `disable_user_secret_file_path`. These cover defaults, every config layer,
+// independent enablement, validation posture, and bootstrap independence.
+// The enforcement lanes (password refusal, delivery suppression) read these
+// flags but are owned elsewhere; only the config root is exercised here.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deployment_policy_switches_default_off() {
+    // Both switches are off by default: password sign-in and file-path
+    // secret delivery are permitted unless an operator opts out.
+    let defaults = ServerConfig::default();
+    assert!(
+        !defaults.disable_password_auth,
+        "password auth is enabled by default"
+    );
+    assert!(
+        !defaults.disable_user_secret_file_path,
+        "user-secret file-path delivery is allowed by default"
+    );
+
+    // A no-input load agrees with the built-in default.
+    let loaded = ConfigLoader::new().load().expect("defaults resolve");
+    assert!(!loaded.disable_password_auth);
+    assert!(!loaded.disable_user_secret_file_path);
+}
+
+#[test]
+fn disable_password_auth_parses_every_layer() {
+    // Environment layer.
+    let from_env = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_PASSWORD_AUTH", "true")
+        .load()
+        .expect("password-disable env");
+    assert!(from_env.disable_password_auth);
+
+    // Flag layer.
+    let from_flag = ConfigLoader::new()
+        .flag("disable-password-auth", "true")
+        .load()
+        .expect("password-disable flag");
+    assert!(from_flag.disable_password_auth);
+
+    // TOML layer (top-level key).
+    let from_toml = ServerConfig::from_toml_str("disable_password_auth = true\n", None)
+        .expect("password-disable TOML");
+    assert!(from_toml.disable_password_auth);
+
+    // An explicit `false` at the env layer re-enables from a `true` TOML base.
+    let reenabled = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_PASSWORD_AUTH", "false")
+        .load()
+        .expect("explicit enable env");
+    assert!(!reenabled.disable_password_auth);
+}
+
+#[test]
+fn disable_user_secret_file_path_parses_every_layer() {
+    let from_env = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "true")
+        .load()
+        .expect("file-path-disable env");
+    assert!(from_env.disable_user_secret_file_path);
+
+    let from_flag = ConfigLoader::new()
+        .flag("disable-user-secret-file-path", "true")
+        .load()
+        .expect("file-path-disable flag");
+    assert!(from_flag.disable_user_secret_file_path);
+
+    let from_toml = ServerConfig::from_toml_str("disable_user_secret_file_path = true\n", None)
+        .expect("file-path-disable TOML");
+    assert!(from_toml.disable_user_secret_file_path);
+
+    // An explicit `false` at the env layer re-enables file-path delivery.
+    let reenabled = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "false")
+        .load()
+        .expect("explicit file-path enable env");
+    assert!(!reenabled.disable_user_secret_file_path);
+}
+
+#[test]
+fn deployment_policy_switches_are_independent() {
+    // Enabling one switch never implies the other, at any layer.
+    let only_password = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_PASSWORD_AUTH", "true")
+        .load()
+        .expect("password-only env");
+    assert!(only_password.disable_password_auth);
+    assert!(
+        !only_password.disable_user_secret_file_path,
+        "disabling password auth must not disable file-path delivery"
+    );
+
+    let only_file_path = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "true")
+        .load()
+        .expect("file-path-only env");
+    assert!(only_file_path.disable_user_secret_file_path);
+    assert!(
+        !only_file_path.disable_password_auth,
+        "disabling file-path delivery must not disable password auth"
+    );
+
+    // Both together enable both, independently.
+    let both = ConfigLoader::new()
+        .flag("disable-password-auth", "true")
+        .flag("disable-user-secret-file-path", "true")
+        .load()
+        .expect("both flags");
+    assert!(both.disable_password_auth && both.disable_user_secret_file_path);
+}
+
+#[test]
+fn deployment_policy_switch_provenance_tracks_layers_independently() {
+    let file = TempFile::new(
+        "deployment-policy-switches",
+        "disable_password_auth = true\ndisable_user_secret_file_path = true\n",
+    );
+
+    // TOML layer sets both to true; provenance names the file for each.
+    let file_only = ConfigLoader::new()
+        .config_path(file.path())
+        .resolve()
+        .expect("file resolve");
+    assert!(file_only.config.disable_password_auth);
+    assert!(file_only.config.disable_user_secret_file_path);
+    assert_eq!(source(&file_only, "disable-password-auth").source, ValueSource::File);
+    assert_eq!(
+        source(&file_only, "disable-user-secret-file-path").source,
+        ValueSource::File
+    );
+
+    // An env `false` beats the file `true` for one switch, proving the two
+    // options win per-option and their provenance stays independent.
+    let mixed = ConfigLoader::new()
+        .config_path(file.path())
+        .env("LIBREDEV_DISABLE_PASSWORD_AUTH", "false")
+        .resolve()
+        .expect("mixed resolve");
+    assert!(
+        !mixed.config.disable_password_auth,
+        "env false must override the file true"
+    );
+    assert!(
+        mixed.config.disable_user_secret_file_path,
+        "the untouched switch keeps the file value"
+    );
+    assert_eq!(source(&mixed, "disable-password-auth").source, ValueSource::Env);
+    assert_eq!(
+        source(&mixed, "disable-user-secret-file-path").source,
+        ValueSource::File
+    );
+
+    // A flag beats env for a single switch without disturbing the other's
+    // file provenance.
+    let flag_over_env = ConfigLoader::new()
+        .config_path(file.path())
+        .env("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "false")
+        .flag("disable-user-secret-file-path", "true")
+        .resolve()
+        .expect("flag-over-env resolve");
+    assert!(flag_over_env.config.disable_user_secret_file_path);
+    assert_eq!(
+        source(&flag_over_env, "disable-user-secret-file-path").source,
+        ValueSource::Flag
+    );
+}
+
+#[test]
+fn deployment_policy_switches_survive_toml_roundtrip() {
+    let config = ConfigLoader::new()
+        .env("LIBREDEV_DISABLE_PASSWORD_AUTH", "true")
+        .env("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "true")
+        .load()
+        .expect("both enabled resolve");
+    let round = ServerConfig::from_toml_str(&config.to_toml_string().expect("render"), None)
+        .expect("roundtrip");
+    assert!(round.disable_password_auth);
+    assert!(round.disable_user_secret_file_path);
+
+    // The default renders both keys as false and reparses to defaults.
+    let off = ServerConfig::default().to_toml_string().expect("render defaults");
+    let reloaded = ServerConfig::from_toml_str(&off, None).expect("reload defaults");
+    assert!(!reloaded.disable_password_auth);
+    assert!(!reloaded.disable_user_secret_file_path);
+}
+
+#[test]
+fn deployment_policy_switches_reject_non_boolean_values() {
+    for (key, value) in [
+        ("LIBREDEV_DISABLE_PASSWORD_AUTH", "yes"),
+        ("LIBREDEV_DISABLE_USER_SECRET_FILE_PATH", "enabled"),
+    ] {
+        let error = ConfigLoader::new()
+            .env(key, value)
+            .load()
+            .unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidValue { key: bad, .. } if bad == key),
+            "value {value:?} for {key} must be rejected: {error}"
+        );
+    }
+}
+
+#[test]
+fn deployment_policy_switches_never_break_validation_in_any_combination() {
+    // The switches carry no cross-field rules and never entangle the
+    // bootstrap policy, so every combination validates on its own merits.
+    for (password, file_path) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let config = ConfigLoader::new()
+            .env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev")
+            .env("LIBREDEV_DISABLE_PASSWORD_AUTH", if password { "true" } else { "false" })
+            .env(
+                "LIBREDEV_DISABLE_USER_SECRET_FILE_PATH",
+                if file_path { "true" } else { "false" },
+            )
+            .load_validated()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "combination password={password} file_path={file_path} must validate: \
+                     {error}"
+                )
+            });
+        // Bootstrap independence: the switches never touch the first-run
+        // password switch, which defaults to enabled.
+        assert_eq!(config.disable_password_auth, password);
+        assert_eq!(config.disable_user_secret_file_path, file_path);
+        assert!(
+            config.initial_setup.password_enabled,
+            "the deployment switches must not alter first-run bootstrap policy"
+        );
+    }
+}
+
+#[test]
+fn disable_password_auth_is_distinct_from_initial_setup_password() {
+    // The runtime kill switch and the first-run bootstrap switch are separate
+    // options with independent bindings: each flag moves only its own field.
+    let runtime_only = ConfigLoader::new()
+        .flag("disable-password-auth", "true")
+        .load()
+        .expect("runtime kill switch");
+    assert!(runtime_only.disable_password_auth);
+    assert!(
+        runtime_only.initial_setup.password_enabled,
+        "the runtime kill switch must leave initial_setup.password_enabled untouched"
+    );
+
+    let bootstrap_only = ConfigLoader::new()
+        .flag("initial-setup-password-enabled", "false")
+        .load()
+        .expect("bootstrap switch off");
+    assert!(
+        !bootstrap_only.initial_setup.password_enabled,
+        "the bootstrap switch turns first-run password setup off"
+    );
+    assert!(
+        !bootstrap_only.disable_password_auth,
+        "turning first-run password setup off must not imply the runtime kill switch"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Provisioner job-timeout reaper knobs (`[provisioner] hung_after`,
+// `pending_after`, `batch_limit`). Config root for the timeout detector
+// (reports/provisioner-job-timeout-reaper.md): defaults 30 min / 10 min /
+// 64, zero disables an arm, validation refuses typos. The boot mapping onto
+// `JobTimeouts` is pinned separately in the server's boot tests.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn provisioner_job_timeout_knobs_default_to_the_detector_defaults() {
+    // An unconfigured deployment must carry the detector's built-in
+    // conservative defaults, not zeros: unconfigured != disabled.
+    let defaults = ProvisionerConfig::default();
+    assert_eq!(defaults.hung_after, Duration::from_secs(30 * 60));
+    assert_eq!(defaults.pending_after, Duration::from_secs(10 * 60));
+    assert_eq!(defaults.batch_limit, 64);
+
+    let loaded = ServerConfig::default();
+    assert_eq!(loaded.provisioner, defaults);
+}
+
+#[test]
+fn provisioner_job_timeouts_parse_every_layer() {
+    // Environment layer (duration suffixes and raw seconds).
+    let from_env = ConfigLoader::new()
+        .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "45m")
+        .env("LIBREDEV_PROVISIONER_PENDING_AFTER", "300")
+        .env("LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT", "128")
+        .load()
+        .expect("timeout knobs env");
+    assert_eq!(from_env.provisioner.hung_after, Duration::from_secs(45 * 60));
+    assert_eq!(from_env.provisioner.pending_after, Duration::from_secs(300));
+    assert_eq!(from_env.provisioner.batch_limit, 128);
+
+    // Flag layer.
+    let from_flag = ConfigLoader::new()
+        .flag("provisioner-hung-after", "2h")
+        .flag("provisioner-pending-after", "90s")
+        .flag("provisioner-timeout-batch-limit", "1")
+        .load()
+        .expect("timeout knobs flag");
+    assert_eq!(from_flag.provisioner.hung_after, Duration::from_secs(2 * 60 * 60));
+    assert_eq!(from_flag.provisioner.pending_after, Duration::from_secs(90));
+    assert_eq!(from_flag.provisioner.batch_limit, 1);
+
+    // TOML layer (whole seconds under [provisioner]).
+    let from_toml = ServerConfig::from_toml_str(
+        "[provisioner]\nhung_after = 2700\npending_after = 420\nbatch_limit = 8\n",
+        None,
+    )
+    .expect("timeout knobs TOML");
+    assert_eq!(from_toml.provisioner.hung_after, Duration::from_secs(45 * 60));
+    assert_eq!(from_toml.provisioner.pending_after, Duration::from_secs(7 * 60));
+    assert_eq!(from_toml.provisioner.batch_limit, 8);
+
+    // Layer precedence per option with provenance: the file sets custom
+    // values, env wins over the file, and untouched knobs keep the default.
+    let file = TempFile::new(
+        "provisioner-job-timeouts",
+        "[provisioner]\nhung_after = 60\npending_after = 30\nbatch_limit = 2\n",
+    );
+    let resolved = ConfigLoader::new()
+        .config_path(file.path())
+        .env("LIBREDEV_PROVISIONER_PENDING_AFTER", "120s")
+        .resolve()
+        .expect("mixed timeout knobs resolve");
+    assert_eq!(resolved.config.provisioner.hung_after, Duration::from_secs(60));
+    assert_eq!(resolved.config.provisioner.pending_after, Duration::from_secs(120));
+    assert_eq!(resolved.config.provisioner.batch_limit, 2);
+    assert_eq!(
+        source(&resolved, "provisioner-hung-after").source,
+        ValueSource::File
+    );
+    assert_eq!(
+        source(&resolved, "provisioner-pending-after").source,
+        ValueSource::Env
+    );
+    assert_eq!(
+        source(&resolved, "provisioner-timeout-batch-limit").source,
+        ValueSource::File
+    );
+
+    // Rendered TOML round-trips the whole section unchanged.
+    let rendered = resolved.config.to_toml_string().expect("render");
+    let reloaded = ServerConfig::from_toml_str(&rendered, None).expect("reload");
+    assert_eq!(reloaded.provisioner, resolved.config.provisioner);
+}
+
+#[test]
+fn provisioner_job_timeouts_zero_disables_arms() {
+    // Zero is a legal value at every layer and means "arm off" (the boot
+    // mapping hands it to the detector verbatim).
+    let zeroed = ConfigLoader::new()
+        .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "0")
+        .env("LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT", "0")
+        .load()
+        .expect("zero arms");
+    assert_eq!(zeroed.provisioner.hung_after, Duration::ZERO);
+    assert_eq!(zeroed.provisioner.batch_limit, 0);
+    // Untouched arms keep their defaults — disabling one never implies another.
+    assert_eq!(zeroed.provisioner.pending_after, Duration::from_secs(10 * 60));
+
+    let from_flag = ConfigLoader::new()
+        .flag("provisioner-pending-after", "0")
+        .load()
+        .expect("pending arm off");
+    assert_eq!(from_flag.provisioner.pending_after, Duration::ZERO);
+
+    let from_toml = ServerConfig::from_toml_str("[provisioner]\nhung_after = 0\n", None)
+        .expect("hung arm off TOML");
+    assert_eq!(from_toml.provisioner.hung_after, Duration::ZERO);
+
+    // Fully zeroed config still validates (the detector's own `enabled()`
+    // is what turns off; validation never refuses a documented disable).
+    let disabled = ConfigLoader::new()
+        .env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev")
+        .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "0")
+        .env("LIBREDEV_PROVISIONER_PENDING_AFTER", "0")
+        .env("LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT", "0")
+        .load_validated()
+        .expect("fully disabled detector validates");
+    assert_eq!(disabled.provisioner.hung_after, Duration::ZERO);
+    assert_eq!(disabled.provisioner.pending_after, Duration::ZERO);
+    assert_eq!(disabled.provisioner.batch_limit, 0);
+}
+
+#[test]
+fn provisioner_job_timeouts_validate_boundaries() {
+    // Smallest enabled values are boundary-legal.
+    let minimal = ConfigLoader::new()
+        .env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev")
+        .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "1")
+        .env("LIBREDEV_PROVISIONER_PENDING_AFTER", "1")
+        .env("LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT", "1")
+        .load_validated()
+        .expect("one-second arms and one-job batch validate");
+    assert_eq!(minimal.provisioner.hung_after, Duration::from_secs(1));
+    assert_eq!(minimal.provisioner.batch_limit, 1);
+
+    // A negative batch limit is a typo, not a disable: refused by
+    // validation (0 is the documented off switch).
+    let error = ConfigLoader::new()
+        .env("LIBREDEV_PG_CONNECTION_URL", "postgresql://db/libredev")
+        .env("LIBREDEV_PROVISIONER_TIMEOUT_BATCH_LIMIT", "-1")
+        .load_validated()
+        .unwrap_err();
+    let ConfigError::Validation { problems } = error else {
+        panic!("expected validation error, got {error:?}")
+    };
+    assert!(
+        problems.iter().any(|p| p.contains("provisioner.batch_limit")),
+        "{problems:?}"
+    );
+
+    // Durations cannot go negative at any layer: unsigned whole seconds are
+    // enforced at parse time, before validation.
+    assert!(matches!(
+        ConfigLoader::new()
+            .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "-5")
+            .load(),
+        Err(ConfigError::InvalidValue { key, .. }) if key == "LIBREDEV_PROVISIONER_HUNG_AFTER"
+    ));
+    assert!(matches!(
+        ConfigLoader::new()
+            .flag("provisioner-pending-after", "-1s")
+            .load(),
+        Err(ConfigError::InvalidValue { key, .. }) if key == "--provisioner-pending-after"
+    ));
+    let negative_toml =
+        TempFile::new("provisioner-negative-hung-after", "[provisioner]\nhung_after = -5\n");
+    assert!(
+        ConfigLoader::new()
+            .config_path(negative_toml.path())
+            .load()
+            .is_err(),
+        "a negative TOML duration must be rejected at the file layer"
+    );
+
+    // Non-duration / non-integer strings are rejected by name.
+    assert!(matches!(
+        ConfigLoader::new()
+            .env("LIBREDEV_PROVISIONER_HUNG_AFTER", "soon")
+            .load(),
+        Err(ConfigError::InvalidValue { key, .. }) if key == "LIBREDEV_PROVISIONER_HUNG_AFTER"
+    ));
+    assert!(matches!(
+        ConfigLoader::new()
+            .flag("provisioner-timeout-batch-limit", "many")
+            .load(),
+        Err(ConfigError::InvalidValue { key, .. }) if key == "--provisioner-timeout-batch-limit"
+    ));
 }

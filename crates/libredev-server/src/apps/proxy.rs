@@ -30,13 +30,20 @@
 //!    table and enforce the share level against the viewer
 //!    (`owner` → workspace owner; `organization` → org member;
 //!    `authenticated` → any identified viewer; `public` → anyone). No
-//!    share row → 404; level unsatisfied → sign-in hop or 403.
-//! 5. [`AppDialBackend::dial_upstream`] and pump.
+//!    share row → 404; level unsatisfied → sign-in hop or 403. This is only
+//!    the proxy precheck, not mesh authorization by itself.
+//! 5. Resolve an active authenticated subject, require workspace `connect`,
+//!    mint a scoped dial grant, then [`AppDialBackend::dial_upstream_for_user`]
+//!    and pump. Anonymous and share-only opens without `connect` deny.
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use libredev_mesh::dial::{DialError, MeshStream};
+use libredev_mesh::dial::{DialError, DialRejectCode, MeshStream};
+use libredev_mesh_proto::dial::DialScope;
+
+use crate::authn::store::{Role, UserRecord};
+use crate::terminal_auth::DialAuthorizer;
 
 pub use crate::apps::store::{AppRow, ResolvedApp};
 
@@ -184,6 +191,27 @@ pub trait AppDialBackend: Send + Sync + 'static {
     /// (unavailable versus refused versus timeout), which the proxy maps
     /// onto 502/504.
     async fn dial_upstream(&self, agent_id: Uuid, service: &str) -> Result<MeshStream, DialError>;
+
+    /// Dial for an authenticated user after minting and presenting a scoped
+    /// grant. `token_scope` is the bearer credential's resource allow-list
+    /// ceiling (see [`crate::authn::middleware::AuthContext::authorization_scope`]);
+    /// it caps the mint on top of the role decision, `None` when the
+    /// request's credential carries no allow-list. Backends without
+    /// scoped-grant support must refuse rather than falling back to an
+    /// unscoped dial.
+    async fn dial_upstream_for_user(
+        &self,
+        _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
+        _workspace_id: Uuid,
+        _agent_id: Uuid,
+        _service: &str,
+    ) -> Result<MeshStream, DialError> {
+        Err(DialError::refused(
+            DialRejectCode::NotPermitted,
+            "app dial backend does not support scoped user grants",
+        ))
+    }
 }
 
 /// The unwired default: every dial fails `unavailable` with a pointer to
@@ -202,30 +230,118 @@ impl AppDialBackend for UnavailableAppDialBackend {
             "no app dial backend is wired (see crates/libredev-server/src/apps/HANDOFFS.md)",
         ))
     }
+
+    async fn dial_upstream_for_user(
+        &self,
+        _user: &UserRecord,
+        _token_scope: Option<crate::authorization::model::Scope>,
+        _workspace_id: Uuid,
+        _agent_id: Uuid,
+        _service: &str,
+    ) -> Result<MeshStream, DialError> {
+        self.dial_upstream(_agent_id, _service).await
+    }
 }
 
-/// Production backend: dials `service` on `agent_id` through the mesh
-/// [`Dialer`], exactly how [`crate::terminal_mesh::MeshPtyDial`] wires the
-/// terminal transport. The service name (built by [`dial_service_name`])
-/// is presented unchanged; the agent side (spec 09 "Agent accept side")
-/// enforces it against the agent's registered apps and port shares.
+/// Production backend: every app, SSH, or future TCP-forward dial mints a
+/// scoped grant after workspace `connect` RBAC/ownership/admin and liveness
+/// checks. The agent independently verifies the same scope before loopback.
+///
+/// Mints are session-bound: the grant's nonce is the agent's live
+/// coordination session nonce (the same value the agents' coordinate
+/// WebSocket proved and the agent's verifier is bound to), so a grant
+/// intercepted before first acceptance cannot authenticate on any other
+/// session. With no live coordination session the dial fails closed - no
+/// unbound nonce is ever signed.
 #[derive(Clone)]
 pub struct MeshAppDialBackend {
     dialer: libredev_mesh::dial::Dialer,
+    authorizer: DialAuthorizer,
+    coordinator: libredev_mesh::Coordinator,
 }
 
 impl MeshAppDialBackend {
-    /// Wrap the deployment's dial side (from
-    /// [`crate::mesh::MeshDialSide::dialer`]).
+    /// Wrap the deployment's dial side and shared scoped-grant authorizer,
+    /// plus the coordinator the agents are attached to (the leader's, the
+    /// one [`libredev_mesh::Coordinator::node_session_nonce`] answers for).
     #[must_use]
-    pub fn new(dialer: libredev_mesh::dial::Dialer) -> Self {
-        Self { dialer }
+    pub fn new(
+        dialer: libredev_mesh::dial::Dialer,
+        authorizer: DialAuthorizer,
+        coordinator: libredev_mesh::Coordinator,
+    ) -> Self {
+        Self {
+            dialer,
+            authorizer,
+            coordinator,
+        }
+    }
+
+    /// Dial an exact request service under a possibly wider signed port range.
+    /// This is the future CLI TCP-forward entry point; it requires workspace
+    /// `connect` directly and never consults a public port-share row.
+    /// `token_scope` is the bearer credential's resource allow-list ceiling.
+    pub async fn dial_scoped_for_user(
+        &self,
+        user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
+        scope: DialScope,
+        request_service: &str,
+    ) -> Result<MeshStream, DialError> {
+        let requested = DialScope::for_service(scope.agent_id, scope.workspace_id, request_service)
+            .map_err(|error| DialError::refused(DialRejectCode::NotPermitted, error.to_string()))?;
+        scope
+            .check_allows(&requested)
+            .map_err(|error| DialError::refused(DialRejectCode::NotPermitted, error.to_string()))?;
+        let agent_id = scope.agent_id;
+        // Session-bind the mint: with no live coordination session there is
+        // no honest channel to present a grant on, and a random nonce would
+        // be refused by every session-bound agent anyway. Fail closed here,
+        // honestly unavailable rather than silently minted.
+        let nonce = self
+            .coordinator
+            .node_session_nonce(agent_id)
+            .map(|nonce| libredev_mesh::ws::encode_session_nonce(&nonce))
+            .ok_or_else(|| {
+                DialError::unavailable(
+                    "the requested agent is not connected (no live coordination session)",
+                )
+            })?;
+        let ticket = self
+            .authorizer
+            .authorize_and_mint_scoped(user.id, user.role == Role::Owner, scope, token_scope, nonce)
+            .await
+            .map_err(|error| DialError::refused(DialRejectCode::NotPermitted, error.to_string()))?;
+        self.dialer
+            .dial_with_grant(agent_id, request_service, user.id, ticket.jwt)
+            .await
     }
 }
 
 #[async_trait]
 impl AppDialBackend for MeshAppDialBackend {
-    async fn dial_upstream(&self, agent_id: Uuid, service: &str) -> Result<MeshStream, DialError> {
-        self.dialer.dial(agent_id, service).await
+    async fn dial_upstream(
+        &self,
+        _agent_id: Uuid,
+        _service: &str,
+    ) -> Result<MeshStream, DialError> {
+        Err(DialError::refused(
+            DialRejectCode::NotPermitted,
+            "app dials require an authenticated user and scoped grant",
+        ))
+    }
+
+    async fn dial_upstream_for_user(
+        &self,
+        user: &UserRecord,
+        token_scope: Option<crate::authorization::model::Scope>,
+        workspace_id: Uuid,
+        agent_id: Uuid,
+        service: &str,
+    ) -> Result<MeshStream, DialError> {
+        let scope = DialScope::for_service(agent_id, workspace_id, service)
+            .map_err(|error| DialError::refused(DialRejectCode::NotPermitted, error.to_string()))?;
+        self.dial_scoped_for_user(user, token_scope, scope, service)
+            .await
     }
 }

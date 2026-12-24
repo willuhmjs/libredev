@@ -19,6 +19,7 @@ use libredev_server::secrets::{
     UpdateVaultSecret, VAULT_METADATA_PROJECTION, VaultScope, WORKSPACE_METADATA_PROJECTION,
     WorkspaceSecretSource, clean_file_path, resolve_delivery,
 };
+use libredev_server::secrets::batch::SecretImportEntry;
 
 const KEY_V1: [u8; 32] = [0x11; 32];
 const KEY_V2: [u8; 32] = [0x22; 32];
@@ -98,9 +99,13 @@ fn create_input(organization: Uuid, user: Uuid, name: &str, value: &str) -> Crea
     CreateVaultSecret {
         organization_id: organization,
         name: name.to_owned(),
+        description: String::new(),
         scope: VaultScope::Owner,
         owner_id: Some(user),
         workspace_id: None,
+        env_name: name.to_owned(),
+        file_path: String::new(),
+        enabled: true,
         value: SecretText::new(value),
         expires_at: None,
     }
@@ -507,9 +512,13 @@ async fn build_delivery_carries_forward_filters_and_file_kill_switch() {
         CreateVaultSecret {
             organization_id: organization,
             name: "ORG_KEY".to_owned(),
+            description: String::new(),
             scope: VaultScope::Organization,
             owner_id: Some(user),
             workspace_id: None,
+            env_name: "ORG_KEY".to_owned(),
+            file_path: String::new(),
+            enabled: true,
             value: SecretText::new("org-p2"),
             expires_at: None,
         },
@@ -642,7 +651,7 @@ async fn build_delivery_carries_forward_filters_and_file_kill_switch() {
 
     // The agent-manifest projection matches the consumed contract.
     let specs = svc
-        .manifest_specs_for_agent(&actor, build)
+        .manifest_specs_for_build(&actor, build)
         .await
         .expect("manifest specs");
     assert!(specs.contains(&SecretSpec {
@@ -675,7 +684,7 @@ async fn build_delivery_carries_forward_filters_and_file_kill_switch() {
         },
     );
     let specs = blocked
-        .manifest_specs_for_agent(&actor, build)
+        .manifest_specs_for_build(&actor, build)
         .await
         .expect("blocked manifest");
     assert_eq!(specs.len(), 2, "only the two env specs survive the block");
@@ -694,7 +703,7 @@ async fn build_delivery_carries_forward_filters_and_file_kill_switch() {
             .is_empty()
     );
     assert_eq!(
-        svc.manifest_specs_for_agent(&actor, build)
+        svc.manifest_specs_for_build(&actor, build)
             .await
             .expect("manifest after clear"),
         [] as [libredev_agent_api::SecretSpec; 0]
@@ -994,4 +1003,167 @@ async fn byte_and_count_budgets_are_enforced() {
             limit: 16
         }
     ));
+}
+
+/// The deployment file-path kill switch (`disable_user_secret_file_path`,
+/// turned into `FilePathPolicy::Blocked` at boot by the configuration-root
+/// lane): while blocked, the lifecycle API refuses file-target writes by
+/// name, keeps env targets and batch imports flowing, preserves already
+/// stored targets verbatim through unrelated updates, and — once `Allowed`
+/// is effective again — the agent-manifest projection resumes delivering
+/// from the preserved path without any rewrite.
+#[tokio::test]
+async fn blocked_file_path_policy_gates_writes_preserves_paths_and_resumes_delivery() {
+    let pg = TestPg::start()
+        .await
+        .expect("start a real PostgreSQL container for secrets integration test");
+    let (_db, pool) = migrated_db(&pg, "secrets_file_policy").await;
+    let (organization, user) = (Uuid::now_v7(), Uuid::now_v7());
+    seed_org_user(&pool, organization, user).await;
+    let actor = access(user, &[organization]);
+    let allowed = service(pool.clone());
+    let blocked = SecretsService::new(
+        pool.clone(),
+        keyring_v1(),
+        SecretsBudgets::default(),
+        DeliveryPolicy {
+            file_path: FilePathPolicy::Blocked,
+        },
+    );
+
+    // Create: a file target is refused by name while blocked.
+    let error = blocked
+        .create_vault_secret(
+            &actor,
+            CreateVaultSecret {
+                file_path: "~/app/token".to_owned(),
+                ..create_input(organization, user, "NEW_FILE", "v")
+            },
+        )
+        .await
+        .expect_err("file targets must not be creatable while blocked");
+    match error {
+        SecretsError::Invalid { field, message } => {
+            assert_eq!(field, "file_path");
+            assert!(message.contains("disabled"), "honest copy: {message}");
+        }
+        other => panic!("expected an invalid file_path, got {other:?}"),
+    }
+
+    // Environment targets continue: single creates still succeed.
+    blocked
+        .create_vault_secret(&actor, create_input(organization, user, "ENV_ONLY", "v"))
+        .await
+        .expect("env targets still create while blocked");
+
+    // Environment targets continue: batch imports (env targets by format)
+    // still land, every row without a file target.
+    let imported = blocked
+        .import_vault_secrets(
+            &actor,
+            organization,
+            vec![
+                SecretImportEntry::new("BATCH_A", "a"),
+                SecretImportEntry::new("BATCH_B", "b"),
+            ],
+        )
+        .await
+        .expect("batch imports still flow while blocked");
+    assert_eq!(imported.len(), 2);
+    assert!(imported.iter().all(|secret| secret.file_path.is_empty()));
+
+    // Stored-path preservation across the disable: a row created while
+    // `Allowed` keeps its exact target through blocked value updates.
+    allowed
+        .create_vault_secret(
+            &actor,
+            CreateVaultSecret {
+                file_path: "~/secrets/id_ed25519".to_owned(),
+                ..create_input(organization, user, "LEGACY", "v1")
+            },
+        )
+        .await
+        .expect("seed a dual-target row while Allowed");
+    let updated = blocked
+        .update_vault_secret(
+            &actor,
+            organization,
+            "LEGACY",
+            UpdateVaultSecret {
+                value: Some(SecretText::new("v2")),
+                description: Some("kept while blocked".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("non-target updates stay available while blocked");
+    assert_eq!(
+        updated.file_path, "~/secrets/id_ed25519",
+        "stored file paths must be preserved, never rewritten"
+    );
+
+    // Re-stating the stored path is a no-op; retargeting or adding a fresh
+    // path stays refused while blocked.
+    blocked
+        .update_vault_secret(
+            &actor,
+            organization,
+            "LEGACY",
+            UpdateVaultSecret {
+                file_path: Some("~/secrets/id_ed25519".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("patching the stored path verbatim is unchanged");
+    let error = blocked
+        .update_vault_secret(
+            &actor,
+            organization,
+            "LEGACY",
+            UpdateVaultSecret {
+                file_path: Some("~/other/path".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("retargeting file_path must stay refused");
+    assert!(
+        matches!(error, SecretsError::Invalid { ref field, .. } if field == "file_path"),
+        "expected an invalid file_path, got {error:?}"
+    );
+
+    // Delivery: Blocked drops file targets while env targets keep the value;
+    // re-enabling resumes file delivery from the preserved path.
+    let workspace = seed_workspace(&pool, Uuid::now_v7(), organization, user).await;
+    let build = Uuid::now_v7();
+    seed_build(&pool, build, workspace, user).await;
+    allowed
+        .carry_forward_vault_secrets(&actor, workspace, build)
+        .await
+        .expect("carry the vault rows forward");
+    let blocked_specs = blocked
+        .manifest_specs_for_build(&actor, build)
+        .await
+        .expect("blocked manifest");
+    assert!(
+        blocked_specs.iter().all(|spec| spec.file_path.is_empty()),
+        "no file spec may ship while blocked"
+    );
+    assert!(
+        blocked_specs
+            .iter()
+            .any(|spec| spec.name == "LEGACY" && spec.value == "v2"),
+        "the env target keeps delivering while blocked"
+    );
+    let resumed = allowed
+        .manifest_specs_for_build(&actor, build)
+        .await
+        .expect("manifest after re-enable");
+    assert!(
+        resumed
+            .iter()
+            .any(|spec| spec.name == "LEGACY" && spec.file_path == "~/secrets/id_ed25519"),
+        "re-enabling must resume delivery from the preserved path"
+    );
 }

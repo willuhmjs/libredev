@@ -23,6 +23,19 @@
 //! passkey ceremonies charge [`MfaService::check_ceremony`]'s 10/min budget.
 //! Failed second-factor outcomes answer one constant message per class, and
 //! factor-lifecycle changes are audited without any secret material.
+//!
+//! Passkey self-service reads (status and listing) gate on the narrow
+//! `read_personal` credential literal and evaluate `Action::ReadPersonal`
+//! through the engine against the owner-attached `user` row; self-service
+//! deletion gates on `update_personal` and evaluates `Action::UpdatePersonal`
+//! (mirroring the Git SSH / Web Push personal lanes). Deleting a passkey —
+//! own or another account's — additionally demands the same fresh primary
+//! proof as TOTP disable and [`admin_reset_factors`] (stale sessions and
+//! bearer PATs get the `428` challenge, never a bypass). Cross-user
+//! deletion requires ordinary `user`-row RBAC (`Action::Delete`) plus the
+//! `user:manage` credential literal; a caller without that authority sees
+//! the same `404` an unknown id gets, so foreign and unknown rows are
+//! indistinguishable.
 
 use axum::{
     Json, Router,
@@ -46,9 +59,13 @@ use crate::{
     authn::{
         AuthContext, AuthService,
         cookies::{self, PENDING_MFA_COOKIE},
-        store::{Amr, AuthMethod, TokenRecord, UserRecord, UserStatus},
+        store::{
+            Amr, AuthMethod, SCOPE_READ_PERSONAL, SCOPE_UPDATE_PERSONAL, SCOPE_USER_MANAGE,
+            TokenRecord, UserRecord, UserStatus,
+        },
         tokens,
     },
+    authorization::{Action, Authorizer, Resource, resources},
     middleware::{ClientIp, csrf::SESSION_COOKIE},
 };
 
@@ -321,7 +338,19 @@ struct MfaStatusView {
     passkey_only_when_enrolled: bool,
 }
 
-async fn mfa_status(mfa: MfaService, actor: MfaActor) -> Result<Json<MfaStatusView>, ApiError> {
+/// Factor state for the calling account. A full session (cookie or bearer)
+/// passes the personal-read gate first (see [`require_personal_mfa_read`]);
+/// a pending-MFA session is fresh by construction and cookie-carried only
+/// (the signup gate must be able to poll its own factor state), so the
+/// pending arm keeps the pre-existing behavior untouched.
+async fn mfa_status(
+    State(state): State<AppState>,
+    mfa: MfaService,
+    actor: MfaActor,
+) -> Result<Json<MfaStatusView>, ApiError> {
+    if let MfaActor::Full(context) = &actor {
+        require_personal_mfa_read(&state, context).await?;
+    }
     let user_id = actor.user_id();
     let security = mfa.store().security(user_id).await?;
     let passkeys = mfa.store().count_passkeys(user_id).await?;
@@ -701,10 +730,17 @@ struct RegisterFinishRequest {
     transports: Vec<String>,
 }
 
+/// The caller's own passkeys. Personal-read gate (see
+/// [`require_personal_mfa_read`]): the `read_personal` credential literal
+/// plus `Action::ReadPersonal` through the engine, so empty-scope and
+/// generic-scope PATs fail closed while full-scope sessions and narrow
+/// personal-read credentials keep working.
 async fn list_passkeys(
+    State(state): State<AppState>,
     auth: AuthContext,
     mfa: MfaService,
 ) -> Result<Json<Vec<PasskeyView>>, ApiError> {
+    require_personal_mfa_read(&state, &auth).await?;
     let rows = mfa.store().list_passkeys(auth.user.id).await?;
     Ok(Json(rows.iter().map(PasskeyView::from).collect()))
 }
@@ -809,24 +845,69 @@ async fn register_passkey_finish(
     Ok((StatusCode::CREATED, Json(PasskeyView::from(&record))))
 }
 
-/// Delete one's own passkey; owners may remove another user's stuck or lost
-/// credential. Deletion is always audited.
+/// Delete one's own passkey; administratively privileged owners may remove
+/// another user's stuck or lost credential. Deletion is always audited.
+///
+/// Self-service: the `update_personal` credential literal plus
+/// `Action::UpdatePersonal` against the owner-attached `user` row (the
+/// resolve-layer self-service floor), then the same fresh primary proof TOTP
+/// disable demands — a stale session or a bearer PAT (no primary `amr`
+/// element) answers the existing `428` step-up challenge and the row is left
+/// untouched, so no credential class bypasses the step-up that enrollment
+/// and `mfa_disable` enforce.
+///
+/// Cross-user (recovery shape, mirroring [`admin_reset_factors`]): ordinary
+/// `user`-row RBAC first (`Action::Delete` through the engine against the
+/// concrete target row), then the `user:manage` credential literal, then the
+/// fresh primary proof on the *actor's own* session. A caller the engine
+/// refuses sees exactly the response an unknown id gets — foreign and
+/// unknown rows stay indistinguishable — and refused proofs never reach the
+/// delete.
 async fn delete_passkey(
     State(state): State<AppState>,
     mfa: MfaService,
     auth: AuthContext,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, RouteError> {
     let Some(record) = mfa.store().find_passkey(id).await? else {
-        return Err(ApiError::from(libredev_common::Error::not_found()));
+        return Err(libredev_common::Error::not_found().into());
     };
-    if record.user_id != auth.user.id && auth.user.role != crate::authn::store::Role::Owner {
-        return Err(ApiError::from(libredev_common::Error::forbidden(
-            "Passkeys can only be removed by their owner.",
-        )));
+    let target = record.user_id;
+    let authz = Authorizer::from_context(&state, &auth).await?;
+    if target == auth.user.id {
+        auth.require_scope(SCOPE_UPDATE_PERSONAL)?;
+        authz.require(
+            Action::UpdatePersonal,
+            &Resource::new(resources::USER)
+                .with_id(target)
+                .with_owner(auth.user.id)
+                .in_any_org(),
+        )?;
+    } else {
+        // Fetch-then-authorize with the concrete target row attached: the
+        // personal floor cannot fire for a foreign owner, and a
+        // resource-allow-listed credential is pinned to its listed ids at
+        // `Resource::scope_address`, so allow-lists fail closed here.
+        let foreign = authz.decision(
+            Action::Delete,
+            &Resource::new(resources::USER).with_id(target).in_any_org(),
+        );
+        if foreign.is_deny() {
+            // Uniform with the unknown-id 404 above: an unauthorized caller
+            // cannot tell a foreign passkey from a missing one (spec 03:
+            // denials must not leak which rows exist).
+            tracing::debug!(
+                actor = %auth.user.id,
+                target = %target,
+                "passkey deletion denied by user-row RBAC"
+            );
+            return Err(libredev_common::Error::not_found().into());
+        }
+        auth.require_scope(SCOPE_USER_MANAGE)?;
     }
+    require_fresh_primary_proof(&mfa, &auth)?;
     if mfa.store().delete_passkey(id).await?.is_none() {
-        return Err(ApiError::from(libredev_common::Error::not_found()));
+        return Err(libredev_common::Error::not_found().into());
     }
     let event = AuditEvent::background(
         AuditAction::Delete,
@@ -837,7 +918,13 @@ async fn delete_passkey(
         .with_target(record.nickname.clone()),
     )
     .with_actor_id(auth.user.id)
-    .with_deleted(true);
+    .with_deleted(true)
+    .with_additional(json!({
+        // Identity facts only (no factor material): the owner row the key
+        // hung off and whether this was a cross-account recovery delete.
+        "owner_user_id": target.to_string(),
+        "cross_user": target != auth.user.id,
+    }));
     if let Err(error) = state.audit.record(&event).await {
         tracing::warn!(error = %error, "passkey deletion audit failed");
     }
@@ -1200,13 +1287,51 @@ fn require_step_up_or_pending(
     }
 }
 
+/// Personal-read gate for the self-service MFA surfaces (status, passkey
+/// listing): the narrow `read_personal` credential literal, then
+/// `Action::ReadPersonal` through the engine against the caller's own
+/// owner-attached `user` row (see `git_ssh::authorize_public` for the same
+/// shape). The resolve-layer self-service floor carries ordinary members;
+/// the engine still intersects the verdict with the credential's derived
+/// scope, so an empty or unrelated PAT scope denies and a resource-
+/// allow-listed credential is pinned to its listed ids (`fail closed` by
+/// construction). Pending-MFA sessions never reach this: they are fresh
+/// first factors carried only by the pending cookie, never by a bearer.
+async fn require_personal_mfa_read(state: &AppState, auth: &AuthContext) -> Result<(), ApiError> {
+    auth.require_scope(SCOPE_READ_PERSONAL)?;
+    let authz = Authorizer::from_context(state, auth).await?;
+    authz.require(
+        Action::ReadPersonal,
+        &Resource::new(resources::USER)
+            .with_id(auth.user.id)
+            .with_owner(auth.user.id)
+            .in_any_org(),
+    )
+}
+
+/// The factor-removal step-up: the same fresh primary proof
+/// [`admin_reset_factors`] and `mfa_disable` demand, answered with the
+/// existing `428` challenge carrying `StepUpReason::FactorRemoval`. Sessions
+/// older than the window and bearer PATs (`amr` without a primary element)
+/// fail here — never past it — and callers must treat the refusal as "the
+/// factor is unchanged": this runs before any store mutation.
+fn require_fresh_primary_proof(mfa: &MfaService, auth: &AuthContext) -> Result<(), RouteError> {
+    stepup::fresh_primary_proof(&auth.token, mfa.now(), super::step_up_window()).map_err(|_| {
+        RouteError::Raw(stepup::step_up_response(
+            StepUpReason::FactorRemoval,
+            &step_up_methods(mfa, auth),
+            STEP_UP_WINDOW_SECS,
+        ))
+    })
+}
+
 /// Proofs a caller can present, derived from the account and policy shape.
 fn step_up_methods(mfa: &MfaService, context: &AuthContext) -> Vec<&'static str> {
     let mut methods = Vec::new();
     match context.user.login_type {
         AuthMethod::Password => methods.push("password"),
         AuthMethod::Oidc => methods.push("oidc"),
-        AuthMethod::Passkey | AuthMethod::Token => {}
+        AuthMethod::Passkey | AuthMethod::Token | AuthMethod::None => {}
     }
     methods.push("passkey");
     if mfa.settings().require_mfa.is_some() {

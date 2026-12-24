@@ -29,8 +29,8 @@ use crate::acquirer::{AcquireGuard, Acquirer, DomainKey};
 use crate::auth::{AuthProvider, Identity, TokenFlavor};
 use crate::reaper::spawn_reaper;
 use crate::store::{
-    DEFAULT_LEASE_TTL, DEFAULT_STALE_INTERVAL, DaemonRegistration, DaemonStatus, DbStore,
-    StoreError,
+    DEFAULT_LEASE_TTL, DEFAULT_STALE_INTERVAL, DaemonRegistration, DaemonRetention, DaemonStatus,
+    DbStore, JobTimeouts, StoreError,
 };
 use crate::tags::Tags;
 use crate::tls::ServerTlsConfig;
@@ -48,6 +48,13 @@ pub struct ServiceConfig {
     pub stale_after: TimeDelta,
     pub backup_poll: Duration,
     pub lease_ttl: TimeDelta,
+    /// Maintenance reaper tick (daemon staleness, crash reaper, the
+    /// hung/daemonless job timeout detector, and the offline daemon-row
+    /// retention pass). The detector thresholds themselves live on
+    /// [`DaemonService`] as [`JobTimeouts`] and the retention thresholds
+    /// as [`DaemonRetention`] (`with_job_timeouts` /
+    /// `with_daemon_retention`); wiring them to deployment config is a
+    /// separate lane (see `reports/provisioner-job-timeout-reaper.md`).
     pub reaper_interval: Duration,
     /// Organization applied to PSK tokens that omit a declaration and to
     /// session-token daemons.
@@ -260,6 +267,16 @@ pub struct DaemonService<S: DbStore, A: AuthProvider> {
     auth: Arc<A>,
     acquirer: Arc<Acquirer<S>>,
     config: ServiceConfig,
+    /// Thresholds for the hung/daemonless job timeout detector run by the
+    /// reaper started in [`Self::start_background`]. Defaults to
+    /// [`JobTimeouts::default()`]; hosts override with
+    /// [`Self::with_job_timeouts`].
+    job_timeouts: JobTimeouts,
+    /// Thresholds for the offline daemon-row retention pass run by the
+    /// same reaper tick. Defaults to the enabled seven-day window from
+    /// [`DaemonRetention::default()`]; hosts override with
+    /// [`Self::with_daemon_retention`].
+    daemon_retention: DaemonRetention,
     tracker: DeliveryTracker,
     /// Cancelled by the host at drain time so open acquire streams end
     /// (hyper's graceful shutdown alone waits on the endless stream).
@@ -277,9 +294,42 @@ impl<S: DbStore, A: AuthProvider> DaemonService<S, A> {
             auth,
             acquirer,
             config,
+            job_timeouts: JobTimeouts::default(),
+            daemon_retention: DaemonRetention::default(),
             tracker: DeliveryTracker::default(),
             drain: CancellationToken::new(),
         }
+    }
+
+    /// Install claim-time external credential resolution without changing the
+    /// store or authentication contracts used by existing embedders.
+    pub fn set_external_auth_resolver(&self, resolver: Arc<dyn crate::ExternalAuthResolver>) {
+        self.acquirer.set_external_auth_resolver(resolver);
+    }
+
+    /// Configure the hung/daemonless job timeout detector (worker liveness
+    /// reaping) used by the reaper started from [`Self::start_background`].
+    /// Deployment-config wiring of these thresholds is a separate lane;
+    /// hosts that read operator config pass it through here.
+    #[must_use]
+    pub fn with_job_timeouts(mut self, timeouts: JobTimeouts) -> Self {
+        self.job_timeouts = timeouts;
+        self
+    }
+
+    /// Configure the offline daemon-row retention pass (reclaiming
+    /// `provisioners` rows that stayed offline past the window and hold no
+    /// incomplete job) used by the reaper started from
+    /// [`Self::start_background`]. Enabled by default with the seven-day
+    /// window of [`DaemonRetention::default()`]; pass
+    /// [`DaemonRetention::DISABLED`] to keep every row, or tuned values to
+    /// change the window or batch bound. Deployment-config wiring of these
+    /// thresholds is a separate lane (see
+    /// `reports/provisioner-daemon-retention.md`).
+    #[must_use]
+    pub fn with_daemon_retention(mut self, retention: DaemonRetention) -> Self {
+        self.daemon_retention = retention;
+        self
     }
 
     /// Attach the host's drain signal; open acquire streams then terminate
@@ -290,7 +340,10 @@ impl<S: DbStore, A: AuthProvider> DaemonService<S, A> {
         self
     }
 
-    /// Start the domain claim loop and the crash reaper.
+    /// Start the domain claim loop and the maintenance reaper: daemon
+    /// staleness, the crash reaper, the (when enabled) HA-elected
+    /// hung/daemonless job timeout detector, and the (when enabled)
+    /// HA-elected offline daemon-row retention pass.
     pub fn start_background(&self) -> Vec<tokio::task::JoinHandle<()>> {
         let cancel = CancellationToken::new();
         vec![
@@ -299,6 +352,8 @@ impl<S: DbStore, A: AuthProvider> DaemonService<S, A> {
                 Arc::clone(&self.store),
                 self.config.reaper_interval,
                 self.config.stale_after,
+                self.job_timeouts,
+                self.daemon_retention,
                 cancel,
             ),
         ]

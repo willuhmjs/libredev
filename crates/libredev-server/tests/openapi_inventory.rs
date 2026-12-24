@@ -90,28 +90,139 @@ const MANIFEST: &[(&str, &str, Mount)] = &[
             "conditional browser handoff; mounted only when a provider is configured (spec 10); the snapshot is the always-mounted surface",
         ),
     ),
+    (
+        "github_auth/handlers.rs",
+        "github_routes",
+        Mount::Excluded(
+            "conditional GitHub sign-in browser handoff + device pair; mounted only when github_signin is configured \
+             (same class as oidc_routes); the snapshot is the always-mounted surface",
+        ),
+    ),
     ("users/mod.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "scim/mod.rs",
+        "routes",
+        Mount::Excluded(
+            "SCIM 2.0 provisioning surface under /api/v1/scim: RFC 7644 media types \
+             (application/scim+json) and RFC error shapes, not the spec-17 envelope; the \
+             disabled-provider gate and the `any(...)` catch-all routes (`/v2/{*rest}`) answer \
+             SCIM-shaped 404s that neither the method-only table nor the TRACE mount probe can \
+             represent; covered by tests/scim_pg.rs",
+        ),
+    ),
+    ("external_auth/handlers.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "external_auth/device.rs",
+        "device_routes",
+        Mount::Api("/api/v1"),
+    ),
+    ("secrets/http.rs", "routes", Mount::Api("/api/v1")),
+    ("secrets/batch.rs", "routes", Mount::Api("/api/v1")),
     ("workspaces/mod.rs", "routes", Mount::Api("/api/v1")),
+    ("workspaces/dormant.rs", "routes", Mount::Api("/api/v1")),
+    ("workspaces/scheduling.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "workspaces/external_agent.rs",
+        "routes",
+        Mount::Api("/api/v1"),
+    ),
+    (
+        "workspaces/external_agent.rs",
+        "init_script_routes",
+        Mount::Api("/api/v1"),
+    ),
+    ("workspaces/sharing.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "sharing_policy/handlers.rs",
+        "routes",
+        Mount::Api("/api/v1"),
+    ),
     (
         "builds/mod.rs",
         "routes_with_log_poll",
         Mount::Api("/api/v1"),
     ),
+    ("builds/timings.rs", "routes", Mount::Api("/api/v1")),
     (
         "templates/handlers.rs",
         "templates_routes",
         Mount::Api("/api/v1"),
     ),
     (
+        // Merged into `templates_routes`: the rich-parameter schema read
+        // lives in handlers.rs; the one-shot and socket evaluation routes
+        // live here.
+        "templates/parameters.rs",
+        "routes",
+        Mount::Api("/api/v1"),
+    ),
+    ("templates/control.rs", "routes", Mount::Api("/api/v1")),
+    ("templates/lifecycle.rs", "routes", Mount::Api("/api/v1")),
+    (
+        // Configuration-gated at the handler (404 existence-hiding while
+        // `template_builder_enabled` is false); the routes are always mounted,
+        // so they are part of the advertised /api/v1 surface.
+        "templates/builder.rs",
+        "routes",
+        Mount::Api("/api/v1"),
+    ),
+    ("templates/sharing.rs", "routes", Mount::Api("/api/v1")),
+    (
         "agents/handlers.rs",
         "agent_api_routes",
         Mount::Api("/api/v1/agent"),
     ),
+    (
+        "agents/instance_identity/handlers.rs",
+        "instance_identity_routes",
+        Mount::Api("/api/v1/agent"),
+    ),
+    (
+        "agents/startup_logs.rs",
+        "startup_log_routes",
+        Mount::Api("/api/v1"),
+    ),
+    (
+        "agents/detail.rs",
+        "agent_detail_routes",
+        Mount::Api("/api/v1"),
+    ),
     ("terminal.rs", "terminal_routes", Mount::Api("/api/v1")),
     ("ssh.rs", "routes", Mount::Api("/api/v1")),
+    ("git_ssh.rs", "routes", Mount::Api("/api/v1")),
+    ("portforward.rs", "routes", Mount::Api("/api/v1")),
+    ("portforward.rs", "agent_routes", Mount::Api("/api/v1")),
+    ("ports_stream.rs", "routes", Mount::Api("/api/v1")),
+    ("firewall/handlers.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "firewall/handlers.rs",
+        "agent_routes",
+        Mount::Api("/api/v1"),
+    ),
+    ("connectionlog/api.rs", "routes", Mount::Api("/api/v1")),
     ("audit/mod.rs", "audit_router", Mount::Api("/api/v1")),
     ("backfill/mod.rs", "backfill_router", Mount::Api("/api/v1")),
+    // Owner-scoped inbox read-state writes (mark-all, per-row read/unread).
+    // Mounted through `backfill_router`; flipped from Excluded as part of the
+    // consolidated wave integration — the pending regeneration adds
+    // PUT /notifications/inbox/read-all -> {updated} and
+    // PUT /notifications/inbox/{id}/read body {read} -> {updated, read}
+    // (handoff: reports/personal-notifications-audit-lane.md).
+    (
+        "backfill/notifications.rs",
+        "inbox_write_routes",
+        Mount::Api("/api/v1"),
+    ),
+    // Preferences, settings, templates, test/custom, and dispatch-method routes
+    // share the notify router and are covered by this API classification.
     ("notify/mod.rs", "routes", Mount::Api("/api/v1")),
+    (
+        "notify/mod.rs",
+        "template_method_routes",
+        Mount::Api("/api/v1"),
+    ),
+    // Mounted API surface; the parent regenerates the snapshot centrally.
+    ("webpush/routes.rs", "routes", Mount::Api("/api/v1")),
     ("realtime/mod.rs", "routes", Mount::Api("/api/v1")),
     (
         "devcontainers/mod.rs",
@@ -126,12 +237,32 @@ const MANIFEST: &[(&str, &str, Mount)] = &[
         Mount::Api("/api/v1"),
     ),
     ("scheduler/replicas.rs", "routes", Mount::Api("/api/v1")),
+    // Exact-fn entry: must precede the `health.rs` catch-all below because
+    // the manifest lookup is first-match. `debug_routes` is the merged
+    // `/api/v1/debug/health/settings` surface (mounted and live); its
+    // snapshot rows come with the next central `xtask openapi --write`
+    // regeneration (the deployment-health lane reports the expected diff).
+    ("health.rs", "debug_routes", Mount::Api("/api/v1")),
     ("quotas/mod.rs", "routes", Mount::Api("/api/v1")),
     ("prebuilds/handlers.rs", "routes", Mount::Api("/api/v1")),
+    ("coder_agents/routes.rs", "routes", Mount::Api("/api/v1")),
+    ("provisioners/mod.rs", "routes", Mount::Api("/api/v1")),
+    ("provisioners/mod.rs", "key_routes", Mount::Api("/api/v1")),
     ("mesh.rs", "mesh_routes", Mount::Api("/api/v1")),
+    ("meta.rs", "routes", Mount::Api("/api/v1")),
     (
         "oauth2/handlers.rs",
         "oauth2_api_router",
+        Mount::Api("/api/v1"),
+    ),
+    (
+        "oauth2/settings.rs",
+        "oauth2_settings_router",
+        Mount::Api("/api/v1"),
+    ),
+    (
+        "oauth2/handlers.rs",
+        "oauth2_grants_router",
         Mount::Api("/api/v1"),
     ),
     (
@@ -145,7 +276,12 @@ const MANIFEST: &[(&str, &str, Mount)] = &[
         "oauth2/handlers.rs",
         "oauth2_wellknown_router",
         Mount::Excluded(
-            "RFC 8414 metadata at root /.well-known; outside /api/v1 like the /oauth2 data plane",
+            "root RFC discovery documents (RFC 8414 authorization-server plus RFC 9728 \
+             protected-resource, bare and `{*suffix}` forms): standards-fixed root paths \
+             outside the /api/v1 envelope like the /oauth2 data plane; every document is \
+             provider-gated behind a runtime hidden 404 (the snapshot documents the \
+             always-mounted surface), and the wildcard suffix route cannot be represented \
+             as a method+path table row; covered by tests/oauth2_provider*.rs",
         ),
     ),
     ("apps/mod.rs", "routes", Mount::Api("/api/v1")),
@@ -176,6 +312,8 @@ const MANIFEST: &[(&str, &str, Mount)] = &[
         "",
         Mount::Excluded("dial-key JWKS published at /.well-known (spec 37); outside the API"),
     ),
+    ("workspace_proxy/mod.rs", "routes", Mount::Api("/api/v1")),
+    ("workspace_proxy/plane.rs", "routes", Mount::Api("/api/v1")),
 ];
 
 const ROUTE_PATTERN: [char; 7] = ['.', 'r', 'o', 'u', 't', 'e', '('];

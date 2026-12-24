@@ -143,8 +143,9 @@
 				<a
 					class="text-action hover:underline"
 					href={`${resolve('/(auth)/auth/mfa')}?redirect_uri=${encodeURIComponent(target)}`}
-					>Use an authenticator code instead</a
 				>
+					Use an authenticator code instead
+				</a>
 				<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			</li>
 			<li>

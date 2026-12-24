@@ -1,137 +1,30 @@
 //! Real client IP resolution behind trusted proxies (spec 17 section 2.7).
 //!
-//! `Forwarded` and `X-Forwarded-For` are only consulted when the TCP peer is
-//! inside one of `deployment.trusted_proxies` (CIDR list, default empty, so
-//! an unprotected deploy always sees the socket address). Within a consulted
-//! header the chain is walked RIGHT TO LEFT and the first entry that is not
-//! itself a trusted proxy is the client: in the append-style topology our
-//! proxies use, only the rightmost untrusted hop was written by our own
-//! infrastructure, so attacker-chosen entries on the left cannot masquerade
-//! (reference parity with the chi `RealIP` middleware). Unparseable entries
-//! are skipped, an all-trusted chain resolves to its leftmost entry, and
-//! headers over `MAX_FORWARDED_BYTES` are ignored. The resolved address is
-//! exposed as the [`ClientIp`] extension and is what rate limiting and
-//! audit logs key on.
+//! Forwarding headers are only consulted when the TCP peer is inside one of
+//! `deployment.trusted_proxies` (CIDR list, default empty, so an unprotected
+//! deploy always sees the socket address) and the header is in the shared
+//! [`ProxyTrust`] allowlist. An empty configured list uses the compatibility
+//! order `Forwarded`, then `X-Forwarded-For`. Within a consulted header the
+//! chain is walked RIGHT TO LEFT and the first entry that is not itself a
+//! trusted proxy is the
+//! client: in the append-style topology our proxies use, only the rightmost
+//! untrusted hop was written by our own infrastructure, so attacker-chosen
+//! entries on the left cannot masquerade (reference parity with the chi
+//! `RealIP` middleware). Unparseable entries are skipped, an all-trusted chain
+//! resolves to its leftmost entry, and headers over `MAX_FORWARDED_BYTES` are
+//! ignored. The resolved address is exposed as the [`ClientIp`] extension and
+//! is what rate limiting and audit logs key on.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    str::FromStr,
-};
+use std::net::IpAddr;
 
+use super::proxy_trust::ProxyTrust;
+pub use super::proxy_trust::{Cidr, parse_trusted_proxies};
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request},
     http::request::Parts,
     middleware::Next,
     response::Response,
 };
-
-/// One trusted CIDR. Kept local to the middleware so the server does not
-/// depend on an external `IpNet` type of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cidr {
-    /// IPv4 network with prefix length 0..=32.
-    V4 {
-        /// Network address.
-        addr: Ipv4Addr,
-        /// Prefix length in bits.
-        prefix: u8,
-    },
-    /// IPv6 network with prefix length 0..=128.
-    V6 {
-        /// Network address.
-        addr: Ipv6Addr,
-        /// Prefix length in bits.
-        prefix: u8,
-    },
-}
-
-impl Cidr {
-    /// Whether `ip` falls inside this network. An IPv4 address matched
-    /// against an IPv6 CIDR is compared as its IPv4-mapped form.
-    #[must_use]
-    pub fn contains(self, ip: IpAddr) -> bool {
-        match self {
-            Self::V4 { addr, prefix } => ipv4_of(ip).is_some_and(|v4| {
-                masked(v4.octets(), prefix as usize) == masked(addr.octets(), prefix as usize)
-            }),
-            Self::V6 { addr, prefix } => {
-                masked(ipv6_octets(ip), prefix as usize) == masked(addr.octets(), prefix as usize)
-            }
-        }
-    }
-}
-
-fn ipv4_of(ip: IpAddr) -> Option<Ipv4Addr> {
-    match ip {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-    }
-}
-
-fn ipv6_octets(ip: IpAddr) -> [u8; 16] {
-    match ip {
-        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-        IpAddr::V6(v6) => v6.octets(),
-    }
-}
-
-/// Zero all bits after `prefix`, clamped to the width of the address.
-fn masked<const N: usize>(bytes: [u8; N], prefix: usize) -> [u8; N] {
-    let prefix = prefix.min(N * 8);
-    let mut out = bytes;
-    for (i, byte) in out.iter_mut().enumerate() {
-        let bit_start = i * 8;
-        if bit_start >= prefix {
-            *byte = 0;
-        } else if bit_start + 8 > prefix {
-            *byte &= !0u8 << (8 - (prefix - bit_start));
-        }
-    }
-    out
-}
-
-impl FromStr for Cidr {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (addr, prefix) = s
-            .split_once('/')
-            .ok_or_else(|| format!("{s:?} is not a CIDR (expected <addr>/<prefix>)"))?;
-        let prefix: u8 = prefix
-            .parse()
-            .map_err(|_| format!("{s:?} has an invalid prefix length"))?;
-        match addr.parse::<IpAddr>() {
-            Ok(IpAddr::V4(v4)) if prefix <= 32 => Ok(Self::V4 { addr: v4, prefix }),
-            Ok(IpAddr::V6(v6)) if prefix <= 128 => Ok(Self::V6 { addr: v6, prefix }),
-            Ok(IpAddr::V4(_)) => Err(format!("{s:?}: prefix {prefix} exceeds 32")),
-            Ok(IpAddr::V6(_)) => Err(format!("{s:?}: prefix {prefix} exceeds 128")),
-            Err(_) => Err(format!("{addr:?} is not an IP address")),
-        }
-    }
-}
-
-/// Parse a trusted-proxy list, reporting every bad entry at once.
-///
-/// # Errors
-///
-/// Returns one message per entry that did not parse as a `CIDR`.
-pub fn parse_trusted_proxies<'a, I: IntoIterator<Item = &'a str>>(
-    entries: I,
-) -> Result<Vec<Cidr>, Vec<String>> {
-    let mut cidrs = Vec::new();
-    let mut errors = Vec::new();
-    for entry in entries {
-        match Cidr::from_str(entry) {
-            Ok(cidr) => cidrs.push(cidr),
-            Err(error) => errors.push(error),
-        }
-    }
-    if errors.is_empty() {
-        Ok(cidrs)
-    } else {
-        Err(errors)
-    }
-}
 
 /// The client address for this request, resolved by [`real_ip`].
 #[derive(Debug, Clone, Copy)]
@@ -156,98 +49,28 @@ pub async fn real_ip(mut request: Request, next: Next) -> Response {
         .extensions()
         .get::<ConnectInfo<std::net::SocketAddr>>()
         .map_or(IpAddr::from([0, 0, 0, 0]), |ConnectInfo(addr)| addr.ip());
-    let trusted: Vec<Cidr> = request
+    let trust = request
         .extensions()
-        .get::<TrustedProxies>()
-        .map_or_else(Vec::new, |tp| tp.0.clone());
-    let client = if trusted.iter().any(|c| c.contains(peer)) {
-        forwarded_client_ip(&request, &trusted).unwrap_or(peer)
-    } else {
-        peer
-    };
+        .get::<ProxyTrust>()
+        .cloned()
+        .unwrap_or_else(|| {
+            request
+                .extensions()
+                .get::<TrustedProxies>()
+                .map_or_else(ProxyTrust::default, |trusted| {
+                    ProxyTrust::compatibility(trusted.0.clone())
+                })
+        });
+    let client = trust.resolve(request.headers(), peer);
     request.extensions_mut().insert(ClientIp(client));
     next.run(request).await
 }
 
-/// Trusted proxy CIDRs attached by the router from deployment config.
+/// Legacy CIDR-only extension. New router assembly attaches [`ProxyTrust`]
+/// directly; this fallback preserves the compatibility header default for
+/// callers that still attach only trusted CIDRs.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxies(pub Vec<Cidr>);
-
-/// Ceiling on the bytes parsed out of one forwarded header. Legitimate
-/// chains are short; an unbounded parse turns the header into an
-/// amplification surface. Oversized headers are treated as absent.
-const MAX_FORWARDED_BYTES: usize = 8 * 1024;
-
-/// Chain resolution for a trusted peer: the right-to-left first entry that
-/// is not itself in `trusted` (see module docs); if every entry is trusted,
-/// the leftmost. Unparseable entries are skipped, oversized headers read as
-/// absent, and `Forwarded` takes precedence over `X-Forwarded-For`.
-/// Also used by the app-proxy guard, which runs outside this middleware and
-/// resolves the caller itself from the same trust inputs.
-pub(crate) fn forwarded_client_ip(request: &Request, trusted: &[Cidr]) -> Option<IpAddr> {
-    if let Some(forwarded) = request
-        .headers()
-        .get("forwarded")
-        .and_then(|v| v.to_str().ok())
-        && forwarded.len() <= MAX_FORWARDED_BYTES
-    {
-        // One optional `for=` per comma-separated element, left to right.
-        let chain: Vec<IpAddr> = forwarded
-            .split(',')
-            .filter_map(|element| {
-                element.split(';').find_map(|param| {
-                    parse_forwarded_for(param.trim().strip_prefix("for=")?.trim())
-                })
-            })
-            .collect();
-        if let Some(ip) = select_untrusted(&chain, trusted) {
-            return Some(ip);
-        }
-    }
-    let xff = request
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())?;
-    if xff.len() > MAX_FORWARDED_BYTES {
-        return None;
-    }
-    let chain: Vec<IpAddr> = xff
-        .split(',')
-        .filter_map(|entry| entry.trim().parse::<IpAddr>().ok())
-        .collect();
-    select_untrusted(&chain, trusted)
-}
-
-/// Right-to-left walk: in the append topology the rightmost untrusted entry
-/// is the one our own proxy wrote; entries left of it are attacker-chosen.
-/// A fully trusted chain (all hops are ours) resolves to its leftmost.
-fn select_untrusted(chain: &[IpAddr], trusted: &[Cidr]) -> Option<IpAddr> {
-    chain
-        .iter()
-        .rev()
-        .find(|ip| !trusted.iter().any(|cidr| cidr.contains(**ip)))
-        .copied()
-        .or_else(|| chain.first().copied())
-}
-
-/// `Forwarded for=` values may be quoted, port-suffixed (`"ip:port"`,
-/// `[v6]:port`), or obfuscated (`_`).
-fn parse_forwarded_for(raw: &str) -> Option<IpAddr> {
-    let raw = raw.trim_matches('"');
-    if raw.starts_with('_') {
-        return None;
-    }
-    let candidate = if let Some(inner) = raw.strip_prefix('[') {
-        inner.split(']').next().unwrap_or_default()
-    } else if let Some((ip, maybe_port)) = raw.rsplit_once(':')
-        && maybe_port.parse::<u16>().is_ok()
-    {
-        ip
-    } else {
-        raw
-    };
-    candidate.parse::<IpAddr>().ok()
-}
 
 #[cfg(test)]
 mod tests {
@@ -259,11 +82,19 @@ mod tests {
         middleware::from_fn,
         routing::get,
     };
-    use std::net::SocketAddr;
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+        str::FromStr,
+    };
     use tower::ServiceExt;
 
     fn cidr(entry: &str) -> Cidr {
         Cidr::from_str(entry).unwrap_or_else(|error| panic!("{entry} must parse: {error}"))
+    }
+
+    /// Exercise the original CIDR-only API through the shared resolver.
+    fn forwarded_client_ip(request: &Request, trusted: &[Cidr]) -> Option<IpAddr> {
+        ProxyTrust::compatibility(trusted.to_vec()).forwarded_client_ip(request.headers())
     }
 
     #[test]
@@ -543,13 +374,13 @@ mod tests {
     }
 
     /// Run `real_ip` through a one-route router with a synthetic
-    /// `ConnectInfo` peer and an optional `TrustedProxies` extension,
-    /// mirroring how `router::base_router` stacks these layers, and return
-    /// the resolved address as the handler saw it.
+    /// `ConnectInfo` peer and an optional `ProxyTrust` extension, mirroring
+    /// how `router::base_router` stacks these layers, and return the resolved
+    /// address as the handler saw it.
     async fn resolve(
         request: Request,
         peer: Option<IpAddr>,
-        trusted: Option<TrustedProxies>,
+        trusted: Option<ProxyTrust>,
     ) -> String {
         let mut app = Router::new()
             .route("/probe", get(echo_ip))
@@ -576,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn middleware_ignores_forwarded_headers_when_peer_is_untrusted() {
-        let trusted = TrustedProxies(vec![cidr("10.0.0.0/8")]);
+        let trusted = ProxyTrust::compatibility(vec![cidr("10.0.0.0/8")]);
         let request = request_with_str(&[
             ("x-forwarded-for", "203.0.113.7"),
             ("forwarded", "for=198.51.100.9"),
@@ -596,7 +427,7 @@ mod tests {
 
     #[tokio::test]
     async fn middleware_resolves_rightmost_untrusted_xff_for_trusted_peer() {
-        let trusted = TrustedProxies(vec![cidr("127.0.0.0/8")]);
+        let trusted = ProxyTrust::compatibility(vec![cidr("127.0.0.0/8")]);
         let request = request_with_str(&[("x-forwarded-for", "203.0.113.7, 198.51.100.9")]);
         assert_eq!(
             resolve(
@@ -623,9 +454,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn middleware_only_consults_the_configured_header_allowlist() {
+        let trust = ProxyTrust::new(vec![cidr("127.0.0.0/8")], ["X-Real-IP"]);
+        let request = request_with_str(&[
+            ("forwarded", "for=198.51.100.9"),
+            ("x-forwarded-for", "192.0.2.9"),
+            ("x-real-ip", "203.0.113.7"),
+        ]);
+        assert_eq!(
+            resolve(
+                request,
+                Some(IpAddr::from(Ipv4Addr::LOCALHOST)),
+                Some(trust.clone())
+            )
+            .await,
+            "203.0.113.7"
+        );
+
+        // The standard headers are present but unlisted, so the socket peer
+        // remains the identity instead of falling back to either one.
+        let request = request_with_str(&[
+            ("forwarded", "for=198.51.100.9"),
+            ("x-forwarded-for", "192.0.2.9"),
+        ]);
+        assert_eq!(
+            resolve(
+                request,
+                Some(IpAddr::from(Ipv4Addr::LOCALHOST)),
+                Some(trust)
+            )
+            .await,
+            "127.0.0.1"
+        );
+    }
+
+    #[tokio::test]
     async fn middleware_defaults_to_unspecified_without_connect_info_or_trust_list() {
         // No `ConnectInfo` (a socket-less oneshot) resolves to 0.0.0.0, and a
-        // missing `TrustedProxies` extension means trust-none: forwarded
+        // missing `ProxyTrust` extension means trust-none: forwarded
         // headers are not consulted either way.
         let request = request_with_str(&[("x-forwarded-for", "203.0.113.7")]);
         assert_eq!(resolve(request, None, None).await, "0.0.0.0");
@@ -634,7 +500,7 @@ mod tests {
         // "trusted", so the forwarded header takes over: this pins both the
         // unspecified-peer default and the trusted-then-consult path.
         let request = request_with_str(&[("x-forwarded-for", "203.0.113.7")]);
-        let all = TrustedProxies(vec![cidr("0.0.0.0/0")]);
+        let all = ProxyTrust::compatibility(vec![cidr("0.0.0.0/0")]);
         assert_eq!(resolve(request, None, Some(all)).await, "203.0.113.7");
     }
 

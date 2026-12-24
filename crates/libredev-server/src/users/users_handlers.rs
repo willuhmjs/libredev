@@ -12,28 +12,34 @@ use uuid::Uuid;
 use crate::{
     ApiError, AppState,
     audit::{AuditAction, AuditDiffField, AuditEvent, AuditResource, AuditResourceType},
-    authn::AuthContext,
+    authn::{AuthContext, store::SCOPE_USER_MANAGE},
     authorization::{Action, Resource, invalidate_role_cache, resources},
     backfill::users::User,
 };
 
+use super::custom_roles::{model::RoleScope, policy::Authority, store as custom_role_store};
 use super::model::{
     CreateUserRequest, UpdatePasswordRequest, UpdateProfileRequest, UpdateSiteRolesRequest,
     UpdateUserRequest,
 };
 use super::{
     ApiResult, SITE_ROLE_SENTINEL, StatusChange, apply_status_change, internal, not_found, pool,
-    record_audit, revoke_all_sessions, store, user_snapshot, validate_email, validate_username,
+    record_audit_tx, revoke_all_sessions, store, user_snapshot, validate_email, validate_username,
     validation,
 };
 
 /// `POST /users`: admin create. The row, its organization memberships, and
 /// the status trail commit together; password hashing reuses the shared
-/// `PasswordHasher`.
+/// `PasswordHasher`. With `disable_password_auth` set, provisioning a human
+/// account with a password is refused (403) for every caller including
+/// owners; password-free human creation and machine principals stay
+/// available, and the RBAC checks run before and independently of the
+/// deployment switch.
 ///
 /// # Errors
 ///
-/// 400 validation, 403 missing permission, 409 taken username/email,
+/// 400 validation, 403 missing permission or password provisioning while
+/// `disable_password_auth` is set, 409 taken username/email,
 /// 500 storage or audit failure.
 pub(crate) async fn create_user(
     State(state): State<AppState>,
@@ -44,29 +50,100 @@ pub(crate) async fn create_user(
 ) -> ApiResult<(StatusCode, Json<User>)> {
     let db = pool(&state)?;
     authz.require(Action::Create, &type_set(resources::USER))?;
+    // Owner break-glass extends only to full-scope credentials. The RBAC
+    // site wildcard resolves for every deployment owner regardless of what
+    // their token names, so the credential's scope vocabulary is enforced
+    // here: a read-only owner PAT cannot reach user administration, while
+    // `user:manage` and `libredev:all` credentials (including browser
+    // sessions) keep the intended behavior.
+    auth.require_scope(SCOPE_USER_MANAGE)?;
 
     validate_username(&body.username)?;
-    validate_email(&body.email)?;
+    if !body.service_account {
+        validate_email(&body.email)?;
+    }
     let name = body.name.as_deref().unwrap_or(body.username.as_str());
     if name.chars().count() > 100 {
         return Err(validation("name", "must be at most 100 characters"));
     }
-    if let Some(login_type) = body.login_type.as_deref()
-        && login_type != "password"
-    {
+    let login_type = if body.service_account {
+        if let Some(requested) = body.login_type.as_deref()
+            && requested != "none"
+        {
+            return Err(validation(
+                "login_type",
+                "service accounts must use login type 'none'",
+            ));
+        }
+        "none"
+    } else {
+        if body.login_type.as_deref() == Some("none") {
+            return Err(validation(
+                "login_type",
+                "login type 'none' requires a service account",
+            ));
+        }
+        if body
+            .login_type
+            .as_deref()
+            .is_some_and(|value| value != "password")
+        {
+            return Err(validation(
+                "login_type",
+                "only the password login type is implemented for human users",
+            ));
+        }
+        "password"
+    };
+    if body.service_account && !body.email.is_empty() {
         return Err(validation(
-            "login_type",
-            "only the password login type is implemented",
+            "email",
+            "email cannot be set for service accounts",
         ));
     }
-    let status = body.status.as_deref().unwrap_or("dormant");
-    if !matches!(status, "dormant" | "active") {
-        return Err(validation("status", "must be dormant or active"));
+    let status = body.status.as_deref().unwrap_or(if body.service_account {
+        "active"
+    } else {
+        "dormant"
+    });
+    if body.service_account && status == "dormant" {
+        return Err(validation("status", "service accounts cannot be dormant"));
+    }
+    if (body.service_account && !matches!(status, "active" | "suspended"))
+        || (!body.service_account && !matches!(status, "dormant" | "active"))
+    {
+        return Err(validation("status", "invalid initial account status"));
     }
     let password = body
         .password
         .as_deref()
         .filter(|password| !password.is_empty());
+    if body.service_account && password.is_some() {
+        return Err(validation(
+            "password",
+            "password cannot be set for service accounts",
+        ));
+    }
+    // Deployment password kill switch (`disable_password_auth`, owned by
+    // the configuration-root lane). Provisioning a human account WITH a
+    // password provisions a sign-in credential, so the switch refuses it
+    // here — for every caller, owners included (this runs after the RBAC
+    // checks, never instead of them). Creating a human account WITHOUT a
+    // password stays available (the row simply carries no credential while
+    // password sign-in is off), and the RBAC-gated admin reset in
+    // [`change_password`] remains available as break-glass credential
+    // management. The separate first-run bootstrap policy is untouched.
+    if password.is_some() && state.config.disable_password_auth {
+        return Err(ApiError::from(
+            libredev_common::Error::forbidden(
+                "Password authentication is disabled by the deployment administrator.",
+            )
+            .with_validation(
+                "password",
+                "password provisioning is disabled while password authentication is off",
+            ),
+        ));
+    }
     if let Some(password) = password {
         crate::authn::passwords::validate_password(
             password,
@@ -74,7 +151,10 @@ pub(crate) async fn create_user(
         )
         .map_err(|error| validation("password", error.message()))?;
     }
-    let organization_ids = match body.organization_ids {
+    let organization_ids = match body.organization_ids.or_else(|| {
+        body.organization_id
+            .map(|organization_id| vec![organization_id])
+    }) {
         Some(ids) if !ids.is_empty() => ids,
         _ => vec![store::default_organization_id(db).await?.ok_or_else(|| {
             validation(
@@ -92,6 +172,15 @@ pub(crate) async fn create_user(
                     format!("unknown organization {organization_id}"),
                 )
             })?;
+        if body.service_account {
+            // The any-org create check above is only a coarse gate. Machine
+            // principals must additionally be creatable in every target org;
+            // an org-A administrator cannot create one in org B.
+            authz.require(
+                Action::Create,
+                &crate::authorization::Resource::new(resources::USER).in_org(*organization_id),
+            )?;
+        }
     }
 
     if let Some(field) =
@@ -121,16 +210,17 @@ pub(crate) async fn create_user(
         name,
         hashed.as_deref().map(str::as_bytes),
         status,
+        login_type,
+        body.service_account,
     )
     .await?;
+    state
+        .ensure_git_ssh_key_for_new_user(&mut tx, user_id)
+        .await?;
     for organization_id in &organization_ids {
         store::add_organization_member(&mut tx, *organization_id, user_id).await?;
     }
     store::insert_status_change(&mut tx, user_id, status).await?;
-    tx.commit()
-        .await
-        .map_err(|error| internal("commit", &error))?;
-
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -140,9 +230,40 @@ pub(crate) async fn create_user(
     )
     .with_optional_diff(
         None,
-        Some(&user_snapshot(&body.username, &body.email, status)),
+        Some(&user_snapshot(
+            &body.username,
+            &body.email,
+            status,
+            login_type,
+        )),
     );
-    record_audit(&state.audit, &event).await?;
+    // The audit trail commits inside the create transaction: no crash window
+    // between the user row and the record that created it.
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+
+    if body.service_account {
+        // The durable store reads the committed row through its default
+        // implementation. Memory-only stores insert the matching `none`
+        // principal so subsequent PAT issuance and authentication use the
+        // same identity as the API projection.
+        state
+            .auth
+            .store()
+            .create_service_account(
+                user_id,
+                &body.username,
+                crate::authn::store::Role::Member,
+                match status {
+                    "suspended" => crate::authn::store::UserStatus::Suspended,
+                    "dormant" => crate::authn::store::UserStatus::Dormant,
+                    _ => crate::authn::store::UserStatus::Active,
+                },
+            )
+            .await?;
+    }
 
     let user = load_one(db, user_id).await?;
     Ok((StatusCode::CREATED, Json(user)))
@@ -150,7 +271,9 @@ pub(crate) async fn create_user(
 
 /// `PATCH /users/{user}`: profile mutation. Self-edits proceed with
 /// authentication only (mirroring the shipped `PATCH /users/me`); editing
-/// someone else requires `update` on `user`.
+/// someone else requires `update` on `user`. The legacy email field is
+/// rejected on every caller: address changes use the verified workflow, which
+/// also revokes target credentials and writes the security audit atomically.
 ///
 /// # Errors
 ///
@@ -168,13 +291,16 @@ pub(crate) async fn update_user(
     let target = store::resolve_user_id(db, &raw).await?;
     let is_self = target == auth.user.id;
     if !is_self {
-        authz.require(Action::Update, &per_user(resources::USER, target))?;
+        require_principal_action(&state, &authz, target, resources::USER, Action::Update).await?;
+    }
+    if body.email.is_some() {
+        return Err(validation(
+            "email",
+            "email changes require the verified email-change workflow",
+        ));
     }
     if let Some(username) = body.username.as_deref() {
         validate_username(username)?;
-    }
-    if let Some(email) = body.email.as_deref() {
-        validate_email(email)?;
     }
     if let Some(name) = body.name.as_deref()
         && name.chars().count() > 100
@@ -182,7 +308,7 @@ pub(crate) async fn update_user(
         return Err(validation("name", "must be at most 100 characters"));
     }
     if let Some(field) =
-        store::find_taken_field(db, body.username.as_deref(), body.email.as_deref(), target).await?
+        store::find_taken_field(db, body.username.as_deref(), None, target).await?
     {
         return Err(ApiError::from(libredev_common::Error::conflict(format!(
             "The {field} is already in use."
@@ -190,22 +316,25 @@ pub(crate) async fn update_user(
     }
 
     let before = store::fetch_user_row(db, target).await?;
-    let mut conn = db
-        .acquire()
+    // The post-update snapshot is computed from the request (the store
+    // applies `COALESCE` per field and status is untouched), so the audit
+    // event can be built inside the mutation transaction without a second
+    // read round-trip.
+    let after_username = body.username.as_deref().unwrap_or(before.username.as_str());
+    let after_email = before.email.as_str();
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| internal("acquire", &error))?;
+        .map_err(|error| internal("begin", &error))?;
     store::update_user_profile(
-        &mut conn,
+        &mut *tx,
         target,
         body.username.as_deref(),
-        body.email.as_deref(),
+        None,
         body.name.as_deref(),
         body.avatar_url.as_deref(),
     )
     .await?;
-    drop(conn);
-
-    let after = store::fetch_user_row(db, target).await?;
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -218,10 +347,19 @@ pub(crate) async fn update_user(
             &before.username,
             &before.email,
             &before.status,
+            &before.login_type,
         )),
-        Some(&user_snapshot(&after.username, &after.email, &after.status)),
+        Some(&user_snapshot(
+            after_username,
+            after_email,
+            &before.status,
+            &before.login_type,
+        )),
     );
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
 
     Ok(Json(load_one(db, target).await?))
 }
@@ -244,7 +382,7 @@ pub(crate) async fn update_profile(
     let db = pool(&state)?;
     let target = store::resolve_user_id(db, &raw).await?;
     if target != auth.user.id {
-        authz.require(Action::Update, &per_user(resources::USER, target))?;
+        require_principal_action(&state, &authz, target, resources::USER, Action::Update).await?;
     }
     if let Some(name) = body.name.as_deref()
         && name.chars().count() > 100
@@ -252,12 +390,14 @@ pub(crate) async fn update_profile(
         return Err(validation("name", "must be at most 100 characters"));
     }
     let before = store::fetch_user_row(db, target).await?;
-    let mut conn = db
-        .acquire()
+    // Username, email, and status are untouched by this surface, so the
+    // after-snapshot is known before the write commits.
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| internal("acquire", &error))?;
+        .map_err(|error| internal("begin", &error))?;
     store::update_user_profile(
-        &mut conn,
+        &mut *tx,
         target,
         None,
         None,
@@ -265,9 +405,6 @@ pub(crate) async fn update_profile(
         body.avatar_url.as_deref(),
     )
     .await?;
-    drop(conn);
-
-    let after = store::fetch_user_row(db, target).await?;
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -280,10 +417,19 @@ pub(crate) async fn update_profile(
             &before.username,
             &before.email,
             &before.status,
+            &before.login_type,
         )),
-        Some(&user_snapshot(&after.username, &after.email, &after.status)),
+        Some(&user_snapshot(
+            &before.username,
+            &before.email,
+            &before.status,
+            &before.login_type,
+        )),
     );
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
 
     Ok(Json(load_one(db, target).await?))
 }
@@ -291,6 +437,15 @@ pub(crate) async fn update_profile(
 /// `PUT /users/{user}/password`: admin reset (`update` on `user`) or a
 /// self-service change that proves the current password. Every session is
 /// revoked afterwards (spec 10 revocation matrix).
+///
+/// Deployment password kill switch: `disable_password_auth` turns off
+/// password SIGN-IN (login, OTP recovery, password provisioning). This
+/// route deliberately stays available as break-glass credential
+/// management — the reset is RBAC-gated (`update` on `user`), audited, and
+/// useful precisely when sign-in is off; while the switch is set the new
+/// password still cannot be used to sign in until an administrator
+/// re-enables password authentication (the administrative UI says exactly
+/// that).
 ///
 /// # Errors
 ///
@@ -308,6 +463,12 @@ pub(crate) async fn change_password(
     let target = store::resolve_user_id(db, &raw).await?;
     let is_self = target == auth.user.id;
     let row = store::fetch_user_row(db, target).await?;
+    if row.is_service_account {
+        return Err(validation(
+            "password",
+            "service accounts cannot have a password; issue a scoped API token instead",
+        ));
+    }
     if is_self {
         let Some(old_password) = body.old_password.as_deref() else {
             return Err(validation(
@@ -327,7 +488,7 @@ pub(crate) async fn change_password(
             )));
         }
     } else {
-        authz.require(Action::Update, &per_user(resources::USER, target))?;
+        require_principal_action(&state, &authz, target, resources::USER, Action::Update).await?;
     }
     crate::authn::passwords::validate_password(
         &body.password,
@@ -348,12 +509,8 @@ pub(crate) async fn change_password(
         .begin()
         .await
         .map_err(|error| internal("begin", &error))?;
-    store::set_password(&mut tx, target, hashed.as_bytes()).await?;
-    revoke_all_sessions(&state, &mut tx, target).await?;
-    tx.commit()
-        .await
-        .map_err(|error| internal("commit", &error))?;
-
+    store::set_password(&mut *tx, target, hashed.as_bytes()).await?;
+    revoke_all_sessions(&state, &mut *tx, target).await?;
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -373,7 +530,10 @@ pub(crate) async fn change_password(
     let event = event
         .with_diff_map(diff)
         .with_additional(json!({ "password_changed": true }));
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
 
     Ok(Json(load_one(db, target).await?))
 }
@@ -420,7 +580,7 @@ async fn set_status(
 ) -> ApiResult<Json<User>> {
     let db = pool(state)?;
     let target = store::resolve_user_id(db, raw).await?;
-    authz.require(Action::Update, &per_user(resources::USER, target))?;
+    require_principal_action(state, authz, target, resources::USER, Action::Update).await?;
     let user = apply_status_change(state, parts, auth, target, change).await?;
     Ok(Json(user))
 }
@@ -447,7 +607,7 @@ pub(crate) async fn delete_user(
             "You cannot delete your own account.",
         )));
     }
-    authz.require(Action::Delete, &per_user(resources::USER, target))?;
+    require_principal_action(&state, &authz, target, resources::USER, Action::Delete).await?;
     if store::count_live_workspaces(db, target).await? > 0 {
         // Deviation from upstream (which answers 417): spec 17 has no
         // 417 in the catalog, so the conflict shape carries the refusal.
@@ -468,11 +628,6 @@ pub(crate) async fn delete_user(
     store::delete_role_assignments(&mut tx, target, None).await?;
     store::delete_group_memberships(&mut tx, target).await?;
     revoke_all_sessions(&state, &mut tx, target).await?;
-    tx.commit()
-        .await
-        .map_err(|error| internal("commit", &error))?;
-    crate::authorization::invalidate_role_cache();
-
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -486,13 +641,21 @@ pub(crate) async fn delete_user(
             &before.username,
             &before.email,
             &before.status,
+            &before.login_type,
         )),
         None,
     )
     .with_additional(json!({
         "roles": roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
     }));
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+    if before.is_service_account {
+        state.auth.store().delete_user(target).await?;
+    }
+    crate::authorization::invalidate_role_cache();
 
     Ok(Json(json!({
         "id": target,
@@ -516,7 +679,7 @@ pub(crate) async fn list_user_organizations(
     let db = pool(&state)?;
     let target = store::resolve_user_id(db, &raw).await?;
     if target != auth.user.id {
-        authz.require(Action::Read, &per_user(resources::USER, target))?;
+        require_principal_action(&state, &authz, target, resources::USER, Action::Read).await?;
     }
     let orgs = store::list_organizations_for_user(db, target).await?;
     Ok(Json(json!({ "organizations": orgs })))
@@ -534,7 +697,11 @@ pub(crate) async fn list_roles(
 ) -> ApiResult<Json<serde_json::Value>> {
     let db = pool(&state)?;
     authz.require(Action::Read, &type_set(resources::USER))?;
-    let roles = store::list_roles(db, None).await?;
+    let roles = store::list_roles(db, None)
+        .await?
+        .into_iter()
+        .filter(|role| role.organization_id.is_none())
+        .collect::<Vec<_>>();
     Ok(Json(json!({ "roles": roles })))
 }
 
@@ -555,23 +722,63 @@ pub(crate) async fn update_site_roles(
 ) -> ApiResult<Json<User>> {
     let db = pool(&state)?;
     let target = store::resolve_user_id(db, &raw).await?;
-    authz.require(Action::Assign, &type_set(resources::ASSIGN_ROLE))?;
+    let target_row = store::fetch_user_row(db, target).await?;
+    if target_row.is_service_account {
+        require_principal_action(
+            &state,
+            &authz,
+            target,
+            resources::ASSIGN_ROLE,
+            Action::Assign,
+        )
+        .await?;
+    } else {
+        authz.require(Action::Assign, &type_set(resources::ASSIGN_ROLE))?;
+    }
+    // The `assign` gate above is an engine check, and a deployment owner
+    // passes it through the resolved site wildcard whatever their token
+    // names. Site role replacement is user administration, so the
+    // credential's scope vocabulary must cover it as well: read-only owner
+    // PATs stop here, and the delegation check below additionally
+    // intersects the caller's authority (and fails closed for credentials
+    // pinned to concrete resource ids).
+    auth.require_scope(SCOPE_USER_MANAGE)?;
     let roles = store::resolve_role_names(db, &body.roles, None).await?;
+    let before = store::roles_for_user(db, target)
+        .await?
+        .into_iter()
+        .filter(|role| role.organization_id.is_none())
+        .map(|role| role.name)
+        .collect::<Vec<_>>();
+    let added_role_ids = roles
+        .iter()
+        .filter(|role| !before.contains(&role.name))
+        .map(|role| role.id)
+        .collect::<Vec<_>>();
+    let authority = if added_role_ids.is_empty() {
+        None
+    } else {
+        Some(Authority::load(&state, &auth).await?)
+    };
+    if let Some(authority) = &authority {
+        let stored = custom_role_store::roles_by_ids(db, RoleScope::Site, &added_role_ids).await?;
+        authority.ensure_roles(&stored, RoleScope::Site)?;
+    }
     let row = store::fetch_user_row(db, target).await?;
 
     let mut tx = db
         .begin()
         .await
         .map_err(|error| internal("begin", &error))?;
+    if let Some(authority) = &authority {
+        let stored =
+            custom_role_store::roles_by_ids_tx(&mut tx, RoleScope::Site, &added_role_ids).await?;
+        authority.ensure_roles(&stored, RoleScope::Site)?;
+    }
     store::delete_role_assignments(&mut tx, target, Some(SITE_ROLE_SENTINEL)).await?;
     for role in &roles {
         store::assign_role(&mut tx, role.id, target, SITE_ROLE_SENTINEL).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|error| internal("commit", &error))?;
-    invalidate_role_cache();
-
     let event = AuditEvent::from_auth(
         &parts,
         &auth,
@@ -582,15 +789,94 @@ pub(crate) async fn update_site_roles(
     .with_additional(json!({
         "site_roles": roles.iter().map(|role| role.name.clone()).collect::<Vec<_>>(),
     }));
-    record_audit(&state.audit, &event).await?;
+    record_audit_tx(&state.audit, &mut *tx, &event).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal("commit", &error))?;
+    invalidate_role_cache();
 
     Ok(Json(load_one(db, target).await?))
+}
+
+/// Evaluate an operation on a principal without turning a denial into an
+/// error. Human rows retain the existing any-org user-admin behavior. Machine
+/// principals are tenant-scoped: every organization containing the principal
+/// must grant the requested action.
+pub(crate) async fn principal_action_allowed(
+    state: &AppState,
+    authz: &crate::authorization::Authorizer,
+    target: Uuid,
+    resource_type: &str,
+    action: Action,
+) -> Result<bool, ApiError> {
+    let Some(db) = state.db.as_ref() else {
+        // Memory-only auth tests have no tenant rows. Keep the coarse shape;
+        // deployment owners still pass through their site wildcard.
+        return Ok(authz
+            .decision(
+                action,
+                &Resource::new(resource_type).with_id(target).in_any_org(),
+            )
+            .is_allow());
+    };
+    let row = store::fetch_user_row(db, target).await?;
+    if !row.is_service_account {
+        return Ok(authz
+            .decision(
+                action,
+                &Resource::new(resource_type).with_id(target).in_any_org(),
+            )
+            .is_allow());
+    }
+    let organizations = store::list_organizations_for_user(db, target).await?;
+    if organizations.is_empty() {
+        return Ok(authz
+            .decision(action, &Resource::new(resource_type).with_id(target))
+            .is_allow());
+    }
+    for organization in organizations {
+        if !authz
+            .decision(
+                action,
+                &Resource::new(resource_type)
+                    .with_id(target)
+                    .in_org(organization.id),
+            )
+            .is_allow()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Authorize an operation on a principal. Machine principals use the strict
+/// tenant check above; denials keep the canonical generic forbidden envelope.
+///
+/// # Errors
+///
+/// Returns storage errors while loading principal facts, or the canonical
+/// forbidden envelope when the requested action is not allowed.
+pub async fn require_principal_action(
+    state: &AppState,
+    authz: &crate::authorization::Authorizer,
+    target: Uuid,
+    resource_type: &str,
+    action: Action,
+) -> Result<(), ApiError> {
+    if principal_action_allowed(state, authz, target, resource_type, action).await? {
+        return Ok(());
+    }
+    Err(ApiError::from(libredev_common::Error::forbidden(
+        "You do not have permission to perform this action.",
+    )))
 }
 
 pub(crate) fn type_set(resource_type: &str) -> Resource {
     Resource::new(resource_type).in_any_org()
 }
 
+#[allow(dead_code)]
 pub(crate) fn per_user(resource_type: &str, user_id: Uuid) -> Resource {
     Resource::new(resource_type).with_id(user_id).in_any_org()
 }

@@ -21,7 +21,15 @@
 //!
 //! The metrics listener is mounted only when `LIBREDEV_METRICS_ENABLE` is
 //! set; the boot lane gates that (see [`serve_ops_listeners`]).
+//!
+//! The opt-in collectors behind `metrics.collect_db_queries`,
+//! `metrics.collect_agent_stats`, and `metrics.collect_workspace_stats`
+//! live in [`collectors`]: they register additional families into the *same*
+//! [`crate::middleware::Metrics`] registry this listener renders, so an
+//! enabled switch appears here with no listener change (see
+//! `reports/metrics-collection-switches.md`).
 
+pub mod collectors;
 mod process;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -376,7 +384,9 @@ pub async fn serve_ops_listeners(
         state.drain.clone(),
         state.mesh.clone(),
         Some(state.realtime.clone()),
+        state.config.access_url.clone(),
         health_spec.token,
+        state.config.health.clone(),
         stop.subscribe(),
     );
     // A disabled metrics bind must keep this arm pending: an

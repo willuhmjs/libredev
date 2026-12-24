@@ -23,14 +23,15 @@ pub mod store;
 pub mod tags;
 pub mod tls;
 
-pub use acquirer::{Acquirer, DomainKey};
+pub use acquirer::{Acquirer, DomainKey, ExternalAuthResolver};
 pub use embedded::{EmbeddedConfig, EmbeddedDaemon};
 pub use serve::{DaemonConfig, DaemonError, run_daemon};
 pub use service::{DaemonService, ServiceConfig, run_server, serve_ephemeral};
 pub use session::{LogSink, Provisioner, ProvisionerError, ProvisionerResult, ProvisionerSession};
 pub use store::{
-    DEFAULT_LEASE_TTL, DEFAULT_STALE_INTERVAL, DaemonStatus, DbStore, InMemoryStore, Initiator,
-    JobClaim, JobKind, JobStatus, JobView, NewJob, PgStore, StoreError, StoreError as DbError,
+    DEFAULT_LEASE_TTL, DEFAULT_STALE_INTERVAL, DaemonRetention, DaemonRetentionReport,
+    DaemonStatus, DbStore, InMemoryStore, Initiator, JobClaim, JobKind, JobStatus, JobTimeouts,
+    JobView, NewJob, PgStore, StoreError, StoreError as DbError, TimeoutFailure, TimeoutReason,
     error_codes,
 };
 pub use tags::Tags;

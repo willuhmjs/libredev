@@ -51,14 +51,17 @@ use libredev_mesh::{
     Node, TcpStreamListener,
     coordinator::{ConnectionHandle, FrameOutcome},
     dial::{
-        DialError, DialHandler, DialHost, IncomingDial, MeshStream, StreamListener,
+        AllowAllDials, DialError, DialHandler, DialHost, IncomingDial, MeshStream, StreamListener,
         TERMINAL_SERVICE,
     },
     protocol as pb,
 };
 use libredev_mesh_proto::{
     FRAME_CONTROL, FRAME_HELLO, FRAME_HELLO_ACK, FRAME_INIT, FRAME_INPUT, FRAME_OUTPUT,
-    dial::{AUDIENCE, DIAL_KEYS_PATH, DialExpectations, HelloDial, JtiSet, Jwks, verify_dial_jwt},
+    dial::{
+        AUDIENCE, DIAL_KEYS_PATH, DialExpectations, DialScope, HelloDial, JtiSet, Jwks,
+        verify_dial_jwt,
+    },
 };
 use libredev_server::agents::KeyRing;
 use sqlx::PgPool;
@@ -83,6 +86,7 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct AgentSeed {
     pub agent_id: Uuid,
+    pub workspace_id: Uuid,
     pub token: String,
 }
 
@@ -201,6 +205,7 @@ pub async fn seed_agent(pool: &PgPool, keyring: &dyn KeyRing) -> HarnessResult<A
 
     Ok(AgentSeed {
         agent_id,
+        workspace_id: workspace,
         token: token.as_str().clone(),
     })
 }
@@ -576,13 +581,18 @@ impl AgentMeshNode {
         let sessions = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(ScriptedTerminalHost {
             agent_id: seed.agent_id,
+            workspace_id: seed.workspace_id,
             session,
             jwks_url: format!("{}{}", cluster.base_url, DIAL_KEYS_PATH),
             jtis: Arc::new(JtiSet::new(8)),
             sessions: Arc::clone(&sessions),
         });
-        let dial_host = Arc::new(DialHost::new(seed.agent_id, host as Arc<dyn DialHandler>))
-            .spawn(Arc::new(TcpStreamListener::new(listener)) as Arc<dyn StreamListener>);
+        let dial_host = Arc::new(
+            DialHost::new(seed.agent_id, host as Arc<dyn DialHandler>)
+                // The scripted host performs the real HELLO grant verification.
+                .with_authorizer(Arc::new(AllowAllDials)),
+        )
+        .spawn(Arc::new(TcpStreamListener::new(listener)) as Arc<dyn StreamListener>);
 
         Ok(Self {
             handle,
@@ -635,6 +645,7 @@ impl AgentMeshNode {
 /// of dying inside the `DialHost` accept loop.
 struct ScriptedTerminalHost {
     agent_id: Uuid,
+    workspace_id: Uuid,
     session: Uuid,
     jwks_url: String,
     jtis: Arc<JtiSet>,
@@ -649,11 +660,20 @@ impl DialHandler for ScriptedTerminalHost {
 
     async fn handle(&self, dial: IncomingDial) -> Result<(), DialError> {
         let agent_id = self.agent_id;
+        let workspace_id = self.workspace_id;
         let session = self.session;
         let jwks_url = self.jwks_url.clone();
         let jtis = Arc::clone(&self.jtis);
         let handle = tokio::spawn(async move {
-            run_echo_script(agent_id, session, &jwks_url, &jtis, dial.stream).await;
+            run_echo_script(
+                agent_id,
+                workspace_id,
+                session,
+                &jwks_url,
+                &jtis,
+                dial.stream,
+            )
+            .await;
         });
         self.sessions
             .lock()
@@ -668,6 +688,7 @@ impl DialHandler for ScriptedTerminalHost {
 /// independently of the adapter's, so a shared bug cannot pass.
 async fn run_echo_script(
     agent_id: Uuid,
+    workspace_id: Uuid,
     session: Uuid,
     jwks_url: &str,
     jtis: &JtiSet,
@@ -682,6 +703,10 @@ async fn run_echo_script(
     assert_eq!(kind, FRAME_HELLO, "the server greets with HELLO");
     let hello: HelloDial = serde_json::from_slice(&payload).expect("HELLO json");
     assert_eq!(hello.agent_id, agent_id, "HELLO names this agent");
+    assert!(
+        !hello.subject.is_nil(),
+        "HELLO names the authenticated user"
+    );
     let jwks: Jwks = reqwest::Client::new()
         .get(jwks_url)
         .send()
@@ -693,12 +718,17 @@ async fn run_echo_script(
     let claims = verify_dial_jwt(
         &hello.jwt,
         &jwks,
-        &DialExpectations::new(agent_id),
+        &DialExpectations::new(hello.subject, DialScope::terminal(agent_id, workspace_id)),
         Utc::now(),
     )
     .expect("the folded grant verifies against the published keys");
     assert_eq!(claims.aud, AUDIENCE, "audience is the dial audience");
-    assert_eq!(claims.sub, agent_id, "the grant is bound to this agent");
+    assert_eq!(claims.sub, hello.subject, "the grant is bound to this user");
+    assert_eq!(
+        claims.scope.agent_id, agent_id,
+        "the grant is bound to this agent"
+    );
+    assert_eq!(claims.scope.workspace_id, workspace_id);
     assert!(!claims.jti.is_empty(), "the grant is single-use");
     assert!(
         jtis.accept(&claims.jti),

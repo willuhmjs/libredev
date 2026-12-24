@@ -10,7 +10,14 @@
 		{ label: 'Account', href: '/@me/settings' },
 		{ label: 'Security', href: '/@me/settings/security' },
 		{ label: 'Tokens', href: '/@me/settings/tokens' },
+		{ label: 'Applications', href: '/@me/settings/applications' },
+		{ label: 'Secrets', href: '/@me/settings/secrets' },
+		{ label: 'Git connections', href: '/@me/settings/external-auth' },
+		{ label: 'SSH keys', href: '/@me/settings/ssh-keys' },
+		{ label: 'Dotfiles', href: '/@me/settings/dotfiles' },
 		{ label: 'Appearance', href: '/@me/settings/appearance' },
+		{ label: 'Schedule', href: '/@me/settings/schedule' },
+		{ label: 'Notifications', href: '/@me/settings/notifications' },
 	] as const;
 
 	const current = $derived($page.url.pathname);

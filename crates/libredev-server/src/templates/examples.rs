@@ -52,6 +52,17 @@ pub fn example(id: &str) -> Option<ExampleTemplate> {
     examples().into_iter().find(|entry| entry.id == id)
 }
 
+/// The starter's root manifest text. The template builder composes against
+/// this shipped manifest so a composed archive carries the same inventory
+/// bytes the starter flow imports.
+#[must_use]
+pub fn manifest(id: &str) -> Option<&'static str> {
+    match id {
+        DOCKER_LOCAL_ID => Some(DOCKER_LOCAL_MANIFEST),
+        _ => None,
+    }
+}
+
 /// Build the distribution tar for one starter: the shipped files at the
 /// archive root, in a deterministic order.
 #[must_use]

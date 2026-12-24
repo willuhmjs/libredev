@@ -13,8 +13,11 @@
 //!    `LockSection::MembershipReap` transaction-scoped election: only one
 //!    replica flips dead rows to `stopped_at`/`unhealthy` per interval, and
 //!    the same transaction stamps `disconnected_at` on agent rows still
-//!    marked connected through a reaped replica, so no ghost "connected"
-//!    rows survive a crash (spec 21 section 3 `reconnect_churn`).
+//!    marked connected through a reaped replica, plus rows whose
+//!    `last_connected_at` has aged past the `agent.disconnect_grace` window
+//!    without an explicit close, so no ghost "connected" rows survive a
+//!    crash or a silent connection loss (spec 21 section 3
+//!    `reconnect_churn`).
 //!
 //! **Shard rehome is recomputed, not negotiated.** Ownership of an owner's
 //! shard is `fnv1a(owner_id) % live_replicas` over the sorted live replica
@@ -48,6 +51,15 @@ pub const DEFAULT_HEARTBEAT: StdDuration = StdDuration::from_secs(5);
 /// staleness test.
 pub const DEFAULT_DEAD_AFTER: StdDuration = StdDuration::from_secs(15);
 
+/// Default agent disconnect grace, matching `AgentConfig::default()`:
+/// an agent row still marked connected whose `last_connected_at` has aged
+/// past this window had no heartbeat AND no explicit close, so the reap
+/// stamps it disconnected (ghost close). The negotiated heartbeat cadence
+/// (20 s) is comfortably inside this window, so a live agent can never be
+/// swept. Boot passes the deployment's `agent.disconnect_grace` through
+/// [`NodeMembership::with_disconnect_grace`].
+pub const DEFAULT_DISCONNECT_GRACE: StdDuration = StdDuration::from_secs(60);
+
 /// Replica registry rows are deployment-wide, not org-owned; the NOT NULL
 /// `organization_id` carries the nil-UUID sentinel (documented in 0014).
 const REPLICA_ORGANIZATION_SENTINEL: Uuid = Uuid::nil();
@@ -63,6 +75,7 @@ pub struct NodeMembership {
     relay_address: String,
     heartbeat: StdDuration,
     dead_after: StdDuration,
+    disconnect_grace: StdDuration,
     telemetry: Arc<dyn CoordinationTelemetry>,
 }
 
@@ -73,7 +86,9 @@ pub struct ReapReport {
     pub skipped: bool,
     /// Replica ids this tick marked stale (crash or missed heartbeats).
     pub reaped: Vec<Uuid>,
-    /// Agent rows whose ghost "connected" state the reap closed.
+    /// Agent rows whose ghost "connected" state the reap closed: rows tied
+    /// to a reaped replica plus rows whose `last_connected_at` aged past
+    /// the `agent.disconnect_grace` window without an explicit close.
     pub ghosts_disconnected: u64,
 }
 
@@ -98,6 +113,7 @@ impl NodeMembership {
             relay_address: String::new(),
             heartbeat: DEFAULT_HEARTBEAT,
             dead_after: DEFAULT_DEAD_AFTER,
+            disconnect_grace: DEFAULT_DISCONNECT_GRACE,
             telemetry: Arc::new(NoopCoordinationTelemetry),
         }
     }
@@ -120,6 +136,17 @@ impl NodeMembership {
     #[must_use]
     pub fn with_dead_after(mut self, dead_after: StdDuration) -> Self {
         self.dead_after = dead_after;
+        self
+    }
+
+    /// Stamp the deployment's `agent.disconnect_grace` as the ghost-close
+    /// window: every reap tick also closes agent rows still marked
+    /// connected whose `last_connected_at` aged past this window (silent
+    /// connection loss on a replica that is itself alive). Explicit closes
+    /// and never-connected rows are untouched by the sweep.
+    #[must_use]
+    pub fn with_disconnect_grace(mut self, disconnect_grace: StdDuration) -> Self {
+        self.disconnect_grace = disconnect_grace;
         self
     }
 
@@ -292,6 +319,36 @@ impl NodeMembership {
             .map_err(|error| db_err("disconnect ghost agents", error))?
             .rows_affected();
         }
+        // `agent.disconnect_grace` ghost sweep (runs on every tick, behind
+        // the same single-reaper election): a row still marked connected
+        // with no heartbeat inside the grace window had no explicit close
+        // — the connection died silently (proxy drop, crashed process
+        // without close, replica that healed its own row). Never-connected
+        // rows are excluded: they ride their `connection_timeout_s` lease
+        // into the `timeout` status, and explicitly closed rows already
+        // carry `disconnected_at`. The heartbeat cadence (20 s default)
+        // stays inside the window, so a connected agent can never be
+        // swept; the status projection applies the same window
+        // (`builds::store::AGENT_STATUS_SQL`), so this write only persists
+        // what the read already answers.
+        let grace_closed = sqlx::query(
+            "UPDATE workspace_agents
+                SET disconnected_at = now(), updated_at = now()
+              WHERE deleted_at IS NULL
+                AND disconnected_at IS NULL
+                AND first_connected_at IS NOT NULL
+                AND COALESCE(last_connected_at, first_connected_at)
+                    < now() - $1::interval",
+        )
+        .bind(
+            chrono::TimeDelta::from_std(self.disconnect_grace)
+                .unwrap_or_else(|_| chrono::TimeDelta::seconds(60)),
+        )
+        .execute(&mut **guard.tx())
+        .await
+        .map_err(|error| db_err("close grace-expired agent ghosts", error))?
+        .rows_affected();
+        ghosts_disconnected += grace_closed;
         guard
             .commit()
             .await
@@ -447,5 +504,39 @@ mod tests {
             [] as [uuid::Uuid; 0]
         );
         assert_eq!(NodeMembership::departed(&[a], &[]), vec![a]);
+    }
+
+    #[test]
+    fn default_disconnect_grace_matches_the_advertised_config_default() {
+        // The ghost sweep must not disagree with the projection default:
+        // `agent.disconnect_grace` (libredev-config) is the single knob.
+        assert_eq!(
+            DEFAULT_DISCONNECT_GRACE,
+            libredev_config::AgentConfig::default().disconnect_grace
+        );
+        // And the negotiated heartbeat cadence stays inside the window so
+        // a connected agent can never be swept (20 s < grace).
+        let heartbeat = StdDuration::from_millis(20_000);
+        assert!(heartbeat * 2 < DEFAULT_DISCONNECT_GRACE);
+    }
+
+    #[test]
+    fn disconnect_grace_builder_overrides_the_default() {
+        let pool_builder_grace = StdDuration::from_secs(7);
+        let membership = NodeMembership::new(
+            sqlx::PgPool::connect_lazy("postgres://localhost/unused").expect("lazy pool"),
+            Uuid::from_u128(1),
+            "host",
+            "v",
+        )
+        .with_disconnect_grace(pool_builder_grace);
+        assert_eq!(membership.disconnect_grace, pool_builder_grace);
+        let untouched = NodeMembership::new(
+            sqlx::PgPool::connect_lazy("postgres://localhost/unused").expect("lazy pool"),
+            Uuid::from_u128(2),
+            "host",
+            "v",
+        );
+        assert_eq!(untouched.disconnect_grace, DEFAULT_DISCONNECT_GRACE);
     }
 }

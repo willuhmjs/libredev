@@ -48,8 +48,65 @@ pub mod resources {
     pub const AUDIT_LOG: &str = "audit_log";
     /// `provisioner_jobs` rows.
     pub const PROVISIONER_JOB: &str = "provisioner_job";
+    /// Scoped provisioner daemon keys (`provisioner_keys` rows). The
+    /// `read` verb lists/reads rows; `create` mints one-time tokens;
+    /// `delete` revokes. The daemon plane's claim-time revocation check
+    /// rides the row's existence, so `delete` is the enforcement lever.
+    pub const PROVISIONER_KEY: &str = "provisioner_key";
+    /// Self-hosted workspace proxies (`workspace_proxies` rows). A
+    /// site-scoped deployment resource: `read` lists/reads rows, `create`
+    /// mints one-time proxy credentials, `delete` revokes. The proxy plane
+    /// (`/workspaceproxies/me/*`) authenticates through the proxy
+    /// credential itself, not through this resource.
+    pub const WORKSPACE_PROXY: &str = "workspace_proxy";
+    /// Raw provisioner (Terraform) state of `workspace_builds` rows. The
+    /// state blob embeds provider credentials and minted agent tokens, so
+    /// workspace read alone never opens it: no built-in role grants this
+    /// type, and only the site wildcard (deployment owner) or an explicit
+    /// operator-granted role ever does. Debug reads check `read` against
+    /// it; the corrupted-state escape hatch checks `update`.
+    pub const WORKSPACE_BUILD_STATE: &str = "workspace_build_state";
     /// `mesh_instances` rows.
     pub const MESH_INSTANCE: &str = "mesh_instance";
+    /// Agent firewall policy rows (`agent_firewall_policies` and its
+    /// version history). Organization-scoped: `read` opens policy and
+    /// publish-history reads, `update` publishes new versions. Decision
+    /// trail reads are gated by `workspace/read` (agent timelines) and
+    /// `audit_log/read` (organization-wide), not by this type.
+    pub const AGENT_FIREWALL: &str = "agent_firewall";
+    /// `OAuth2` provider client registry (`oauth2_clients`). Organization-
+    /// scoped: `read` opens client listing, `create`/`update`/`delete`
+    /// gate the management mutations (including secret rotation, which is
+    /// an `update` on the owning client). The token/authorize data plane
+    /// is authenticated by client credentials, not by these grants.
+    pub const OAUTH2_APP: &str = "oauth2_app";
+    /// `coder_chats` rows (coder-agents vertical). Owner floor for the
+    /// creator's own chats; organization roles and same-organization
+    /// user/group ACLs carry delegation. `run` stays distinct from
+    /// `read`/`update` so a read-only share cannot invoke models.
+    pub const CODER_CHAT: &str = "coder_chat";
+    /// Chat attachments (`coder_attachments`). Authorization is always
+    /// derived from the parent chat: upload requires the parent's
+    /// `update` plus the `coder_agents:create` scope, read/delete require
+    /// the corresponding parent authority. There is no independent ACL,
+    /// so id-bearing checks resolve the parent chat's owner/org/ACL facts
+    /// (a missing or soft-deleted parent denies).
+    pub const CODER_ATTACHMENT: &str = "coder_attachment";
+    /// `ai_providers` rows. Organization administrators and the creator
+    /// manage the row and its credential metadata; ordinary members hold
+    /// `read`/`run` only through roles or the row's ACL. `read_secret`
+    /// opens credential metadata only — it never returns plaintext and is
+    /// never ACL-grantable.
+    pub const AI_PROVIDER: &str = "ai_provider";
+    /// Outbound MCP server configuration (`mcp_servers`). Administration
+    /// and credentials follow the provider rules; invoking a tool
+    /// additionally requires `run` beyond the row's read authority.
+    pub const MCP_SERVER: &str = "mcp_server";
+    /// Skill rows (`user_skills` and `organization_skills`). Personal rows
+    /// carry a user-owner floor with no organization; shared
+    /// organization rows use organization roles and same-organization
+    /// ACLs. Skill content is instruction text and is never auto-executed.
+    pub const CODER_SKILL: &str = "coder_skill";
 }
 
 /// The action being attempted. Role grants and ACLs store actions as
@@ -60,10 +117,21 @@ pub mod resources {
 pub enum Action {
     /// Inspect a resource.
     Read,
+    /// Inspect the actor's own resources (the self-service verb, matching
+    /// the wire `RbacAction::read_personal`).
+    ReadPersonal,
+    /// Inspect a resource's credential METADATA (`configured`, labels,
+    /// rotation status). Plaintext is never a valid outcome of this verb,
+    /// matching the wire `RbacAction::read_secret`, and it is never
+    /// ACL-grantable (role/ownership authority only).
+    ReadSecret,
     /// Create a resource.
     Create,
     /// Modify a resource.
     Update,
+    /// Modify the actor's own resources (the self-service verb, matching
+    /// the wire `RbacAction::update_personal`).
+    UpdatePersonal,
     /// Remove a resource.
     Delete,
     /// Stop a running workspace.
@@ -72,6 +140,11 @@ pub enum Action {
     Start,
     /// Open an interactive session (terminal / application connect).
     Connect,
+    /// Invoke a coder-agents resource's runtime capability: run a chat
+    /// run, complete through a provider, call an MCP tool. Kept distinct
+    /// from `read`/`update` so read-only shares cannot invoke models
+    /// (matching the wire `RbacAction::run`).
+    Run,
     /// Share a resource via its ACL.
     Share,
     /// Assign a role (the ladder verb distinct from `create`).
@@ -86,12 +159,16 @@ impl Action {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::ReadPersonal => "read_personal",
+            Self::ReadSecret => "read_secret",
             Self::Create => "create",
             Self::Update => "update",
+            Self::UpdatePersonal => "update_personal",
             Self::Delete => "delete",
             Self::Stop => "stop",
             Self::Start => "start",
             Self::Connect => "connect",
+            Self::Run => "run",
             Self::Share => "share",
             Self::Assign => "assign",
             Self::Unassign => "unassign",
@@ -101,12 +178,16 @@ impl Action {
     /// Every action, for catalog surfaces.
     pub const ALL: &[Action] = &[
         Action::Read,
+        Action::ReadPersonal,
+        Action::ReadSecret,
         Action::Create,
         Action::Update,
+        Action::UpdatePersonal,
         Action::Delete,
         Action::Stop,
         Action::Start,
         Action::Connect,
+        Action::Run,
         Action::Share,
         Action::Assign,
         Action::Unassign,
@@ -385,8 +466,13 @@ pub struct Scope {
 
 impl Scope {
     /// Whether the scope covers the action on `resource_type` and the
-    /// concrete id (`None` means the type-set / "any org" question, which a
-    /// resource-id allow-list never refuses).
+    /// concrete id. `None` asks the type-set question ("this action on
+    /// this type, wherever it lands"): an allow-list of concrete ids
+    /// never covers it — only a scope that addresses any resource can.
+    /// The engine reaches this through [`Resource::scope_address`], so a
+    /// check pinned to a concrete row (its id) or to a concrete
+    /// organization (its org) is answered by that address, and the id
+    /// list constrains wildcard/type-set grants instead of ignoring them.
     #[must_use]
     pub fn permits(&self, resource_type: &str, action: Action, id: Option<Uuid>) -> bool {
         let action_allowed = self.allow.iter().any(|(grant_type, grant_action)| {
@@ -397,8 +483,12 @@ impl Scope {
             return false;
         }
         match id {
-            // A type-set question is answered by the action side alone.
-            None => true,
+            // A pure type-set question ("any row of this type") is only
+            // covered by a scope that addresses any resource. Concrete-id
+            // allow-lists pin the scope to those ids; creating or acting
+            // on a row outside the list — which is exactly what an
+            // unaddressed type-set question authorizes — is refused.
+            None => self.any_resource,
             Some(id) => self.any_resource || self.resources.contains(&id),
         }
     }
@@ -547,6 +637,18 @@ impl Resource {
         self.acl = acl;
         self
     }
+
+    /// The address the token-scope id side answers against (see
+    /// [`Scope::permits`]): the concrete row id when the check is about
+    /// one instance; otherwise the concrete organization when the check is
+    /// pinned inside one (collection/mint checks, so an allow-list naming
+    /// that organization still covers them); `None` for the pure
+    /// "any row, any organization" type-set question, which only
+    /// allow-list-free scopes cover.
+    #[must_use]
+    pub fn scope_address(&self) -> Option<Uuid> {
+        self.id.or(self.organization)
+    }
 }
 
 #[cfg(test)]
@@ -622,7 +724,139 @@ mod tests {
         assert!(scope.permits(resources::WORKSPACE, Action::Read, Some(allowed)));
         assert!(!scope.permits(resources::WORKSPACE, Action::Delete, Some(allowed)));
         assert!(!scope.permits(resources::WORKSPACE, Action::Read, Some(Uuid::new_v4())));
-        // Type-set questions are not gated by the id allow-list.
-        assert!(scope.permits(resources::WORKSPACE, Action::Read, None));
+        // An unaddressed type-set question ("any workspace") is not covered
+        // by a concrete-id allow-list: it would authorize rows the list
+        // never named. The allow-list-pinned organization above WAS an
+        // address (engine routes checks through `Resource::scope_address`).
+        assert!(!scope.permits(resources::WORKSPACE, Action::Read, None));
+    }
+
+    #[test]
+    fn scope_type_set_questions_need_an_unpinned_scope() {
+        let pinned = Uuid::new_v4();
+        let listed = Scope {
+            name: "listed".to_owned(),
+            allow: vec![("*".to_owned(), "*".to_owned())],
+            resources: vec![pinned],
+            any_resource: false,
+        };
+        // `libredev:all` plus an allow-list: listed ids pass any action,
+        // other ids fail, and unaddressed type-set questions fail closed.
+        assert!(listed.permits(resources::USER, Action::Delete, Some(pinned)));
+        assert!(!listed.permits(resources::USER, Action::Delete, Some(Uuid::new_v4())));
+        assert!(!listed.permits(resources::ORGANIZATION, Action::Create, None));
+        // The same action side without an allow-list answers the type-set
+        // question.
+        let free = Scope {
+            name: "free".to_owned(),
+            allow: vec![("*".to_owned(), "*".to_owned())],
+            resources: Vec::new(),
+            any_resource: true,
+        };
+        assert!(free.permits(resources::ORGANIZATION, Action::Create, None));
+        assert!(free.permits("deployment", Action::Update, None));
+    }
+
+    #[test]
+    fn scope_address_prefers_the_row_then_the_pinned_organization() {
+        let org = Uuid::new_v4();
+        let row = Uuid::new_v4();
+        assert_eq!(
+            Resource::new(resources::WORKSPACE)
+                .with_id(row)
+                .in_org(org)
+                .scope_address(),
+            Some(row)
+        );
+        assert_eq!(
+            Resource::new(resources::ORGANIZATION)
+                .in_org(org)
+                .scope_address(),
+            Some(org)
+        );
+        assert_eq!(Resource::new(resources::ORGANIZATION).scope_address(), None);
+    }
+
+    #[test]
+    fn personal_actions_parse_and_stay_distinct() {
+        // Advertised wire spellings (libredev-types `RbacAction`) parse
+        // into the engine's variants and round-trip through `as_str`; they
+        // are distinct verbs — a grant of one never answers a check for
+        // the other.
+        assert_eq!(
+            "read_personal".parse::<Action>().unwrap(),
+            Action::ReadPersonal
+        );
+        assert_eq!(
+            "update_personal".parse::<Action>().unwrap(),
+            Action::UpdatePersonal
+        );
+        assert_eq!(Action::ReadPersonal.as_str(), "read_personal");
+        assert_eq!(Action::UpdatePersonal.as_str(), "update_personal");
+        assert_ne!(Action::ReadPersonal, Action::Read);
+        assert_ne!(Action::UpdatePersonal, Action::Update);
+        assert!(Action::ALL.contains(&Action::ReadPersonal));
+        assert!(Action::ALL.contains(&Action::UpdatePersonal));
+        let scope = Scope {
+            name: "personal".to_owned(),
+            allow: vec![("*".to_owned(), "update_personal".to_owned())],
+            resources: Vec::new(),
+            any_resource: true,
+        };
+        let any = Uuid::new_v4();
+        assert!(scope.permits(resources::USER, Action::UpdatePersonal, Some(any)));
+        assert!(!scope.permits(resources::USER, Action::Update, Some(any)));
+        assert!(!scope.permits(resources::USER, Action::ReadPersonal, Some(any)));
+    }
+
+    #[test]
+    fn coder_agents_resource_constants_use_the_canonical_spellings() {
+        // These strings are the wire/DDL/probe agreement for the vertical
+        // (plan §3.1); a rename must be a deliberate, coordinated change.
+        assert_eq!(resources::CODER_CHAT, "coder_chat");
+        assert_eq!(resources::CODER_ATTACHMENT, "coder_attachment");
+        assert_eq!(resources::AI_PROVIDER, "ai_provider");
+        assert_eq!(resources::MCP_SERVER, "mcp_server");
+        assert_eq!(resources::CODER_SKILL, "coder_skill");
+    }
+
+    #[test]
+    fn run_and_read_secret_are_distinct_verbs() {
+        // Advertised wire spellings (`RbacAction::run` /
+        // `RbacAction::read_secret`) parse into the engine's variants and
+        // round-trip; a grant of a base verb never answers a check for the
+        // new verbs and vice versa.
+        assert_eq!("run".parse::<Action>().expect("run"), Action::Run);
+        assert_eq!(
+            "read_secret".parse::<Action>().expect("read_secret"),
+            Action::ReadSecret
+        );
+        assert_eq!(Action::Run.as_str(), "run");
+        assert_eq!(Action::ReadSecret.as_str(), "read_secret");
+        assert!(Action::ALL.contains(&Action::Run));
+        assert!(Action::ALL.contains(&Action::ReadSecret));
+        assert_ne!(Action::Run, Action::Update);
+        assert_ne!(Action::ReadSecret, Action::Read);
+
+        let run_grant = Grant::allow(Level::Org, resources::CODER_CHAT, "run", None);
+        assert!(run_grant.matches(Action::Run, resources::CODER_CHAT));
+        assert!(!run_grant.matches(Action::Update, resources::CODER_CHAT));
+        let secret_grant = Grant::allow(Level::Org, resources::AI_PROVIDER, "read_secret", None);
+        assert!(secret_grant.matches(Action::ReadSecret, resources::AI_PROVIDER));
+        assert!(!secret_grant.matches(Action::Read, resources::AI_PROVIDER));
+        let base_grant = Grant::allow(Level::Org, resources::CODER_CHAT, "read", None);
+        assert!(!base_grant.matches(Action::Run, resources::CODER_CHAT));
+        assert!(!base_grant.matches(Action::ReadSecret, resources::CODER_CHAT));
+
+        // A read-only credential pair never covers running or secret reads.
+        let scope = Scope {
+            name: "coder-read".to_owned(),
+            allow: vec![(resources::CODER_CHAT.to_owned(), "read".to_owned())],
+            resources: Vec::new(),
+            any_resource: true,
+        };
+        let id = Uuid::new_v4();
+        assert!(!scope.permits(resources::CODER_CHAT, Action::Run, Some(id)));
+        assert!(!scope.permits(resources::AI_PROVIDER, Action::ReadSecret, Some(id)));
     }
 }

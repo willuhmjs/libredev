@@ -24,8 +24,8 @@ use libredev_server::{
     authn::{
         AuthService, InMemoryAuthStore,
         passwords::{Argon2Params, PasswordHasher},
-        store::{Role, StoreHandle},
-        tokens::TokenHasher,
+        store::{Amr, AuthMethod, NewToken, Role, StoreHandle, TokenKind},
+        tokens::{self, TokenHasher},
     },
     middleware::csrf::csrf_guard,
     router::api_router_with_auth,
@@ -815,4 +815,91 @@ async fn session_derived_tokens_keep_requested_lifetime_and_inherit_scopes() {
     let expires_at: DateTime<Utc> =
         serde_json::from_value(view["expires_at"].clone()).expect("expires_at");
     assert_eq!((expires_at - created_at).num_seconds(), 1800);
+}
+
+/// The default listing shows user-facing credentials: PATs and the
+/// `oauth_app` tokens backing OAuth grants (the Applications settings page
+/// revokes grants whose credentials must be visible here). Browser sessions
+/// and provisioner daemons stay opt-in through `?kind=`.
+#[tokio::test]
+async fn token_listing_includes_oauth_app_credentials_by_default() {
+    let (app, store) = test_app(with_setup_token);
+    let (session, _csrf) = bootstrap_owner(&app, &[]).await;
+    let owner = store
+        .find_user_by_email("owner@example.com")
+        .await
+        .expect("lookup")
+        .expect("owner");
+    let hasher = TokenHasher::test_default();
+    for (name, kind) in [
+        ("listed-pat", TokenKind::Pat),
+        ("listed-oauth-app", TokenKind::OauthApp),
+        ("hidden-session", TokenKind::Session),
+        ("hidden-provisioner", TokenKind::Provisioner),
+    ] {
+        let (id, secret, _full) = tokens::mint(kind.token_type()).expect("mint");
+        store
+            .create_token(
+                &id,
+                NewToken {
+                    user_id: owner.id,
+                    kind,
+                    hashed_secret: hasher.hash_secret(&secret).expect("hash"),
+                    scopes: vec!["libredev:all".to_owned()],
+                    name: name.to_owned(),
+                    lifetime_secs: 3600,
+                    absolute_lifetime_secs: Some(3600),
+                    auth_method: AuthMethod::Token,
+                    amr: Amr::PWD,
+                    pending_mfa: false,
+                    csrf_token: None,
+                },
+            )
+            .await
+            .expect("seed token");
+    }
+
+    let list = send(
+        &app,
+        Method::GET,
+        "/api/v1/users/me/tokens",
+        Value::Null,
+        &[("cookie", &session)],
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let body = body_json(list).await;
+    let names: Vec<&str> = body
+        .as_array()
+        .expect("token list")
+        .iter()
+        .map(|view| view["name"].as_str().unwrap_or_default())
+        .collect();
+    assert!(names.contains(&"listed-pat"), "{names:?}");
+    assert!(
+        names.contains(&"listed-oauth-app"),
+        "grant credentials must appear in the default listing: {names:?}"
+    );
+    assert!(!names.contains(&"hidden-session"), "{names:?}");
+    assert!(!names.contains(&"hidden-provisioner"), "{names:?}");
+
+    // Opt-in kind filters still reach every kind.
+    let list = send(
+        &app,
+        Method::GET,
+        "/api/v1/users/me/tokens?kind=session",
+        Value::Null,
+        &[("cookie", &session)],
+    )
+    .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let body = body_json(list).await;
+    let names: Vec<&str> = body
+        .as_array()
+        .expect("token list")
+        .iter()
+        .map(|view| view["name"].as_str().unwrap_or_default())
+        .collect();
+    assert!(names.contains(&"hidden-session"), "{names:?}");
+    assert!(!names.contains(&"listed-oauth-app"), "{names:?}");
 }

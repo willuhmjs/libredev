@@ -1,0 +1,204 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Route contract tests for `(app)/users/**`. The pages are Svelte sources and
+ * the suite runs in the node environment, so these tests pin the executable
+ * contract of each page: which mounted endpoints it drives, which dialogs and
+ * protections it wires, and that the stale "endpoints are not served"
+ * placeholders never come back. Behavioural coverage of the endpoints
+ * themselves lives in `src/lib/api/users.test.ts` and
+ * `src/lib/api/queries/users.test.ts`; the client rules live in
+ * `src/lib/user-admin.test.ts`.
+ */
+
+function source(...segments: string[]): string {
+	return readFileSync(new URL(`./${segments.join('/')}`, import.meta.url), 'utf8');
+}
+
+/** Strip comments so only executable code can pin the contract. */
+function executable(text: string): string {
+	return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+}
+
+/** The stale placeholder copy that claimed unmounted endpoints. */
+const FALSE_CLAIMS = [
+	/lands with the users API/i,
+	/endpoints are not served/i,
+	/not served yet/i,
+	/User creation unavailable/,
+	/User editing unavailable/,
+	/No user has been created or invited/,
+];
+
+describe('users list route', () => {
+	const page = source('+page.svelte');
+
+	it('enables Invite against the mounted create route', () => {
+		expect(page).toContain('Invite user');
+		expect(executable(page)).toContain("goto(resolve('/(app)/users/new'))");
+		expect(executable(page)).toContain("{ action: 'create', resource: 'user' }");
+	});
+
+	it('keeps the permission gate honest: only a served denial disables Invite', () => {
+		expect(page).toContain('createPermission.data?.allowed === false');
+		expect(page).toContain('Your role does not allow creating users.');
+	});
+
+	it('drops the stale placeholder copy and keeps the delivered filters', () => {
+		for (const claim of FALSE_CLAIMS) expect(page).not.toMatch(claim);
+		expect(page).toContain('usersPageQueryOptions');
+	});
+
+	it('labels machine principals and links to service-account creation', () => {
+		expect(page).toContain('accountLabel(user)');
+		expect(page).toContain('Service account');
+		expect(page).toContain('service_account=true');
+	});
+});
+
+describe('create-user route', () => {
+	const page = source('new/+page.svelte');
+
+	it('drives the mounted create surface through the API layer', () => {
+		const code = executable(page);
+		expect(code).toContain('createUserMutationOptions');
+		expect(code).toContain('organization_ids');
+		expect(code).toContain("status: 'active' as const");
+		expect(code).toContain('RolePicker');
+	});
+
+	it('offers a credential-free machine-principal mode', () => {
+		const code = executable(page);
+		expect(code).toContain('serviceAccount');
+		expect(code).toContain("login_type: 'none'");
+		expect(code).toContain('service_account: true');
+		expect(page).toContain('Password and interactive OIDC login are disabled');
+	});
+
+	it('assigns initial site roles through PUT /users/{user}/roles when permitted', () => {
+		const code = executable(page);
+		expect(code).toContain('updateUserRolesMutationOptions');
+		expect(code).toContain("{ action: 'assign', resource: 'assign_role' }");
+		// Role assignment failure after a successful create must be reported,
+		// not swallowed: the copy says the account exists.
+		expect(page).toContain('was created, but role assignment failed');
+	});
+
+	it('validates fields and surfaces duplicate/permission failures', () => {
+		expect(page).toContain('validateUsername');
+		expect(page).toContain('validateEmail');
+		expect(page).toContain('validateNewPassword');
+		expect(page).toContain('error.status === 403');
+		expect(page).toContain('Could not create the user.');
+	});
+
+	it('has loading and error affordances', () => {
+		expect(page).toContain('loading={creation.isPending');
+		expect(page).toContain('role="alert"');
+	});
+
+	it('drops the stale placeholder copy', () => {
+		for (const claim of FALSE_CLAIMS) expect(page).not.toMatch(claim);
+	});
+});
+
+describe('user detail route', () => {
+	const page = source('[user]/+page.svelte');
+	const code = executable(page);
+
+	it('drives every administered endpoint through the API layer', () => {
+		expect(code).toContain('updateUserMutationOptions'); // PATCH /users/{user}
+		expect(code).toContain('updateUserRolesMutationOptions'); // PUT /users/{user}/roles
+		expect(code).toContain('activateUserMutationOptions'); // PUT .../status/activate
+		expect(code).toContain('suspendUserMutationOptions'); // PUT .../status/suspend
+		expect(code).toContain('updateUserPasswordMutationOptions'); // PUT .../password
+		expect(code).toContain('deleteUserMutationOptions'); // DELETE /users/{user}
+		expect(code).toContain('userOrganizationsQueryOptions'); // GET .../organizations
+	});
+
+	it('labels machine principals and offers scoped token issuance instead of passwords', () => {
+		expect(code).toContain('accountLabel(profile)');
+		expect(code).toContain('createUserTokenMutationOptions');
+		expect(code).toContain('profile.is_service_account');
+		expect(page).toContain('API tokens');
+		expect(page).toContain('Disable service account');
+	});
+
+	it('gates each operation on its RBAC check', () => {
+		expect(code).toContain("{ action: 'update', resource: 'user', resourceId: targetId }");
+		expect(code).toContain("{ action: 'delete', resource: 'user', resourceId: targetId }");
+		expect(code).toContain("{ action: 'assign', resource: 'assign_role' }");
+	});
+
+	it('confirms destructive actions with dialogs', () => {
+		expect(code).toContain('Dialog');
+		expect(page).toContain('Suspend user');
+		expect(page).toContain('Activate user');
+		// Delete demands typing the username before the destructive button arms.
+		expect(page).toContain('deleteConfirmText !== profile.username');
+	});
+
+	it('applies the self-protection rules through the shared helpers', () => {
+		expect(code).toContain('canSuspend(me, profile)');
+		expect(code).toContain('canDelete(me, profile)');
+		expect(code).toContain('holdsSiteOwnerRole');
+		expect(page).toContain('holds the site owner role');
+	});
+
+	it('keeps the self password change honest about the current password', () => {
+		expect(page).toContain('old_password');
+		expect(page).toContain('Changing your own password requires your current password.');
+	});
+
+	it('states that resets revoke sessions and keeps denial messages visible', () => {
+		expect(page).toContain('revoked');
+		expect(code).toContain('adminActionError');
+	});
+
+	it('exposes loading, saved, and error states', () => {
+		expect(page).toContain('role="status">Saved<');
+		expect(page).toContain('role="alert"');
+		expect(code).toContain('profileEdit.isPending');
+		expect(code).toContain('removeUser.isPending');
+	});
+
+	it('drops the stale placeholder copy', () => {
+		for (const claim of FALSE_CLAIMS) expect(page).not.toMatch(claim);
+	});
+});
+
+describe('shared role picker component', () => {
+	const component = source('role-picker.svelte');
+
+	it('renders bindable checkboxes over the site-scope catalog', () => {
+		expect(executable(component)).toContain('selected = $bindable()');
+		expect(component).toContain('type="checkbox"');
+		expect(component).toContain('name="roles"');
+	});
+});
+
+describe('deployment password switch wiring', () => {
+	const detail = executable(source('[user]/+page.svelte'));
+	const create = source('new/+page.svelte');
+	const createCode = executable(create);
+
+	it('warns honestly in the password dialog instead of hiding the reset', () => {
+		// The reset stays available (RBAC-gated break-glass) but must say
+		// that a stored password cannot sign anyone in while the deployment
+		// disables password authentication.
+		expect(detail).toContain('authMethodsQueryOptions');
+		expect(detail).toContain('passwordSignInDisabled');
+		expect(detail).toContain('disable_password_auth');
+		expect(detail).toContain('break-glass');
+		expect(detail).toContain('re-enables password');
+	});
+
+	it('disables password provisioning on create when the deployment does', () => {
+		expect(createCode).toContain('authMethodsQueryOptions');
+		expect(createCode).toContain('disabled={passwordDisabled}');
+		expect(create).toContain('password provisioning is unavailable');
+		// The account itself stays creatable without a credential.
+		expect(create).toContain('no password credential');
+	});
+});

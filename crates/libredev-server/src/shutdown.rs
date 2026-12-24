@@ -258,10 +258,27 @@ pub async fn drive<F: std::future::Future<Output = ()> + Send + 'static>(
 
 pub use tokio_rustls::TlsAcceptor;
 
+/// The rustls protocol versions an acceptor built for `tls.min_version`
+/// offers: `tls12` (the spec 17 section 2.7 default) allows TLS 1.2 and
+/// TLS 1.3; `tls13` allows TLS 1.3 only. Selected explicitly rather than
+/// through rustls' "safe default" set so the floor is config-driven, not
+/// provider-driven.
+#[must_use]
+pub const fn rustls_versions_for_min(
+    min_version: libredev_config::TlsMinVersion,
+) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    match min_version {
+        libredev_config::TlsMinVersion::Tls12 => {
+            &[&rustls::version::TLS12, &rustls::version::TLS13]
+        }
+        libredev_config::TlsMinVersion::Tls13 => &[&rustls::version::TLS13],
+    }
+}
+
 /// Load a PEM certificate chain and private key into a rustls acceptor with
+/// the default `tls.min_version` (`tls12`: TLS 1.2+, spec 17 section 2.7) and
 /// client authentication disabled (the default `tls.client_auth = none`
-/// posture). TLS 1.2+ (spec 17 section 2.7 default), rustls defaults
-/// otherwise.
+/// posture). rustls defaults otherwise.
 ///
 /// # Errors
 ///
@@ -274,13 +291,21 @@ pub fn load_tls_acceptor(
     load_tls_acceptor_with_client_auth(
         cert_path,
         key_path,
+        libredev_config::TlsMinVersion::default(),
         libredev_config::TlsClientAuth::None,
         None,
     )
 }
 
 /// Load a PEM certificate chain and private key into a rustls acceptor that
-/// applies the `tls.client_auth` policy to connecting clients.
+/// enforces the `tls.min_version` floor and applies the `tls.client_auth`
+/// policy to connecting clients.
+///
+/// Version selection ([`rustls_versions_for_min`]): `tls12` negotiates TLS
+/// 1.2 or TLS 1.3, `tls13` negotiates TLS 1.3 only. The protocol-version
+/// choice is the only thing `min_version` touches; certificate material, the
+/// client verifier below, and the `http/1.1` ALPN advertisement are
+/// identical across floors.
 ///
 /// Policy mapping (per-value semantics in [`libredev_config::TlsClientAuth`]):
 ///
@@ -301,6 +326,7 @@ pub fn load_tls_acceptor(
 pub fn load_tls_acceptor_with_client_auth(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
+    min_version: libredev_config::TlsMinVersion,
     client_auth: libredev_config::TlsClientAuth,
     client_ca_file: Option<&std::path::Path>,
 ) -> Result<TlsAcceptor, TlsSetupError> {
@@ -314,7 +340,7 @@ pub fn load_tls_acceptor_with_client_auth(
         rustls::crypto::aws_lc_rs::default_provider().into();
     let verifier = build_client_verifier(client_auth, client_ca_file, &provider)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(rustls_versions_for_min(min_version))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key)?;
     // HTTP/1.1 over ALPN; h2 rides the mesh side of the house.

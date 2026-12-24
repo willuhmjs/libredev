@@ -272,6 +272,7 @@ fn config(directory: &Path, token: &str) -> AgentConfig {
     AgentConfig {
         url: "https://control.example".to_owned(),
         token: token.to_owned(),
+        identity: None,
         state_dir: directory.to_path_buf(),
         log_dir: directory.join("logs"),
         spool_bytes: 1 << 20,
