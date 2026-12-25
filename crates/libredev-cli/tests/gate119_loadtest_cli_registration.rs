@@ -111,7 +111,19 @@ fn dependency_feature_variant_and_dispatch_are_registered_exactly_once() {
     );
     let lib = include_str!("../src/lib.rs");
     assert_eq!(lib.matches("Command::Loadtest(args)").count(), 1);
-    assert_eq!(lib.matches("libredev_loadtest::cli::run_cli(*args)").count(), 1);
+    assert_eq!(
+        lib.matches("libredev_loadtest::cli::run_cli_with_context(*args, context)")
+            .count(),
+        1
+    );
+    let loadtest_cli = include_str!("../../libredev-loadtest/src/cli.rs");
+    assert_eq!(loadtest_cli.matches("pub async fn run_cli(args: LoadtestArgs)").count(), 1);
+    assert_eq!(
+        loadtest_cli
+            .matches("pub async fn run_cli_with_context(")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -157,7 +169,7 @@ fn clap_registers_experimental_loadtest_help_and_all_scenario_arguments() {
     assert_eq!(args.metrics_url.as_deref(), Some("https://metrics.example/metrics"));
     assert_eq!(args.template_id.as_deref(), Some("template-1"));
     assert_eq!(args.output.as_deref(), Some(Path::new("result.json")));
-    assert_eq!(args.digest, "abc123");
+    assert_eq!(args.digest.as_deref(), Some("abc123"));
 
     let help = flattened(&help_text(&["loadtest", "--help"]));
     for expected in [
@@ -217,7 +229,7 @@ fn dispatch_delegates_without_remapping_valid_result_codes() {
     let arm = top_level_arm("Command::Loadtest(args) =>", "Command::Debug(args)");
     for expected in [
         ".parse::<libredev_loadtest::ScenarioId>()",
-        "libredev_loadtest::cli::run_cli(*args)",
+        "libredev_loadtest::cli::run_cli_with_context(*args, context)",
         ".map_err(anyhow::Error::new)",
         "EXIT_USAGE",
     ] {
@@ -308,7 +320,7 @@ async fn blocked_stream_fanout_writes_versioned_json_without_creating_resources(
     let (dir, env) = local_env();
     let output = dir.path().join("stream-fanout-result.json");
     let url = server.uri();
-    let (code, _out, err) = run(
+    let (code, out, err) = run(
         &[
             "loadtest",
             "stream_fanout",
@@ -324,6 +336,12 @@ async fn blocked_stream_fanout_writes_versioned_json_without_creating_resources(
     .await;
     assert_eq!(code, 2, "an incomplete/blocked run is not green: {err}");
     assert!(err.is_empty(), "a rendered blocked report is not an operational error: {err}");
+    assert!(out.contains("loadtest stream_fanout"), "injected stdout: {out}");
+    assert!(out.contains("BLOCKED"), "injected stdout: {out}");
+    assert!(
+        out.contains(&format!("result JSON: {}", output.display())),
+        "injected stdout: {out}"
+    );
 
     let raw = std::fs::read_to_string(&output).expect("result JSON was written");
     let report: Value = serde_json::from_str(&raw).expect("versioned result JSON");

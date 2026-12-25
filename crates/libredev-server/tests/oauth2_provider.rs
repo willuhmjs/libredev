@@ -25,6 +25,7 @@ use axum::{
     middleware::from_fn,
     response::Response,
 };
+use chrono::{DateTime, Utc};
 use libredev_config::Deployment;
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_server::{
@@ -654,6 +655,26 @@ async fn refresh_with(test: &Test, refresh_token: &str, client_id: &str, secret:
         None,
     )
     .await
+}
+
+/// The suite hasher signs sequence 1. Initializing durable token_hash at
+/// sequence 2 makes every precomputed OAuth successor digest stale without
+/// changing client-secret or predecessor verification.
+async fn force_stale_oauth_successor_digests(test: &Test) {
+    sqlx::query(
+        "INSERT INTO encryption_keys (feature, sequence, secret, starts_at)
+         VALUES ('token_hash', 2, 'c2VjcmV0', now() - interval '1 minute')",
+    )
+    .execute(&test.pool)
+    .await
+    .expect("force durable sequence 2");
+}
+
+async fn clear_forced_oauth_signing_sequence(test: &Test) {
+    sqlx::query("DELETE FROM encryption_keys WHERE feature = 'token_hash' AND sequence = 2")
+        .execute(&test.pool)
+        .await
+        .expect("restore the suite's uninitialized legacy policy");
 }
 
 /// Code-grant POST with every binding parameter caller-supplied; the
@@ -2361,6 +2382,177 @@ async fn mid_issuance_storage_failure_rolls_the_exchange_back() {
     let status = response.status();
     let body = json_of(response).await;
     assert_eq!(status, StatusCode::OK, "retry after fault: {body}");
+}
+
+#[tokio::test]
+async fn stale_successor_rolls_back_code_consumption_and_returns_no_plaintext() {
+    let (_pg, test) = test_with("stale-code", None).await;
+    let (_created, client_id, secret) = create_client(&test, "stale-code").await;
+    let code = authorize_only(&test, test.bearer().await, &client_id).await;
+    force_stale_oauth_successor_digests(&test).await;
+
+    let response = raw_exchange(&test, &code, &client_id, &secret, VERIFIER, REDIRECT).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body = json_of(response).await;
+    assert_eq!(body["error"], "server_error");
+    assert!(body.get("access_token").is_none());
+    assert!(body.get("refresh_token").is_none());
+    assert!(!body.to_string().contains(&code), "error redacts {body}");
+
+    let unused: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM oauth2_authorization_codes WHERE used_at IS NULL",
+    )
+    .fetch_one(&test.pool)
+    .await
+    .expect("code consumption rollback");
+    assert_eq!(unused, 1, "every stale attempt rolls back its consume");
+    let keys: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM api_keys WHERE kind = 'oauth_app'",
+    )
+    .fetch_one(&test.pool)
+    .await
+    .expect("access mirror rollback");
+    assert_eq!(keys, 0);
+    let grants: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM oauth2_tokens")
+        .fetch_one(&test.pool)
+        .await
+        .expect("grant rollback");
+    assert_eq!(grants, 0);
+
+    // Once the durable signing view converges, an explicit new request can
+    // redeem the still-live predecessor with entirely fresh material.
+    clear_forced_oauth_signing_sequence(&test).await;
+    let response = raw_exchange(&test, &code, &client_id, &secret, VERIFIER, REDIRECT).await;
+    let status = response.status();
+    let body = json_of(response).await;
+    assert_eq!(status, StatusCode::OK, "fresh explicit retry: {body}");
+    assert!(body.get("access_token").is_some());
+    assert!(body.get("refresh_token").is_some());
+}
+
+#[tokio::test]
+async fn stale_successor_rolls_back_refresh_consumption_and_returns_no_plaintext() {
+    let (_pg, test) = test_with("stale-refresh", None).await;
+    let (_created, client_id, secret) = create_client(&test, "stale-refresh").await;
+    let (issued, _code) = authorize_and_exchange(&test, &client_id, &secret, CHALLENGE).await;
+    let predecessor = issued["refresh_token"]
+        .as_str()
+        .expect("predecessor refresh")
+        .to_owned();
+    force_stale_oauth_successor_digests(&test).await;
+
+    let response = refresh_with(&test, &predecessor, &client_id, &secret).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = json_of(response).await;
+    assert_eq!(body["error"], "server_error");
+    assert!(body.get("access_token").is_none());
+    assert!(body.get("refresh_token").is_none());
+    assert!(
+        !body.to_string().contains(&predecessor),
+        "error redacts predecessor and successor plaintext: {body}"
+    );
+
+    let lifecycle: (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT rotated_at, revoked_at FROM oauth2_tokens",
+    )
+    .fetch_one(&test.pool)
+    .await
+    .expect("predecessor lifecycle");
+    assert_eq!(lifecycle.0, None, "rotation consumption rolled back");
+    assert_eq!(lifecycle.1, None, "stale issuance is not refresh reuse");
+    let grants: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM oauth2_tokens")
+        .fetch_one(&test.pool)
+        .await
+        .expect("grant count");
+    assert_eq!(grants, 1, "no successor grant leaked from any attempt");
+    let keys: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM api_keys WHERE kind = 'oauth_app'",
+    )
+    .fetch_one(&test.pool)
+    .await
+    .expect("key count");
+    assert_eq!(keys, 1, "no successor access mirror leaked");
+
+    clear_forced_oauth_signing_sequence(&test).await;
+    let response = refresh_with(&test, &predecessor, &client_id, &secret).await;
+    let status = response.status();
+    let body = json_of(response).await;
+    assert_eq!(status, StatusCode::OK, "fresh explicit retry: {body}");
+    assert_ne!(
+        body["refresh_token"].as_str().expect("successor"),
+        predecessor
+    );
+}
+
+#[tokio::test]
+async fn normal_exchange_and_refresh_keep_fresh_authoritative_expiry_mirrors() {
+    let (_pg, test) = test_with("fresh-normal", None).await;
+    let (_created, client_id, secret) = create_client(&test, "fresh-normal").await;
+    let (issued, _code) = authorize_and_exchange(&test, &client_id, &secret, CHALLENGE).await;
+    assert_eq!(issued["expires_in"], 3_600);
+    let access = issued["access_token"].as_str().expect("access");
+    let api_key_id = access.split('_').nth(2).expect("access id");
+    let mirror: (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT k.expires_at, t.expires_at, t.refresh_expires_at
+         FROM api_keys k JOIN oauth2_tokens t ON t.api_key_id = k.token_id
+         WHERE k.token_id = $1",
+    )
+    .bind(api_key_id)
+    .fetch_one(&test.pool)
+    .await
+    .expect("exchange expiry mirror");
+    assert_eq!(mirror.0, mirror.1, "api_keys remains authoritative");
+    assert!(mirror.0 > Utc::now());
+    assert!(mirror.2.is_some_and(|expires_at| expires_at > Utc::now()));
+
+    let predecessor = issued["refresh_token"]
+        .as_str()
+        .expect("refresh")
+        .to_owned();
+    let response = refresh_with(&test, &predecessor, &client_id, &secret).await;
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let status = response.status();
+    let rotated = json_of(response).await;
+    assert_eq!(status, StatusCode::OK, "normal refresh: {rotated}");
+    assert_eq!(rotated["expires_in"], 3_600);
+    assert_ne!(
+        rotated["refresh_token"].as_str().expect("new refresh"),
+        predecessor
+    );
+    let access = rotated["access_token"].as_str().expect("new access");
+    let api_key_id = access.split('_').nth(2).expect("new access id");
+    let mirror: (DateTime<Utc>, DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT k.expires_at, t.expires_at, t.refresh_expires_at
+         FROM api_keys k JOIN oauth2_tokens t ON t.api_key_id = k.token_id
+         WHERE k.token_id = $1",
+    )
+    .bind(api_key_id)
+    .fetch_one(&test.pool)
+    .await
+    .expect("rotation expiry mirror");
+    assert_eq!(mirror.0, mirror.1);
+    assert!(mirror.0 > Utc::now());
+    assert!(mirror.2.is_some_and(|expires_at| expires_at > Utc::now()));
+    let rotated_predecessors: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM oauth2_tokens WHERE rotated_at IS NOT NULL",
+    )
+    .fetch_one(&test.pool)
+    .await
+    .expect("normal predecessor consumption");
+    assert_eq!(rotated_predecessors, 1);
 }
 
 /// Two concurrent redemptions of the same code issue exactly one token

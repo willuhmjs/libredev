@@ -200,10 +200,12 @@
 				>
 					<a
 						class="text-action text-sm hover:underline"
-						href={resolve('/(app)/templates/[name]/versions/[num]/edit', {
-							name,
-							num: activeVersion.name || activeVersion.id,
-						})}
+						href={identity.withIdentity(
+							resolve('/(app)/templates/[name]/versions/[num]/edit', {
+								name,
+								num: activeVersion.name || activeVersion.id,
+							})
+						)}
 					>
 						Edit template source
 					</a>
@@ -296,10 +298,12 @@
 						Variables saved and version activated.
 						<a
 							class="text-action hover:underline"
-							href={resolve('/(app)/templates/[name]/versions/[num]', {
-								name,
-								num: published.name,
-							})}
+							href={identity.withIdentity(
+								resolve('/(app)/templates/[name]/versions/[num]', {
+									name,
+									num: published.name,
+								})
+							)}
 						>
 							View {published.name}
 						</a>.
@@ -316,10 +320,12 @@
 					</Button>
 					<a
 						class="text-action text-sm hover:underline"
-						href={resolve('/(app)/templates/[name]/versions/[num]/edit', {
-							name,
-							num: activeVersion.name || activeVersion.id,
-						})}
+						href={identity.withIdentity(
+							resolve('/(app)/templates/[name]/versions/[num]/edit', {
+								name,
+								num: activeVersion.name || activeVersion.id,
+							})
+						)}
 					>
 						Edit source instead
 					</a>

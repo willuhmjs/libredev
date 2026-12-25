@@ -19,11 +19,13 @@
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import Input from '$lib/components/ui/input.svelte';
 	import {
+		autostopModeForTtl,
+		buildScheduleTtlUpdate,
 		quietHoursCron,
 		scheduleTimezone,
-		scheduleTtlMs,
 		withScheduleTimezone,
 		withoutScheduleTimezone,
+		type ScheduleTtlMode,
 	} from '$lib/schedule';
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
@@ -40,7 +42,8 @@
 	let autostartEnabled = $state(false);
 	let autostartCron = $state('');
 	let autostartTimezone = $state('UTC');
-	let autostopEnabled = $state(false);
+	let autostopMode = $state<ScheduleTtlMode>('inherit');
+	let initialTtlMs = $state<number | null | undefined>(undefined);
 	let ttlHours = $state('');
 	let applyToExisting = $state(false);
 	let excludedIds = $state<string[]>([]);
@@ -59,9 +62,10 @@
 			autostartEnabled = Boolean(schedule.autostart_schedule);
 			autostartCron = withoutScheduleTimezone(schedule.autostart_schedule);
 			autostartTimezone = scheduleTimezone(schedule.autostart_schedule);
-			autostopEnabled =
-				schedule.ttl_ms !== null && schedule.ttl_ms !== undefined && schedule.ttl_ms > 0;
-			ttlHours = autostopEnabled ? String((schedule.ttl_ms ?? 0) / 3_600_000) : '';
+			initialTtlMs = schedule.ttl_ms;
+			autostopMode = autostopModeForTtl(schedule.ttl_ms);
+			ttlHours =
+				autostopMode === 'enabled' ? String((schedule.ttl_ms ?? 0) / 3_600_000) : '';
 			// Seed the complete stored document: a saved bulk scope or
 			// exclusion list must survive unrelated edits, so both ride every
 			// later save until the user changes them here.
@@ -148,18 +152,19 @@
 					'nothing. Clear at least one exclusion, or turn the option off.';
 				return;
 			}
-			// The complete document always rides the single atomic PUT: the
-			// server merges sparse bodies, but this form owns every field and
-			// submits each one explicitly.
+			// Bulk scope and exclusions ride the single atomic PUT so unrelated
+			// edits preserve them. TTL uses sparse presence: unchanged inheritance
+			// is omitted, while deliberately clearing an override sends null.
 			const input: UpdateUserDefaultScheduleRequest = {
 				autostart_schedule: autostartEnabled
 					? withScheduleTimezone(autostartCron, autostartTimezone)
 					: '',
-				ttl_ms: scheduleTtlMs(autostopEnabled, ttlHours),
+				...buildScheduleTtlUpdate(autostopMode, ttlHours, initialTtlMs),
 				apply_to_existing_workspaces: applyToExisting,
 				excluded_workspace_ids: [...excludedIds],
 			};
 			const saved = await saveDefault.mutateAsync(input);
+			initialTtlMs = saved.ttl_ms;
 			await queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
 			defaultSuccess = saved.apply_to_existing_workspaces
 				? 'Default workspace schedule saved. Your existing workspaces now use it; excluded workspaces kept their schedule.'
@@ -224,10 +229,38 @@
 					<span class="text-content-muted mb-1.5 block">Timezone</span>
 					<Input bind:value={autostartTimezone} placeholder="UTC" />
 				</label>
-				<label class="flex items-center gap-2 text-sm">
-					<input type="checkbox" bind:checked={autostopEnabled} />
-					Automatic stop
-				</label>
+				<fieldset class="space-y-2" aria-describedby="autostop-help">
+					<legend class="text-content mb-1.5 text-sm font-medium">Automatic stop</legend>
+					<div class="flex flex-col gap-2 text-sm">
+						<label class="flex items-center gap-2">
+							<input
+								type="radio"
+								name="autostop-mode"
+								value="inherit"
+								bind:group={autostopMode}
+							/>
+							Inherit template policy
+						</label>
+						<label class="flex items-center gap-2">
+							<input
+								type="radio"
+								name="autostop-mode"
+								value="disabled"
+								bind:group={autostopMode}
+							/>
+							Explicitly disabled
+						</label>
+						<label class="flex items-center gap-2">
+							<input
+								type="radio"
+								name="autostop-mode"
+								value="enabled"
+								bind:group={autostopMode}
+							/>
+							Enabled with a duration
+						</label>
+					</div>
+				</fieldset>
 				<label class="block text-sm">
 					<span class="text-content-muted mb-1.5 block">Time until shutdown (hours)</span>
 					<Input
@@ -236,12 +269,15 @@
 						max="720"
 						step="any"
 						bind:value={ttlHours}
-						disabled={!autostopEnabled}
+						disabled={autostopMode !== 'enabled'}
+						aria-describedby="autostop-help"
 					/>
 				</label>
-				<p class="text-content-muted text-xs">
-					Turn automatic stop off to disable it for new workspaces. A template may still manage its
-					own policy.
+				<p id="autostop-help" class="text-content-muted text-xs">
+					Inherit template policy clears the default TTL override and leaves unchanged inheritance
+					untouched on unrelated saves. Explicitly disabled stores a zero TTL instead of inheriting
+					a template duration. Enabled with a duration sets a shutdown delay from one minute to 720
+					hours; template policy can still restrict automatic stops.
 				</p>
 
 				<fieldset class="border-line rounded-md border px-4 pb-4 pt-1">

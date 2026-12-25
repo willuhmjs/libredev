@@ -154,21 +154,33 @@ export function listWorkspaces(options: WorkspaceListOptions = {}): Promise<Page
 
 /**
  * Walk every `GET /workspaces` cursor page (server max limit 255) so
- * scope-selection UIs see the complete owned-workspace set, not just the
- * dashboard's first page. The loop terminates on the server's `null`
- * `next_cursor`; a repeated cursor is treated as a server fault and stops
- * the walk rather than spinning.
+ * scope-selection UIs see the complete filtered set, not just the dashboard's
+ * first page. Owned-only callers must pass `owner: 'me'`; an unfiltered
+ * readable listing can include shared/ACL rows. The loop terminates on the
+ * server's `null` `next_cursor` and keeps the server-bounded page size of 255.
+ * Any repeated cursor, including a multi-page cycle, is a server fault: the
+ * walk throws rather than spinning or returning partial rows as complete.
  */
 export async function listAllWorkspaces(
 	options: Omit<WorkspaceListOptions, 'after'> = {}
 ): Promise<WorkspaceView[]> {
 	const items: WorkspaceView[] = [];
+	const seenCursors = new Set<string>();
 	let after: string | undefined;
 	for (;;) {
 		const page = await listWorkspaces({ ...options, limit: 255, after });
+		const nextCursor = page.next_cursor;
+		if (nextCursor !== null) {
+			if (seenCursors.has(nextCursor)) {
+				throw new Error(
+					'Workspace pagination repeated a cursor; refusing to return an incomplete workspace list.'
+				);
+			}
+			seenCursors.add(nextCursor);
+		}
 		items.push(...page.items);
-		if (page.next_cursor === null || page.next_cursor === after) return items;
-		after = page.next_cursor;
+		if (nextCursor === null) return items;
+		after = nextCursor;
 	}
 }
 
@@ -247,10 +259,10 @@ export interface UserDefaultSchedule {
  * `autostart_schedule`, and `ttl_ms: null` (clear back to template
  * inheritance). One request applies a bulk-enabled default to the user's
  * existing workspaces atomically on the server; there is never a
- * per-workspace fan-out from the browser. The schedule page sends the
- * complete document so the user always controls every field; partial clients
- * may omit fields they do not model without erasing the saved bulk scope or
- * exclusion list.
+ * per-workspace fan-out from the browser. The schedule page sends the bulk
+ * scope and exclusion list on every save and includes TTL only when it changed;
+ * partial clients may omit fields they do not model without erasing the saved
+ * bulk scope, exclusion list, or TTL inheritance.
  */
 export interface UpdateUserDefaultScheduleRequest {
 	autostart_schedule?: string;

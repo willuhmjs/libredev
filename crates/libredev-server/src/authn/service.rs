@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use chrono::Utc;
@@ -17,7 +17,7 @@ use super::{
         Amr, AuthMethod, InMemoryAuthStore, NewToken, StoreHandle, TokenKind, TokenRecord,
         UserRecord,
     },
-    tokens::{self, TokenHasher},
+    tokens::{self, RingVerification, TokenHasher},
 };
 
 const VERIFIED_TTL: Duration = Duration::from_secs(60);
@@ -28,6 +28,9 @@ pub const OTP_VERIFICATION_LIMIT_PER_MINUTE: u32 = 10;
 #[derive(Debug)]
 struct CacheEntry {
     token_id: String,
+    credential: [u8; 32],
+    ring_generation: u64,
+    not_after: Option<SystemTime>,
     verified_at: Instant,
 }
 
@@ -38,9 +41,20 @@ struct VerifiedCache {
 }
 
 impl VerifiedCache {
-    fn get(&mut self, key: &str, token_id: &str) -> bool {
+    fn get(
+        &mut self,
+        key: &str,
+        token_id: &str,
+        credential: &[u8; 32],
+        ring_generation: u64,
+    ) -> bool {
+        let now = SystemTime::now();
         let valid = self.entries.get(key).is_some_and(|entry| {
-            entry.token_id == token_id && entry.verified_at.elapsed() <= VERIFIED_TTL
+            entry.token_id == token_id
+                && &entry.credential == credential
+                && entry.ring_generation == ring_generation
+                && entry.not_after.is_none_or(|deadline| now < deadline)
+                && entry.verified_at.elapsed() <= VERIFIED_TTL
         });
         if valid {
             self.lru.retain(|candidate| candidate != key);
@@ -49,11 +63,20 @@ impl VerifiedCache {
         valid
     }
 
-    fn insert(&mut self, key: String, token_id: String) {
+    fn insert(
+        &mut self,
+        key: String,
+        token_id: String,
+        credential: [u8; 32],
+        verification: RingVerification,
+    ) {
         self.entries.insert(
             key.clone(),
             CacheEntry {
                 token_id,
+                credential,
+                ring_generation: verification.generation,
+                not_after: verification.not_after,
                 verified_at: Instant::now(),
             },
         );
@@ -87,6 +110,8 @@ pub(crate) struct Inner {
     pub otp_request_limiter: RateLimiter,
     pub otp_verification_limiter: RateLimiter,
     pub bootstrap_lock: AsyncMutex<()>,
+    /// Service-local only: clones of this AuthService share a deployment's
+    /// cache, while independently assembled services never share entries.
     verified: Mutex<VerifiedCache>,
 }
 
@@ -347,27 +372,45 @@ impl AuthService {
         })
     }
 
-    pub(crate) fn cached_verification(&self, raw: &str, token_id: &str) -> bool {
+    pub(crate) fn cached_verification(&self, raw: &str, record: &TokenRecord) -> bool {
+        let generation = self.inner.tokens.ring_generation();
         let key = cache_key(raw);
-        self.inner
-            .verified
-            .lock()
-            .expect("verification cache lock")
-            .get(&key, token_id)
+        let credential = credential_key(&record.hashed_secret);
+        let hit = {
+            let mut verified = self.inner.verified.lock().expect("verification cache lock");
+            verified.get(&key, &record.id, &credential, generation)
+        };
+        // A swap between sampling the generation and reading the cache must
+        // not turn an old entry into a hit. A later swap is an in-flight
+        // request race; the next request samples the new generation.
+        hit && generation == self.inner.tokens.ring_generation()
     }
 
-    pub(crate) fn cache_verification(&self, raw: &str, token_id: String) {
+    pub(crate) fn cache_verification(
+        &self,
+        raw: &str,
+        record: &TokenRecord,
+        verification: RingVerification,
+    ) {
         let key = cache_key(raw);
+        let credential = credential_key(&record.hashed_secret);
         self.inner
             .verified
             .lock()
             .expect("verification cache lock")
-            .insert(key, token_id);
+            .insert(key, record.id.clone(), credential, verification);
     }
 }
 
 fn cache_key(raw: &str) -> String {
     hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
+fn credential_key(stored_hash: &str) -> [u8; 32] {
+    let digest = Sha256::digest(stored_hash.as_bytes());
+    let mut key = [0; 32];
+    key.copy_from_slice(&digest);
+    key
 }
 
 fn duration_secs(duration: Duration) -> i64 {
@@ -378,4 +421,79 @@ pub(crate) fn token_error(error: tokens::TokenError) -> ApiError {
     ApiError::from(
         libredev_common::Error::internal("Could not issue credential.").with_detail(error),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verification(generation: u64, not_after: Option<SystemTime>) -> RingVerification {
+        RingVerification {
+            generation,
+            not_after,
+        }
+    }
+
+    #[test]
+    fn unchanged_ring_cache_hit_is_scoped_to_the_exact_credential() {
+        let mut cache = VerifiedCache::default();
+        let credential = credential_key("stored-credential-a");
+        cache.insert(
+            cache_key("raw-a"),
+            "token-a".to_owned(),
+            credential,
+            verification(7, None),
+        );
+
+        assert!(
+            cache.get(&cache_key("raw-a"), "token-a", &credential, 7),
+            "the same raw credential, stored credential, and ring generation hits"
+        );
+        assert!(!cache.get(
+            &cache_key("raw-a"),
+            "token-a",
+            &credential_key("stored-credential-b"),
+            7,
+        ));
+        assert!(!cache.get(&cache_key("raw-a"), "token-b", &credential, 7));
+        assert!(!cache.get(&cache_key("raw-b"), "token-a", &credential, 7));
+        assert!(
+            !cache.get(&cache_key("raw-a"), "token-a", &credential, 8),
+            "a ring swap/adopt invalidates the old generation"
+        );
+    }
+
+    #[test]
+    fn cache_entry_never_outlives_its_sequence_deadline_or_verified_ttl() {
+        let mut cache = VerifiedCache::default();
+        let credential = credential_key("stored-credential");
+        let key = cache_key("raw");
+        cache.insert(
+            key.clone(),
+            "token".to_owned(),
+            credential,
+            verification(3, Some(SystemTime::now() - Duration::from_secs(1))),
+        );
+        assert!(
+            !cache.get(&key, "token", &credential, 3),
+            "the sequence deadline is a hard cache bound"
+        );
+
+        cache.insert(
+            key.clone(),
+            "token".to_owned(),
+            credential,
+            verification(3, Some(SystemTime::now() + Duration::from_secs(60))),
+        );
+        assert!(cache.get(&key, "token", &credential, 3));
+        cache
+            .entries
+            .get_mut(&key)
+            .expect("inserted entry")
+            .verified_at = Instant::now() - VERIFIED_TTL - Duration::from_secs(1);
+        assert!(
+            !cache.get(&key, "token", &credential, 3),
+            "the original sixty-second TTL remains enforced"
+        );
+    }
 }

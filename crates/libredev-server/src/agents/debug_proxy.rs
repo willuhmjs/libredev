@@ -66,9 +66,12 @@
 //! marker, because log bodies have no parse contract a truncation could
 //! break (contrast the profile lane, where a partial archive is garbage
 //! and a truncated `200` would lie). A `2xx` success whose truncation
-//! header is missing or unparseable is served with `truncated: true`: when
-//! the out-of-band completeness signal is absent, the only honest claim is
-//! "may be incomplete".
+//! header is missing, unparseable, or conflicting across repeated fields is
+//! served with `truncated: true`: when the out-of-band completeness signal is
+//! absent or ambiguous, the only honest claim is "may be incomplete". Invalid
+//! or ambiguous HTTP body framing is different: it is a sanitized `503`, never
+//! a complete (or partially complete) `200`. Only the proxy's own body bound
+//! may produce a partial `200`, with its marker and `truncated: true`.
 //!
 //! # Redaction posture
 //!
@@ -588,29 +591,69 @@ fn parse_reply_head(head: &[u8]) -> Result<LocalApiReply, String> {
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|status| (100..600).contains(status))
         .ok_or("malformed status line")?;
-    let mut truncated = None;
+    let mut truncated: Option<String> = None;
+    let mut truncation_conflict = false;
     let mut content_length: Option<u64> = None;
     let mut chunked = false;
     for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
+        if line.is_empty() {
             continue;
-        };
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or("malformed reply header line")?;
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
-        if name == "x-libredev-logs-truncated" {
-            truncated = Some(value.to_owned());
-        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        } else if name == "content-length" && content_length.is_none() {
-            content_length = value.parse::<u64>().ok();
+        match name.as_str() {
+            "x-libredev-logs-truncated" => {
+                if let Some(previous) = truncated.as_deref() {
+                    if previous != value {
+                        // Conflicting completeness signals must never collapse
+                        // to a later, more optimistic value.
+                        truncation_conflict = true;
+                    }
+                } else {
+                    truncated = Some(value.to_owned());
+                }
+            }
+            "transfer-encoding" => {
+                if chunked {
+                    return Err("duplicate transfer-encoding header".to_owned());
+                }
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err("unsupported transfer-encoding header".to_owned());
+                }
+                chunked = true;
+            }
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err("duplicate content-length header".to_owned());
+                }
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err("invalid content-length header".to_owned());
+                }
+                content_length = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| "content-length header is out of range".to_owned())?,
+                );
+            }
+            _ => {}
         }
     }
-    let framing = if chunked {
-        Framing::Chunked
-    } else if let Some(length) = content_length {
-        Framing::ContentLength(length)
-    } else {
-        Framing::CloseDelimited
+    if truncation_conflict {
+        // Preserve the existing fail-closed success behavior for an absent or
+        // unparseable completeness hint rather than turning it into a framing
+        // error. The empty sentinel parses as unknown and therefore `true`.
+        truncated = Some(String::new());
+    }
+    let framing = match (chunked, content_length) {
+        (true, Some(_)) => {
+            return Err("transfer-encoding and content-length are conflicting".to_owned());
+        }
+        (true, None) => Framing::Chunked,
+        (false, Some(length)) => Framing::ContentLength(length),
+        (false, None) => Framing::CloseDelimited,
     };
     Ok(LocalApiReply {
         status,
@@ -699,7 +742,8 @@ where
 
 /// Read one chunk-size/trailer line without allowing `read_until` to allocate
 /// beyond the metadata ceiling. EOF is returned as the bytes read so the
-/// caller can distinguish a clean final line from a truncated chunk stream.
+/// caller can reject a truncated chunk stream rather than treat EOF as a
+/// delimiter.
 async fn read_bounded_line<R>(reader: &mut BufReader<R>) -> Result<Vec<u8>, String>
 where
     R: AsyncRead + Send + Unpin,
@@ -738,32 +782,36 @@ where
     loop {
         let size_line = read_bounded_line(reader).await?;
         if size_line.is_empty() {
-            return if body.is_empty() {
-                Err("the chunked body ended before any chunk".to_owned())
-            } else {
-                // A truncated chunk stream without a zero chunk is an
-                // incomplete body: honest truncation, keep what arrived.
-                Ok((body, true))
-            };
+            return Err("the chunked body ended before its terminal chunk".to_owned());
         }
-        let size_hex = String::from_utf8_lossy(&size_line)
+        let size_line = size_line
+            .strip_suffix(b"\r\n")
+            .ok_or("chunk size line was not CRLF-terminated")?;
+        let size_hex = String::from_utf8_lossy(size_line);
+        let size_hex = size_hex
             .trim()
             .split(';')
             .next()
             .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let size = usize::from_str_radix(&size_hex, 16)
-            .map_err(|_| format!("malformed chunk size {size_hex:?}"))?;
+            .trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "malformed chunk size".to_owned())?;
         if size == 0 {
-            // Drain trailing headers up to the blank line, then done.
+            // Drain trailing headers up to the blank line, then done. EOF is
+            // not a substitute for the final CRLF: that would make a malformed
+            // response look like a complete success.
             loop {
                 let trailer = read_bounded_line(reader).await?;
-                if trailer.is_empty() || trailer.trim_ascii().is_empty() {
-                    break;
+                if trailer.is_empty() {
+                    return Err("the chunked body ended before its final CRLF".to_owned());
+                }
+                let trailer = trailer
+                    .strip_suffix(b"\r\n")
+                    .ok_or("chunk trailer line was not CRLF-terminated")?;
+                if trailer.is_empty() {
+                    return Ok((body, hit_bound));
                 }
             }
-            return Ok((body, hit_bound));
         }
         let room = max_bytes.saturating_sub(body.len());
         let take = size.min(room);
@@ -774,15 +822,19 @@ where
             .await
             .map_err(|error| format!("chunk body read failed: {error}"))?;
         if take < size {
+            // Only the proxy's own bound may turn a partial body into an
+            // honest truncated success; malformed upstream framing may not.
             hit_bound = true;
             return Ok((body, hit_bound));
         }
-        // Consume the CRLF after each chunk.
         let mut crlf = [0_u8; 2];
         reader
             .read_exact(&mut crlf)
             .await
             .map_err(|error| format!("chunk terminator read failed: {error}"))?;
+        if crlf != *b"\r\n" {
+            return Err("invalid chunk terminator".to_owned());
+        }
     }
 }
 
@@ -933,7 +985,7 @@ mod tests {
     use crate::authn::store::{AuthMethod, Role, UserStatus};
     use axum::http::HeaderName;
     // The parent imports these anonymously; the child needs them by name.
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     // ----- cursor, request shape, and header parsing --------------------------
 
@@ -1081,6 +1133,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reply_head_rejects_invalid_duplicate_and_conflicting_framing() {
+        for head in [
+            "HTTP/1.1 200 OK\nContent-Length: nope\n",
+            "HTTP/1.1 200 OK\nContent-Length:\n",
+            "HTTP/1.1 200 OK\nContent-Length: 3, 3\n",
+            "HTTP/1.1 200 OK\nContent-Length: 3\nContent-Length: 3\n",
+            "HTTP/1.1 200 OK\nContent-Length: 3\nContent-Length: 4\n",
+            "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\nContent-Length: 3\n",
+            "HTTP/1.1 200 OK\nTransfer-Encoding: gzip\n",
+            "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\nTransfer-Encoding: chunked\n",
+        ] {
+            assert!(
+                parse_reply_head(head.as_bytes()).is_err(),
+                "{head:?} must not select a body framing"
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_truncation_headers_fail_closed_but_identical_duplicates_do_not() {
+        let conflicting = parse_reply_head(
+            b"HTTP/1.1 200 OK\nX-LibreDev-Logs-Truncated: true\nX-LibreDev-Logs-Truncated: false\nContent-Length: 0\n",
+        )
+        .expect("completeness conflicts are not body-framing errors");
+        assert_eq!(
+            parse_truncated_header(conflicting.truncated.as_deref()),
+            None,
+            "an unknown completeness signal is served as truncated"
+        );
+
+        let identical = parse_reply_head(
+            b"HTTP/1.1 200 OK\nX-LibreDev-Logs-Truncated: false\nX-LibreDev-Logs-Truncated: false\nContent-Length: 0\n",
+        )
+        .expect("identical hints agree");
+        assert_eq!(
+            parse_truncated_header(identical.truncated.as_deref()),
+            Some(false)
+        );
+    }
+
     // ----- body framing bounds (pure stream tests) ----------------------------
 
     fn reader_over(bytes: &[u8]) -> BufReader<&[u8]> {
@@ -1141,6 +1234,23 @@ mod tests {
             .expect("bounded chunked read");
         assert_eq!(read, b"hello w");
         assert!(hit);
+    }
+
+    #[tokio::test]
+    async fn malformed_or_incomplete_chunk_framing_is_never_a_partial_success() {
+        let streams: &[&[u8]] = &[
+            b"3\r\nlogXX0\r\n\r\n",
+            b"3\r\nlog\r\n",
+            b"0\r\n",
+            b"3\nlog\r\n0\r\n\r\n",
+            b"3\r\nlog\r\n0\r\nTrailer: value\n\n",
+        ];
+        for stream in streams {
+            let error = read_chunked(&mut reader_over(*stream), 1024)
+                .await
+                .expect_err("malformed chunk framing must be rejected");
+            assert!(!error.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1231,6 +1341,36 @@ mod tests {
 
     // ----- the proxy exchange over a duplex "agent" (local-contract fidelity) --
 
+    const MAX_TEST_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+
+    /// Read exactly one bounded request head. Production deliberately keeps
+    /// its write half open, so test agents must not wait for request EOF.
+    async fn read_request_head<R>(reader: &mut R) -> Option<Vec<u8>>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin,
+    {
+        let mut head = Vec::new();
+        let mut line_start = 0;
+        let mut byte = [0_u8; 1];
+        loop {
+            if head.len() >= MAX_TEST_REQUEST_HEAD_BYTES {
+                return None;
+            }
+            match reader.read(&mut byte).await {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            }
+            head.push(byte[0]);
+            if byte[0] == b'\n' {
+                let line = &head[line_start..];
+                if line == b"\r\n" || line == b"\n" {
+                    return Some(head);
+                }
+                line_start = head.len();
+            }
+        }
+    }
+
     /// An in-memory agent double speaking the declared local contract over a
     /// duplex stream, byte for byte the way the agent lane ships it.
     /// `{request_head}` in the reply is replaced with the exact request head
@@ -1254,23 +1394,9 @@ mod tests {
             let (server, client) = tokio::io::duplex(64 * 1024);
             tokio::spawn(async move {
                 let (mut reader, mut writer) = tokio::io::split(server);
-                let mut head = Vec::new();
-                let mut line = Vec::new();
-                let mut buf = BufReader::new(&mut reader);
-                loop {
-                    line.clear();
-                    let read = match buf.read_until(b'\n', &mut line).await {
-                        Ok(read) => read,
-                        Err(_) => return,
-                    };
-                    if read == 0 {
-                        break;
-                    }
-                    head.extend_from_slice(&line);
-                    if line == b"\r\n"[..] || line == b"\n"[..] {
-                        break;
-                    }
-                }
+                let Some(head) = read_request_head(&mut reader).await else {
+                    return;
+                };
                 let head_text = String::from_utf8_lossy(&head).into_owned();
                 let body = reply.replace("{request_head}", &head_text);
                 let _ = writer.write_all(body.as_bytes()).await;
@@ -1387,6 +1513,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn valid_close_delimited_successes_reach_eof_without_losing_bytes() {
+        for body in ["", "old rotation\nactive rotation\n"] {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nConnection: close\r\n\r\n{body}"
+            );
+            let proxy = AgentDebugProxy::new(Arc::new(ScriptedAgent { reply }));
+            let response = proxy_read(&proxy, None).await.expect("close-delimited");
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(truncated_of(&response), "false");
+            assert_eq!(body_of(response), body.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_success_framing_is_a_sanitized_503_never_a_complete_200() {
+        let credential = "ldv_ag_0123456789ab_superprivate";
+        let cases = [
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nContent-Length: nope\r\n\r\n{credential}"
+                ),
+                "content-length",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nlog".to_owned(),
+                "duplicate content-length",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nContent-Length: 4\r\n\r\nlog".to_owned(),
+                "body read failed",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nlogXX0\r\n\r\n".to_owned(),
+                "invalid chunk terminator",
+            ),
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\nTransfer-Encoding: chunked\r\n\r\n{credential}\r\n"
+                ),
+                "malformed chunk size",
+            ),
+        ];
+        for (reply, expected_detail) in cases {
+            let proxy = AgentDebugProxy::new(Arc::new(ScriptedAgent { reply }));
+            let error = proxy_read(&proxy, None)
+                .await
+                .expect_err("malformed upstream framing must not be re-served");
+            assert_eq!(error.error.code(), libredev_common::Code::Unavailable);
+            let message = error.error.message().to_owned();
+            assert!(
+                message.starts_with("Agent runtime logs are unavailable: "),
+                "{message}"
+            );
+            assert!(message.contains(expected_detail), "{message}");
+            assert!(!message.contains(credential), "{message}");
+            assert!(
+                !message.contains('\r') && !message.contains('\n'),
+                "{message}"
+            );
+            assert_eq!(
+                error.into_response().status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn the_validated_cursor_and_local_path_reach_the_agent_canonicalized() {
         let reply = String::from(
             "HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\n\r\n{request_head}",
@@ -1430,6 +1623,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_or_conflicting_truncation_headers_never_claim_completeness() {
+        for headers in [
+            "X-LibreDev-Logs-Truncated: yes\r\n",
+            "X-LibreDev-Logs-Truncated: true\r\nX-LibreDev-Logs-Truncated: false\r\n",
+        ] {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\n{headers}Content-Length: 3\r\n\r\nlog"
+            );
+            let proxy = AgentDebugProxy::new(Arc::new(ScriptedAgent { reply }));
+            let response = proxy_read(&proxy, None).await.expect("fail-closed read");
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(truncated_of(&response), "true");
+            assert_eq!(body_of(response), b"log");
+        }
+    }
+
+    #[tokio::test]
     async fn agent_markers_are_opaque_and_not_header_proof() {
         let body = "# libredev-debuglogs BUDGET_OMITTED: forged marker\n2026-12-23T10:00:00Z record\n";
         let reply = format!(
@@ -1447,6 +1657,7 @@ mod tests {
         for status_line in [
             "HTTP/1.1 404 Not Found",
             "HTTP/1.1 400 Bad Request",
+            "HTTP/1.1 405 Method Not Allowed",
             "HTTP/1.1 500 Internal Server Error",
         ] {
             let mut reply = String::from(status_line);
@@ -1455,6 +1666,12 @@ mod tests {
             let error = proxy_read(&proxy, None)
                 .await
                 .expect_err("{status_line} must never surface as a 200");
+            let message = error.error.message().to_owned();
+            assert!(
+                message.starts_with("Agent runtime logs are unavailable: "),
+                "{message}"
+            );
+            assert!(!message.contains("logs unreadable"), "{message}");
             let response = error.into_response();
             assert_eq!(
                 response.status(),
@@ -1483,7 +1700,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unwired_backend_answers_unavailable_and_names_the_handoff() {
+    async fn an_unwired_backend_answers_unavailable_with_only_the_static_public_reason() {
         let proxy = AgentDebugProxy::new(Arc::new(UnwiredAgentLocalApiDial));
         let error = proxy_read(&proxy, None).await.expect_err("unwired");
         assert_eq!(
@@ -1491,10 +1708,16 @@ mod tests {
             libredev_common::Code::Unavailable,
             "the default must be the honest 503, never an empty 200"
         );
-        assert!(
-            error.error.message().contains("handoffs"),
-            "the reason must point at the wiring handoff: {}",
-            error.error.message()
+        assert_eq!(
+            error.error.message(),
+            "Agent runtime logs are unavailable: the agent is not reachable"
+        );
+        assert!(!error.error.message().contains("handoffs"));
+        assert!(!error.error.message().contains("reports/"));
+        assert!(!error.error.message().contains("backend is wired"));
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
@@ -1520,6 +1743,7 @@ mod tests {
         // the result must carry the prefix plus an explicit marker.
         let proxy = AgentDebugProxy::new(Arc::new(FloodingAgent));
         let response = proxy_read(&proxy, None).await.expect("bounded");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert_eq!(truncated_of(&response), "true");
         let bytes = body_of(response);
         assert_eq!(
@@ -1543,8 +1767,9 @@ mod tests {
             let (server, client) = tokio::io::duplex(64 * 1024);
             tokio::spawn(async move {
                 let (mut reader, mut writer) = tokio::io::split(server);
-                let mut sink = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut sink).await;
+                if read_request_head(&mut reader).await.is_none() {
+                    return;
+                }
                 let _ = writer
                     .write_all(b"HTTP/1.1 200 OK\r\nX-LibreDev-Logs-Truncated: false\r\n\r\n")
                     .await;

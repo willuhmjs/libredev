@@ -45,6 +45,7 @@ pub mod oauth2;
 pub mod openapi;
 pub mod organizations;
 pub mod port_shares;
+pub mod prebuild_reinit;
 pub mod provisioners;
 pub mod quotas;
 pub mod resources;

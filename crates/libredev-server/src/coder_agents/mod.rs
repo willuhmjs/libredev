@@ -1,9 +1,7 @@
-//! Durable coder-agents schema, store implementations, and authorization
-//! vocabulary.
-//!
-//! This module deliberately contains no HTTP routes; the RBAC/ACL layer
-//! ([`rbac`]) exposes the helpers the future route lane mounts on.
+//! Durable coder-agents schema, store implementations, authorization
+//! vocabulary, and independently mounted vertical route slices.
 
+mod chat_routes;
 pub mod crypto_broker;
 mod memory;
 mod postgres;
@@ -18,6 +16,7 @@ pub use crypto_broker::{
     CredentialBroker, CredentialBrokerError, CredentialSource, PROVIDER_CREDENTIAL_TABLE,
     RuntimeCredential, USER_PROVIDER_CREDENTIAL_TABLE,
 };
+pub use chat_routes::{ChatRouteService, routes as chat_routes};
 pub use memory::InMemoryCoderAgentStore;
 pub use postgres::SqlCoderAgentStore;
 pub use rbac::{
@@ -32,7 +31,8 @@ pub use security::{
     WriteOnlyBytes,
 };
 pub use store::{
-    CoderAgentStore, CredentialRecord, EncryptedCredential, McpServerWrite, NewAttachment,
+    CoderAgentStore, ChatCursor, CredentialRecord, EncryptedCredential, McpServerWrite, NewAttachment,
     NewChatEvent, NewChatRun, NewOAuthState, NewOAuthToken, OAuthStateRecord, OAuthTokenRecord,
-    OrganizationSkillWrite, ProviderWrite, SealedCredential, StoreError, UserSkillWrite,
+    OrganizationSkillWrite, ProviderCursor, ProviderWrite, SealedCredential, StoreError,
+    UserSkillWrite,
 };

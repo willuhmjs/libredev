@@ -705,4 +705,59 @@ mod tests {
         assert!(error.is_stale_epoch());
         server.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn firewall_api_preserves_the_authenticated_routes_and_wire_contract() {
+        let (base, server) = one_response(
+            "200 OK",
+            r#"{"enabled":false,"default_action":"deny","version":0,"rules":[]}"#,
+        )
+        .await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let rules = api.firewall_rules().await.expect("policy response");
+        assert_eq!(rules.version, 0);
+        assert!(!rules.enabled);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("GET /api/v1/agent/firewall/rules "));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer ")
+        );
+        assert!(request.contains(OLD_TOKEN));
+
+        let (base, server) = one_response("200 OK", r#"{"ok":true}"#).await;
+        let api = HttpAgentApi::new(&base, OLD_TOKEN).unwrap();
+        let ack = api
+            .report_firewall_logs(FirewallLogsRequest {
+                session_id: "018f2f6d-7d60-7d6f-8d6f-2f6d7d60d6f2".to_owned(),
+                confined_process_name: "libredev-agent".to_owned(),
+                logs: vec![libredev_agent_api::FirewallDecisionLog {
+                    sequence_number: 7,
+                    captured_at: chrono::Utc::now(),
+                    action: libredev_agent_api::FirewallAction::Allow,
+                    protocol: libredev_agent_api::FirewallProtocol::Tcp,
+                    direction: libredev_agent_api::FirewallDirection::Outbound,
+                    destination: "127.0.0.1:443".to_owned(),
+                    port: Some(443),
+                    matched_rule: Some("allow-web".to_owned()),
+                }],
+            })
+            .await
+            .expect("report acknowledgement");
+        assert!(ack.ok);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /api/v1/agent/firewall/logs "));
+        let (head, body) = request.split_once("\r\n\r\n").expect("request body");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer ")
+        );
+        assert!(head.contains(OLD_TOKEN));
+        assert!(body.contains("\"session_id\":\"018f2f6d-7d60-7d6f-8d6f-2f6d7d60d6f2\""));
+        assert!(body.contains("\"confined_process_name\":\"libredev-agent\""));
+        assert!(body.contains("\"sequence_number\":7"));
+        assert!(body.contains("\"action\":\"allow\""));
+        assert!(!body.contains(OLD_TOKEN), "the bearer token stays in auth only");
+    }
 }

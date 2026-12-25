@@ -77,9 +77,44 @@ export function ttlHoursToMs(value: string): number {
 	return truncated;
 }
 
-/** Zero is the durable explicit-disable value used by the scheduling API. */
-export function scheduleTtlMs(enabled: boolean, hours: string): number {
-	return enabled ? ttlHoursToMs(hours) : 0;
+export type ScheduleTtlMode = 'inherit' | 'disabled' | 'enabled';
+
+/** Preserve the stored TTL's three distinct policy states in the form model. */
+export function autostopModeForTtl(ttlMs: number | null | undefined): ScheduleTtlMode {
+	if (ttlMs === null || ttlMs === undefined) return 'inherit';
+	return ttlMs === 0 ? 'disabled' : 'enabled';
+}
+
+/**
+ * Convert the tri-state form model to its wire value: null inherits the
+ * template, zero explicitly disables autostop, and a positive duration enables it.
+ */
+export function scheduleTtlMs(mode: ScheduleTtlMode, hours: string): number | null {
+	if (mode === 'inherit') return null;
+	if (mode === 'disabled') return 0;
+	return ttlHoursToMs(hours);
+}
+
+export interface ScheduleTtlUpdate {
+	ttl_ms?: number | null;
+}
+
+/**
+ * Build only the TTL portion of a sparse merge document. Unchanged inheritance
+ * is omitted (preserve), while deliberately selecting inheritance after an
+ * override sends null (clear). Zero and positive durations remain distinct.
+ */
+export function buildScheduleTtlUpdate(
+	mode: ScheduleTtlMode,
+	hours: string,
+	initialTtlMs: number | null | undefined
+): ScheduleTtlUpdate {
+	const nextTtlMs = scheduleTtlMs(mode, hours);
+	const initialMode = autostopModeForTtl(initialTtlMs);
+	if (mode === initialMode && (mode !== 'enabled' || nextTtlMs === initialTtlMs)) {
+		return {};
+	}
+	return { ttl_ms: nextTtlMs };
 }
 
 /** Extract the optional CRON_TZ prefix, defaulting to UTC. */
@@ -140,8 +175,12 @@ export function buildScheduleUpdate(
 			nextCron = cron;
 		}
 	}
+	// The workspace-level form retains its boolean enabled/disabled model;
+	// only the user-default form needs the additional inheritance state.
 	const nextTtl = policy.autostop
-		? scheduleTtlMs(form.autostopEnabled, form.ttlHours)
+		? form.autostopEnabled
+			? ttlHoursToMs(form.ttlHours)
+			: 0
 		: initialEffectiveTtl;
 	const update: ScheduleUpdate = {};
 	if (policy.autostart && nextCron !== initialCron) update.autostart_schedule = nextCron;

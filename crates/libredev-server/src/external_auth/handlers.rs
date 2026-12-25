@@ -360,6 +360,55 @@ async fn access_token(
     ))
 }
 
+fn unconfigured_template_requirement(
+    requirement: &ExternalAuthRequirement,
+) -> Result<libredev_types::TemplateVersionExternalAuth, ApiError> {
+    validate_provider_id(&requirement.id)?;
+    Ok(libredev_types::TemplateVersionExternalAuth {
+        id: requirement.id.clone(),
+        provider_type: "unknown".to_owned(),
+        display_name: requirement.id.clone(),
+        display_icon: String::new(),
+        authenticate_url: String::new(),
+        authenticated: false,
+        optional: requirement.optional,
+        configured: false,
+        expires_at: None,
+        validate_error: "This provider is not configured. Ask the template author or an administrator to configure it.".to_owned(),
+    })
+}
+
+/// Template-status-only projection for a boot with no external-auth service
+/// or provider map. Requirement IDs still come from the exact authorized
+/// version row; no other external-auth route relaxes its intentional 503.
+async fn zero_provider_template_status(
+    state: &AppState,
+    version_id: Uuid,
+) -> Result<Vec<libredev_types::TemplateVersionExternalAuth>, ApiError> {
+    let pool = state.db.as_ref().ok_or_else(|| {
+        ApiError::from(libredev_common::Error::unavailable(
+            "Template external auth requires a database connection.",
+        ))
+    })?;
+    let raw = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT v.external_auth_providers FROM template_versions v
+         JOIN templates t ON t.id = v.template_id
+           AND t.deleted_at IS NULL AND t.organization_id = v.organization_id
+         WHERE v.id = $1",
+    )
+    .bind(version_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ExternalAuthError::Internal)?
+    .ok_or_else(not_found)?;
+    let requirements: Vec<ExternalAuthRequirement> =
+        serde_json::from_value(raw).map_err(|_| ExternalAuthError::Internal)?;
+    requirements
+        .iter()
+        .map(unconfigured_template_requirement)
+        .collect()
+}
+
 async fn template_status(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -368,11 +417,16 @@ async fn template_status(
     auth.require_scope("read")?;
     let version_id = Uuid::parse_str(&raw_version).map_err(|_| not_found())?;
     authorize_template(&state, &auth, version_id).await?;
-    Ok(Json(
-        service(&state)?
-            .template_status(auth.user.id, version_id)
-            .await?,
-    ))
+    if let Some(external_auth) = state.external_auth.clone()
+        && !external_auth.providers.is_empty()
+    {
+        return Ok(Json(
+            external_auth
+                .template_status(auth.user.id, version_id)
+                .await?,
+        ));
+    }
+    Ok(Json(zero_provider_template_status(&state, version_id).await?))
 }
 
 async fn authorize_template(

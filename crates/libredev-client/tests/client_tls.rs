@@ -10,8 +10,9 @@
 //!   compiled-in default roots and reject the same servers;
 //! - an installed policy trusts *exactly* its own roots (nothing is
 //!   silently added by the SDK, nothing is silently kept);
-//! - one reviewed `ClientConfig` serves both transports (shared `Arc`,
-//!   proven with `Arc::ptr_eq`);
+//! - one reviewed root policy serves both transports: WebSocket connectors
+//!   share its `Arc` (proven with `Arc::ptr_eq`), while reqwest receives a
+//!   cloned `ClientConfig` with the same reviewed contents;
 //! - transport failures never echo credentials or key material.
 //!
 //! The PEM parse failures the CLI guards against are a caller-side
@@ -20,11 +21,12 @@
 //! `Context::resolve` parses eagerly and fails locally — covered by the
 //! gate-112/gate-117 CLI suites).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use libredev_client::types::{self, EvaluateParametersWsRequest, EvaluateParametersWsResponse};
-use libredev_client::{Client, Error};
+use libredev_client::{CSRF_COOKIE_NAME, Client, Error, SESSION_COOKIE_NAME};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -358,9 +360,11 @@ async fn self_signed_ca_is_trusted_over_wss_and_shares_the_http_policy() {
     let fixture = Fixture::websocket().await;
     let policy = client_policy(&[fixture.ca_pem.clone()]);
     let client = Client::with_tls(fixture.server.url(), BEARER, Some(Arc::clone(&policy)));
+    // This proves retained-policy and WebSocket-connector identity only;
+    // reqwest receives a cloned ClientConfig, not this Arc itself.
     assert!(
         Arc::ptr_eq(client.tls_policy().expect("policy installed"), &policy),
-        "the installed policy is the very config both transports dial with"
+        "the client retains the exact reviewed policy Arc"
     );
     let mut stream = client
         .evaluate_template_parameters_ws(template_id(), version_id())
@@ -420,9 +424,10 @@ async fn default_and_foreign_policies_reject_the_private_ca_over_wss() {
 
 #[tokio::test]
 async fn one_reviewed_policy_serves_http_and_websocket_transports() {
-    // Two servers under one CA, one shared policy `Arc`: the same
-    // reviewed root store serves the reqwest transport and the WebSocket
-    // dial — there is no code path that could build a second config.
+    // Two servers under one CA, one reviewed policy: reqwest receives a
+    // cloned ClientConfig with these roots and the WebSocket dial receives
+    // an Arc clone. The ptr_eq assertion below compares retained policy
+    // Arcs; it is not evidence of reqwest's internal allocation identity.
     let (params, certificate, key) = mint_ca("gate117-shared-ca");
     let (http_leaf, http_key) = mint_localhost_leaf(&params, &key);
     let (ws_leaf, ws_key) = mint_localhost_leaf(&params, &key);
@@ -480,4 +485,400 @@ async fn transport_failures_never_echo_credentials_or_key_material() {
         !seamed_debug.contains(BEARER),
         "Debug leaked the token: {seamed_debug}"
     );
+}
+
+// Gate 135: directed account-conversion redirect-probe coverage. The
+// initiation POST and probe GET use separate reqwest clients and therefore
+// separate TLS connections. Keeping those connections distinct lets the
+// negative test fail the probe certificate after a trusted initiation,
+// rather than merely failing the first request with a foreign root bundle.
+const CONVERSION_PASSWORD: &str = "ldv_gate135_password_never_surface";
+const CONVERSION_SESSION: &str = "ldv_gate135_session_never_surface";
+const CONVERSION_CSRF: &str = "ldv_gate135_csrf_never_surface";
+const CONVERSION_STATE: &str = "gate135-conversion-state";
+const CONVERSION_USER: &str = "018f7d3e-6f1a-7b2c-9c3d-a1b2c3d4e5f7";
+
+#[derive(Clone)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RecordedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn read_http_request<S>(stream: &mut S) -> Option<RecordedRequest>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte).await {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => head.push(byte[0]),
+        }
+        if head.len() > 64 * 1024 {
+            return None;
+        }
+    }
+
+    let head = std::str::from_utf8(&head).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?.to_owned();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| {
+            (
+                name.trim().to_ascii_lowercase(),
+                value.trim().to_owned(),
+            )
+        })
+        .collect();
+    let content_length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 64 * 1024 {
+        return None;
+    }
+    let mut body = vec![0; content_length];
+    let _ = stream.read_exact(&mut body).await.ok()?;
+    Some(RecordedRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+async fn write_http_response<S>(stream: &mut S, response: &str)
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+fn account_conversion_response(request: &RecordedRequest, redirect_url: &str) -> String {
+    if request.method == "POST" && request.target == "/api/v1/users/me/github/convert" {
+        let body = serde_json::json!({
+            "state": CONVERSION_STATE,
+            "expires_at": "2026-12-25T00:10:00Z",
+            "login_url": format!("/api/v1/auth/github/login?convert={CONVERSION_STATE}"),
+            "user_id": CONVERSION_USER,
+            "admin_initiated": false,
+        })
+        .to_string();
+        // cookie_jar_with_tls starts empty. Capturing these initiation
+        // cookies makes the following probe a genuinely credentialed flow.
+        let cookies = format!(
+            "set-cookie: {SESSION_COOKIE_NAME}={CONVERSION_SESSION}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax\r\n\
+             set-cookie: {CSRF_COOKIE_NAME}={CONVERSION_CSRF}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax\r\n"
+        );
+        format!(
+            "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n{cookies}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    } else if request.method == "GET"
+        && request
+            .target
+            .starts_with("/api/v1/auth/github/login?")
+    {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {redirect_url}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    } else {
+        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+    }
+}
+
+/// A two-connection TLS fixture: connection one is the conversion
+/// initiation, connection two is the redirect probe. Different server
+/// configs can therefore be presented to those two dials.
+struct AccountConversionServer {
+    port: u16,
+    accept: tokio::task::JoinHandle<()>,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl AccountConversionServer {
+    async fn start(
+        initiation_config: rustls::ServerConfig,
+        probe_config: rustls::ServerConfig,
+        redirect_url: String,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("account-conversion listener binds");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let task_requests = Arc::clone(&requests);
+        let task_connections = Arc::clone(&connections);
+        let accept = tokio::spawn(async move {
+            let initiation_acceptor =
+                Arc::new(TlsAcceptor::from(Arc::new(initiation_config)));
+            let probe_acceptor = Arc::new(TlsAcceptor::from(Arc::new(probe_config)));
+            let mut connection_index = 0_usize;
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    return;
+                };
+                task_connections.fetch_add(1, Ordering::SeqCst);
+                let acceptor = if connection_index == 0 {
+                    Arc::clone(&initiation_acceptor)
+                } else {
+                    Arc::clone(&probe_acceptor)
+                };
+                connection_index += 1;
+                let requests = Arc::clone(&task_requests);
+                let redirect_url = redirect_url.clone();
+                tokio::spawn(async move {
+                    // A foreign probe certificate is expected to fail here
+                    // in the negative test, after the POST was recorded.
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Some(request) = read_http_request(&mut tls).await else {
+                        return;
+                    };
+                    let response = account_conversion_response(&request, &redirect_url);
+                    requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(request);
+                    write_http_response(&mut tls, &response).await;
+                });
+            }
+        });
+        Self {
+            port,
+            accept,
+            requests,
+            connections,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("https://localhost:{}", self.port)
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn connection_count(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for AccountConversionServer {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// Local-only redirect destination. Any accidentally followed redirect is
+/// counted without making an external network request.
+struct RedirectTarget {
+    port: u16,
+    accept: tokio::task::JoinHandle<()>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl RedirectTarget {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("redirect-target listener binds");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let task_requests = Arc::clone(&requests);
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let requests = Arc::clone(&task_requests);
+                tokio::spawn(async move {
+                    let mut stream = stream;
+                    if read_http_request(&mut stream).await.is_none() {
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body = "redirect target reached";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    write_http_response(&mut stream, &response).await;
+                });
+            }
+        });
+        Self {
+            port,
+            accept,
+            requests,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}/provider-authorization?state={CONVERSION_STATE}",
+            self.port
+        )
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for RedirectTarget {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+fn assert_account_secrets_absent(text: &str) {
+    for (label, secret) in [
+        ("password", CONVERSION_PASSWORD),
+        ("session cookie", CONVERSION_SESSION),
+        ("CSRF cookie", CONVERSION_CSRF),
+    ] {
+        assert!(!text.contains(secret), "{label} leaked into diagnostics");
+    }
+    assert!(
+        !text.contains("PRIVATE KEY"),
+        "key material leaked into diagnostics"
+    );
+}
+
+#[tokio::test]
+async fn account_conversion_probe_honors_custom_roots_and_does_not_follow_redirects() {
+    let (params, certificate, key) = mint_ca("gate135-account-ca");
+    let (initiation_leaf, initiation_key) = mint_localhost_leaf(&params, &key);
+    let (probe_leaf, probe_key) = mint_localhost_leaf(&params, &key);
+    let redirect = RedirectTarget::start().await;
+    let server = AccountConversionServer::start(
+        server_config(&initiation_leaf, &initiation_key),
+        server_config(&probe_leaf, &probe_key),
+        redirect.url(),
+    )
+    .await;
+    let client = Client::cookie_jar_with_tls(
+        server.url(),
+        Some(client_policy(&[certificate.pem()])),
+    );
+
+    let handoff = client
+        .begin_github_conversion_for("me", Some(CONVERSION_PASSWORD), None)
+        .await
+        .expect("both initiation and redirect probe trust the private CA");
+    assert_eq!(handoff.state, CONVERSION_STATE);
+    assert_eq!(handoff.user_id, CONVERSION_USER);
+    assert_eq!(handoff.authorization_url, redirect.url());
+
+    // Two accepted connections and two recorded requests prove the probe was
+    // a real second TLS dial, not a reused initiation response or a mock.
+    assert_eq!(server.connection_count(), 2);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/api/v1/users/me/github/convert");
+    assert!(
+        String::from_utf8_lossy(&requests[0].body).contains(CONVERSION_PASSWORD),
+        "the fixture must exercise the credentialed initiation"
+    );
+    assert_eq!(requests[1].method, "GET");
+    assert!(
+        requests[1]
+            .target
+            .starts_with("/api/v1/auth/github/login?")
+    );
+    let cookies = requests[1]
+        .header("cookie")
+        .expect("the probe carries the initiation session cookies");
+    let session_cookie = format!("{SESSION_COOKIE_NAME}={CONVERSION_SESSION}");
+    let csrf_cookie = format!("{CSRF_COOKIE_NAME}={CONVERSION_CSRF}");
+    assert!(cookies.contains(session_cookie.as_str()));
+    assert!(cookies.contains(csrf_cookie.as_str()));
+    assert_eq!(requests[1].header("authorization"), None);
+
+    // The returned Location is a handoff for the browser, not a reqwest
+    // redirect. The local destination must remain untouched.
+    assert_eq!(redirect.request_count(), 0);
+    for text in [format!("{client:?}"), format!("{handoff:?}")] {
+        assert_account_secrets_absent(&text);
+    }
+}
+
+#[tokio::test]
+async fn account_conversion_probe_rejects_a_foreign_ca_without_leaking_credentials() {
+    let (params, certificate, key) = mint_ca("gate135-initiation-ca");
+    let (initiation_leaf, initiation_key) = mint_localhost_leaf(&params, &key);
+    let (foreign_params, _foreign_certificate, foreign_key) =
+        mint_ca("gate135-foreign-probe-ca");
+    let (foreign_probe_leaf, foreign_probe_key) =
+        mint_localhost_leaf(&foreign_params, &foreign_key);
+    let redirect = RedirectTarget::start().await;
+    let server = AccountConversionServer::start(
+        server_config(&initiation_leaf, &initiation_key),
+        server_config(&foreign_probe_leaf, &foreign_probe_key),
+        redirect.url(),
+    )
+    .await;
+    // Only the initiation CA is installed. The second connection presents a
+    // leaf from the foreign CA, so rejection is directed at the probe.
+    let client = Client::cookie_jar_with_tls(
+        server.url(),
+        Some(client_policy(&[certificate.pem()])),
+    );
+
+    let error = client
+        .begin_github_conversion_for("me", Some(CONVERSION_PASSWORD), None)
+        .await
+        .expect_err("the probe must reject a certificate outside its roots");
+    assert!(
+        matches!(&error, Error::Transport(_)),
+        "the foreign probe certificate must fail at the TLS transport"
+    );
+    assert_eq!(
+        server.connection_count(),
+        2,
+        "the trusted initiation and rejected probe must both be attempted"
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only initiation completes; the rejected probe sends no HTTP request"
+    );
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, "/api/v1/users/me/github/convert");
+    assert_eq!(redirect.request_count(), 0);
+
+    for text in [
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{client:?}"),
+    ] {
+        assert_account_secrets_absent(&text);
+    }
 }

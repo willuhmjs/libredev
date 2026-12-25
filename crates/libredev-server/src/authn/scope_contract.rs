@@ -93,6 +93,17 @@ const DOCUMENTED_PRE_PROVISIONED: &[(&str, &str)] = &[
         super::store::SCOPE_CODER_AGENTS_READ_SECRET,
         "coder-agents vertical; enforced when slice 4 mounts the route literals",
     ),
+    // Runtime IdP-sync RBAC groundwork leads its API slices. The deployment
+    // and organization handlers must add these exact literals when they mount
+    // and then remove the corresponding pre-provisioned entries.
+    (
+        super::store::SCOPE_IDPSYNC_SETTINGS_READ,
+        "runtime IdP-sync deployment/organization API slices; routes not mounted in RBAC groundwork",
+    ),
+    (
+        super::store::SCOPE_IDPSYNC_SETTINGS_UPDATE,
+        "runtime IdP-sync deployment/organization API slices; role-mapping delegation remains a separate assign_org_role.update check",
+    ),
 ];
 // (The personal lane's `read_personal`/`update_personal` gates were briefly
 // carried by a `DOCUMENTED_SWITCHOVER` tolerance while the enforcing lane

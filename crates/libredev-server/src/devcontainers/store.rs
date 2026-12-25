@@ -395,32 +395,113 @@ where
         .map_err(|error| db_err("devcontainers:insert_reserved_log_source", &error))
 }
 
+/// Bootstrap lookup and consumption use a strict `expiry > now` boundary.
+/// Keep the post-lock freshness check on exactly the same boundary.
+pub(crate) fn bootstrap_expiry_is_live(
+    expires_at: &chrono::DateTime<chrono::Utc>,
+    checked_at: &chrono::DateTime<chrono::Utc>,
+) -> bool {
+    expires_at > checked_at
+}
+
 /// Mint (or re-mint) the single-use bootstrap credential for one child:
 /// store the caller-provided hash and the absolute expiry together (the
 /// 0016 pair CHECK). The plaintext token never reaches this layer; the
 /// controller generated it and injects it through the exec env (spec 38
-/// section 4).
+/// section 4). The final write locks the devcontainer row, joins rotation for
+/// durable agent rings, validates the pre-computed hash, and rechecks expiry
+/// against the real database clock before commit. Returns `false` for a
+/// missing row, stale sequence, or expiry that did not survive those waits so
+/// the controller can reject this injection and retry with fresh material.
+/// Ephemeral dev/test rings keep their explicit database-protocol exclusion.
 ///
 /// # Errors
 ///
-/// Propagates storage failures.
-pub async fn mint_bootstrap<'e, E>(
-    executor: E,
+/// Propagates storage and coordination failures.
+pub async fn mint_bootstrap(
+    db: &PgPool,
     id: Uuid,
     token_hash: &[u8],
     expires_at: chrono::DateTime<chrono::Utc>,
-) -> Result<bool, libredev_common::Error>
-where
-    E: Executor<'e, Database = sqlx::Postgres>,
-{
-    let sql = "UPDATE workspace_devcontainers \
-         SET bootstrap_token_hash = $2, bootstrap_expires_at = $3, updated_at = now() \
-         WHERE id = $1";
-    let result = executor
-        .execute(sqlx::query(sql).bind(id).bind(token_hash).bind(expires_at))
+    keyring: &dyn crate::agents::KeyRing,
+) -> Result<bool, libredev_common::Error> {
+    let mut tx = db
+        .begin()
         .await
-        .map_err(|error| db_err("devcontainers:mint_bootstrap", &error))?;
-    Ok(result.rows_affected() == 1)
+        .map_err(|error| db_err("devcontainers:mint_bootstrap:begin", &error))?;
+    let found = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM workspace_devcontainers WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| db_err("devcontainers:mint_bootstrap:lock", &error))?
+    .is_some();
+    if !found {
+        tx.rollback()
+            .await
+            .map_err(|error| db_err("devcontainers:mint_bootstrap:missing", &error))?;
+        return Ok(false);
+    }
+    if keyring.coordinates_with_durable_rotation() {
+        crate::authn::rotation::lock_credential_writer(&mut tx)
+            .await
+            .map_err(|error| {
+                libredev_common::Error::internal("The request could not be completed.")
+                    .with_detail(format!("devcontainers:mint_bootstrap:rotation: {error}"))
+            })?;
+        if !crate::authn::rotation::token_hash_is_signing(&mut tx, token_hash)
+            .await
+            .map_err(|error| {
+                libredev_common::Error::internal("The request could not be completed.")
+                    .with_detail(format!("devcontainers:mint_bootstrap:sequence: {error}"))
+            })?
+        {
+            tx.rollback()
+                .await
+                .map_err(|error| db_err("devcontainers:mint_bootstrap:stale", &error))?;
+            return Ok(false);
+        }
+    }
+    // `now()` is pinned to this transaction's start and would therefore
+    // predate both lock waits. `clock_timestamp()` is the actual post-wait
+    // database time and matches the strict boundary used by live lookup.
+    let checked_at = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT clock_timestamp()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| db_err("devcontainers:mint_bootstrap:freshness", &error))?;
+    if !bootstrap_expiry_is_live(&expires_at, &checked_at) {
+        tx.rollback()
+            .await
+            .map_err(|error| db_err("devcontainers:mint_bootstrap:expired", &error))?;
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "UPDATE workspace_devcontainers \
+         SET bootstrap_token_hash = $2, bootstrap_expires_at = $3, updated_at = now() \
+         WHERE id = $1 AND $3 > clock_timestamp()",
+    )
+    .bind(id)
+    .bind(token_hash)
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| db_err("devcontainers:mint_bootstrap", &error))?;
+    if result.rows_affected() != 1 {
+        // The row is locked, so a zero-row update means the second actual-
+        // clock check crossed the expiry boundary. Roll back rather than
+        // committing a credential that live lookup would immediately reject.
+        tx.rollback()
+            .await
+            .map_err(|error| db_err("devcontainers:mint_bootstrap:expired_write", &error))?;
+        return Ok(false);
+    }
+    tx.commit()
+        .await
+        .map_err(|error| db_err("devcontainers:mint_bootstrap:commit", &error))?;
+    Ok(true)
 }
 
 /// The bootstrap credential a presented token matches, before consumption
@@ -864,6 +945,16 @@ pub async fn mark_missing_containers_stopped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_expiry_boundary_is_strictly_in_the_future() {
+        let now = chrono::Utc::now();
+        let live = now + chrono::Duration::microseconds(1);
+        let expired = now - chrono::Duration::microseconds(1);
+        assert!(!bootstrap_expiry_is_live(&now, &now));
+        assert!(!bootstrap_expiry_is_live(&expired, &now));
+        assert!(bootstrap_expiry_is_live(&live, &now));
+    }
 
     #[test]
     fn reserved_log_source_id_is_stable_and_versioned() {

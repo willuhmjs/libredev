@@ -267,6 +267,12 @@ async fn rotate_rehash_retire_lifecycle_on_real_postgres() {
     let (_db, pool) = migrated_pool(&pg, "rotlifecycle").await;
     let root = [3u8; 32];
     let (store, id, secret) = seed_booted_token(&pool, &root, "rotlifecycle").await;
+    // Hash a second credential BEFORE either rotation or retirement, but do
+    // not attempt its final insert until after sequence 1 material is cleared.
+    let (stale_id, stale_secret, _) = tokens::mint("pat").expect("mint delayed credential");
+    let stale_hash = TokenHasher::from_root_key(&root)
+        .hash_secret(&stale_secret)
+        .expect("pre-rotation delayed hash");
 
     let service = legacy_service(&pool);
     let outcome = service
@@ -312,7 +318,8 @@ async fn rotate_rehash_retire_lifecycle_on_real_postgres() {
     assert_eq!(state.tokens_by_sequence, vec![(2, 1)]);
 
     // Retiring sequence 1 is now allowed (no rows carry it) and lands
-    // immediately; a row freshly hashed under sequence 1 stops verifying.
+    // immediately. A delayed mint that hashed sequence 1 before retirement
+    // is rejected instead of fabricating a live row with cleared material.
     let retired = service
         .retire(1, |_| keyring_event(AuditAction::Delete, 1))
         .await
@@ -326,36 +333,59 @@ async fn rotate_rehash_retire_lifecycle_on_real_postgres() {
          with the schedule, in the same transaction"
     );
 
-    let stale_hasher = TokenHasher::from_root_key(&root);
-    let (stale_id, stale_secret, _) = tokens::mint("pat").expect("mint");
     let user = create_user(&store, "rotlifecycle2", Role::Member).await;
+    let stale = match store
+        .create_token(
+            &stale_id,
+            new_token(
+                user.id,
+                TokenKind::Pat,
+                stale_hash,
+                3600,
+            ),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("a stale-sequence mint must be rejected"),
+    };
+    assert!(matches!(stale, libredev_server::authn::store::StoreError::Conflict(_)));
+    assert!(
+        store
+            .find_token_by_id(&stale_id)
+            .await
+            .expect("find rejected mint")
+            .is_none(),
+        "rejection rolls back the credential insert"
+    );
+
+    // Retry with a freshly computed hash under the durable signing sequence;
+    // the rolled-back id is reusable and the returned credential has live
+    // material. Remove this retry row to keep the later guard count focused.
+    let current_ring = PgAuthStore::load_token_hash_ring(&pool)
+        .await
+        .expect("load current signing ring");
+    let current_hasher = TokenHasher::with_ring(current_ring);
     store
         .create_token(
             &stale_id,
             new_token(
                 user.id,
                 TokenKind::Pat,
-                stale_hasher.hash_secret(&stale_secret).expect("hash"),
+                current_hasher
+                    .hash_secret(&stale_secret)
+                    .expect("fresh hash for retry"),
                 3600,
             ),
         )
         .await
-        .expect("row under the retired sequence");
-    let ring_after_retire = PgAuthStore::load_token_hash_ring(&pool)
+        .expect("retry with the current sequence");
+    assert_eq!(row_sequence(&pool, &stale_id).await, 2);
+    sqlx::query(sqlx::AssertSqlSafe("DELETE FROM api_keys WHERE token_id = $1"))
+        .bind(&stale_id)
+        .execute(&pool)
         .await
-        .expect("reload");
-    let after = PgAuthStore::new(pool.clone(), Arc::new(ring_after_retire));
-    let stale_record = after
-        .find_token_by_id(&stale_id)
-        .await
-        .expect("find")
-        .expect("row");
-    assert!(
-        !after
-            .verify_token_secret(&stale_record, &stale_secret)
-            .await,
-        "a retired sequence's rows stop verifying (spec 35 3.2)"
-    );
+        .expect("remove retry row");
 
     // Refusals on the same database.
     assert!(matches!(
@@ -380,19 +410,14 @@ async fn rotate_rehash_retire_lifecycle_on_real_postgres() {
         Err(RotationError::UnknownSequence(1))
     ));
 
-    // Rotate once more, then put a live row under the now-RETIRED-BUT-LIVE
-    // sequence 2 (material intact): the "tokens still reference it" guard
-    // refuses forced retirement (spec 35 section 6.4) before the schedule
-    // is pulled and before any material is cleared.
-    let third = service
-        .rotate(Duration::from_secs(3600), rotate_audit)
+    // Mint while sequence 2 is still signing, then rotate once more. The
+    // now-retiring row is a reachable pre-rotation population, not a stale
+    // post-rotation insert: the reference guard must refuse forced retirement
+    // before the schedule is pulled or any material is cleared.
+    let ring_signing_two = PgAuthStore::load_token_hash_ring(&pool)
         .await
-        .expect("rotate to 3");
-    assert_eq!(third.signing_sequence, 3);
-    let ring_three = PgAuthStore::load_token_hash_ring(&pool)
-        .await
-        .expect("load ring");
-    let row_two_hasher = TokenHasher::with_ring(ring_three);
+        .expect("load signing sequence 2");
+    let row_two_hasher = TokenHasher::with_ring(ring_signing_two);
     let (busy_id, busy_secret, _) = tokens::mint("pat").expect("mint");
     let busy_user = create_user(&store, "rotlifecycle3", Role::Member).await;
     store
@@ -408,8 +433,13 @@ async fn rotate_rehash_retire_lifecycle_on_real_postgres() {
             ),
         )
         .await
-        .expect("row under the retiring sequence");
+        .expect("row under sequence 2 before rotation");
     assert_eq!(row_sequence(&pool, &busy_id).await, 2);
+    let third = service
+        .rotate(Duration::from_secs(3600), rotate_audit)
+        .await
+        .expect("rotate to 3");
+    assert_eq!(third.signing_sequence, 3);
     assert!(matches!(
         service
             .retire(2, |_| keyring_event(AuditAction::Delete, 2))
@@ -557,24 +587,15 @@ async fn metered_store_counts_rehash_success_and_failure() {
         .await
         .expect("seed");
 
-    let registry = prometheus::Registry::new();
-    let metrics = Arc::new(RotationMetrics::install(&registry).expect("install"));
-    let key_two = ring::first_boot_secret(&[9u8; 32]);
-    let metered_ring = Arc::new(
-        KeyRing::new([
-            KeyEntry::new(FEATURE_TOKEN_HASH, 1, *ring::first_boot_secret(&root)),
-            KeyEntry::new(FEATURE_TOKEN_HASH, 2, *key_two),
-        ])
-        .expect("two-sequence ring"),
-    );
-    let metered = MeteredAuthStore::new(pool.clone(), metered_ring, Arc::clone(&metrics));
-
-    // Success path: a real row hashed under sequence 1 verifies, slides to
-    // sequence 2, and the confirmation read sees the moved bytes.
-    let user = create_user(&*metered, "rotmetered", Role::Member).await;
+    // Mint while sequence 1 is signing, then perform a REAL durable rotation.
+    // This is the reachable stale-row population; no hash is inserted under a
+    // sequence after that sequence has stopped signing.
+    let setup_ring = Arc::new(PgAuthStore::load_token_hash_ring(&pool).expect("load seq 1"));
+    let setup = PgAuthStore::new(pool.clone(), setup_ring);
+    let user = create_user(&setup, "rotmetered", Role::Member).await;
     let hasher = TokenHasher::from_root_key(&root);
     let (id, secret, _) = tokens::mint("pat").expect("mint");
-    metered
+    setup
         .create_token(
             &id,
             new_token(
@@ -586,6 +607,18 @@ async fn metered_store_counts_rehash_success_and_failure() {
         )
         .await
         .expect("create row under sequence 1");
+    legacy_service(&pool)
+        .rotate(Duration::from_secs(3600), rotate_audit)
+        .await
+        .expect("rotate to sequence 2");
+
+    let registry = prometheus::Registry::new();
+    let metrics = Arc::new(RotationMetrics::install(&registry).expect("install"));
+    let metered_ring = Arc::new(PgAuthStore::load_token_hash_ring(&pool).expect("load seq 2"));
+    let metered = MeteredAuthStore::new(pool.clone(), metered_ring, Arc::clone(&metrics));
+
+    // Success path: the pre-rotation row verifies, slides to the durable
+    // signing sequence 2, and the confirmation read sees the moved bytes.
     let record = metered
         .find_token_by_id(&id)
         .await
@@ -674,6 +707,164 @@ async fn tokens_by_sequence_skips_pre_keyring_rows() {
         state.tokens_by_sequence.is_empty(),
         "rows without a 4-byte prefix are skipped: {:?}",
         state.tokens_by_sequence
+    );
+}
+
+#[tokio::test]
+async fn expired_sweep_and_forced_retire_preserve_api_key_references() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (_db, pool) = migrated_pool(&pg, "rotapirefs").await;
+    let root = [3u8; 32];
+    let (_store, id, _secret) = seed_booted_token(&pool, &root, "rotapirefs").await;
+    let service = legacy_service(&pool);
+    service
+        .rotate(Duration::from_secs(3600), rotate_audit)
+        .await
+        .expect("rotate to sequence 2");
+
+    // Reach sequence 1's deadline with its API-key row still present, then
+    // run an unrelated rotation. This is reachable without bypassing either
+    // the mint guard or the retirement guard.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE encryption_keys SET deletes_at = now() - interval '1 second' \
+         WHERE feature = 'token_hash' AND sequence = 1",
+    ))
+    .execute(&pool)
+    .await
+    .expect("expire sequence 1");
+    let third = service
+        .rotate(Duration::from_secs(3600), rotate_audit)
+        .await
+        .expect("unrelated rotation to sequence 3");
+    assert_eq!(third.signing_sequence, 3);
+    assert!(
+        row_secret(&pool, 1).await.is_some(),
+        "the automatic sweep must not clear referenced API-key material"
+    );
+
+    // Retained API-key rows count even after soft revocation, matching the
+    // existing admin reference population and its intentional audit retention.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE api_keys SET revoked_at = now() WHERE token_id = $1",
+    ))
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .expect("soft-revoke reference row");
+    assert!(matches!(
+        service
+            .retire(1, |_| keyring_event(AuditAction::Delete, 1))
+            .await,
+        Err(RotationError::TokensExist {
+            sequence: 1,
+            count: 1
+        })
+    ));
+    assert!(
+        row_secret(&pool, 1).await.is_some(),
+        "forced retire rechecks and preserves the referenced row"
+    );
+
+    // Only hard deletion drains this intentionally retained population.
+    sqlx::query(sqlx::AssertSqlSafe("DELETE FROM api_keys WHERE token_id = $1"))
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("drain API-key reference");
+    service
+        .retire(1, |_| keyring_event(AuditAction::Delete, 1))
+        .await
+        .expect("retire after the API-key reference drains");
+    assert_eq!(row_secret(&pool, 1).await, None);
+}
+
+#[tokio::test]
+async fn forced_retire_rechecks_reference_committed_while_waiting_for_lock() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (_db, pool) = migrated_pool(&pg, "rotrecheck").await;
+    let root = [3u8; 32];
+    PgAuthStore::seed_token_hash_ring(&pool, &root)
+        .await
+        .expect("seed sequence 1");
+    let setup_ring = Arc::new(PgAuthStore::load_token_hash_ring(&pool).expect("load seq 1"));
+    let setup = PgAuthStore::new(pool.clone(), setup_ring);
+    let user = create_user(&setup, "rotrecheck", Role::Member).await;
+    let service = legacy_service(&pool);
+    service
+        .rotate(Duration::from_secs(3600), rotate_audit)
+        .await
+        .expect("rotate to sequence 2");
+
+    // This transaction models the final write of a LEGACY replica during a
+    // rolling upgrade: it owns the coordination lock but does not have the new
+    // sequence-validation code. That mixed-version state is reachable during
+    // deployment; new writers are separately required to reject this hash.
+    let mut legacy_writer = pool.begin().await.expect("begin legacy writer");
+    sqlx::query(sqlx::AssertSqlSafe(
+        "SELECT pg_advisory_xact_lock(hashtext('lock token-hash-keyring-rotate')::bigint)",
+    ))
+    .execute(&mut *legacy_writer)
+    .await
+    .expect("hold rotation lock");
+    let retiring = service.clone();
+    let pending = tokio::spawn(async move {
+        retiring
+            .retire(1, |_| keyring_event(AuditAction::Delete, 1))
+            .await
+    });
+
+    // Old retire reads zero before this wait; new retire has not read anything
+    // yet. Once the lock wait is visible, commit the reference while holding
+    // the same lock, then let retirement re-read under the lock.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(
+            "SELECT count(*)::bigint FROM pg_stat_activity
+              WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+        ))
+        .fetch_one(&pool)
+        .await
+        .expect("read advisory-lock wait");
+        if waiting > 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "retire never waited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (id, secret, _) = tokens::mint("pat").expect("mint legacy credential");
+    let hashed = TokenHasher::from_root_key(&root)
+        .hash_secret_bytes(&secret)
+        .expect("legacy sequence-1 hash");
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO api_keys (token_id, user_id, hashed_secret, kind, name, expires_at)
+         VALUES ($1, $2, $3, 'pat', 'legacy-writer', now() + interval '1 hour')",
+    ))
+    .bind(id)
+    .bind(user.id)
+    .bind(hashed)
+    .execute(&mut *legacy_writer)
+    .await
+    .expect("commit reference in lock-owning transaction");
+    legacy_writer.commit().await.expect("release rotation lock");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("retire completion")
+        .expect("retire task");
+    assert!(
+        matches!(
+            outcome,
+            Err(RotationError::TokensExist {
+                sequence: 1,
+                count: 1
+            })
+        ),
+        "retire must recheck after the lock wait, not use its pre-lock zero"
+    );
+    assert!(
+        row_secret(&pool, 1).await.is_some(),
+        "the newly committed reference blocks target clearing"
     );
 }
 

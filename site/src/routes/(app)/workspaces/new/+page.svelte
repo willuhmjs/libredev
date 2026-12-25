@@ -36,6 +36,7 @@
 	import Button from '$lib/components/ui/button.svelte';
 	import Input from '$lib/components/ui/input.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
+	import WorkspaceCreationExternalAuth from '$lib/components/workspace-creation-external-auth.svelte';
 	import WorkspaceCreationParameters from '$lib/components/workspace-creation-parameters.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE } from '$lib/status';
@@ -44,6 +45,7 @@
 		canPickTemplateVersion,
 		ownerForSubmit,
 		ownerPickerEntries,
+		workspaceExternalAuthContext,
 		workspaceVersionForSubmit,
 	} from '$lib/workspace-creation';
 
@@ -68,6 +70,8 @@
 	let nameError = $state<string | null>(null);
 	let selectedPresetId = $state('');
 	let parameterValues = $state<Record<string, string>>({});
+	let externalAuthReadyKey = $state('');
+	let externalAuthResolvedKey = $state('');
 
 	// `?template=<id>` (set when continuing here from the starter publish
 	// flow) preselects the template once the list confirms the id is usable;
@@ -84,7 +88,8 @@
 	const selectedTemplate = $derived(templateItems.find((tpl) => tpl.id === templateId) ?? null);
 	const owners = reactiveQuery(() => availableWorkspaceOwnersQueryOptions(selectedTemplate?.id));
 	const ownerItems = $derived(ownerPickerEntries(owners.data?.owners ?? [], me.data?.username));
-	const delegating = $derived(Boolean(ownerForSubmit(ownerUsername, me.data?.username)));
+	const targetOwner = $derived(ownerForSubmit(ownerUsername, me.data?.username));
+	const delegating = $derived(Boolean(targetOwner));
 	const versions = reactiveQuery(() => templateVersionsQueryOptions(selectedTemplate?.id));
 	const versionItems = $derived(versions.data ?? []);
 	const templateAccess = reactiveQuery(() =>
@@ -124,6 +129,21 @@
 	const buildVersionId = $derived(
 		submittedVersionId || (selectedTemplate?.active_version_id ?? '')
 	);
+	const externalAuthContextKey = $derived(
+		workspaceExternalAuthContext(buildVersionId, targetOwner ?? '', delegating)
+	);
+	const externalAuthResolved = $derived(
+		Boolean(externalAuthContextKey) && externalAuthResolvedKey === externalAuthContextKey
+	);
+	const externalAuthReady = $derived(
+		Boolean(externalAuthContextKey) && externalAuthReadyKey === externalAuthContextKey
+	);
+	// A delegated manual create cannot query the target owner's links. Keep
+	// that explicit submission server-checked and show the boundary in the
+	// panel; self-service creation always fails closed until status resolves.
+	const externalAuthCreationReady = $derived(
+		delegating || (externalAuthResolved && externalAuthReady)
+	);
 
 	const presets = reactiveQuery(() =>
 		templateVersionPresetsQueryOptions(selectedTemplate?.id, buildVersionId)
@@ -156,6 +176,7 @@
 			templateId &&
 			workspaceName.trim() &&
 			!nameError &&
+			externalAuthCreationReady &&
 			!creation.isPending &&
 			!creationForUser.isPending
 		) && Object.keys(parameterErrors).length === 0
@@ -229,6 +250,10 @@
 			return;
 		}
 		submissionError = null;
+		if (!externalAuthCreationReady) {
+			submissionError = 'Resolve the Git provider requirements below before creating this workspace.';
+			return;
+		}
 		const pinnedVersionId = workspaceVersionForSubmit(
 			versionId,
 			selectedTemplate.active_version_id,
@@ -247,7 +272,6 @@
 		// The owner never travels in the body: self-service posts
 		// `/workspaces`, a delegated create posts `/users/{user}/workspaces`
 		// with the identical document. The server re-checks both sides.
-		const targetOwner = ownerForSubmit(ownerUsername, me.data?.username);
 		try {
 			const workspace = targetOwner
 				? await creationForUser.mutateAsync({ user: targetOwner, input })
@@ -421,6 +445,18 @@
 			<p class="text-content-faint text-xs" data-testid="workspace-owner-unavailable">
 				Owner selection is not available for this template; the workspace will belong to you.
 			</p>
+		{/if}
+
+		{#if selectedTemplate}
+			{#key externalAuthContextKey}
+				<WorkspaceCreationExternalAuth
+					versionId={buildVersionId}
+					ownerUsername={targetOwner ?? ''}
+					{delegating}
+					bind:readyKey={externalAuthReadyKey}
+					bind:resolvedKey={externalAuthResolvedKey}
+				/>
+			{/key}
 		{/if}
 
 		{#if submissionError}

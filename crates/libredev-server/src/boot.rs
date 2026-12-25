@@ -9,13 +9,15 @@
 //!    deployment root key the assembly refuses to boot unless the operator
 //!    explicitly opted into `--dangerous-ephemeral-auth`, and that mode
 //!    warns loudly on every start.
-//! 3. **Key fan-out**: one 32-byte process root key seeds every credential
-//!    surface so tokens minted by one component verify in another: the
-//!    `token_hash` ring behind [`crate::authn::tokens::TokenHasher`], the
+//! 3. **Key fan-out**: the legacy 32-byte process root key seeds the unchanged
+//!    credential surfaces so tokens minted by one component verify in another:
+//!    the `token_hash` ring behind [`crate::authn::tokens::TokenHasher`], the
 //!    agent token ring resolved from the SAME durable view through
-//!    [`crate::agents::DurableAgentKeyRing`], the
-//!    envelope keyring behind [`crate::secrets::SecretsService`], and the
-//!    build projector's agent token hashing. The `token_hash` ring is
+//!    [`crate::agents::DurableAgentKeyRing`], and the build projector's agent
+//!    token hashing. A separately assembled versioned envelope ring is shared
+//!    by [`crate::secrets::SecretsService`], OIDC, and rewrap; without explicit
+//!    active/retained config it remains the legacy root's single-version v1
+//!    ring. The `token_hash` ring is
 //!    special: boot loads the FULL durable ring (legacy base64url rows and
 //!    `env1.` envelope rows both decode, unknown formats refuse boot —
 //!    spec 35 sections 2.4/4.5) into one
@@ -92,6 +94,9 @@ pub enum BootError {
     /// The deployment configuration failed validation.
     #[error(transparent)]
     Config(#[from] libredev_config::ConfigError),
+    /// The shared secrets/OIDC envelope keyring is invalid or incomplete.
+    #[error(transparent)]
+    EnvelopeKeyring(#[from] crate::secrets::EnvelopeKeyringError),
     /// No database URL to connect (spec 19: the server is Postgres-backed).
     #[error("postgres.url is not configured; the server cannot boot without a database")]
     MissingDatabaseUrl,
@@ -297,10 +302,10 @@ pub struct MfaBackends {
 ///
 /// Durable branch: [`PgMfaStore`](crate::mfa::store::PgMfaStore) over the
 /// shared pool plus [`EnvelopeSecretBox`](crate::mfa::EnvelopeSecretBox) over
-/// the deployment envelope keyring (single-version at [`FIRST_SEQUENCE`] off
-/// the root key, byte-identical material to the
-/// [`SecretsService`](crate::secrets::SecretsService) keyring). A root key is
-/// mandatory in durable boots (spec 35 refusal), so the plaintext box here
+/// its existing single-version ring at [`FIRST_SEQUENCE`] off the legacy root
+/// key. The secrets/OIDC shared ring may be explicitly versioned; this MFA
+/// box is deliberately unchanged in this lane. A root key is mandatory in
+/// durable boots (spec 35 refusal), so the plaintext box here
 /// only guards a deployment assembled without one (dev escape hatch), and it
 /// warns. Unwired/no-database branch: the process-local store with plaintext
 /// seeds, warned like the authn in-memory seam.
@@ -497,6 +502,14 @@ pub async fn assemble_with(
     };
 
     let keys = resolve_keys(&deployment)?;
+    // Assemble the deployment envelope ring once. Durable boots share this
+    // exact Arc with SecretsService, PgOidcStore, and the rewrap worker below.
+    // Ephemeral mode keeps None for OIDC/rewrap; only the pre-existing
+    // process-random SecretsService fallback is constructed for that mode.
+    let shared_envelope_keyring = crate::secrets::deployment_envelope_keyring(&deployment)?;
+    let secrets_keyring = shared_envelope_keyring.clone().unwrap_or_else(|| {
+        Arc::new(Keyring::new(FIRST_SEQUENCE, *keys.root()))
+    });
     // Rotation metrics (spec 35 P5): create the process metrics handle first
     // and install the rotation collectors into it. The state later adopts
     // this same handle, so the counters export from the ops listener and the
@@ -506,11 +519,12 @@ pub async fn assemble_with(
         RotationMetrics::install(metrics.registry())
             .map_err(|error| BootError::AuthStore(error.to_string()))?,
     );
-    // Deployment envelope keyring for the rotation lane's at-rest wrapping
-    // of `encryption_keys` rows: the same root-key derivation the secrets
-    // service and external-auth boxes build below (spec 35 section 2.4).
-    // It unlocks `env1.` row reads at boot and is installed on the state so
-    // admin rotations write envelope rows too.
+    // The authn rotation lane's own legacy-root envelope keyring for at-rest
+    // wrapping of `encryption_keys` rows (spec 35 section 2.4). It is distinct
+    // from the explicitly versioned secrets/OIDC ring assembled above; this
+    // lane does not alter authn/rotation key selection. The ring unlocks
+    // `env1.` row reads at boot and is installed on the state so admin
+    // rotations write envelope rows too.
     let token_keyring = Arc::new(Keyring::new(FIRST_SEQUENCE, *keys.root()));
     // Boot ring load (spec 35 sections 4.5 + 2.4): first-boot seed, then the
     // FULL durable ring through the rotation lane's dual-format loader —
@@ -558,9 +572,9 @@ pub async fn assemble_with(
     // lifetime. Env delivery is untouched by the selection, stored file
     // paths survive a block untouched, and a boot with the flag off again
     // (the default) resumes file delivery for those stored paths.
-    let secrets = Arc::new(SecretsService::new(
+    let secrets = Arc::new(SecretsService::new_shared(
         db.clone(),
-        Keyring::new(FIRST_SEQUENCE, *keys.root()),
+        secrets_keyring,
         SecretsBudgets::default(),
         DeliveryPolicy {
             file_path: decide_file_path_policy(deployment.disable_user_secret_file_path),
@@ -1118,10 +1132,15 @@ pub async fn assemble_with(
         Arc::new(crate::scheduler::rollup::Rollup::new(db.clone()).with_telemetry(telemetry))
             .spawn_sweeper(crate::scheduler::rollup::DEFAULT_TICK),
     );
+    // The same guarded pass also rewraps retired OIDC access/refresh envelopes
+    // through the OIDC store's crypto seam; no second election or cadence is
+    // needed. This is the exact Arc installed in SecretsService and selected by
+    // the OIDC handler, so new writes and rewrap cannot choose different active
+    // versions. Ephemeral mode supplies None and keeps the established skip.
     sweeper_tasks.push(
         Arc::new(crate::secrets::SecretRewrapper::new(
             db.clone(),
-            crate::oidc::store::envelope_keyring(&state.config),
+            shared_envelope_keyring,
         ))
         .spawn_sweeper(crate::secrets::rewrap::DEFAULT_TICK),
     );

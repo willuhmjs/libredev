@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@tanstack/svelte-query', () => ({ queryOptions: (options: unknown) => options }));
 
 const {
+	allWorkspacesQueryOptions,
 	buildParametersQueryOptions,
 	followWorkspaceAgentEvents,
 	invalidateWorkspaceQueries,
@@ -41,6 +42,21 @@ function optionsFor(workspaceId: string, buildNum: number): QueryOptionsLike {
 afterEach(() => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
+});
+
+describe('allWorkspacesQueryOptions', () => {
+	it('scopes the complete cursor walk to workspaces owned by the caller', async () => {
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({ items: [], next_cursor: null }));
+		vi.stubGlobal('fetch', fetchMock);
+		const options = allWorkspacesQueryOptions() as unknown as QueryOptionsLike;
+
+		await expect(options.queryFn({})).resolves.toEqual([]);
+
+		expect(options.queryKey).toEqual([...workspaceKeys.list(), 'all', 'owner', 'me']);
+		const url = new URL(String(fetchMock.mock.calls[0][0]), 'http://control.test');
+		expect(url.searchParams.get('owner')).toBe('me');
+		expect(url.searchParams.get('limit')).toBe('255');
+	});
 });
 
 describe('workspaceBuildByNumQueryOptions', () => {

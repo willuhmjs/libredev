@@ -14,7 +14,10 @@
 //!   services (2 reconnecting PTY, 3 speedtest, 4 this API, 22 SSH).
 //!   Forwards audit as canonical `port_forwarding` events under one
 //!   connection id per forward: the id is allocated when the dial starts
-//!   and reused by both the `connect` and the single `disconnect`.
+//!   and reused by both the `connect` and the single `disconnect`. When the
+//!   supervisor installs its firewall reporter, the outbound loopback attempt
+//!   is decided and reported before dialing; a deny answers 403 without a
+//!   target connection, while disabled/unpublished policy intentionally allows.
 //! - `POST /api/v0/app-status` with a bounded JSON body
 //!   `{"app": "<slug>", "state": "working"|"idle"|"complete"|"failure",
 //!   "message": "...", "uri": "..."}` accepts one app-status transition from
@@ -72,6 +75,9 @@ pub struct LocalApi {
     socket_path: PathBuf,
     event_hook: Option<ConnectionEventHook>,
     app_status: Option<Arc<crate::appstatus::AppStatusReporter>>,
+    /// Shared epoch enforcement/reporting handle. The supervisor installs the
+    /// same reporter in the epoch worker; standalone users may leave it off.
+    firewall: Option<Arc<crate::firewall::FirewallReporter>>,
     /// Root of the rotating runtime debug log (see [`crate::debuglogs`]).
     /// Without it the debug-log route honestly reports itself unavailable.
     debug_log_root: Option<PathBuf>,
@@ -84,6 +90,7 @@ impl std::fmt::Debug for LocalApi {
             .field("socket_path", &self.socket_path)
             .field("event_hook", &self.event_hook.is_some())
             .field("app_status", &self.app_status.is_some())
+            .field("firewall", &self.firewall.is_some())
             .field("debug_log_root", &self.debug_log_root)
             .finish_non_exhaustive()
     }
@@ -99,6 +106,7 @@ impl LocalApi {
             socket_path: state_dir.join(SOCKET_NAME),
             event_hook: None,
             app_status: None,
+            firewall: None,
             debug_log_root: None,
             stop_tx,
         }
@@ -121,6 +129,15 @@ impl LocalApi {
     #[must_use]
     pub fn with_app_status(mut self, reporter: Arc<crate::appstatus::AppStatusReporter>) -> Self {
         self.app_status = Some(reporter);
+        self
+    }
+
+    /// Enforce and report TCP forward decisions through the epoch's shared
+    /// firewall reporter. The reporter owns the authenticated API handle; this
+    /// socket receives only the fixed loopback destination and never a token.
+    #[must_use]
+    pub fn with_firewall(mut self, reporter: Arc<crate::firewall::FirewallReporter>) -> Self {
+        self.firewall = Some(reporter);
         self
     }
 
@@ -377,6 +394,27 @@ impl LocalApi {
         }
     }
 
+    /// Evaluate the exact outbound TCP attempt used by [`Self::forward`].
+    /// This crate-visible seam keeps policy tests independent of live sockets;
+    /// production calls it immediately before `TcpStream::connect`.
+    pub(crate) fn firewall_allows(
+        &self,
+        port: u16,
+        destination: &str,
+    ) -> Result<bool, crate::firewall::ReporterError> {
+        let Some(reporter) = &self.firewall else {
+            return Ok(true);
+        };
+        let flow = libredev_agent_api::ConnectionAttempt {
+            direction: libredev_agent_api::FirewallDirection::Outbound,
+            protocol: libredev_agent_api::FirewallProtocol::Tcp,
+            address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            port: Some(port),
+        };
+        let decision = reporter.decide(&flow, destination)?;
+        Ok(decision.action == libredev_agent_api::FirewallAction::Allow)
+    }
+
     /// Upgrade handshake then bidirectional copy to `127.0.0.1:<port>`.
     ///
     /// Audit lifecycle: one connection id (UUID v7, allocated here) names
@@ -385,8 +423,8 @@ impl LocalApi {
     /// row and exactly one `disconnect` closes it — after the copy settles
     /// (with byte totals), after a copy error, or when the serve loop
     /// aborts the task during shutdown ([`ForwardAudit`]'s drop path). A
-    /// failed dial pairs its `connect` (502/504) with an immediate close
-    /// under the same id so no row stays open forever.
+    /// failed dial (502/504) or policy refusal (403/503) pairs its `connect`
+    /// with an immediate close under the same id so no row stays open forever.
     async fn forward<S>(&self, stream: &mut S, port: u16, session: &str) -> std::io::Result<()>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -394,6 +432,24 @@ impl LocalApi {
         let destination = format!("{}:{port}", std::net::Ipv4Addr::LOCALHOST);
         let mut audit = ForwardAudit::new(self.event_hook.clone(), session.to_owned(), destination);
         let target = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        match self.firewall_allows(port, &audit.destination) {
+            Ok(true) => {}
+            Ok(false) => {
+                audit.report_failed_connect(403, Some("denied by firewall policy".to_owned()));
+                return respond(stream, 403, "forward denied by firewall policy\n").await;
+            }
+            Err(_) => {
+                // A valid published disabled/unpublished policy returns an
+                // allow decision above. Only an internal decision/queue error
+                // reaches this fail-closed branch; never dial unattributed.
+                tracing::warn!("firewall decision failed; refusing the TCP forward");
+                audit.report_failed_connect(
+                    503,
+                    Some("firewall decision unavailable".to_owned()),
+                );
+                return respond(stream, 503, "firewall decision unavailable\n").await;
+            }
+        }
         let mut tcp =
             match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(target))
                 .await
@@ -909,6 +965,7 @@ async fn respond<W: tokio::io::AsyncWrite + Unpin>(
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Content Too Large",

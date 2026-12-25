@@ -40,12 +40,21 @@ export const externalAuthInstallationsQueryOptions = (providerId: string, enable
 		retry: 0,
 	});
 
-/** Requirement status for one exact immutable template version. */
-export const templateExternalAuthQueryOptions = (versionId: string, enabled = true) =>
+/**
+ * Requirement status for one exact immutable template version. Polling is
+ * opt-in and bounded by the creation panel; the key never accepts an owner,
+ * because this endpoint always projects the session user's own links.
+ */
+export const templateExternalAuthQueryOptions = (
+	versionId: string,
+	enabled = true,
+	refetchInterval: number | false = false
+) =>
 	queryOptions({
 		queryKey: externalAuthKeys.template(versionId),
 		queryFn: () => templateExternalAuth(versionId),
 		enabled: enabled && versionId.length > 0,
 		staleTime: 30_000,
+		refetchInterval,
 		retry: 0,
 	});

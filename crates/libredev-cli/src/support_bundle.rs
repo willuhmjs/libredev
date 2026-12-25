@@ -1609,6 +1609,8 @@ mod tests {
         Unavailable,
     }
 
+    const USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f305";
+
     struct FakeControlPlane {
         logs: FakeLogs,
         /// Simulate a live child-detail failure without changing the other
@@ -1636,16 +1638,20 @@ mod tests {
                 }),
                 "/api/v1/health" => json!({"version": "0.1.0"}),
                 "/api/v1/workspaces?limit=10" => json!({"items": []}),
-                // The shared resolver's one bounded, filtered lookup for a
-                // bare-name bundle target. Every other list shape falls to
-                // the `Unsupported` arm below, so name-based tests prove
-                // the old 40×25 page scan is gone.
+                // The shared resolver's bounded, filtered lookup and single
+                // current-user read for a bare-name bundle target. Every other
+                // list shape falls to the `Unsupported` arm below, so name-based
+                // tests prove the old 40×25 page scan is gone.
                 "/api/v1/workspaces?owner=me&name=dev&limit=2" => json!({
                     "items": [{
-                        "id": WORKSPACE, "name": "dev", "owner_name": "alice"
+                        "id": WORKSPACE,
+                        "name": "dev",
+                        "owner_name": "alice",
+                        "owner": {"id": USER_ID, "username": "alice"}
                     }],
                     "total": 1
                 }),
+                "/api/v1/users/me" => json!({"id": USER_ID, "username": "alice"}),
                 p if p == format!("/api/v1/workspaces/{WORKSPACE}") => json!({
                     "id": WORKSPACE, "name": "dev", "owner_name": "alice",
                     "latest_build": {"id": "build-1"}, "template_id": "template-1",
@@ -1755,6 +1761,55 @@ mod tests {
         }
     }
 
+    /// Record the bounded resolver transport without changing the established
+    /// bundle fake's answers or its debug-log specialization.
+    struct BoundedRecordingControlPlane {
+        inner: FakeControlPlane,
+        calls: std::sync::Mutex<Vec<(String, usize, Duration)>>,
+    }
+
+    impl BoundedRecordingControlPlane {
+        fn new(inner: FakeControlPlane) -> Self {
+            Self {
+                inner,
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, usize, Duration)> {
+            self.calls.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ControlPlane for BoundedRecordingControlPlane {
+        async fn send(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> std::result::Result<Value, crate::client::ClientError> {
+            self.inner.send(ctx, method, path, body).await
+        }
+
+        async fn get_bytes(
+            &self,
+            ctx: &Context,
+            path: &str,
+            max_bytes: usize,
+            timeout: Duration,
+        ) -> std::result::Result<Vec<u8>, crate::client::ClientError> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push((path.to_owned(), max_bytes, timeout));
+            self.inner
+                .get_bytes(ctx, path, max_bytes, timeout)
+                .await
+        }
+    }
+
     struct BundleHarness {
         // Held to keep the tempdir alive while the bundle is read back.
         _dir: tempfile::TempDir,
@@ -1793,6 +1848,111 @@ mod tests {
             _dir: dir,
             ctx,
             args,
+        }
+    }
+
+    /// Routes only the runtime debug-log read through the real HTTP transport;
+    /// the established fake keeps the rest of this focused fixture deterministic.
+    struct HttpDebugLogsControlPlane {
+        inner: FakeControlPlane,
+        http: crate::client::HttpClient,
+    }
+
+    #[async_trait::async_trait]
+    impl ControlPlane for HttpDebugLogsControlPlane {
+        async fn send(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> std::result::Result<Value, crate::client::ClientError> {
+            self.inner.send(ctx, method, path, body).await
+        }
+
+        async fn get_bytes_with_header(
+            &self,
+            ctx: &Context,
+            path: &str,
+            max_bytes: usize,
+            timeout: Duration,
+            header: &str,
+        ) -> std::result::Result<(Vec<u8>, Option<String>), crate::client::ClientError> {
+            if path == "/api/v1/agents/agent-1/debug/logs" {
+                return self
+                    .http
+                    .get_bytes_with_header(ctx, path, max_bytes, timeout, header)
+                    .await;
+            }
+            self.inner
+                .get_bytes_with_header(ctx, path, max_bytes, timeout, header)
+                .await
+        }
+    }
+
+    async fn assert_http_debug_log_denial_is_fatal(status: u16, body: String) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/agents/agent-1/debug/logs"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let mut harness = bundle_harness();
+        harness.ctx.url = Some(url::Url::parse(&server.uri()).expect("wiremock URL"));
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        let cp = HttpDebugLogsControlPlane {
+            inner: FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            http: crate::client::HttpClient::new(),
+        };
+        let mut out = Vec::new();
+        let error = run(
+            &cp,
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect_err("an HTTP authorization denial must fail the archive");
+        let message = error.to_string();
+        assert!(
+            message.contains("support bundle read was denied"),
+            "{message}"
+        );
+        assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        assert!(!output.exists(), "HTTP {status} created a ZIP");
+        assert!(out.is_empty(), "HTTP {status} wrote a summary: {out:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_http_401_debug_log_denial_writes_no_bundle_or_summary() {
+        assert_http_debug_log_denial_is_fatal(401, "x".repeat(MAX_RESPONSE_BYTES + 1)).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_http_403_debug_log_denial_writes_no_bundle_or_summary() {
+        assert_http_debug_log_denial_is_fatal(403, "x".repeat(MAX_RESPONSE_BYTES + 1)).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_http_debug_log_denials_write_no_bundle_or_summary() {
+        for status in [401_u16, 403] {
+            assert_http_debug_log_denial_is_fatal(
+                status,
+                r#"{"message":"debug log read denied"}"#.to_owned(),
+            )
+            .await;
         }
     }
 
@@ -2216,13 +2376,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_bare_name_uses_one_identity_read_with_the_same_byte_and_timeout_bounds() {
+        let harness = bundle_harness();
+        let cp = BoundedRecordingControlPlane::new(FakeControlPlane {
+            logs: FakeLogs::Complete,
+            child_detail_error: None,
+        });
+        let id = crate::resolution::resolve_workspace_id_bounded(
+            &cp,
+            &harness.ctx,
+            "dev",
+            MAX_RESPONSE_BYTES,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .expect("the owned bare-name row resolves");
+        assert_eq!(id, harness.args.workspace.as_deref().expect("workspace id"));
+        assert_eq!(
+            cp.calls(),
+            vec![
+                (
+                    "/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
+                    MAX_RESPONSE_BYTES,
+                    REQUEST_TIMEOUT,
+                ),
+                (
+                    "/api/v1/users/me".to_owned(),
+                    MAX_RESPONSE_BYTES,
+                    REQUEST_TIMEOUT,
+                ),
+            ],
+            "one list and one identity read, each with the bundle's existing bounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_direct_uuid_uses_one_detail_read_and_no_identity_read() {
+        let harness = bundle_harness();
+        let reference = harness
+            .args
+            .workspace
+            .clone()
+            .expect("harness uses a direct workspace id");
+        let cp = BoundedRecordingControlPlane::new(FakeControlPlane {
+            logs: FakeLogs::Complete,
+            child_detail_error: None,
+        });
+        let id = crate::resolution::resolve_workspace_id_bounded(
+            &cp,
+            &harness.ctx,
+            &reference,
+            MAX_RESPONSE_BYTES,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .expect("the direct id resolves");
+        assert_eq!(id, reference);
+        assert_eq!(
+            cp.calls(),
+            vec![(
+                format!("/api/v1/workspaces/{reference}"),
+                MAX_RESPONSE_BYTES,
+                REQUEST_TIMEOUT,
+            )],
+            "a direct UUID never fetches /users/me"
+        );
+    }
+
+    #[tokio::test]
     async fn a_named_bundle_target_resolves_through_the_shared_bounded_lookup() {
         // The old support path scanned up to 40 pages of 25 unfiltered
         // rows and reported "not found" for legal targets past its 1,000
         // row bound. The shared resolver answers with one bounded
-        // `?owner=me&name=...&limit=2` query instead — the fake only
-        // understands that query (other list shapes hit its `Unsupported`
-        // arm), so a resolved bundle proves the page scan is gone.
+        // `?owner=me&name=...&limit=2` query and one matching `/users/me`
+        // read instead — the fake only understands that query and identity
+        // answer (other list shapes hit its `Unsupported` arm), so a resolved
+        // bundle proves the page scan is gone.
         let harness = bundle_harness();
         let mut args = harness.args.clone();
         args.workspace = Some("dev".to_owned());

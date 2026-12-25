@@ -207,6 +207,15 @@ pub const SCOPE_DEPLOYMENT_READ: &str = "deployment:read";
 /// proves required names mintable, and this catalog test proves every
 /// advertised name is mapped).
 pub const SCOPE_DEPLOYMENT_UPDATE: &str = "deployment:update";
+/// Read runtime IdP-sync settings at the authorized deployment or
+/// organization scope. Later API slices pair this literal with an RBAC
+/// `read` check on `idpsync_settings`.
+pub const SCOPE_IDPSYNC_SETTINGS_READ: &str = "idpsync_settings:read";
+/// Update runtime IdP-sync settings at the authorized deployment or
+/// organization scope. Role-mapping changes additionally require separate
+/// `assign_org_role` `update` authority for every changed row; this scope
+/// does not silently widen that delegation ceiling.
+pub const SCOPE_IDPSYNC_SETTINGS_UPDATE: &str = "idpsync_settings:update";
 /// Create workspaces.
 pub const SCOPE_WORKSPACE_CREATE: &str = "workspace:create";
 /// Mutate workspaces (including their schedules, apps, and sharing rows).
@@ -290,6 +299,8 @@ pub const MINTABLE_SCOPES: &[&str] = &[
     SCOPE_UPDATE,
     SCOPE_DEPLOYMENT_READ,
     SCOPE_DEPLOYMENT_UPDATE,
+    SCOPE_IDPSYNC_SETTINGS_READ,
+    SCOPE_IDPSYNC_SETTINGS_UPDATE,
     SCOPE_WORKSPACE_CREATE,
     SCOPE_WORKSPACE_UPDATE,
     SCOPE_WORKSPACE_START,
@@ -340,6 +351,12 @@ fn scope_description(name: &str) -> &'static str {
         }
         SCOPE_DEPLOYMENT_UPDATE => {
             "Deployment-wide settings writes (site-scoped deployment pseudo-resource)."
+        }
+        SCOPE_IDPSYNC_SETTINGS_READ => {
+            "Read runtime IdP-sync settings and administrative claim discovery at the authorized site or organization scope."
+        }
+        SCOPE_IDPSYNC_SETTINGS_UPDATE => {
+            "Update runtime IdP-sync settings; role-mapping changes still require separate assign_org_role update authority."
         }
         SCOPE_WORKSPACE_CREATE => "Create workspaces.",
         SCOPE_WORKSPACE_UPDATE => {
@@ -506,6 +523,8 @@ pub(crate) fn scope_pair(name: &str) -> Option<(String, String)> {
         // `id == None` and separately fail-closes allow-listed credentials.
         "deployment:read" => ("deployment", "read"),
         "deployment:update" => ("deployment", "update"),
+        SCOPE_IDPSYNC_SETTINGS_READ => (resources::IDPSYNC_SETTINGS, "read"),
+        SCOPE_IDPSYNC_SETTINGS_UPDATE => (resources::IDPSYNC_SETTINGS, "update"),
         "workspace:create" => (resources::WORKSPACE, "create"),
         "workspace:update" => (resources::WORKSPACE, "update"),
         "workspace:start" => (resources::WORKSPACE, "start"),
@@ -1826,6 +1845,143 @@ mod tests {
                 .authorization_scope()
                 .is_none_or(|scope| scope.permits("deployment", Action::Read, None)),
             "unrestricted readers keep today's behavior"
+        );
+    }
+
+    #[test]
+    fn idpsync_scopes_have_exact_pairs_and_fail_closed_ceilings() {
+        use crate::authorization::model::{Action, resources};
+
+        assert!(MINTABLE_SCOPES.contains(&SCOPE_IDPSYNC_SETTINGS_READ));
+        assert!(MINTABLE_SCOPES.contains(&SCOPE_IDPSYNC_SETTINGS_UPDATE));
+        assert_eq!(
+            scope_pair(SCOPE_IDPSYNC_SETTINGS_READ),
+            Some((resources::IDPSYNC_SETTINGS.to_owned(), "read".to_owned()))
+        );
+        assert_eq!(
+            scope_pair(SCOPE_IDPSYNC_SETTINGS_UPDATE),
+            Some((resources::IDPSYNC_SETTINGS.to_owned(), "update".to_owned()))
+        );
+
+        let organization = Uuid::new_v4();
+        let reader = record_with(vec![SCOPE_IDPSYNC_SETTINGS_READ.to_owned()]);
+        let scope = reader.authorization_scope().expect("restricted");
+        assert!(scope.permits(resources::IDPSYNC_SETTINGS, Action::Read, None));
+        assert!(
+            scope.permits(
+                resources::IDPSYNC_SETTINGS,
+                Action::Read,
+                Some(organization),
+            )
+        );
+        assert!(!scope.permits(resources::IDPSYNC_SETTINGS, Action::Update, None));
+        assert!(
+            !scope.permits(
+                resources::ASSIGN_ORG_ROLE,
+                Action::Update,
+                Some(organization),
+            ),
+            "settings read never delegates role assignment"
+        );
+
+        let writer = record_with(vec![SCOPE_IDPSYNC_SETTINGS_UPDATE.to_owned()]);
+        let scope = writer.authorization_scope().expect("restricted");
+        assert!(scope.permits(resources::IDPSYNC_SETTINGS, Action::Update, None));
+        assert!(!scope.permits(resources::IDPSYNC_SETTINGS, Action::Read, None));
+        assert!(
+            !scope.permits(
+                resources::ASSIGN_ORG_ROLE,
+                Action::Update,
+                Some(organization),
+            ),
+            "the settings write scope is not an assign_org_role.update grant"
+        );
+
+        // The existing generic update verb supplies the separate PAT
+        // intersection needed by the planned per-row delegation check. The
+        // later handler must still require idpsync_settings:update explicitly
+        // and must still evaluate assign_org_role.update for every change.
+        let delegated = record_with(vec![
+            SCOPE_IDPSYNC_SETTINGS_UPDATE.to_owned(),
+            SCOPE_UPDATE.to_owned(),
+        ]);
+        let scope = delegated.authorization_scope().expect("restricted");
+        assert!(scope.permits(resources::IDPSYNC_SETTINGS, Action::Update, None));
+        assert!(
+            scope.permits(
+                resources::ASSIGN_ORG_ROLE,
+                Action::Update,
+                Some(organization),
+            )
+        );
+        assert!(!scope.permits(resources::IDPSYNC_SETTINGS, Action::Read, None));
+        assert!(!scope.permits(resources::ASSIGN_ORG_ROLE, Action::Read, None));
+    }
+
+    #[test]
+    fn idpsync_scope_allow_lists_pin_orgs_and_existing_pairs_stay_unchanged() {
+        use crate::authorization::model::{Action, resources};
+
+        let organization = Uuid::new_v4();
+        let other_organization = Uuid::new_v4();
+        let pinned = record_with(vec![
+            SCOPE_IDPSYNC_SETTINGS_UPDATE.to_owned(),
+            SCOPE_UPDATE.to_owned(),
+            resource_scope_entry(organization),
+        ]);
+        let scope = pinned.authorization_scope().expect("restricted");
+        assert!(
+            scope.permits(
+                resources::IDPSYNC_SETTINGS,
+                Action::Update,
+                Some(organization),
+            )
+        );
+        assert!(
+            scope.permits(
+                resources::ASSIGN_ORG_ROLE,
+                Action::Update,
+                Some(organization),
+            )
+        );
+        assert!(
+            !scope.permits(
+                resources::IDPSYNC_SETTINGS,
+                Action::Update,
+                Some(other_organization),
+            )
+        );
+        assert!(
+            !scope.permits(
+                resources::ASSIGN_ORG_ROLE,
+                Action::Update,
+                Some(other_organization),
+            )
+        );
+        assert!(
+            !scope.permits(resources::IDPSYNC_SETTINGS, Action::Update, None),
+            "an org-pinned PAT cannot answer the deployment type-set check"
+        );
+
+        // Existing wildcard and resource-specific mappings are untouched.
+        // Later IdP-sync handlers must still enforce their exact
+        // `require_scope` literal before this engine intersection; generic
+        // read/update PATs do not become route-authorized by these pairs.
+        assert_eq!(
+            scope_pair(SCOPE_READ),
+            Some(("*".to_owned(), "read".to_owned()))
+        );
+        assert_eq!(
+            scope_pair(SCOPE_UPDATE),
+            Some(("*".to_owned(), "update".to_owned()))
+        );
+        assert_eq!(
+            scope_pair(SCOPE_AUDIT_LOG_READ),
+            Some((resources::AUDIT_LOG.to_owned(), "read".to_owned()))
+        );
+        assert_eq!(
+            scope_pair(SCOPE_WORKSPACE_UPDATE),
+            Some((resources::WORKSPACE.to_owned(), "update".to_owned()))
         );
     }
 }

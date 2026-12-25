@@ -15,6 +15,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const ORG_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f301";
 const TEMPLATE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f302";
 const WORKSPACE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
+const USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f304";
 const SECOND_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f309";
 
 /// Drive `execute` with a synthetic binary name so clap treats argv
@@ -38,6 +39,19 @@ fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
         .with("LIBREDEV_SESSION_TOKEN", "test-token")
         .with("LIBREDEV_ORGANIZATION", ORG_ID)
         .with("LIBREDEV_CONFIG_DIR", config_dir.to_str().unwrap())
+}
+
+async fn mount_current_user(server: &MockServer, expected: u64) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": USER_ID,
+            "username": "alice",
+            "organization": ORG_ID,
+        })))
+        .expect(expected)
+        .mount(server)
+        .await;
 }
 
 /// Answers the resolver's organization-scoped template listing verbatim.
@@ -172,6 +186,7 @@ async fn an_owner_scoped_listing_is_verified_before_use() {
         .expect(1)
         .mount(&server)
         .await;
+    mount_current_user(&server, 1).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .respond_with(ResponseTemplate::new(200))
@@ -185,6 +200,7 @@ async fn an_owner_scoped_listing_is_verified_before_use() {
     .await;
     assert_eq!(code, 1);
     assert!(err.contains("multiple workspaces"), "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
     server.verify().await;
 
     // A row whose name does not match the request is rejected even when
@@ -201,6 +217,7 @@ async fn an_owner_scoped_listing_is_verified_before_use() {
         .expect(1)
         .mount(&server)
         .await;
+    mount_current_user(&server, 0).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .respond_with(ResponseTemplate::new(200))
@@ -214,5 +231,6 @@ async fn an_owner_scoped_listing_is_verified_before_use() {
     .await;
     assert_eq!(code, 1);
     assert!(err.contains("no workspace"), "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
     server.verify().await;
 }

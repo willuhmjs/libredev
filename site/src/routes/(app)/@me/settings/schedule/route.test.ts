@@ -17,13 +17,34 @@ describe('default workspace schedule bulk-scope UI', () => {
 		expect(page).toContain('schedule.excluded_workspace_ids ?? []');
 		expect(page).toContain('applyToExisting = $state(false)');
 		expect(page).toContain('excludedIds = $state<string[]>([])');
+		expect(page).toContain('initialTtlMs = schedule.ttl_ms');
+		expect(page).toContain('autostopMode = autostopModeForTtl(schedule.ttl_ms)');
 	});
 
-	it('submits the complete document through the one atomic PUT mutation', () => {
+	it('provides an accessible tri-state autostop control with distinct policy help', () => {
+		expect(page).toContain("let autostopMode = $state<ScheduleTtlMode>('inherit')");
+		expect(page).toContain('bind:group={autostopMode}');
+		expect(page).toContain('value="inherit"');
+		expect(page).toContain('value="disabled"');
+		expect(page).toContain('value="enabled"');
+		expect(page).toContain('Inherit template policy');
+		expect(page).toContain('Explicitly disabled');
+		expect(page).toContain('Enabled with a duration');
+		expect(page).toContain('aria-describedby="autostop-help"');
+		expect(page).toContain('id="autostop-help"');
+		expect(page).toContain("disabled={autostopMode !== 'enabled'}");
+		expect(page).toContain('leaves unchanged inheritance');
+		expect(page).toContain('stores a zero TTL instead of inheriting');
+	});
+
+	it('submits bulk fields through one atomic PUT and TTL through the sparse contract', () => {
 		expect(page).toContain('const input: UpdateUserDefaultScheduleRequest');
+		expect(page).toContain('...buildScheduleTtlUpdate(autostopMode, ttlHours, initialTtlMs)');
 		expect(page).toContain('apply_to_existing_workspaces: applyToExisting');
 		expect(page).toContain('excluded_workspace_ids: [...excludedIds]');
 		expect(page).toContain('await saveDefault.mutateAsync(input)');
+		expect(page).toContain('initialTtlMs = saved.ttl_ms');
+		expect(page).not.toContain('ttl_ms: scheduleTtlMs(autostopEnabled');
 		// Both forms submit exactly once: no per-workspace fan-out anywhere
 		// in the page. The server's bulk pass is the only apply mechanism.
 		expect(page.match(/mutateAsync/g)).toHaveLength(2);
@@ -44,11 +65,14 @@ describe('default workspace schedule bulk-scope UI', () => {
 		expect(put.slice(0, put.indexOf('\n}')).match(/await api|return api/g)).toHaveLength(1);
 	});
 
-	it('loads the complete owned-workspace scope for the exclusion selector', () => {
+	it('loads the complete owner-scoped workspace set for the exclusion selector', () => {
 		expect(page).toContain('allWorkspacesQueryOptions()');
-		expect(queries).toContain('queryFn: () => listAllWorkspaces()');
+		expect(queries).toContain("queryFn: () => listAllWorkspaces({ owner: 'me' })");
+		expect(queries).toContain("[...workspaceKeys.list(), 'all', 'owner', 'me']");
 		expect(api).toContain('export async function listAllWorkspaces');
-		expect(api).toContain('page.next_cursor');
+		expect(api).toContain('const seenCursors = new Set<string>()');
+		expect(api).toContain('seenCursors.has(nextCursor)');
+		expect(api).toContain('refusing to return an incomplete workspace list');
 		// Prebuild pool members are outside the server's bulk scope.
 		expect(page).toContain('!workspace.is_prebuild');
 	});

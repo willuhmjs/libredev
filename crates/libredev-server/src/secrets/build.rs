@@ -38,29 +38,29 @@ use super::{
     FilePathPolicy, SecretsBudgets, atrest, store, validate_env_name, validate_file_path,
     validate_secret_name,
 };
-use crate::secrets::WorkspaceSecretSource;
+use crate::secrets::{WorkspaceSecret, WorkspaceSecretSource};
 
-/// A metadata row of `GET /builds/{id}/secrets`. Deliberately value-free:
-/// the domain metadata it projects was loaded through the value-free SQL
-/// column projection ([`super::store::WORKSPACE_METADATA_PROJECTION`]).
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct WorkspaceBuildSecretView {
-    pub id: Uuid,
-    pub workspace_id: Uuid,
-    pub workspace_build_id: Uuid,
-    pub name: String,
-    pub env_name: String,
-    pub file_path: String,
-    pub ephemeral: bool,
-    /// `request` or `carry_forward`; rows keep existing after their values
-    /// are cleared so the history of what a build received stays auditable.
-    pub source: String,
-    /// True once a later build superseded this row and its value was
-    /// dropped. Cleared secrets are not delivered and replace nothing.
-    pub cleared: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleared_at: Option<chrono::DateTime<chrono::Utc>>,
+/// Shared server/client metadata DTO for `GET /builds/{buildId}/secrets`.
+/// The projection is deliberately value-free; see [`WorkspaceBuildSecretView`].
+pub use libredev_types::builds::WorkspaceBuildSecretView;
+
+/// Project domain metadata into the public build-secret read DTO. The input
+/// must come from [`super::store::WORKSPACE_METADATA_PROJECTION`], which never
+/// selects the value ciphertext or key-version mirror.
+pub(crate) fn workspace_build_secret_view(secret: WorkspaceSecret) -> WorkspaceBuildSecretView {
+    WorkspaceBuildSecretView {
+        id: secret.id,
+        workspace_id: secret.workspace_id,
+        workspace_build_id: secret.workspace_build_id,
+        name: secret.name,
+        env_name: secret.env_name,
+        file_path: secret.file_path,
+        ephemeral: secret.ephemeral,
+        source: secret.source.as_str().to_owned(),
+        cleared: secret.cleared,
+        created_at: secret.created_at,
+        cleared_at: secret.cleared_at,
+    }
 }
 
 /// Validate the secret inputs of one create/build request. Applies the same
@@ -610,5 +610,60 @@ mod tests {
         let rendered = format!("{inputs:?}");
         assert!(!rendered.contains("plaintext-marker"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn build_secret_view_roundtrips_only_the_approved_metadata_fields() {
+        let now = chrono::Utc::now();
+        let view = workspace_build_secret_view(WorkspaceSecret {
+            id: Uuid::now_v7(),
+            workspace_id: Uuid::now_v7(),
+            workspace_build_id: Uuid::now_v7(),
+            name: "API_TOKEN".to_owned(),
+            env_name: "API_TOKEN_ENV".to_owned(),
+            file_path: String::new(),
+            ephemeral: false,
+            source: WorkspaceSecretSource::Request,
+            cleared: true,
+            created_at: now,
+            cleared_at: Some(now),
+        });
+
+        let wire = serde_json::to_value(&view).expect("serialize metadata view");
+        let object = wire.as_object().expect("metadata row is an object");
+        let mut keys = object.keys().map(String::as_str).collect::<Vec<_>>();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cleared",
+                "cleared_at",
+                "created_at",
+                "env_name",
+                "ephemeral",
+                "file_path",
+                "id",
+                "name",
+                "source",
+                "workspace_build_id",
+                "workspace_id",
+            ]
+        );
+        for forbidden in [
+            "value",
+            "plaintext",
+            "ciphertext",
+            "encrypted_value",
+            "key_version",
+            "stored",
+            "stored_text",
+        ] {
+            assert!(!object.contains_key(forbidden), "leaked field {forbidden}");
+        }
+        assert_eq!(wire["source"], "request");
+        assert_eq!(wire["cleared"], true);
+        let decoded: WorkspaceBuildSecretView =
+            serde_json::from_value(wire).expect("shared client DTO decodes server metadata");
+        assert_eq!(decoded, view);
     }
 }

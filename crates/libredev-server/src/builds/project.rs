@@ -131,6 +131,12 @@ pub trait AgentTokenHasher: Send + Sync {
     ///
     /// Propagates entropy or key failures.
     fn mint_pair(&self) -> Result<(String, Vec<u8>), libredev_common::Error>;
+
+    /// Whether projected credential writes must join the durable PostgreSQL
+    /// rotation protocol. Fake/ephemeral hashers keep the default exclusion.
+    fn coordinates_with_durable_rotation(&self) -> bool {
+        false
+    }
 }
 
 /// Production hasher: seq-prefixed canonical agent-token hashes from the
@@ -150,6 +156,10 @@ impl PepperedAgentTokenHasher {
 }
 
 impl AgentTokenHasher for PepperedAgentTokenHasher {
+    fn coordinates_with_durable_rotation(&self) -> bool {
+        self.keyring.coordinates_with_durable_rotation()
+    }
+
     fn hash_token(&self, plaintext: &str) -> Result<Vec<u8>, libredev_common::Error> {
         let token = AgentToken::parse(plaintext).map_err(|error| {
             libredev_common::Error::validation(format!("invalid agent token: {error}"))
@@ -739,7 +749,8 @@ impl BuildProjector {
             })?;
 
         let job = sqlx::query(
-            "SELECT job_type::text AS job_type, started_at, completed_at, error, terminal_payload
+            "SELECT job_type::text AS job_type, started_at, completed_at, canceled_at, error,
+                    terminal_payload
              FROM provisioner_jobs WHERE id = $1",
         )
         .bind(job_id)
@@ -764,6 +775,9 @@ impl BuildProjector {
         let Some(completed_at) = completed_at else {
             return Ok(false);
         };
+        let canceled_at: Option<chrono::DateTime<chrono::Utc>> = job
+            .try_get("canceled_at")
+            .map_err(|e| db_err("decode job cancellation", e))?;
         let error: String = job.try_get("error").map_err(|e| db_err("decode job", e))?;
         let terminal_payload: Vec<u8> = job
             .try_get("terminal_payload")
@@ -805,9 +819,10 @@ impl BuildProjector {
             .await
             .map_err(|error| db_err("lock workspace for credit projection", error))?;
 
-        if !error.is_empty() {
-            // A failed start consumes zero. Stop/delete already released their
-            // contribution at enqueue; this is idempotent for those transitions.
+        if !error.is_empty() || canceled_at.is_some() {
+            // A failed/canceled start consumes zero. Stop/delete already
+            // released their contribution at enqueue; this is idempotent for
+            // those transitions.
             crate::quotas::enforce::settle_completed_build_tx(&mut tx, build_id, 0, false).await?;
             // Failed build: keep partial state when the daemon supplied it,
             // leave prior resources untouched (spec 06 `FailedJob`). Timings
@@ -857,9 +872,23 @@ impl BuildProjector {
                         libredev_common::Error::from_source("stamp failed build", Box::new(error))
                     })?;
             }
+            let reinit_wake = if transition == "start" {
+                crate::prebuilds::reinit::fail_reinit_tx(
+                    &mut tx,
+                    workspace_id,
+                    build_id,
+                    build_number,
+                )
+                .await?
+            } else {
+                false
+            };
             tx.commit()
                 .await
                 .map_err(|e| libredev_common::Error::from_source("commit", Box::new(e)))?;
+            if reinit_wake {
+                crate::prebuilds::reinit::publish_reinit_local(workspace_id, build_id).await;
+            }
             crate::notify::record(
                 &self.pool,
                 crate::notify::NotifyEvent::BuildFailed {
@@ -928,9 +957,23 @@ impl BuildProjector {
                 .execute(&mut *tx)
                 .await
                 .map_err(|error| db_err("store invalid-cost build state", error))?;
+                let reinit_wake = if transition == "start" {
+                    crate::prebuilds::reinit::fail_reinit_tx(
+                        &mut tx,
+                        workspace_id,
+                        build_id,
+                        build_number,
+                    )
+                    .await?
+                } else {
+                    false
+                };
                 tx.commit()
                     .await
                     .map_err(|error| db_err("commit invalid-cost failure", error))?;
+                if reinit_wake {
+                    crate::prebuilds::reinit::publish_reinit_local(workspace_id, build_id).await;
+                }
                 crate::notify::record(
                     &self.pool,
                     crate::notify::NotifyEvent::BuildFailed {
@@ -1061,6 +1104,23 @@ impl BuildProjector {
             })?;
         }
 
+        // Projection already holds its job advisory lock and workspace row
+        // lock. Credential mint then takes the rotation lock before any hash
+        // is computed and holds it through commit: job/workspace -> rotation
+        // -> agent insert is the projector's acyclic lock order. A stale HA
+        // ring fails validation and rolls the whole projection back for retry.
+        let coordinate_credentials = self.tokens.coordinates_with_durable_rotation();
+        if coordinate_credentials {
+            crate::authn::rotation::lock_credential_writer(&mut tx)
+                .await
+                .map_err(|error| {
+                    libredev_common::Error::from_source(
+                        "lock token rotation for agent projection",
+                        Box::new(error),
+                    )
+                })?;
+        }
+
         let mut seen_resources: HashSet<Uuid> = HashSet::new();
         let mut agent_count = 0_u32;
         for (resource_index, resource) in result.resources.iter().enumerate() {
@@ -1146,6 +1206,20 @@ impl BuildProjector {
                     );
                     self.tokens.mint_hash()?
                 };
+                if coordinate_credentials
+                    && !crate::authn::rotation::token_hash_is_signing(&mut tx, &token_hash)
+                        .await
+                        .map_err(|error| {
+                            libredev_common::Error::from_source(
+                                "validate projected agent credential sequence",
+                                Box::new(error),
+                            )
+                        })?
+                {
+                    return Err(libredev_common::Error::conflict(
+                        "agent credential keyring changed during projection; retry projection",
+                    ));
+                }
                 let name = projected_agent_name(resource, agent, state_agent);
                 let environment = projected_agent_env(agent)?;
                 let environment_json = serde_json::to_value(environment).map_err(|error| {
@@ -1813,15 +1887,45 @@ impl BuildProjector {
         )
         .await?;
 
+        // A reinit intent is emitted only by its own successful start build.
+        // Quota failure here (and invalid cost above) takes the terminal-
+        // failure path instead. The conditional UPDATE makes ordinary builds
+        // and replays no-ops. The row transition and NOTIFY commit (or roll
+        // back) with secret clearing and the rest of this projection.
+        let reinit_wake = if transition == "start" {
+            if quota_failure.is_some() {
+                crate::prebuilds::reinit::fail_reinit_tx(
+                    &mut tx,
+                    workspace_id,
+                    build_id,
+                    build_number,
+                )
+                .await?
+            } else {
+                crate::prebuilds::reinit::emit_reinit_tx(
+                    &mut tx,
+                    workspace_id,
+                    build_id,
+                    build_number,
+                )
+                .await?
+            }
+        } else {
+            false
+        };
+
         tx.commit()
             .await
             .map_err(|e| libredev_common::Error::from_source("commit", Box::new(e)))?;
-        // Post-commit local re-wake: the in-tx wake's NOTIFY rides the
-        // commit (pg transports), but memory transports deliver only
-        // through the registry, so re-emit now that the projection is
-        // visible. Delete already woke through
-        // `soft_delete_workspace_tx`; the owner lookup rides the pool
-        // because the transaction is closed.
+        if reinit_wake {
+            crate::prebuilds::reinit::publish_reinit_local(workspace_id, build_id).await;
+        }
+        // Post-commit ordinary workspace local re-wake (the reinit wake above
+        // follows the same rule): the in-tx wake's NOTIFY rides the commit
+        // (pg transports), but memory transports deliver only through the
+        // registry, so re-emit now that the projection is visible. Delete
+        // already woke through `soft_delete_workspace_tx`; the owner lookup
+        // rides the pool because the transaction is closed.
         if quota_failure.is_some() {
             crate::notify::record(
                 &self.pool,

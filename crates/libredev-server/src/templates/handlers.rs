@@ -26,6 +26,7 @@ use super::examples;
 use super::store::{
     ActivateOutcome, Actor, ClassicVariable, FileRecord, NewTemplate, NewVersion, OrgRecord,
     SqlTemplateStore, TemplateRecord, TemplateStoreHandle, VersionRecord,
+    validate_new_template_durations,
 };
 
 /// Token scope every template write requires (the central
@@ -478,9 +479,11 @@ struct CreateTemplateBody {
     description: Option<String>,
     #[serde(default)]
     icon: Option<String>,
+    /// Default autostop TTL in milliseconds (0 = disabled; maximum 100 years).
     #[serde(default)]
     default_ttl_ms: Option<i64>,
-    /// Autostop-reminder lead in milliseconds (0 = no reminder). Same
+    /// Autostop-reminder lead in milliseconds (0 = no reminder; maximum 100
+    /// years). Same
     /// optional-on-the-wire rollout as `default_ttl_ms`.
     #[serde(default)]
     autostop_warn_ms: Option<i64>,
@@ -500,7 +503,9 @@ struct CreateTemplateBody {
     #[serde(default)]
     activity_bump_ms: Option<i64>,
     /// Whether workspace users may cancel running jobs. Omitted keeps the
-    /// schema default (true).
+    /// schema default (true). False permits an override ONLY for the deployment
+    /// owner role after the normal authorization ceiling, never for workspace
+    /// ownership alone; pending-job cancellation remains exempt.
     #[serde(default)]
     allow_user_cancel_jobs: Option<bool>,
     /// Whether this template's workspaces refuse non-browser connections
@@ -636,6 +641,7 @@ async fn create_template(
         browser_only: body.browser_only,
         max_port_share_level: body.max_port_share_level,
     };
+    validate_new_template_durations(&input)?;
     // Durable stores commit the new template row and its creation audit row
     // (plus the export-queue entry) on one transaction; every refusal —
     // validation, membership, duplicate name — returns before either write.

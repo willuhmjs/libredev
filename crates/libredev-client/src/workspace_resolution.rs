@@ -8,16 +8,21 @@
 //!   same-named workspace belonging to someone else is never selected.
 //! * Resolution is bounded: one `GET /workspaces?owner=...&name=...&limit=2`
 //!   with server-side filters, then the returned rows' identity is verified
-//!   case-insensitively. Pagination is never scanned.
+//!   case-insensitively. Pagination is never scanned. A self-scoped name
+//!   candidate additionally requires at most one `GET /users/me` read to
+//!   establish the caller's identity; explicit non-me owners, empty/mismatched
+//!   or owner-username-less pages, and successful UUID reads do not need it.
+//!   Any case-insensitive `owner=me`, including explicit `me/name` and
+//!   `ME/name`, remains self-scoped and fail-closed.
 //! * A UUID-shaped reference attempts `GET /workspaces/{id}` first and only
 //!   retries as a name after a `404` *and* when the reference satisfies the
 //!   server's workspace-name rules (`^[a-z][a-z0-9-]{0,63}$` allows
 //!   UUID-shaped names). Every non-404 failure — including authorization
 //!   denials the server reports — surfaces unchanged.
 //!
-//! Built exclusively on the existing public primitives ([`Client::workspace`]
-//! and [`Client::workspaces`]); no server route or `endpoints.rs` change is
-//! required.
+//! Built exclusively on the existing public primitives ([`Client::workspace`],
+//! [`Client::workspaces`], and [`Client::me`]); no server route or
+//! `endpoints.rs` change is required.
 
 use thiserror::Error;
 
@@ -79,8 +84,29 @@ fn is_not_found(error: &crate::Error) -> bool {
     matches!(error, crate::Error::Api { status: 404, .. })
 }
 
+/// Typed workspace rows always carry owner id and username, so require both to
+/// agree with the current user. This rejects foreign and internally
+/// inconsistent rows rather than trusting whichever field happens to match.
+fn workspace_owned_by_current_user(workspace: &types::Workspace, me: &types::User) -> bool {
+    workspace.owner.id == me.id && workspace.owner.username.eq_ignore_ascii_case(&me.username)
+}
+
+fn malformed_identity(message: &'static str) -> WorkspaceResolutionError {
+    WorkspaceResolutionError::Api(crate::Error::Decode(serde_json::Error::io(
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed current-user response: {message}"),
+        ),
+    )))
+}
+
 /// Resolve a workspace reference (id, `owner/name`, or bare name) to the
 /// full workspace view, using bounded filtered reads as documented above.
+/// A candidate for any case-insensitive `owner=me` (including an explicit
+/// `me/name` or `ME/name`) with an owner username uses one cached [`Client::me`]
+/// answer for the whole page. Explicit non-me owners do not fetch identity.
+/// Identity transport/decode failures surface as
+/// [`WorkspaceResolutionError::Api`].
 pub async fn resolve_workspace(
     client: &Client,
     reference: &str,
@@ -109,12 +135,36 @@ pub async fn resolve_workspace(
         owner: Some(owner.clone()),
         name: Some(name.clone()),
         favorites: None,
+        has_external_agent: None,
     };
     let page = client.workspaces(&query).await?;
+    let self_owner = owner.eq_ignore_ascii_case(OWNER_SELF);
+    let needs_current_user = self_owner && page.items.iter().any(|workspace| {
+        workspace.name.eq_ignore_ascii_case(&name) && !workspace.owner.username.is_empty()
+    });
+    // A workspace row alone cannot prove that its owner is the authenticated
+    // caller. Fetch typed identity once per resolution, only when a matching
+    // row has a username verification could accept, and reuse it page-wide.
+    let current_user = if needs_current_user {
+        let me = client.me().await?;
+        if me.username.is_empty() {
+            return Err(malformed_identity("empty username"));
+        }
+        Some(me)
+    } else {
+        None
+    };
     let mut matches = page.items.into_iter().filter(|workspace| {
-        workspace.name.eq_ignore_ascii_case(&name)
-            && (owner.eq_ignore_ascii_case(OWNER_SELF)
-                || workspace.owner.username.eq_ignore_ascii_case(&owner))
+        if !workspace.name.eq_ignore_ascii_case(&name) {
+            return false;
+        }
+        if self_owner {
+            current_user
+                .as_ref()
+                .is_some_and(|me| workspace_owned_by_current_user(workspace, me))
+        } else {
+            workspace.owner.username.eq_ignore_ascii_case(&owner)
+        }
     });
     let Some(workspace) = matches.next() else {
         return Err(WorkspaceResolutionError::NotFound(reference.to_owned()));

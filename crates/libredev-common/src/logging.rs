@@ -8,14 +8,16 @@
 //!
 //! JSON field contract (stable API): `timestamp` (RFC3339, microseconds),
 //! `level`, `target`, `message`, `span_id` when inside a span, plus every
-//! event field, alphabetically. Fields whose name matches a redaction rule
-//! ([`crate::redact::is_sensitive_field`]) are replaced with `[redacted]`, and
-//! all string values pass through the logging redaction boundary (PEM blocks
-//! plus [`crate::redact::scrub_text`]) so private keys, tokens, and credentials
-//! embedded in prose, errors, and Debug output are removed. Trace/span
-//! correlation ids for response headers come from
+//! event field. All top-level keys share one ascending lexicographic `String`
+//! ordering, independent of `serde_json` feature unification. Fields whose name
+//! matches a redaction rule ([`crate::redact::is_sensitive_field`]) are replaced
+//! with `[redacted]`; all string values pass through the logging redaction
+//! boundary (PEM blocks plus [`crate::redact::scrub_text`]) so private keys,
+//! tokens, and credentials embedded in prose, errors, and Debug output are
+//! removed. Trace/span correlation ids for response headers come from
 //! [`crate::tracing_setup::current_trace_ids`] when the `otel` feature is on.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -376,7 +378,7 @@ where
             }
             writeln!(writer, "{line}")
         } else {
-            let mut doc = Map::new();
+            let mut doc = BTreeMap::new();
             doc.insert("timestamp".into(), Value::String(timestamp));
             doc.insert("level".into(), Value::String(level));
             doc.insert("target".into(), Value::String(meta.target().to_owned()));
@@ -387,8 +389,10 @@ where
             for (key, value) in fields {
                 doc.insert(key, value);
             }
-            // serde_json::Map is a BTreeMap without preserve_order, so the
-            // emitted key order is deterministic (alphabetical).
+            // Collect in explicit key order before constructing serde_json::Map:
+            // preserve_order then retains this order, while its default BTreeMap
+            // backend independently applies the same ordering.
+            let doc: Map<String, Value> = doc.into_iter().collect();
             writeln!(writer, "{}", Value::Object(doc))
         }
     }
@@ -906,6 +910,30 @@ mod tests {
             )
     }
 
+    fn assert_top_level_key_order(line: &str, keys: &[&str]) {
+        let doc: Value = serde_json::from_str(line).expect("valid JSON log line");
+        let object = doc.as_object().expect("JSON log object");
+        assert_eq!(object.len(), keys.len(), "unexpected or missing keys: {line}");
+
+        // Rebuild the raw line in the required order rather than comparing
+        // parsed maps: map equality ignores order, and iteration order depends
+        // on serde_json's preserve_order representation.
+        let mut expected = String::from("{");
+        for (index, key) in keys.iter().enumerate() {
+            if index > 0 {
+                expected.push(',');
+            }
+            expected.push_str(&serde_json::to_string(key).expect("serialize key"));
+            expected.push(':');
+            let value = object
+                .get(*key)
+                .unwrap_or_else(|| panic!("missing key {key:?} in {line}"));
+            expected.push_str(&serde_json::to_string(value).expect("serialize value"));
+        }
+        expected.push('}');
+        assert_eq!(line, expected, "wrong top-level JSON key order");
+    }
+
     #[test]
     fn format_parses_contract_values() {
         assert_eq!("human".parse::<LogFormat>().unwrap(), LogFormat::Human);
@@ -982,6 +1010,53 @@ mod tests {
         let ts = doc["timestamp"].as_str().unwrap();
         chrono::DateTime::parse_from_rfc3339(ts).expect("timestamp is RFC3339");
         assert!(ts.contains('.'), "microseconds expected in {ts}");
+    }
+
+    #[test]
+    fn json_key_order_is_explicit_with_nested_and_sensitive_fields() {
+        let nested = std::collections::BTreeMap::from([
+            ("token", "ldv_at_0123456789ab_deadbeef"),
+            ("label", "visible"),
+        ]);
+        let buf = BufferWriter::new();
+        let subscriber = test_subscriber(&buf);
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("ordering");
+            let _guard = span.enter();
+            tracing::info!(
+                zeta = "last",
+                password = "hunter2",
+                nested = ?nested,
+                alpha = "first",
+                "ordered"
+            );
+        });
+
+        let out = buf.contents();
+        assert_eq!(out.lines().count(), 1, "one JSON event: {out:?}");
+        let line = out.lines().next().expect("one JSON line");
+        assert_top_level_key_order(
+            line,
+            &[
+                "alpha",
+                "level",
+                "message",
+                "nested",
+                "password",
+                "span_id",
+                "target",
+                "timestamp",
+                "zeta",
+            ],
+        );
+
+        let doc: Value = serde_json::from_str(line).expect("parse ordered event");
+        assert_eq!(doc["password"], crate::redact::REDACTED);
+        let nested = doc["nested"].as_str().expect("nested Debug string");
+        assert!(nested.contains("ldv_at_[redacted]"), "nested: {nested}");
+        assert!(nested.contains("visible"), "nested: {nested}");
+        assert!(!out.contains("hunter2"), "sensitive field leaked: {out}");
+        assert!(!out.contains("deadbeef"), "nested token leaked: {out}");
     }
 
     #[test]

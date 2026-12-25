@@ -4,6 +4,7 @@
 //! template-version pinning and the active-build guard), `GET /builds/{id}`
 //! (with the provisioned-resources fan-out embedded),
 //! `GET /builds/{id}/resources` (the same fan-out as a bare array),
+//! `GET /builds/{id}/secrets` as value-free workspace-secret metadata,
 //! `GET /builds/{id}/logs` as poll-based SSE, timing reads for an exact build
 //! or the latest workspace build, and the provisioner-state
 //! surface `GET/PUT /builds/{id}/state`: the raw Terraform state debug read
@@ -29,7 +30,7 @@ pub mod project;
 pub(crate) mod store;
 pub mod timings;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Error as IoError;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,7 +51,9 @@ use tower_http::add_extension::AddExtensionLayer;
 use uuid::Uuid;
 
 use libredev_provisionerd::store::{DbStore as _, PgStore, StoreError};
-use libredev_types::builds::{BuildReason, CreateBuildRequest, Transition};
+use libredev_types::builds::{
+    BuildReason, CreateBuildRequest, Transition, WorkspaceBuildSecretView,
+};
 use libredev_types::jobs::{JobLog, JobStatus};
 use libredev_types::resources::BuildResource;
 
@@ -310,6 +313,9 @@ pub struct BuildService {
     pool: PgPool,
     access_url: String,
     parameter_keyring: Option<Arc<Keyring>>,
+    /// Value-free metadata reads use the booted secrets service only after
+    /// the existing build/workspace read authorization has succeeded.
+    secrets: Option<Arc<crate::secrets::SecretsService>>,
     /// `agent.disconnect_grace`: the silent-loss window the status
     /// projection applies (see `store::AGENT_STATUS_SQL`).
     disconnect_grace: std::time::Duration,
@@ -322,6 +328,7 @@ impl BuildService {
             pool,
             access_url: access_url.into(),
             parameter_keyring: None,
+            secrets: None,
             disconnect_grace: libredev_config::AgentConfig::default().disconnect_grace,
         }
     }
@@ -338,6 +345,11 @@ impl BuildService {
     #[must_use]
     pub fn with_parameter_keyring(mut self, keyring: Arc<Keyring>) -> Self {
         self.parameter_keyring = Some(keyring);
+        self
+    }
+
+    fn with_secrets_service(mut self, secrets: Arc<crate::secrets::SecretsService>) -> Self {
+        self.secrets = Some(secrets);
         self
     }
 
@@ -358,7 +370,9 @@ impl BuildService {
         let service = Self::new(pool, access_url)
             .with_disconnect_grace(state.config.agent.disconnect_grace);
         Ok(match state.secrets.as_ref() {
-            Some(secrets) => service.with_parameter_keyring(secrets.keyring()),
+            Some(secrets) => service
+                .with_parameter_keyring(secrets.keyring())
+                .with_secrets_service(Arc::clone(secrets)),
             None => service,
         })
     }
@@ -676,6 +690,57 @@ impl BuildService {
             self.disconnect_grace,
         )
         .await
+    }
+
+    /// `GET /builds/{id}/secrets`: value-free metadata for one exact build.
+    ///
+    /// The existing build read scope and parent-workspace read RBAC run before
+    /// the secrets service is called. The authoritative workspace organization
+    /// then scopes the org-joined metadata query, and every returned row must
+    /// still match both the requested build and its parent workspace. Unknown,
+    /// cross-organization, and invisible builds therefore keep the existing
+    /// existence-hiding 404 behavior; a valid build with no rows answers `[]`.
+    /// No value-bearing secrets query or decryption path is reachable here.
+    pub async fn get_build_secrets(
+        &self,
+        auth: &AuthContext,
+        build_id: Uuid,
+    ) -> Result<Vec<WorkspaceBuildSecretView>, libredev_common::Error> {
+        let build = self.authorized_build(auth, build_id).await?;
+        let workspace = ws_store::fetch_workspace(&self.pool, build.workspace_id)
+            .await?
+            .ok_or_else(libredev_common::Error::not_found)?;
+        if build.id != build_id
+            || build.workspace_id != workspace.id
+            || build.organization_id != workspace.organization_id
+        {
+            return Err(libredev_common::Error::not_found());
+        }
+        // Recheck the authoritative parent row used for the organization
+        // scope, so an ACL/ownership change between the two loads cannot turn
+        // this metadata read into a broader grant than the build detail read.
+        workspaces::require_workspace_action(&self.pool, auth, &workspace, Action::Read).await?;
+
+        let secrets = self.secrets.as_ref().ok_or_else(|| {
+            libredev_common::Error::unavailable("The secrets service is not configured.")
+        })?;
+        let access = crate::secrets::SecretAccess::for_organizations(
+            auth.user.id,
+            BTreeSet::from([workspace.organization_id]),
+        );
+        let rows = secrets
+            .list_workspace_secrets(&access, build.id)
+            .await
+            .map_err(|error| error.to_api())?;
+        if rows.iter().any(|secret| {
+            secret.workspace_build_id != build.id || secret.workspace_id != workspace.id
+        }) {
+            return Err(libredev_common::Error::not_found());
+        }
+        Ok(rows
+            .into_iter()
+            .map(crate::secrets::build::workspace_build_secret_view)
+            .collect())
     }
 
     /// `GET /builds/{id}/timings`: provisioner, script, and connection
@@ -1185,6 +1250,22 @@ async fn get_build_resources_handler(
     Ok(Json(service.get_build_resources(&auth, build_id).await?))
 }
 
+/// `GET /builds/{buildId}/secrets`: metadata only, never secret values or
+/// ciphertext. As with the parameter read, responses are cache-forbidden.
+async fn get_build_secrets_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(build_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let service = BuildService::from_state(&state)?;
+    let view = service.get_build_secrets(&auth, build_id).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(view),
+    )
+        .into_response())
+}
+
 async fn get_build_timings_handler(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -1440,6 +1521,7 @@ pub fn routes_with_log_poll(interval: Duration) -> Router<AppState> {
             "/builds/{buildId}/parameters",
             get(parameters::get_build_parameters_handler),
         )
+        .route("/builds/{buildId}/secrets", get(get_build_secrets_handler))
         .route(
             "/builds/{buildId}/cancel",
             post(cancel_build_handler).patch(cancel_build_handler),

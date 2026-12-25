@@ -16,7 +16,9 @@
 //!   shapes). The workspace resolver here parses `owner/name`, defaults bare
 //!   names to `owner=me` (mirroring the Go SDK's `ResolveWorkspace`), issues
 //!   one bounded `GET /workspaces?owner=...&name=...&limit=2`, and verifies
-//!   the returned row's identity instead of scanning every visible page.
+//!   the returned row's identity instead of scanning every visible page. A
+//!   self-scoped name candidate additionally requires at most one bounded
+//!   `GET /users/me` read to establish the caller's identity.
 //!   UUID-shaped references attempt an id read first and only retry as a
 //!   name after a `404` *and* when the reference is a valid workspace name;
 //!   every non-404 failure is preserved verbatim.
@@ -135,6 +137,138 @@ async fn read_json(
     }
 }
 
+/// Read the authenticated user's typed identity through the same plain or
+/// bounded transport as the workspace lookup. The caller caches this value for
+/// the whole resolution, so a page never causes one identity request per row.
+async fn read_current_user(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    fetch: Fetch,
+) -> std::result::Result<client::Whoami, WorkspaceResolutionError> {
+    let me = match fetch {
+        Fetch::Plain => client::whoami(cp, ctx).await.map_err(|error| {
+            match error.downcast::<ClientError>() {
+                Ok(error) => WorkspaceResolutionError::Failed(error),
+                Err(error) => WorkspaceResolutionError::Unavailable(error.to_string()),
+            }
+        })?,
+        Fetch::Bounded { .. } => {
+            // `client::whoami` intentionally uses the plain JSON helper. Keep
+            // the support bundle's byte/timeout ceiling by decoding its existing
+            // typed response through `read_json` instead.
+            let body = read_json(cp, ctx, "/api/v1/users/me", fetch).await?;
+            serde_json::from_value(body).map_err(|error| {
+                WorkspaceResolutionError::Failed(ClientError::Unreachable(format!(
+                    "malformed /users/me response: {error}"
+                )))
+            })?
+        }
+    };
+    if me.username.is_empty() {
+        return Err(WorkspaceResolutionError::Failed(ClientError::Unreachable(
+            "malformed /users/me response: empty username".to_owned(),
+        )));
+    }
+    Ok(me)
+}
+
+#[derive(Clone, Copy)]
+enum OwnerField<'a> {
+    Missing,
+    Value(&'a str),
+    Invalid,
+}
+
+impl<'a> OwnerField<'a> {
+    fn value(self) -> Option<&'a str> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Missing | Self::Invalid => None,
+        }
+    }
+}
+
+/// Empty and null optional fields retain their historic meaning of "not
+/// supplied". A present value of the wrong type is invalid, not a missing field
+/// that a duplicate projection could mask.
+fn owner_field<'a>(row: Option<&'a Value>, key: &str) -> OwnerField<'a> {
+    match row.and_then(|row| row.get(key)) {
+        None | Some(Value::Null) => OwnerField::Missing,
+        Some(Value::String(value)) if value.is_empty() => OwnerField::Missing,
+        Some(Value::String(value)) => OwnerField::Value(value),
+        Some(_) => OwnerField::Invalid,
+    }
+}
+
+fn nested_owner_field<'a>(row: &'a Value, key: &str) -> OwnerField<'a> {
+    match row.get("owner") {
+        None | Some(Value::Null) => OwnerField::Missing,
+        Some(Value::Object(_)) => owner_field(row.get("owner"), key),
+        Some(_) => OwnerField::Invalid,
+    }
+}
+
+/// Return both supplied owner usernames without giving either projection
+/// precedence. Display names are deliberately not identities.
+fn workspace_self_usernames(row: &Value) -> [OwnerField<'_>; 2] {
+    [
+        owner_field(Some(row), "owner_name"),
+        nested_owner_field(row, "username"),
+    ]
+}
+
+/// Return both supplied owner ids without giving either projection precedence.
+fn workspace_self_ids(row: &Value) -> [OwnerField<'_>; 2] {
+    [
+        owner_field(Some(row), "owner_id"),
+        nested_owner_field(row, "id"),
+    ]
+}
+
+/// Verify a self-scoped row against the authenticated identity. Current rows
+/// carry nested owner metadata; older projections may carry only flat fields.
+/// Every supplied username and id must agree with the current identity, which
+/// also makes flat/nested conflicts impossible to mask. At least one username
+/// is required; an id or display name alone is insufficient. If a row supplies
+/// an id, the current-identity response must supply one too so it can be
+/// checked rather than ignored. Explicit non-me owners retain their historic
+/// matching rules.
+fn workspace_owned_by_current_user(row: &Value, me: &client::Whoami) -> bool {
+    let username_fields = workspace_self_usernames(row);
+    if username_fields
+        .iter()
+        .any(|field| matches!(field, OwnerField::Invalid))
+    {
+        return false;
+    }
+    let mut usernames = username_fields.into_iter().filter_map(OwnerField::value);
+    let Some(first_username) = usernames.next() else {
+        return false;
+    };
+    if !first_username.eq_ignore_ascii_case(&me.username)
+        || usernames.any(|username| !username.eq_ignore_ascii_case(&me.username))
+    {
+        return false;
+    }
+
+    let id_fields = workspace_self_ids(row);
+    if id_fields
+        .iter()
+        .any(|field| matches!(field, OwnerField::Invalid))
+    {
+        return false;
+    }
+    let mut ids = id_fields.into_iter().filter_map(OwnerField::value);
+    let Some(first_id) = ids.next() else {
+        return true;
+    };
+    let Some(current_id) = me.id.as_deref().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    first_id.eq_ignore_ascii_case(current_id)
+        && ids.all(|id| id.eq_ignore_ascii_case(current_id))
+}
+
 /// Resolve one workspace reference to a workspace id.
 ///
 /// * `owner/name` resolves within the named owner's workspaces.
@@ -142,6 +276,12 @@ async fn read_json(
 ///   Go SDK's `ResolveWorkspace`; it never matches another user's workspace.
 /// * The lookup is one bounded page (`limit=2`) with server-side `owner` and
 ///   `name` filters, and the returned row's identity is re-checked locally.
+///   For any case-insensitive `owner=me`, including explicit `me/name` and
+///   `ME/name`, one typed `GET /users/me` read establishes the caller's
+///   identity, but only when a matching row has an owner username. Explicit
+///   non-me owners, empty/mismatched/unverifiable pages, and successful UUID
+///   reads need no identity request. The identity read uses the same
+///   plain/bounded transport.
 /// * A UUID-shaped reference attempts `GET /workspaces/{id}` first. Only a
 ///   `404` *and* a reference that is itself a valid workspace name triggers
 ///   the name-based retry; every other error (including the `404` returned
@@ -188,6 +328,23 @@ async fn resolve_workspace_reference(
     // not a miss: report it honestly rather than claim "not found".
     let rows = list_rows(&body, "workspaces")
         .map_err(|error| WorkspaceResolutionError::Unavailable(error.to_string()))?;
+    let self_owner = owner.eq_ignore_ascii_case(WORKSPACE_OWNER_SELF);
+    let needs_current_user = self_owner && rows.iter().any(|row| {
+        row.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|row_name| row_name.eq_ignore_ascii_case(&name))
+            && workspace_self_usernames(row)
+                .into_iter()
+                .any(|field| matches!(field, OwnerField::Value(_)))
+    });
+    // No response or session context can prove that an arbitrary returned row
+    // belongs to `me`. Fetch identity once when a matching row supplies a
+    // username to cross-check, and reuse it for every candidate page-wide.
+    let current_user = if needs_current_user {
+        Some(read_current_user(cp, ctx, fetch).await?)
+    } else {
+        None
+    };
     let mut found = Vec::new();
     for row in rows {
         let Some(row_name) = row.get("name").and_then(Value::as_str) else {
@@ -196,13 +353,16 @@ async fn resolve_workspace_reference(
         if !row_name.eq_ignore_ascii_case(&name) {
             continue;
         }
-        if !owner.eq_ignore_ascii_case(WORKSPACE_OWNER_SELF) {
-            let Some(row_owner) = workspace_owner_name(row) else {
-                continue;
-            };
-            if !row_owner.eq_ignore_ascii_case(&owner) {
-                continue;
-            }
+        let owner_matches = if self_owner {
+            current_user
+                .as_ref()
+                .is_some_and(|me| workspace_owned_by_current_user(row, me))
+        } else {
+            workspace_owner_name(row)
+                .is_some_and(|row_owner| row_owner.eq_ignore_ascii_case(&owner))
+        };
+        if !owner_matches {
+            continue;
         }
         found.push(row);
     }
@@ -245,6 +405,8 @@ pub(crate) async fn resolve_workspace_id(
 
 /// Resolve a workspace reference under the support bundle's byte/timeout
 /// budget. Errors flatten to the same honest strings `probe_json` produced.
+/// A self-scoped name candidate adds at most one `/users/me` read under the
+/// same per-request byte/timeout bound; the identity is reused for all candidates.
 pub(crate) async fn resolve_workspace_id_bounded(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -381,6 +543,8 @@ mod tests {
     const OTHER_ORG: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f309";
     const TEMPLATE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f302";
     const WORKSPACE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
+    const USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f304";
+    const OTHER_USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f306";
 
     /// Records every request path and answers from a fixed table; paths the
     /// fake has no answer for surface `Unsupported` so tests observe the
@@ -443,6 +607,10 @@ mod tests {
 
     fn scoped_list(rows: Vec<Value>) -> Value {
         json!({ "items": rows, "total": rows.len() })
+    }
+
+    fn current_user(id: &str, username: &str) -> Value {
+        json!({ "id": id, "username": username, "organization": ORG })
     }
 
     #[test]
@@ -589,25 +757,296 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_workspace_name_queries_owner_me_with_a_bounded_page() {
+    async fn bare_workspace_name_verifies_owner_me_with_one_bounded_identity_read() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ctx = context(dir.path(), None);
-        let cp = RecordingControlPlane::new(&[(
-            "/api/v1/workspaces?owner=me&name=dev&limit=2",
-            scoped_list(vec![json!({
-                "id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"
-            })]),
-        )]);
+        let ctx = context(dir.path(), Some(ORG));
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID,
+                    "name": "DEV",
+                    "organization_id": ORG,
+                    "owner": {"id": USER_ID, "username": "ALICE"}
+                })]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
         let id = resolve_workspace_id(&cp, &ctx, "dev")
             .await
             .expect("own workspace");
         assert_eq!(id, WORKSPACE_ID);
-        // One request only: the resolver never scans further pages even if
-        // the (ignored) page carried a cursor.
+        // One bounded list plus one cached identity read: no row-by-row
+        // identity requests and no pagination.
         assert_eq!(
             cp.paths(),
-            vec!["/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned()]
+            vec![
+                "/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
+                "/api/v1/users/me".to_owned(),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_me_owners_remain_self_scoped_and_verify_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some(ORG));
+        for (reference, query_owner) in [("me/dev", "me"), ("ME/dev", "ME")] {
+            let list_path =
+                format!("/api/v1/workspaces?owner={query_owner}&name=dev&limit=2");
+            let cp = RecordingControlPlane::new(&[
+                (
+                    list_path.as_str(),
+                    scoped_list(vec![json!({
+                        "id": WORKSPACE_ID,
+                        "name": "dev",
+                        "organization_id": ORG,
+                        "owner_name": "ALICE",
+                        "owner_id": USER_ID,
+                        "owner": {"id": USER_ID, "username": "alice"}
+                    })]),
+                ),
+                ("/api/v1/users/me", current_user(USER_ID, "alice")),
+            ]);
+            let id = resolve_workspace_id(&cp, &ctx, reference)
+                .await
+                .expect("an explicit me owner still verifies the caller's own row");
+            assert_eq!(id, WORKSPACE_ID);
+            assert_eq!(
+                cp.paths(),
+                vec![list_path.clone(), "/api/v1/users/me".to_owned()],
+                "one bounded list and at most one identity read for {reference}"
+            );
+
+            let cp = RecordingControlPlane::new(&[
+                (
+                    list_path.as_str(),
+                    scoped_list(vec![json!({
+                        "id": WORKSPACE_ID,
+                        "name": "dev",
+                        "organization_id": ORG,
+                        "owner_name": "mallory",
+                        "owner_id": OTHER_USER_ID,
+                        "owner": {"id": OTHER_USER_ID, "username": "mallory"}
+                    })]),
+                ),
+                ("/api/v1/users/me", current_user(USER_ID, "alice")),
+            ]);
+            let error = resolve_workspace_id(&cp, &ctx, reference)
+                .await
+                .expect_err("explicit me must not trust a foreign row");
+            assert!(error.to_string().contains("no workspace"), "{error}");
+            assert_eq!(
+                cp.paths(),
+                vec![list_path, "/api/v1/users/me".to_owned()],
+                "foreign explicit-me rows still require one cached identity read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_me_rejects_foreign_rows_even_in_the_configured_organization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some(ORG));
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID,
+                    "name": "dev",
+                    "organization_id": ORG,
+                    "owner": {"id": OTHER_USER_ID, "username": "mallory"}
+                })]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("organization membership is not ownership evidence");
+        assert!(error.to_string().contains("no workspace"), "{error}");
+        assert_eq!(cp.paths().len(), 2);
+
+        // The same bounded page can contain a foreign row beside the caller's
+        // row. Only the verified current-user row participates in ambiguity.
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![
+                    json!({
+                        "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f310",
+                        "name": "dev",
+                        "organization_id": ORG,
+                        "owner": {"id": OTHER_USER_ID, "username": "mallory"}
+                    }),
+                    json!({
+                        "id": WORKSPACE_ID,
+                        "name": "dev",
+                        "organization_id": ORG,
+                        "owner": {"id": USER_ID, "username": "alice"}
+                    }),
+                ]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
+        let id = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect("the unique own row survives foreign-row filtering");
+        assert_eq!(id, WORKSPACE_ID);
+        assert_eq!(cp.paths().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn self_verification_rejects_conflicting_or_malformed_dual_owner_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some(ORG));
+        let list_path = "/api/v1/workspaces?owner=me&name=dev&limit=2";
+        let conflicting_rows = [
+            // The flat username and id both match alice, but neither may mask
+            // the nested username's conflict.
+            json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner_name": "alice",
+                "owner_id": USER_ID,
+                "owner": {"id": USER_ID, "username": "mallory"}
+            }),
+            // Likewise, a matching flat id must not hide a foreign nested id.
+            json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner_name": "alice",
+                "owner_id": USER_ID,
+                "owner": {"id": OTHER_USER_ID, "username": "alice"}
+            }),
+            // A malformed supplied field is not "missing" and cannot be
+            // ignored in favor of a valid duplicate.
+            json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner_name": "alice",
+                "owner_id": 42,
+                "owner": {"id": USER_ID, "username": "alice"}
+            }),
+        ];
+        for row in conflicting_rows {
+            let cp = RecordingControlPlane::new(&[
+                (list_path, scoped_list(vec![row])),
+                ("/api/v1/users/me", current_user(USER_ID, "alice")),
+            ]);
+            let error = resolve_workspace_id(&cp, &ctx, "dev")
+                .await
+                .expect_err("every flat and nested identity field must agree");
+            assert!(error.to_string().contains("no workspace"), "{error}");
+            assert_eq!(
+                cp.paths(),
+                vec![list_path.to_owned(), "/api/v1/users/me".to_owned()]
+            );
+        }
+
+        // An inconsistent row beside a valid own row is filtered out rather
+        // than masking the valid row or creating a false ambiguity.
+        let cp = RecordingControlPlane::new(&[
+            (
+                list_path,
+                scoped_list(vec![
+                    json!({
+                        "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f310",
+                        "name": "dev",
+                        "owner_name": "alice",
+                        "owner_id": USER_ID,
+                        "owner": {"id": USER_ID, "username": "mallory"}
+                    }),
+                    json!({
+                        "id": WORKSPACE_ID,
+                        "name": "dev",
+                        "owner_name": "alice",
+                        "owner_id": USER_ID,
+                        "owner": {"id": USER_ID, "username": "alice"}
+                    }),
+                ]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
+        let id = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect("the consistent own row survives a conflicting foreign row");
+        assert_eq!(id, WORKSPACE_ID);
+        assert_eq!(
+            cp.paths(),
+            vec![list_path.to_owned(), "/api/v1/users/me".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn self_verification_preserves_flat_only_and_nested_only_projections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let list_path = "/api/v1/workspaces?owner=me&name=dev&limit=2";
+        for row in [
+            json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner_name": "alice",
+                "owner_id": USER_ID
+            }),
+            json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner": {"id": USER_ID, "username": "alice"}
+            }),
+        ] {
+            let cp = RecordingControlPlane::new(&[
+                (list_path, scoped_list(vec![row])),
+                ("/api/v1/users/me", current_user(USER_ID, "alice")),
+            ]);
+            let id = resolve_workspace_id(&cp, &ctx, "dev")
+                .await
+                .expect("a consistent legacy projection remains resolvable");
+            assert_eq!(id, WORKSPACE_ID);
+            assert_eq!(
+                cp.paths(),
+                vec![list_path.to_owned(), "/api/v1/users/me".to_owned()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_me_skips_identity_when_no_name_candidate_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let list_path = "/api/v1/workspaces?owner=me&name=dev&limit=2";
+        let cp = RecordingControlPlane::new(&[(
+            list_path,
+            scoped_list(vec![json!({
+                "id": WORKSPACE_ID, "name": "other", "owner_name": "alice"
+            })]),
+        )]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("a mismatched name is not a candidate");
+        assert!(error.to_string().contains("no workspace"), "{error}");
+        assert_eq!(cp.paths(), vec![list_path.to_owned()]);
+
+        for page in [
+            scoped_list(vec![]),
+            scoped_list(vec![json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner_id": USER_ID,
+                "owner": {"id": USER_ID, "name": "alice"}
+            })]),
+        ] {
+            let cp = RecordingControlPlane::new(&[(list_path, page)]);
+            let error = resolve_workspace_id(&cp, &ctx, "dev")
+                .await
+                .expect_err("empty and username-less pages are not verifiable");
+            assert!(error.to_string().contains("no workspace"), "{error}");
+            assert_eq!(
+                cp.paths(),
+                vec![list_path.to_owned()],
+                "empty and username-less pages need no identity read"
+            );
+        }
     }
 
     #[tokio::test]
@@ -628,6 +1067,11 @@ mod tests {
             .await
             .expect_err("identity is verified client-side");
         assert!(error.to_string().contains("no workspace"), "{error}");
+        assert_eq!(
+            cp.paths().len(),
+            1,
+            "explicit non-me owners need no /users/me"
+        );
 
         let cp = RecordingControlPlane::new(&[(
             "/api/v1/workspaces?owner=alice&name=dev&limit=2",
@@ -641,27 +1085,43 @@ mod tests {
             .await
             .expect("case-insensitive identity match");
         assert_eq!(id, WORKSPACE_ID);
+        assert_eq!(
+            cp.paths().len(),
+            1,
+            "explicit non-me owners need no /users/me"
+        );
     }
 
     #[tokio::test]
     async fn multiple_visible_matches_are_ambiguous_not_scanned() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
-        let cp = RecordingControlPlane::new(&[(
-            "/api/v1/workspaces?owner=me&name=dev&limit=2",
-            json!({
-                "items": [
-                    { "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f310", "name": "dev" },
-                    { "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f311", "name": "dev" },
-                ],
-                "next_cursor": "never-followed",
-            }),
-        )]);
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                json!({
+                    "items": [
+                        {
+                            "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f310",
+                            "name": "dev",
+                            "owner": {"id": USER_ID, "username": "alice"}
+                        },
+                        {
+                            "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f311",
+                            "name": "dev",
+                            "owner": {"id": USER_ID, "username": "alice"}
+                        },
+                    ],
+                    "next_cursor": "never-followed",
+                }),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
         let error = resolve_workspace_id(&cp, &ctx, "dev")
             .await
             .expect_err("two rows must be an ambiguity error");
         assert!(error.to_string().contains("multiple workspaces"), "{error}");
-        assert_eq!(cp.paths().len(), 1, "pagination cursors are never followed");
+        assert_eq!(cp.paths().len(), 2, "one list and one identity read; no cursor");
     }
 
     #[tokio::test]
@@ -694,8 +1154,14 @@ mod tests {
             (
                 format!("/api/v1/workspaces?owner=me&name={name_id}&limit=2"),
                 Ok(scoped_list(vec![json!({
-                    "id": WORKSPACE_ID, "name": name_id
+                    "id": WORKSPACE_ID,
+                    "name": name_id,
+                    "owner": {"id": USER_ID, "username": "alice"}
                 })])),
+            ),
+            (
+                "/api/v1/users/me".to_owned(),
+                Ok(current_user(USER_ID, "alice")),
             ),
         ]);
         let id = resolve_workspace_id(&cp, &ctx, name_id)
@@ -707,6 +1173,7 @@ mod tests {
             vec![
                 format!("/api/v1/workspaces/{name_id}"),
                 format!("/api/v1/workspaces?owner=me&name={name_id}&limit=2"),
+                "/api/v1/users/me".to_owned(),
             ]
         );
 
@@ -765,13 +1232,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_resolution_reports_plain_error_strings() {
+    async fn malformed_self_identity_and_owner_metadata_are_not_accepted() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let cp = RecordingControlPlane::new(&[(
             "/api/v1/workspaces?owner=me&name=dev&limit=2",
-            scoped_list(vec![json!({ "id": WORKSPACE_ID, "name": "dev" })]),
+            json!({"unexpected": true}),
         )]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("a malformed list is not a miss");
+        assert!(
+            error.to_string().contains("malformed workspaces"),
+            "{error}"
+        );
+        assert_eq!(cp.paths().len(), 1, "no identity read after a bad list");
+
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"
+                })]),
+            ),
+            ("/api/v1/users/me", json!({"id": USER_ID})),
+        ]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("a malformed identity response is not a miss");
+        assert!(
+            error.to_string().contains("malformed /users/me"),
+            "{error}"
+        );
+
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID,
+                    "name": "dev",
+                    "owner_name": "alice",
+                    "owner_id": USER_ID,
+                    "owner": {"id": USER_ID, "username": "alice"}
+                })]),
+            ),
+            ("/api/v1/users/me", json!({"username": "alice"})),
+        ]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("a row id cannot be checked against a missing current id");
+        assert!(error.to_string().contains("no workspace"), "{error}");
+        assert_eq!(cp.paths().len(), 2);
+
+        // A display name is not a username or immutable user id. Even when it
+        // happens to equal the current username, the row remains unverified.
+        let cp = RecordingControlPlane::new(&[(
+            "/api/v1/workspaces?owner=me&name=dev&limit=2",
+            scoped_list(vec![json!({
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner": {"name": "alice"}
+            })]),
+        )]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("display-name-only owner metadata is insufficient");
+        assert!(error.to_string().contains("no workspace"), "{error}");
+        assert_eq!(cp.paths().len(), 1, "unverifiable rows need no identity read");
+
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID,
+                    "name": "dev",
+                    "owner": {"id": OTHER_USER_ID, "username": "alice"}
+                })]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
+        let error = resolve_workspace_id(&cp, &ctx, "dev")
+            .await
+            .expect_err("a matching username cannot override a foreign id");
+        assert!(error.to_string().contains("no workspace"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bounded_resolution_reports_plain_error_strings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let cp = RecordingControlPlane::new(&[
+            (
+                "/api/v1/workspaces?owner=me&name=dev&limit=2",
+                scoped_list(vec![json!({
+                    "id": WORKSPACE_ID,
+                    "name": "dev",
+                    "owner_name": "alice"
+                })]),
+            ),
+            ("/api/v1/users/me", current_user(USER_ID, "alice")),
+        ]);
         let id = resolve_workspace_id_bounded(
             &cp,
             &ctx,
@@ -780,7 +1340,14 @@ mod tests {
             Duration::from_secs(1),
         )
         .await
-        .expect("bounded read succeeds");
+        .expect("bounded list and identity reads succeed");
         assert_eq!(id, WORKSPACE_ID);
+        assert_eq!(
+            cp.paths(),
+            vec![
+                "/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
+                "/api/v1/users/me".to_owned(),
+            ]
+        );
     }
 }

@@ -277,8 +277,11 @@ pub(crate) async fn enqueue_build_tx_with_options(
 
     // A start build captures its autostop deadline when enqueued. The shared
     // deadline module selects workspace/template TTL and applies the same
-    // next-autostart refinement used by activity bumps. Pool members stay
-    // excluded because their reconciler owns their lifecycle.
+    // eligible-next-autostart refinement used by activity bumps. Its policy
+    // load rejects legacy/out-of-band durations above the management ceiling,
+    // so overflow propagates as an error and rolls back this enqueue; `None`
+    // remains reserved for intentional disabled/prebuild/no-target outcomes.
+    // Pool members stay excluded because their reconciler owns their lifecycle.
     sqlx::query(
         "INSERT INTO workspace_builds (
              id, workspace_id, template_version_id, build_number, transition,

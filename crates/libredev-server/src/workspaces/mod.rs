@@ -317,7 +317,45 @@ pub(crate) fn validate_workspace_name(name: &str) -> Result<(), libredev_common:
     }
 }
 
-/// Validates the create-request shape (name pattern, TTL sign) before any
+fn create_ttl_validation(detail: &'static str) -> libredev_common::Error {
+    libredev_common::Error::validation("Invalid workspace scheduling document.")
+        .with_validation("ttl_ms", detail)
+}
+
+/// Validate and normalize an explicit create TTL exactly like a scheduling
+/// update. Create's `Option<i64>` deliberately has different merge semantics:
+/// both an absent and a null TTL return `None` so the owner's defaults (and
+/// then the template default) remain inheritable rather than becoming zero.
+fn validate_create_ttl(
+    ttl_ms: Option<i64>,
+) -> Result<Option<i64>, libredev_common::Error> {
+    let Some(ttl) = ttl_ms else {
+        return Ok(None);
+    };
+    if ttl < 0 {
+        return Err(create_ttl_validation("must not be negative"));
+    }
+    if ttl == 0 {
+        return Ok(Some(0));
+    }
+    let truncated = ttl / scheduling::MIN_TTL_MS * scheduling::MIN_TTL_MS;
+    if truncated < scheduling::MIN_TTL_MS {
+        return Err(create_ttl_validation("must be at least one minute"));
+    }
+    if truncated > scheduling::MAX_TTL_MS {
+        return Err(create_ttl_validation("must not exceed 30 days"));
+    }
+    Ok(Some(truncated))
+}
+
+fn validate_create_request_inner(
+    request: &CreateWorkspaceRequest,
+) -> Result<Option<i64>, libredev_common::Error> {
+    validate_workspace_name(&request.name)?;
+    validate_create_ttl(request.ttl_ms)
+}
+
+/// Validates the create-request shape (name pattern, TTL bounds) before any
 /// storage access, so callers get deterministic 400s even on an unwired
 /// server. Presets are accepted (R4.1): a create naming a preset first
 /// attempts a prebuild claim and cold-builds the preset's defaults
@@ -329,14 +367,7 @@ pub(crate) fn validate_workspace_name(name: &str) -> Result<(), libredev_common:
 pub fn validate_create_request(
     request: &CreateWorkspaceRequest,
 ) -> Result<(), libredev_common::Error> {
-    validate_workspace_name(&request.name)?;
-    if request.ttl_ms.is_some_and(|ttl| ttl < 0) {
-        return Err(
-            libredev_common::Error::validation("ttl_ms must not be negative.")
-                .with_validation("ttl_ms", "ttl_ms must not be negative"),
-        );
-    }
-    Ok(())
+    validate_create_request_inner(request).map(|_| ())
 }
 
 /// The workspace control surface. Cheap to clone; handlers construct it from
@@ -460,7 +491,7 @@ impl WorkspaceService {
         delegated: Option<(Uuid, &crate::authorization::Authorizer)>,
         request: CreateWorkspaceRequest,
     ) -> Result<WorkspaceView, libredev_common::Error> {
-        validate_create_request(&request)?;
+        let requested_ttl_ms = validate_create_request_inner(&request)?;
         auth.require_scope("workspace:create")
             .map_err(|error| error.error)?;
         // `owner_id` is who the workspace belongs to from the first
@@ -639,7 +670,7 @@ impl WorkspaceService {
             }
             None => None,
         };
-        if request.ttl_ms.is_some() && !template.allow_user_autostop {
+        if requested_ttl_ms.is_some() && !template.allow_user_autostop {
             return Err(libredev_common::Error::validation(
                 "custom autostop is not allowed for workspaces using this template",
             )
@@ -648,7 +679,7 @@ impl WorkspaceService {
                 "custom autostop is not allowed for workspaces using this template",
             ));
         }
-        let ttl_ms = match request.ttl_ms {
+        let ttl_ms = match requested_ttl_ms {
             Some(value) => Some(value),
             None if template.allow_user_autostop => defaults.ttl_ms,
             None => None,
@@ -920,6 +951,7 @@ impl WorkspaceService {
                 filters.owner.as_deref(),
                 filters.name.as_deref(),
                 filters.favorites,
+                filters.has_external_agent,
                 after.clone(),
                 WORKSPACE_LIST_BATCH_LIMIT,
             )
@@ -1448,6 +1480,10 @@ pub struct ListWorkspacesQuery {
     pub name: Option<String>,
     /// `true` keeps only favorited workspaces (the favorites view).
     pub favorites: Option<String>,
+    /// Filter on the latest build's projected external-agent flag. Unlike
+    /// `favorites`, both `true` and `false` narrow the candidate set; omission
+    /// preserves the unfiltered workspace list.
+    pub has_external_agent: Option<String>,
 }
 
 /// Validated `GET /workspaces` filters (spec 02 route map).
@@ -1459,6 +1495,9 @@ pub(crate) struct WorkspaceListFilters {
     pub(crate) name: Option<String>,
     /// `favorites=true` keeps only favorited workspaces in the page.
     pub(crate) favorites: bool,
+    /// Optional latest-build external-agent predicate; `None` does not narrow
+    /// the existing workspace listing.
+    pub(crate) has_external_agent: Option<bool>,
 }
 
 /// Validation failure naming the offending query field (spec 17 section 2.1).
@@ -1546,12 +1585,31 @@ impl ListWorkspacesQuery {
             },
             None => false,
         };
+        let has_external_agent = match self
+            .has_external_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => {
+                    return Err(query_validation(
+                        "has_external_agent",
+                        "expected a boolean (true or false)",
+                    ));
+                }
+            },
+            None => None,
+        };
         Ok(WorkspaceListFilters {
             limit,
             after,
             owner,
             name,
             favorites,
+            has_external_agent,
         })
     }
 }
@@ -1998,5 +2056,103 @@ mod tests {
         let health = workspace_health(Some(&build));
         assert!(!health.healthy);
         assert_eq!(health.failing_agents, vec![agent_id]);
+    }
+
+    fn create_request(ttl_ms: Option<serde_json::Value>) -> CreateWorkspaceRequest {
+        let mut body = json!({ "name": "dev", "template_id": Uuid::nil() });
+        if let Some(ttl_ms) = ttl_ms {
+            body["ttl_ms"] = ttl_ms;
+        }
+        serde_json::from_value(body).expect("valid create request shape")
+    }
+
+    #[test]
+    fn create_ttl_validation_matches_scheduling_update_boundaries() {
+        for (ttl, expected) in [
+            (0, Some(0)),
+            (scheduling::MIN_TTL_MS, Some(scheduling::MIN_TTL_MS)),
+            (90_000, Some(scheduling::MIN_TTL_MS)),
+            (scheduling::MAX_TTL_MS, Some(scheduling::MAX_TTL_MS)),
+        ] {
+            let request = create_request(Some(json!(ttl)));
+            assert_eq!(
+                validate_create_request_inner(&request).expect("valid create TTL"),
+                expected,
+                "TTL: {ttl}"
+            );
+        }
+
+        for (ttl, detail) in [
+            (-1, "must not be negative"),
+            (59_999, "must be at least one minute"),
+            (
+                scheduling::MAX_TTL_MS + scheduling::MIN_TTL_MS,
+                "must not exceed 30 days",
+            ),
+            (i64::MAX, "must not exceed 30 days"),
+        ] {
+            let request = create_request(Some(json!(ttl)));
+            let error = validate_create_request(&request).expect_err("invalid create TTL");
+            assert_eq!(error.message(), "Invalid workspace scheduling document.");
+            assert_eq!(error.validations().len(), 1, "TTL: {ttl}");
+            assert_eq!(error.validations()[0].field, "ttl_ms");
+            assert_eq!(error.validations()[0].detail, detail, "TTL: {ttl}");
+        }
+    }
+
+    #[test]
+    fn create_absent_and_null_ttl_remain_inheritance() {
+        for ttl in [None, Some(serde_json::Value::Null)] {
+            let request = create_request(ttl);
+            assert_eq!(
+                validate_create_request_inner(&request).expect("inheritable create TTL"),
+                None
+            );
+        }
+    }
+
+    fn list_query(has_external_agent: Option<&str>) -> ListWorkspacesQuery {
+        ListWorkspacesQuery {
+            limit: None,
+            after: None,
+            owner: None,
+            name: None,
+            favorites: None,
+            has_external_agent: has_external_agent.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn workspace_list_external_agent_filter_preserves_the_tri_state() {
+        for (raw, expected) in [
+            (Some("true"), Some(true)),
+            (Some(" FALSE "), Some(false)),
+            (Some("1"), Some(true)),
+            (Some("0"), Some(false)),
+            (None, None),
+            (Some(""), None),
+        ] {
+            let filters = list_query(raw).parse("ada").expect("valid list query");
+            assert_eq!(filters.has_external_agent, expected, "raw value: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_list_external_agent_filter_composes_and_names_validation_errors() {
+        let mut query = list_query(Some("true"));
+        query.owner = Some("me".to_owned());
+        query.name = Some("metal".to_owned());
+        query.favorites = Some("true".to_owned());
+        let filters = query.parse("ada").expect("combined filters");
+        assert_eq!(filters.owner.as_deref(), Some("ada"));
+        assert_eq!(filters.name.as_deref(), Some("metal"));
+        assert!(filters.favorites);
+        assert_eq!(filters.has_external_agent, Some(true));
+
+        let error = list_query(Some("maybe"))
+            .parse("ada")
+            .expect_err("a non-boolean filter is rejected");
+        assert_eq!(error.validations().len(), 1);
+        assert_eq!(error.validations()[0].field, "has_external_agent");
     }
 }

@@ -7,7 +7,7 @@ use std::path::Path;
 
 use libredev_cli::Env;
 use serde_json::json;
-use wiremock::matchers::{body_json, method, path};
+use wiremock::matchers::{body_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const WORKSPACE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
@@ -282,9 +282,25 @@ async fn workspace_state_pull_reads_the_latest_build_state() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "me"))
+        .and(query_param("name", "dev"))
+        .and(query_param("limit", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{"id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"}],
+            "items": [{
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "owner": {"id": USER_ID, "username": "alice"}
+            }],
             "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": USER_ID,
+            "username": "alice"
         })))
         .expect(1)
         .mount(&server)
@@ -317,6 +333,21 @@ async fn workspace_state_pull_reads_the_latest_build_state() {
         "stdout exposed the envelope: {out}"
     );
     server.verify().await;
+    let received = server.received_requests().await.expect("requests");
+    let paths: Vec<String> = received
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v1/workspaces".to_owned(),
+            "/api/v1/users/me".to_owned(),
+            format!("/api/v1/workspaces/{WORKSPACE_ID}"),
+            format!("/api/v1/builds/{BUILD_ID}/state"),
+        ],
+        "the bare-name state flow makes one list, one identity, one detail, and one state read"
+    );
 }
 
 #[tokio::test]
@@ -474,11 +505,19 @@ async fn kept_refusals_name_the_missing_capability() {
 
 #[tokio::test]
 async fn update_reports_the_installed_version_and_refuses_self_update() {
+    let build = libredev_common::buildinfo::BuildInfo::current();
+    let mut identity = format!("libredev v{}", build.version);
+    if let Some(commit) = build.commit.as_deref() {
+        identity.push_str(" (");
+        identity.push_str(commit);
+        identity.push(')');
+    }
     let (code, out, err) = run(&["update"], &Env::default()).await;
     assert_eq!(code, 1);
-    assert!(
-        out.contains(&format!("libredev v{}", env!("CARGO_PKG_VERSION"))),
-        "stdout did not report the installed version: {out}"
+    assert_eq!(
+        out,
+        format!("{identity}\n"),
+        "stdout did not report the exact installed BuildInfo identity"
     );
     assert!(err.contains("self-update"), "stderr: {err}");
     assert!(err.contains("not implemented"), "stderr: {err}");

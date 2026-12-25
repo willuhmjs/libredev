@@ -19,15 +19,18 @@
 //! facade stays where it is ([`crate::middleware::metrics`]); this module
 //! only serves what that registry holds, plus [`ProcessStats`].
 //!
-//! The metrics listener is mounted only when `LIBREDEV_METRICS_ENABLE` is
-//! set; the boot lane gates that (see [`serve_ops_listeners`]).
+//! The metrics listener is mounted only when `LIBREDEV_METRICS_ENABLE` (or
+//! the synced server option) is set; `serve` applies that gate when it calls
+//! [`serve_ops_listeners`].
 //!
 //! The opt-in collectors behind `metrics.collect_db_queries`,
 //! `metrics.collect_agent_stats`, and `metrics.collect_workspace_stats`
-//! live in [`collectors`]: they register additional families into the *same*
-//! [`crate::middleware::Metrics`] registry this listener renders, so an
-//! enabled switch appears here with no listener change (see
-//! `reports/metrics-collection-switches.md`).
+//! live in [`collectors`]: `serve` attaches them before spawning these ops
+//! listeners, and they register additional families into the *same*
+//! [`crate::middleware::Metrics`] registry this listener renders. The
+//! collector switches are independent of `metrics.enable`, which controls
+//! only whether this listener is mounted (see
+//! `reports/metrics-collector-serve-attachment.md`).
 
 pub mod collectors;
 mod process;
@@ -269,10 +272,10 @@ where
         })
 }
 
-/// One-shot stop signal shared by all ops listeners, so the boot lane can
-/// close them after the main listener has drained. Dropping every handle
-/// has the same effect as [`OpsStop::stop`], which keeps the ops listeners
-/// from outliving the boot task.
+/// One-shot stop signal shared by the ops listeners and collector refreshers,
+/// so `serve` can close them after the main listener has drained. Dropping
+/// every handle has the same effect as [`OpsStop::stop`], which keeps the ops
+/// tasks from outliving the serve task.
 #[derive(Clone)]
 pub struct OpsStop(watch::Sender<bool>);
 
@@ -290,9 +293,11 @@ impl OpsStop {
     }
 
     /// Stop accepting on every subscribed listener; in-flight requests
-    /// finish first (`axum::serve` graceful semantics).
+    /// finish first (`axum::serve` graceful semantics). The value is latched
+    /// even when no receiver exists yet, so a refresher spawned during an
+    /// early shutdown cannot miss the stop and outlive `serve`.
     pub fn stop(&self) {
-        self.0.send(true).ok();
+        let _ = self.0.send_replace(true);
     }
 
     /// The per-listener shutdown future for `with_graceful_shutdown`.

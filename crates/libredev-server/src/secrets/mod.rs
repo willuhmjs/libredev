@@ -36,6 +36,7 @@ pub mod batch;
 pub(crate) mod build;
 pub mod error;
 pub mod http;
+pub mod keyring;
 pub mod model;
 pub mod policy;
 pub mod rewrap;
@@ -51,6 +52,7 @@ use libredev_crypto::envelope::{Error as EnvelopeError, Keyring};
 
 pub use atrest::{VAULT_TABLE, WORKSPACE_TABLE};
 pub use error::{BudgetKind, SecretsError};
+pub use keyring::{EnvelopeKeyringError, deployment_envelope_keyring};
 pub use model::{
     CandidateOrigin, CreateVaultSecret, DeliveredSecret, DeliveryCandidate, DeliveryPolicy,
     FilePathPolicy, PutWorkspaceSecret, SecretAccess, SecretText, SecretsBudgets,
@@ -101,9 +103,22 @@ impl SecretsService {
         budgets: SecretsBudgets,
         policy: DeliveryPolicy,
     ) -> Self {
+        Self::new_shared(pool, Arc::new(keyring), budgets, policy)
+    }
+
+    /// Construct with an already shared deployment keyring. Boot uses this to
+    /// give the service, OIDC store, and rewrap worker the exact same `Arc`, so
+    /// retained versions and the active write version cannot diverge.
+    #[must_use]
+    pub fn new_shared(
+        pool: PgPool,
+        keyring: Arc<Keyring>,
+        budgets: SecretsBudgets,
+        policy: DeliveryPolicy,
+    ) -> Self {
         Self {
             pool,
-            keyring: Arc::new(keyring),
+            keyring,
             budgets,
             policy,
         }

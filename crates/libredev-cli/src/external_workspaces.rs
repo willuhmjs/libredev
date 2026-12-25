@@ -22,15 +22,15 @@
 //!   ambiguity, never a guess), and calls the existing typed credential
 //!   method `libredev_client::Client::external_agent_credentials` through a
 //!   test seam so both wire answers decode through the same path tests drive.
-//! * `list` — `GET /workspaces` carries no external-agent filter today, so
-//!   this is a *bounded* keyset scan: fixed page size, a hard page ceiling,
-//!   and a client-side filter on `latest_build.has_external_agent` or an
-//!   external resource kind. When the ceiling stops the scan early the
-//!   listing says so — on stderr and as `truncated`/`next_cursor` fields in
-//!   JSON — instead of pretending completeness or continuing to page. The
-//!   reviewed server-filter handoff (`has_external_agent=true` on
-//!   `GET /workspaces`) lives in `reports/external-workspaces-cli.md`; until
-//!   it lands, no unbounded page scan exists here.
+//! * `list` — `GET /workspaces?has_external_agent=true` filters on the
+//!   latest build's projected flag before keyset pagination. The CLI retains
+//!   a fixed page size, a hard page ceiling, and a client-side check on
+//!   `latest_build.has_external_agent` or an external resource kind for
+//!   compatibility with older servers that ignore the new query key. When
+//!   the ceiling stops the scan early the listing says so — on stderr and as
+//!   `truncated`/`next_cursor` fields in JSON — instead of pretending
+//!   completeness or continuing to page. Every continuation repeats the
+//!   server filter, so a cursor never silently reverts to an unfiltered scan.
 //!
 //! Secret handling: install commands embed agent tokens. Credential material
 //! reaches output only through the explicitly requested
@@ -67,10 +67,11 @@ const EXTERNAL_AGENT_RESOURCE_KINDS: [&str; 2] = ["libredev_external_agent", "co
 /// Keyset page size for `external-workspaces list` (the server accepts
 /// `limit` in `1..=255`).
 const LIST_PAGE_SIZE: &str = "200";
-/// Hard ceiling on pages one `list` invocation scans. The scan is a
-/// convenience over an endpoint with no external-agent filter; the honest
-/// contract is "first N pages, truncated flag when more may exist", never an
-/// unbounded crawl of every visible workspace.
+/// Hard ceiling on pages one `list` invocation scans. The honest contract is
+/// "first N filtered pages, truncated flag when more may exist", never an
+/// unbounded crawl of every visible workspace. The ceiling remains necessary
+/// for older servers that ignore `has_external_agent` and for result sets
+/// larger than one filtered page.
 const MAX_LIST_PAGES: usize = 5;
 
 /// `libredev external-workspaces <action>`. Registered by the post-gate CLI
@@ -120,7 +121,8 @@ pub enum ExternalWorkspacesCommand {
         #[command(flatten)]
         table: TableArgs,
     },
-    /// List external workspaces (bounded keyset scan with honest truncation)
+    /// List external workspaces (bounded filtered keyset scan with honest
+    /// truncation)
     #[command(visible_alias = "ls")]
     List {
         /// Restrict the scan to one owner (username or `me`)
@@ -596,10 +598,13 @@ async fn agent_instructions(
     Ok(EXIT_OK)
 }
 
-/// `external-workspaces list`: bounded keyset scan over the ordinary
-/// workspace page (no server-side external-agent filter exists today) with
-/// an honest truncation report. `--after` continues a previously truncated
-/// scan from the cursor it reported.
+/// `external-workspaces list`: bounded keyset scan with the server-side
+/// latest-build external-agent predicate on every page and an honest
+/// truncation report. The local predicate remains as defense in depth for
+/// older servers that ignore the query key; removing it would make those
+/// servers leak ordinary workspaces into this command. `--after` continues a
+/// previously truncated scan from the cursor it reported, with the same
+/// filter, owner, and page bound.
 async fn list(
     owner: Option<&str>,
     after: Option<&str>,
@@ -656,10 +661,9 @@ async fn list(
     if truncated {
         let _ = writeln!(
             err,
-            "warning: stopped after {pages} pages of {LIST_PAGE_SIZE} workspaces; more \
-             external workspaces may exist — rerun with --after {} to continue the scan \
-             (a server-side external-agent filter is the reviewed handoff that would make \
-             this listing exhaustive in one query)",
+            "warning: stopped after {pages} filtered pages of up to {LIST_PAGE_SIZE} \
+             workspaces; more external workspaces may exist — rerun with --after {} to \
+             continue the same filtered scan",
             cursor.as_deref().unwrap_or_default()
         )?;
     }
@@ -673,12 +677,15 @@ async fn list(
     Ok(EXIT_OK)
 }
 
-/// One keyset page path. The server caps `limit` at 255; owner stays a
-/// server-side filter (it narrows visibility, never widens it) so the scan
-/// budget covers the requested owner only.
+/// One filtered keyset page path. The server caps `limit` at 255; owner and
+/// the latest-build external-agent predicate stay server-side (they narrow
+/// visibility, never widen it) so the scan budget covers only the requested
+/// scope. Repeating the predicate on every cursor hop is required: a cursor
+/// positions the ordering but does not encode the filter selection.
 fn list_page_path(owner: Option<&str>, after: Option<&str>) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.append_pair("limit", LIST_PAGE_SIZE);
+    query.append_pair("has_external_agent", "true");
     if let Some(owner) = owner {
         query.append_pair("owner", owner);
     }
@@ -909,6 +916,7 @@ mod tests {
     const TEMPLATE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f302";
     const WORKSPACE_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
     const BUILD_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f304";
+    const USER_ID: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f305";
     const TOKEN: &str = "ldv_ag_external-agent-token-marker";
     const IDENTITY: &str = "aws-instance-identity";
 
@@ -1100,6 +1108,30 @@ mod tests {
 
     fn scoped_list(rows: Vec<Value>) -> Value {
         json!({ "items": rows, "total": rows.len() })
+    }
+
+    fn current_user() -> Value {
+        json!({ "id": USER_ID, "username": "alice" })
+    }
+
+    fn owned_workspace_row(name: &str) -> Value {
+        json!({
+            "id": WORKSPACE_ID,
+            "name": name,
+            "owner_name": "alice",
+            "owner": {"id": USER_ID, "username": "alice"}
+        })
+    }
+
+    fn self_workspace_answer(name: &str) -> (String, Value) {
+        (
+            format!("/api/v1/workspaces?owner=me&name={name}&limit=2"),
+            scoped_list(vec![owned_workspace_row(name)]),
+        )
+    }
+
+    fn current_user_answer() -> (String, Value) {
+        ("/api/v1/users/me".to_owned(), current_user())
     }
 
     fn agent_row(name: &str, parent_id: Value) -> Value {
@@ -1480,12 +1512,8 @@ mod tests {
 
     fn agent_instructions_answers() -> Vec<(String, Value)> {
         vec![
-            (
-                "/api/v1/workspaces?owner=me&name=metal-dev&limit=2".to_owned(),
-                scoped_list(vec![json!({
-                    "id": WORKSPACE_ID, "name": "metal-dev", "owner_name": "alice"
-                })]),
-            ),
+            self_workspace_answer("metal-dev"),
+            current_user_answer(),
             (
                 format!("/api/v1/workspaces/{WORKSPACE_ID}"),
                 workspace_view(vec![agent_row("metal", Value::Null)]),
@@ -1497,7 +1525,15 @@ mod tests {
     async fn agent_instructions_token_answer_preserves_the_token_shape() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
-        let cp = FakeControlPlane::new(agent_instructions_answers());
+        let answers = agent_instructions_answers();
+        let me: crate::client::Whoami =
+            serde_json::from_value(answers[1].1.clone()).expect("typed current-user answer");
+        let owner = &answers[0].1["items"][0]["owner"];
+        assert_eq!(me.id.as_deref(), Some(USER_ID));
+        assert_eq!(me.username, "alice");
+        assert_eq!(owner["id"].as_str(), me.id.as_deref());
+        assert_eq!(owner["username"].as_str(), Some(me.username.as_str()));
+        let cp = FakeControlPlane::new(answers);
         let credentials = FakeCredentials::new(&[("metal", token_credentials())]);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -1516,6 +1552,7 @@ mod tests {
             cp.calls(),
             vec![
                 "/api/v1/workspaces?owner=me&name=metal-dev&limit=2".to_owned(),
+                "/api/v1/users/me".to_owned(),
                 format!("/api/v1/workspaces/{WORKSPACE_ID}"),
             ]
         );
@@ -1589,16 +1626,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_owner_keeps_the_existing_request_count_and_skips_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let list_path = "/api/v1/workspaces?owner=alice&name=metal-dev&limit=2".to_owned();
+        let detail_path = format!("/api/v1/workspaces/{WORKSPACE_ID}");
+        // Deliberately no /users/me answer: an identity request would fail this
+        // explicit-owner flow instead of being silently accepted by the fake.
+        let cp = FakeControlPlane::new(vec![
+            (
+                list_path.clone(),
+                scoped_list(vec![owned_workspace_row("metal-dev")]),
+            ),
+            (
+                detail_path.clone(),
+                workspace_view(vec![agent_row("metal", Value::Null)]),
+            ),
+        ]);
+        let credentials = FakeCredentials::new(&[("metal", token_credentials())]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        agent_instructions(
+            "alice/metal-dev",
+            &table(OutputFormat::Json),
+            &cp,
+            &ctx,
+            &credentials,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect("explicit-owner instructions render without identity");
+        assert_eq!(cp.calls(), vec![list_path, detail_path]);
+        assert_eq!(
+            credentials.calls(),
+            vec![(WORKSPACE_ID.to_owned(), "metal".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_name_and_empty_self_pages_skip_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        for (name, page) in [
+            ("missing", scoped_list(vec![owned_workspace_row("other")])),
+            ("empty", scoped_list(vec![])),
+        ] {
+            let list_path = format!("/api/v1/workspaces?owner=me&name={name}&limit=2");
+            // No identity answer is mounted. The expected NotFound therefore
+            // proves these no-candidate pages never attempt /users/me.
+            let cp = FakeControlPlane::new(vec![(list_path.clone(), page)]);
+            let credentials = FakeCredentials::new(&[]);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let error = agent_instructions(
+                name,
+                &table(OutputFormat::Json),
+                &cp,
+                &ctx,
+                &credentials,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect_err("a page without a verifiable name candidate is a miss");
+            assert!(error.to_string().contains("no workspace"), "{error}");
+            assert_eq!(cp.calls(), vec![list_path]);
+            assert!(credentials.calls().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn agent_instructions_refuse_child_agents_and_name_collisions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
 
         // Child-only match: child agents report through their parent.
         let answers: Vec<(String, Value)> = vec![
-            (
-                "/api/v1/workspaces?owner=me&name=metal-dev&limit=2".to_owned(),
-                scoped_list(vec![json!({ "id": WORKSPACE_ID, "name": "metal-dev" })]),
-            ),
+            self_workspace_answer("metal-dev"),
+            current_user_answer(),
             (
                 format!("/api/v1/workspaces/{WORKSPACE_ID}"),
                 workspace_view(vec![
@@ -1628,10 +1734,8 @@ mod tests {
         // Root/child name collision: the route is keyed by name, so the CLI
         // refuses to guess which row the deployment would answer.
         let answers: Vec<(String, Value)> = vec![
-            (
-                "/api/v1/workspaces?owner=me&name=metal-dev&limit=2".to_owned(),
-                scoped_list(vec![json!({ "id": WORKSPACE_ID, "name": "metal-dev" })]),
-            ),
+            self_workspace_answer("metal-dev"),
+            current_user_answer(),
             (
                 format!("/api/v1/workspaces/{WORKSPACE_ID}"),
                 workspace_view(vec![
@@ -1662,10 +1766,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let answers: Vec<(String, Value)> = vec![
-            (
-                "/api/v1/workspaces?owner=me&name=metal-dev&limit=2".to_owned(),
-                scoped_list(vec![json!({ "id": WORKSPACE_ID, "name": "metal-dev" })]),
-            ),
+            self_workspace_answer("metal-dev"),
+            current_user_answer(),
             (
                 format!("/api/v1/workspaces/{WORKSPACE_ID}"),
                 workspace_view(vec![
@@ -1849,20 +1951,39 @@ mod tests {
         })
     }
 
+    #[test]
+    fn list_page_path_always_includes_the_external_agent_filter() {
+        assert_eq!(
+            list_page_path(None, None),
+            "/api/v1/workspaces?limit=200&has_external_agent=true"
+        );
+        assert_eq!(
+            list_page_path(Some("alice smith"), Some("cursor/+")),
+            concat!(
+                "/api/v1/workspaces?limit=200&has_external_agent=true",
+                "&owner=alice+smith&after=cursor%2F%2B"
+            )
+        );
+    }
+
     #[tokio::test]
-    async fn list_scans_bounded_pages_and_filters_external_rows() {
+    async fn list_adopts_server_filter_on_every_page_and_retains_local_defense() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let cp = FakeControlPlane::new(vec![
             (
-                "/api/v1/workspaces?limit=200".to_owned(),
+                "/api/v1/workspaces?limit=200&has_external_agent=true".to_owned(),
                 json!({
                     "items": [external_row("w1", "metal-a"), ordinary_row("w2", "cloud")],
                     "next_cursor": "c1",
                 }),
             ),
             (
-                "/api/v1/workspaces?limit=200&after=c1".to_owned(),
+                concat!(
+                    "/api/v1/workspaces?limit=200&has_external_agent=true",
+                    "&after=c1"
+                )
+                .to_owned(),
                 json!({ "items": [coder_spelled_row("w3", "metal-b")], "next_cursor": null }),
             ),
         ]);
@@ -1883,10 +2004,14 @@ mod tests {
         assert_eq!(
             cp.calls(),
             vec![
-                "/api/v1/workspaces?limit=200".to_owned(),
-                "/api/v1/workspaces?limit=200&after=c1".to_owned(),
+                "/api/v1/workspaces?limit=200&has_external_agent=true".to_owned(),
+                concat!(
+                    "/api/v1/workspaces?limit=200&has_external_agent=true",
+                    "&after=c1"
+                )
+                .to_owned(),
             ],
-            "exactly one cursor hop, rows filtered client-side"
+            "exactly one filtered cursor hop; local defense removes the ordinary row"
         );
         let body: Value = serde_json::from_slice(&out).expect("json stdout");
         let items = body["items"].as_array().expect("items array");
@@ -1906,12 +2031,15 @@ mod tests {
         // Every page advertises another cursor, so the scan can only stop by
         // hitting its page budget; the last cursor must come back verbatim.
         let mut answers: Vec<(String, Value)> = vec![(
-            "/api/v1/workspaces?limit=200".to_owned(),
+            "/api/v1/workspaces?limit=200&has_external_agent=true".to_owned(),
             json!({ "items": [external_row("w1", "metal-a")], "next_cursor": "c1" }),
         )];
         for page in 2..=MAX_LIST_PAGES {
             answers.push((
-                format!("/api/v1/workspaces?limit=200&after=c{}", page - 1),
+                format!(
+                    "/api/v1/workspaces?limit=200&has_external_agent=true&after=c{}",
+                    page - 1
+                ),
                 json!({ "items": [], "next_cursor": format!("c{page}") }),
             ));
         }
@@ -1945,11 +2073,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_passes_owner_and_after_into_the_keyset_query() {
+    async fn list_passes_filter_owner_and_after_into_the_keyset_query() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let cp = FakeControlPlane::new(vec![(
-            "/api/v1/workspaces?limit=200&owner=alice&after=seed".to_owned(),
+            concat!(
+                "/api/v1/workspaces?limit=200&has_external_agent=true",
+                "&owner=alice&after=seed"
+            )
+            .to_owned(),
             json!({ "items": [external_row("w1", "metal-a")], "next_cursor": null }),
         )]);
         let mut out = Vec::new();
@@ -1967,7 +2099,11 @@ mod tests {
         .expect("owner-scoped scan");
         assert_eq!(
             cp.calls(),
-            vec!["/api/v1/workspaces?limit=200&owner=alice&after=seed".to_owned()]
+            vec![concat!(
+                "/api/v1/workspaces?limit=200&has_external_agent=true",
+                "&owner=alice&after=seed"
+            )
+            .to_owned()]
         );
     }
 
@@ -1976,7 +2112,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let cp = FakeControlPlane::with_errors(vec![(
-            "/api/v1/workspaces?limit=200".to_owned(),
+            "/api/v1/workspaces?limit=200&has_external_agent=true".to_owned(),
             Err(403),
         )]);
         let mut out = Vec::new();
@@ -2007,7 +2143,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ctx = context(dir.path(), None);
         let cp = FakeControlPlane::new(vec![(
-            "/api/v1/workspaces?limit=200".to_owned(),
+            "/api/v1/workspaces?limit=200&has_external_agent=true".to_owned(),
             json!({ "items": [ordinary_row("w1", "cloud")], "next_cursor": null }),
         )]);
         let mut out = Vec::new();

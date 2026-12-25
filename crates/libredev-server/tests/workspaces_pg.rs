@@ -27,8 +27,8 @@ use libredev_server::secrets::{DeliveryPolicy, SecretsBudgets, SecretsService};
 use libredev_server::{builds, workspaces};
 use prost::Message as _;
 use serde_json::json;
-use sqlx::Row;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection as _, PgConnection, Row};
 use tower_http::add_extension::AddExtensionLayer;
 use uuid::Uuid;
 
@@ -1588,6 +1588,90 @@ async fn stored_default_schedule_row(f: &Fixture) -> Option<String> {
     .expect("stored default schedule")
 }
 
+const DEFAULT_SCHEDULE_ADVISORY_LOCK_QUERY: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+const DEFAULT_SCHEDULE_UPSERT_QUERY: &str =
+    "INSERT INTO user_configs (user_id, key, value, updated_at)";
+
+async fn seed_default_schedule_row(f: &Fixture, schedule: serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO user_configs (user_id, key, value)
+         VALUES ($1, 'default_workspace_schedule', $2)",
+    )
+    .bind(f.user_id)
+    .bind(schedule.to_string())
+    .execute(&f.pool)
+    .await
+    .expect("seed default schedule");
+}
+
+async fn stored_default_schedule_json(f: &Fixture) -> serde_json::Value {
+    let stored = stored_default_schedule_row(f)
+        .await
+        .expect("stored default schedule JSON");
+    serde_json::from_str(&stored).expect("decode default schedule JSON")
+}
+
+fn spawn_default_schedule_put(
+    f: &Fixture,
+    body: serde_json::Value,
+) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+    let url = f.url("/api/v1/users/me/workspace-schedule");
+    let token = f.session_token.clone();
+    tokio::spawn(async move {
+        let response = reqwest::Client::new()
+            .put(url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("concurrent default schedule PUT");
+        let status = response.status();
+        let body = response
+            .json()
+            .await
+            .expect("concurrent default schedule response");
+        (status, body)
+    })
+}
+
+async fn await_default_schedule_put(
+    request: tokio::task::JoinHandle<(StatusCode, serde_json::Value)>,
+) -> (StatusCode, serde_json::Value) {
+    tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("default schedule PUT timed out")
+        .expect("default schedule PUT task")
+}
+
+/// Rendezvous on a real PostgreSQL lock wait rather than sleeping and hoping
+/// two requests overlap. The fragment matches the blocked statement's text in
+/// `pg_stat_activity`; the polling statement itself only contains a bind param.
+async fn wait_for_default_schedule_lock(f: &Fixture, query_fragment: &str) {
+    let pattern = format!("%{query_fragment}%");
+    let mut blocked = false;
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()
+               AND wait_event_type = 'Lock' AND query LIKE $1",
+        )
+        .bind(&pattern)
+        .fetch_one(&f.pool)
+        .await
+        .expect("poll default schedule lock waits");
+        if waiting > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        blocked,
+        "default schedule statement never blocked on the expected lock: {query_fragment}"
+    );
+}
+
 async fn stored_workspace_schedule_row(
     f: &Fixture,
     workspace: Uuid,
@@ -1745,6 +1829,281 @@ async fn user_default_schedule_merge_preserves_bulk_scope_and_validates_exclusio
         assert_eq!(stored.0.as_deref(), Some("CRON_TZ=UTC 15 8 * * *"));
         assert_eq!(stored.1, Some(5_400_000));
     }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_disjoint_default_schedule_puts_merge_the_latest_document() {
+    let Some(f) = Fixture::start("ws_default_schedule_concurrent_disjoint").await else {
+        return;
+    };
+    grant_workspace_schedule_role(&f, &["read", "update"]).await;
+    seed_default_schedule_row(
+        &f,
+        json!({
+            "autostart_schedule": "0 8 * * *",
+            "ttl_ms": 60_000_i64,
+            "apply_to_existing_workspaces": false
+        }),
+    )
+    .await;
+
+    // Hold the existing document row so the first PUT verifiably finishes its
+    // read and blocks at the upsert. The second PUT must then wait on the
+    // per-user advisory lock, rather than reading the same original document.
+    let mut blocker = PgConnection::connect(&f.fresh.url)
+        .await
+        .expect("connect default schedule blocker");
+    let mut blocker_tx = blocker.begin().await.expect("begin blocker");
+    sqlx::query(
+        "SELECT value FROM user_configs
+         WHERE user_id = $1 AND key = 'default_workspace_schedule'
+         FOR UPDATE",
+    )
+    .bind(f.user_id)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock original default schedule");
+
+    let first = spawn_default_schedule_put(
+        &f,
+        json!({"autostart_schedule": "30 9 * * 1-5"}),
+    );
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_UPSERT_QUERY).await;
+    let second = spawn_default_schedule_put(&f, json!({"ttl_ms": 7_200_000_i64}));
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_ADVISORY_LOCK_QUERY).await;
+    blocker_tx.commit().await.expect("release document row");
+    drop(blocker);
+
+    let (first_status, first_body) = await_default_schedule_put(first).await;
+    let (second_status, second_body) = await_default_schedule_put(second).await;
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    assert_eq!(second_body["autostart_schedule"], "30 9 * * 1-5");
+    assert_eq!(second_body["ttl_ms"], 7_200_000_i64);
+
+    let saved = stored_default_schedule_json(&f).await;
+    assert_eq!(saved["autostart_schedule"], "30 9 * * 1-5");
+    assert_eq!(saved["ttl_ms"], 7_200_000_i64);
+    assert_ne!(
+        saved
+            .get("apply_to_existing_workspaces")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_default_schedule_clears_beat_a_stale_omitting_put() {
+    let Some(f) = Fixture::start("ws_default_schedule_concurrent_clear").await else {
+        return;
+    };
+    grant_workspace_schedule_role(&f, &["read", "update"]).await;
+    seed_default_schedule_row(
+        &f,
+        json!({
+            "autostart_schedule": "0 8 * * *",
+            "ttl_ms": 60_000_i64,
+            "apply_to_existing_workspaces": true
+        }),
+    )
+    .await;
+
+    let mut blocker = PgConnection::connect(&f.fresh.url)
+        .await
+        .expect("connect default schedule blocker");
+    let mut blocker_tx = blocker.begin().await.expect("begin blocker");
+    sqlx::query(
+        "SELECT value FROM user_configs
+         WHERE user_id = $1 AND key = 'default_workspace_schedule'
+         FOR UPDATE",
+    )
+    .bind(f.user_id)
+    .fetch_one(&mut *blocker_tx)
+    .await
+    .expect("lock original default schedule");
+
+    // The clears acquire the user lock first. A cron-only legacy PUT starts
+    // while they are in flight and omits both fields, so it must read and
+    // preserve the newly cleared false/null values instead of stale true/TTL.
+    let clear = spawn_default_schedule_put(
+        &f,
+        json!({"apply_to_existing_workspaces": false, "ttl_ms": null}),
+    );
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_UPSERT_QUERY).await;
+    let cron_only = spawn_default_schedule_put(
+        &f,
+        json!({"autostart_schedule": "0 10 * * *"}),
+    );
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_ADVISORY_LOCK_QUERY).await;
+    blocker_tx.commit().await.expect("release document row");
+    drop(blocker);
+
+    let (clear_status, clear_body) = await_default_schedule_put(clear).await;
+    let (cron_status, cron_body) = await_default_schedule_put(cron_only).await;
+    assert_eq!(clear_status, StatusCode::OK, "{clear_body}");
+    assert_eq!(cron_status, StatusCode::OK, "{cron_body}");
+    assert_ne!(
+        cron_body
+            .get("apply_to_existing_workspaces")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+    assert!(cron_body.get("ttl_ms").is_none_or(|ttl| ttl.is_null()));
+    let saved = stored_default_schedule_json(&f).await;
+    assert_eq!(saved["autostart_schedule"], "0 10 * * *");
+    assert!(saved.get("ttl_ms").is_none_or(|ttl| ttl.is_null()));
+    assert_ne!(
+        saved
+            .get("apply_to_existing_workspaces")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "the omitting PUT must not resurrect the stale bulk scope or TTL"
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn overlapping_first_default_schedule_writes_both_survive() {
+    let Some(f) = Fixture::start("ws_default_schedule_concurrent_first").await else {
+        return;
+    };
+    grant_workspace_schedule_role(&f, &["read", "update"]).await;
+    assert_eq!(stored_default_schedule_row(&f).await, None);
+
+    // user_configs has no parent-row FK to lock, so install a test-only insert
+    // gate. It pauses the first insert after the absent-document read while a
+    // separate transaction holds the user row. No production hook is needed.
+    let function = format!("ds_first_write_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM id FROM users WHERE id = NEW.user_id FOR UPDATE;
+             RETURN NEW;
+         END;
+         $$"
+    )))
+    .execute(&f.pool)
+    .await
+    .expect("create first-write gate function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER ds_first_write_gate
+         BEFORE INSERT ON user_configs
+         FOR EACH ROW WHEN (NEW.key = 'default_workspace_schedule')
+         EXECUTE FUNCTION {function}()"
+    )))
+    .execute(&f.pool)
+    .await
+    .expect("create first-write gate trigger");
+
+    let mut blocker = PgConnection::connect(&f.fresh.url)
+        .await
+        .expect("connect first-write blocker");
+    let mut blocker_tx = blocker.begin().await.expect("begin blocker");
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(f.user_id)
+        .fetch_one(&mut *blocker_tx)
+        .await
+        .expect("lock first-write gate row");
+
+    let first = spawn_default_schedule_put(
+        &f,
+        json!({"autostart_schedule": "30 9 * * 1-5"}),
+    );
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_UPSERT_QUERY).await;
+    let second = spawn_default_schedule_put(&f, json!({"ttl_ms": 7_200_000_i64}));
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_ADVISORY_LOCK_QUERY).await;
+    blocker_tx.commit().await.expect("release first-write gate");
+    drop(blocker);
+
+    let (first_status, first_body) = await_default_schedule_put(first).await;
+    let (second_status, second_body) = await_default_schedule_put(second).await;
+    assert_eq!(first_status, StatusCode::OK, "{first_body}");
+    assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    let saved = stored_default_schedule_json(&f).await;
+    assert_eq!(saved["autostart_schedule"], "30 9 * * 1-5");
+    assert_eq!(saved["ttl_ms"], 7_200_000_i64);
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM user_configs
+         WHERE user_id = $1 AND key = 'default_workspace_schedule'",
+    )
+    .bind(f.user_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("count default schedule rows");
+    assert_eq!(rows, 1);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn invalid_exclusion_rolls_back_and_releases_lock_to_a_waiter() {
+    let Some(f) = Fixture::start("ws_default_schedule_concurrent_rollback").await else {
+        return;
+    };
+    grant_workspace_schedule_role(&f, &["read", "update"]).await;
+    seed_default_schedule_row(
+        &f,
+        json!({
+            "autostart_schedule": "0 8 * * *",
+            "ttl_ms": 60_000_i64,
+            "apply_to_existing_workspaces": false
+        }),
+    )
+    .await;
+
+    // Pause the invalid request inside exclusion ownership validation, after
+    // it owns the advisory lock. A valid sparse PUT queues behind that lock.
+    let mut blocker = PgConnection::connect(&f.fresh.url)
+        .await
+        .expect("connect exclusion blocker");
+    let mut blocker_tx = blocker.begin().await.expect("begin blocker");
+    sqlx::query("LOCK TABLE workspaces IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("lock workspaces for exclusion validation");
+
+    let invalid = spawn_default_schedule_put(
+        &f,
+        json!({
+            "autostart_schedule": "30 9 * * 1-5",
+            "excluded_workspace_ids": [Uuid::now_v7()]
+        }),
+    );
+    wait_for_default_schedule_lock(
+        &f,
+        "SELECT id FROM workspaces WHERE id = ANY($1) AND owner_id = $2",
+    )
+    .await;
+    let valid = spawn_default_schedule_put(&f, json!({"ttl_ms": 7_200_000_i64}));
+    wait_for_default_schedule_lock(&f, DEFAULT_SCHEDULE_ADVISORY_LOCK_QUERY).await;
+    blocker_tx
+        .commit()
+        .await
+        .expect("release exclusion validation");
+    drop(blocker);
+
+    let (invalid_status, invalid_body) = await_default_schedule_put(invalid).await;
+    assert_eq!(invalid_status, StatusCode::BAD_REQUEST, "{invalid_body}");
+    assert_eq!(
+        invalid_body["validations"][0]["field"],
+        "excluded_workspace_ids"
+    );
+    let (valid_status, valid_body) = await_default_schedule_put(valid).await;
+    assert_eq!(
+        valid_status,
+        StatusCode::OK,
+        "rollback must release the per-user lock to the waiter: {valid_body}"
+    );
+    assert_eq!(valid_body["autostart_schedule"], "0 8 * * *");
+    assert_eq!(valid_body["ttl_ms"], 7_200_000_i64);
+
+    let saved = stored_default_schedule_json(&f).await;
+    assert_eq!(
+        saved["autostart_schedule"], "0 8 * * *",
+        "the rejected cron change must roll back"
+    );
+    assert_eq!(saved["ttl_ms"], 7_200_000_i64);
     f.finish().await;
 }
 

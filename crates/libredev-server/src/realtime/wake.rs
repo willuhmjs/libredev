@@ -33,8 +33,10 @@
 //! closed fleet-build-updates experiment is enabled. The owner channel is
 //! independent of that experiment. Notifications publish to
 //! `notification:<user_id>` and carry the row
-//! JSON (the one topic allowed to carry data, rule 1). Wakes carry no
-//! state a watcher may trust; every consumer refetches (rule 1).
+//! JSON (the one topic allowed to carry data, rule 1). Prebuild reinit wakes
+//! use `prebuild_reinit:<workspace_id>` and carry only workspace/build identity
+//! plus a fixed change marker. Wakes carry no state a watcher may trust; every
+//! consumer refetches (rule 1).
 
 use std::sync::{
     Arc, RwLock, Weak,
@@ -103,6 +105,27 @@ pub fn workspace_build(workspace_id: Uuid, build_id: Uuid, build_number: i32) ->
     })
     .to_string()
     .into_bytes()
+}
+
+/// Fixed upper bound for the prebuild-reinit identity wake. Both variable
+/// values are canonical UUIDs and `change` is a fixed literal, so no secret,
+/// owner profile, provisioner state, or caller-sized data can enter it.
+pub const PREBUILD_REINIT_PAYLOAD_MAX_BYTES: usize = 256;
+
+/// Wake vocabulary for a durable prebuild-claim reinit transition. This is a
+/// hint only: the stream slice must re-read `prebuild_claim_reinits` to obtain
+/// the new owner and reason and to derive success, failure, or supersede.
+#[must_use]
+pub fn prebuild_reinit(workspace_id: Uuid, build_id: Uuid) -> Vec<u8> {
+    let payload = json!({
+        "workspace_id": workspace_id,
+        "build_id": build_id,
+        "change": "prebuild-reinit",
+    })
+    .to_string()
+    .into_bytes();
+    debug_assert!(payload.len() <= PREBUILD_REINIT_PAYLOAD_MAX_BYTES);
+    payload
 }
 
 /// Wake vocabulary for a workspace-row (status/lifecycle) change: the
@@ -232,6 +255,101 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_slice(&workspace_status(workspace_id)).expect("json");
         assert_eq!(status["change"], serde_json::json!("workspace-status"));
+    }
+
+    #[test]
+    fn prebuild_reinit_wake_is_bounded_and_contains_only_approved_identity() {
+        let workspace_id = Uuid::now_v7();
+        let build_id = Uuid::now_v7();
+        let payload = prebuild_reinit(workspace_id, build_id);
+        assert!(payload.len() <= PREBUILD_REINIT_PAYLOAD_MAX_BYTES);
+        assert!(payload.len() <= MAX_PAYLOAD_BYTES);
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("json");
+        let object = value.as_object().expect("payload object");
+        assert_eq!(object.len(), 3, "no extension fields are allowed");
+        assert_eq!(value["workspace_id"], workspace_id.to_string());
+        assert_eq!(value["build_id"], build_id.to_string());
+        assert_eq!(value["change"], "prebuild-reinit");
+        let wire = String::from_utf8(payload).expect("UTF-8 wake");
+        for forbidden in [
+            "owner_id",
+            "reason",
+            "status",
+            "error",
+            "token",
+            "secret",
+            "plaintext",
+            "ciphertext",
+        ] {
+            assert!(!wire.contains(forbidden), "leaked {forbidden}: {wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prebuild_reinit_wake_routes_by_workspace_and_preserves_ordinary_wakes() {
+        let hub = super::super::RealtimeHub::in_memory(super::super::RealtimeOptions::default());
+        let workspace_a = Uuid::now_v7();
+        let workspace_b = Uuid::now_v7();
+        let owner_id = Uuid::now_v7();
+        let build_id = Uuid::now_v7();
+        let reinit_a = Topic::prebuild_reinit(workspace_a);
+        let reinit_b = Topic::prebuild_reinit(workspace_b);
+        let ordinary = Topic::workspace_owner(owner_id);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut subscriptions = Vec::new();
+        for topic in [reinit_a.clone(), reinit_b, ordinary.clone()] {
+            let tx = tx.clone();
+            subscriptions.push(
+                hub.pubsub()
+                    .subscribe(
+                        &topic,
+                        handler(move |event: Event| {
+                            let tx = tx.clone();
+                            async move {
+                                tx.send(event).ok();
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("subscribe"),
+            );
+        }
+        let _subscriptions = subscriptions;
+
+        let payload = prebuild_reinit(workspace_a, build_id);
+        publish_local(&reinit_a, &payload).await;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("matching reinit subscriber wakes")
+            .expect("channel open");
+        assert_eq!(event.topic(), &reinit_a);
+        let Event::Payload { payload, .. } = event else {
+            panic!("reinit wake must be a payload hint");
+        };
+        assert_eq!(payload.to_vec(), prebuild_reinit(workspace_a, build_id));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "another workspace and the ordinary owner topic stay silent"
+        );
+
+        workspace_local(
+            owner_id,
+            &workspace_build(workspace_a, build_id, 2),
+        )
+        .await;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("ordinary owner subscriber still wakes")
+            .expect("channel open");
+        assert_eq!(event.topic(), &ordinary);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "ordinary workspace wakes do not leak onto reinit topics"
+        );
     }
 
     #[test]

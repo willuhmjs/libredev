@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use libredev_cli::Env;
+use libredev_common::buildinfo::BuildInfo;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -330,7 +331,17 @@ async fn support_bundle_carries_identity_and_never_secrets() {
     assert!(!out.contains("leaked-from-server"), "detail leaked: {out}");
 
     let bundle: Value = serde_json::from_str(&out).expect("support json is default output");
-    assert_eq!(bundle["cli"]["version"], json!("0.1.0"));
+    let build = BuildInfo::current();
+    assert_eq!(bundle["cli"]["version"], json!(build.version.as_str()));
+    assert_eq!(bundle["cli"]["commit"], json!(build.commit.as_deref()));
+    assert_eq!(
+        bundle["cli"]["target_os"],
+        json!(build.target_os.as_str())
+    );
+    assert_eq!(
+        bundle["cli"]["target_arch"],
+        json!(build.target_arch.as_str())
+    );
     // `validate_url` normalizes the deployment URL to a `/` root path.
     assert!(
         bundle["server"]["url"]

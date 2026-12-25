@@ -590,6 +590,25 @@ pub(crate) fn merge_user_default_schedule(
     }
 }
 
+/// Serialize one user's complete default-schedule read/merge/write protocol.
+///
+/// A `user_configs` row lock cannot protect the first write because the row may
+/// not exist yet. This namespaced, deterministic advisory key covers both the
+/// absent and existing document cases. The lock is transaction-scoped, so the
+/// caller must acquire it before reading and commit or roll back to release it.
+pub(crate) async fn lock_user_default_schedule_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<(), libredev_common::Error> {
+    let lock_key = format!("libredev-user-default-workspace-schedule:{user_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| db_err("lock user default workspace schedule", error))?;
+    Ok(())
+}
+
 pub(crate) async fn get_user_default_schedule_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,

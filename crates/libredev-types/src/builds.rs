@@ -152,6 +152,31 @@ impl std::fmt::Debug for WorkspaceSecretInput {
     }
 }
 
+/// One value-free metadata row from `GET /builds/{buildId}/secrets`.
+///
+/// This is the shared server/client wire DTO. It deliberately has no value,
+/// plaintext, ciphertext, encrypted-value, stored-blob, or key-version field;
+/// secret values remain write-only and are available only to the sanctioned
+/// build-injection and agent-manifest delivery paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct WorkspaceBuildSecretView {
+    pub id: uuid::Uuid,
+    pub workspace_id: uuid::Uuid,
+    pub workspace_build_id: uuid::Uuid,
+    pub name: String,
+    pub env_name: String,
+    pub file_path: String,
+    pub ephemeral: bool,
+    /// `request` or `carry_forward`; cleared rows remain as build history.
+    pub source: String,
+    /// True after a later build superseded this row and its value was dropped.
+    pub cleared: bool,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// `POST /workspaces/{id}/builds` body.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

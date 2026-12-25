@@ -199,13 +199,17 @@ impl WorkspaceCursor {
 /// row before paginating. `owner_username` and `name` only narrow candidates;
 /// `favorites_only` keeps only the caller's own favorited rows; `viewer_id`
 /// makes that scope explicit in SQL rather than relying on the later view
-/// projection. `after` is the keyset predicate on the same order.
+/// projection. `has_external_agent` compares the latest build's projected
+/// flag (a workspace with no builds is false), using a correlated scalar
+/// subquery rather than a join so one workspace still produces at most one
+/// candidate row. `after` is the keyset predicate on the same order.
 pub(crate) async fn list_workspaces_batch(
     pool: &PgPool,
     viewer_id: Uuid,
     owner_username: Option<&str>,
     name: Option<&str>,
     favorites_only: bool,
+    has_external_agent: Option<bool>,
     after: Option<WorkspaceCursor>,
     limit: i64,
 ) -> Result<Vec<WorkspaceRow>, libredev_common::Error> {
@@ -231,6 +235,17 @@ pub(crate) async fn list_workspaces_batch(
         let _ = write!(sql, " AND w.owner_id = ${index} AND w.favorite");
         index += 1;
     }
+    if has_external_agent.is_some() {
+        let _ = write!(
+            sql,
+            " AND COALESCE((SELECT b.has_external_agent
+                  FROM workspace_builds b
+                  WHERE b.workspace_id = w.id
+                  ORDER BY b.build_number DESC
+                  LIMIT 1), false) = ${index}"
+        );
+        index += 1;
+    }
     if after.is_some() {
         let _ = write!(
             sql,
@@ -250,6 +265,9 @@ pub(crate) async fn list_workspaces_batch(
     }
     if favorites_only {
         statement = statement.bind(viewer_id);
+    }
+    if let Some(has_external_agent) = has_external_agent {
+        statement = statement.bind(has_external_agent);
     }
     if let Some(cursor) = &after {
         statement = statement.bind(cursor.name_key.clone()).bind(cursor.id);

@@ -4,7 +4,7 @@
 //! they make no outbound AI requests. Postgres-unavailable runs skip through
 //! the repository's standard `TestPg::start_or_skip` seam.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     Router,
@@ -306,6 +306,37 @@ async fn create_provider(fixture: &Fixture, name: &str) -> Value {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     body
+}
+
+fn provider_list_uri(organization: &str, limit: Option<usize>, cursor: Option<&str>) -> String {
+    let mut uri = format!(
+        "/api/v1/coder-agents/v1/ai/providers?organization_id={organization}"
+    );
+    if let Some(limit) = limit {
+        uri.push_str(&format!("&limit={limit}"));
+    }
+    if let Some(cursor) = cursor {
+        uri.push_str(&format!("&cursor={cursor}"));
+    }
+    uri
+}
+
+fn page_item_ids(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .expect("page items")
+        .iter()
+        .map(|item| {
+            item["id"]
+                .as_str()
+                .expect("provider ID")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn page_next_cursor(page: &Value) -> Option<String> {
+    page["next_cursor"].as_str().map(str::to_owned)
 }
 
 #[tokio::test]
@@ -736,26 +767,37 @@ async fn full_server_router_mounts_the_provider_surface() {
     let Some(fixture) = Fixture::start("coder-provider-full-router").await else {
         return;
     };
-    create_provider(&fixture, "mounted-provider").await;
+    create_provider(&fixture, "mounted-provider-a").await;
+    create_provider(&fixture, "mounted-provider-b").await;
     let app = Router::new()
         .nest(
             "/api/v1",
             libredev_server::router::api_router_with_auth(&fixture.state, fixture.auth.clone()),
         )
         .with_state(fixture.state.clone());
-    let (status, body) = call(
+    let organization = fixture.organization.to_string();
+    let (status, first) = call(
         &app,
         "GET",
-        format!(
-            "/api/v1/coder-agents/v1/ai/providers?organization_id={}",
-            fixture.organization
-        ),
+        provider_list_uri(&organization, Some(1), None),
         &fixture.owner_token,
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["items"].as_array().expect("items").len(), 1);
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(page_item_ids(&first).len(), 1);
+    let cursor = page_next_cursor(&first).expect("full-router second page");
+    let (status, second) = call(
+        &app,
+        "GET",
+        provider_list_uri(&organization, Some(1), Some(&cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(page_item_ids(&second).len(), 1);
+    assert_eq!(second["next_cursor"], Value::Null);
     fixture.close().await;
 }
 
@@ -814,5 +856,487 @@ async fn unsafe_configuration_and_ephemeral_mode_fail_closed() {
     .await
     .expect("credential count");
     assert_eq!(count, 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn provider_route_keyset_pages_have_accurate_cursors_and_stable_tie_order() {
+    let Some(fixture) = Fixture::start("coder-provider-pagination-pages").await else {
+        return;
+    };
+    for name in ["provider-a", "provider-b", "provider-c", "provider-d", "provider-e"] {
+        create_provider(&fixture, name).await;
+    }
+    // Equal timestamps force the UUID tie-breaker to determine every page.
+    sqlx::query(
+        "UPDATE ai_providers SET created_at = '2020-01-01T00:00:00Z'::timestamptz \
+         WHERE organization_id = $1",
+    )
+    .bind(fixture.organization)
+    .execute(&fixture.pool)
+    .await
+    .expect("align provider timestamps");
+    let organization = fixture.organization.to_string();
+    let (status, unordered) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, None, None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unordered}");
+    let mut expected = page_item_ids(&unordered);
+    expected.sort();
+
+    let (status, first) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(page_item_ids(&first), expected[..2].to_vec());
+    let first_cursor = page_next_cursor(&first).expect("first page cursor");
+
+    let (status, middle) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), Some(&first_cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{middle}");
+    assert_eq!(page_item_ids(&middle), expected[2..4].to_vec());
+    let middle_cursor = page_next_cursor(&middle).expect("middle page cursor");
+
+    let (status, last) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), Some(&middle_cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(page_item_ids(&last), expected[4..].to_vec());
+    assert_eq!(last["next_cursor"], Value::Null);
+    let all_ids: Vec<String> = [&first, &middle, &last]
+        .into_iter()
+        .flat_map(page_item_ids)
+        .collect();
+    assert_eq!(all_ids.iter().collect::<BTreeSet<_>>().len(), all_ids.len());
+
+    for uri in [
+        provider_list_uri(&organization, Some(0), None),
+        provider_list_uri(&organization, Some(101), None),
+        format!(
+            "/api/v1/coder-agents/v1/ai/providers?organization_id={organization}&limit=-1"
+        ),
+        format!(
+            "/api/v1/coder-agents/v1/ai/providers?organization_id={organization}&limit=nope"
+        ),
+        format!(
+            "/api/v1/coder-agents/v1/ai/providers?organization_id={organization}&unknown=true"
+        ),
+    ] {
+        let (status, response) =
+            call(&fixture.app, "GET", uri, &fixture.owner_token, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+    let (status, maximum) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(100), None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{maximum}");
+    assert_eq!(page_item_ids(&maximum), expected);
+    assert_eq!(maximum["next_cursor"], Value::Null);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn provider_route_rejects_cursor_tampering_and_cross_org_reuse() {
+    let Some(fixture) = Fixture::start("coder-provider-pagination-cursors").await else {
+        return;
+    };
+    create_provider(&fixture, "provider-a").await;
+    create_provider(&fixture, "provider-b").await;
+    let organization = fixture.organization.to_string();
+    let (status, first) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let cursor = page_next_cursor(&first).expect("page cursor");
+    let mut tampered_bytes = cursor.clone().into_bytes();
+    tampered_bytes[0] = if tampered_bytes[0] == b'A' { b'B' } else { b'A' };
+    let tampered = String::from_utf8(tampered_bytes).expect("ASCII cursor");
+    for invalid in [
+        "not-a-cursor".to_owned(),
+        String::new(),
+        format!("{cursor}="),
+        tampered,
+    ] {
+        let (status, response) = call(
+            &fixture.app,
+            "GET",
+            provider_list_uri(&organization, Some(1), Some(&invalid)),
+            &fixture.owner_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert!(!response.to_string().contains(&cursor));
+    }
+
+    let other_organization = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM organizations WHERE name = 'provider-b'",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("other organization");
+    sqlx::query(
+        "INSERT INTO organization_members (user_id, organization_id) VALUES ($1, $2)",
+    )
+    .bind(fixture.owner.id)
+    .bind(other_organization)
+    .execute(&fixture.pool)
+    .await
+    .expect("add owner to second organization");
+    libredev_server::authorization::invalidate_role_cache();
+    let (status, response) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&other_organization.to_string(), Some(1), Some(&cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+
+    // Membership/existence hiding runs before cursor validation for outsiders.
+    let (status, response) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), Some("not-a-cursor")),
+        &fixture.outsider_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn provider_route_resolves_uuid_and_canonical_slugs_and_validates_empty_lists() {
+    let Some(fixture) = Fixture::start("coder-provider-pagination-orgs").await else {
+        return;
+    };
+    let created = create_provider(&fixture, "provider-a").await;
+    let created_id = created["id"].as_str().expect("provider ID").to_owned();
+    for organization in [
+        fixture.organization.to_string(),
+        "provider-a".to_owned(),
+        "PrOvIdEr-A".to_owned(),
+    ] {
+        let (status, page) = call(
+            &fixture.app,
+            "GET",
+            provider_list_uri(&organization, None, None),
+            &fixture.owner_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page_item_ids(&page), vec![created_id.clone()]);
+        assert_eq!(page["next_cursor"], Value::Null);
+    }
+
+    for organization in [Uuid::now_v7().to_string(), "missing-provider-org".to_owned()] {
+        let (status, response) = call(
+            &fixture.app,
+            "GET",
+            provider_list_uri(&organization, None, None),
+            &fixture.owner_token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    }
+    for uri in [
+        "/api/v1/coder-agents/v1/ai/providers?organization_id=bad%20slug".to_owned(),
+        format!(
+            "/api/v1/coder-agents/v1/ai/providers?organization_id={}",
+            "a".repeat(65)
+        ),
+    ] {
+        let (status, response) =
+            call(&fixture.app, "GET", uri, &fixture.owner_token, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+
+    // Display names are human labels, never canonical slug aliases.
+    sqlx::query("UPDATE organizations SET display_name = 'display-alias' WHERE id = $1")
+        .bind(fixture.organization)
+        .execute(&fixture.pool)
+        .await
+        .expect("seed display name");
+    let (status, response) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri("display-alias", None, None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+
+    let (status, empty) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri("provider-b", None, None),
+        &fixture.outsider_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["next_cursor"], Value::Null);
+
+    // The production unique index prevents this state. Drop it only in this
+    // fresh database to prove inconsistent case-variant matches fail closed.
+    sqlx::query("DROP INDEX organizations_name_active")
+        .execute(&fixture.pool)
+        .await
+        .expect("drop uniqueness guard for ambiguity fixture");
+    sqlx::query(
+        "INSERT INTO organizations (id, name) VALUES ($1, 'DuplicateSlug'), ($2, 'duplicateslug')",
+    )
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .execute(&fixture.pool)
+        .await
+        .expect("seed ambiguous slugs");
+    let (status, response) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri("DUPLICATESLUG", None, None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn provider_route_filters_rbac_and_pat_scope_before_paginating() {
+    let Some(fixture) = Fixture::start("coder-provider-pagination-rbac").await else {
+        return;
+    };
+    for name in ["provider-a", "provider-b", "provider-c"] {
+        create_provider(&fixture, name).await;
+    }
+    let organization = fixture.organization.to_string();
+    let (status, owner_page) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, None, None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owner_page}");
+    let ordered = page_item_ids(&owner_page);
+    assert_eq!(ordered.len(), 3);
+
+    let (status, empty) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), None),
+        &fixture.peer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["next_cursor"], Value::Null);
+
+    for provider_id in [&ordered[0], &ordered[2]] {
+        sqlx::query("UPDATE ai_providers SET user_acl = $2 WHERE id = $1")
+            .bind(Uuid::parse_str(provider_id).expect("provider UUID"))
+            .bind(json!({ fixture.peer.id.to_string(): ["read"] }))
+            .execute(&fixture.pool)
+            .await
+            .expect("share provider read");
+    }
+    libredev_server::authorization::invalidate_role_cache();
+
+    let (status, first) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), None),
+        &fixture.peer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(page_item_ids(&first), vec![ordered[0].clone()]);
+    let cursor = page_next_cursor(&first).expect("second readable row exists");
+    let (status, second) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), Some(&cursor)),
+        &fixture.peer_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(page_item_ids(&second), vec![ordered[2].clone()]);
+    assert_eq!(second["next_cursor"], Value::Null);
+
+    // A resource-restricted PAT cannot reuse a session cursor to widen its
+    // scope. The first-row PAT also gets a terminal cursor although a later
+    // ACL-readable row exists, because that row is outside the PAT allow-list.
+    let first_pat = fixture
+        .pat(
+            &fixture.peer,
+            vec![
+                "read".to_owned(),
+                resource_scope_entry(Uuid::parse_str(&ordered[0]).expect("provider UUID")),
+            ],
+        )
+        .await;
+    let (status, first_only) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), None),
+        &first_pat,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first_only}");
+    assert_eq!(page_item_ids(&first_only), vec![ordered[0].clone()]);
+    assert_eq!(first_only["next_cursor"], Value::Null);
+
+    let third_pat = fixture
+        .pat(
+            &fixture.peer,
+            vec![
+                "read".to_owned(),
+                resource_scope_entry(Uuid::parse_str(&ordered[2]).expect("provider UUID")),
+            ],
+        )
+        .await;
+    let (status, third_only) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(1), Some(&cursor)),
+        &third_pat,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{third_only}");
+    assert_eq!(page_item_ids(&third_only), vec![ordered[2].clone()]);
+    assert_eq!(third_only["next_cursor"], Value::Null);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn provider_route_cursor_survives_delete_and_insert_without_duplicates() {
+    let Some(fixture) = Fixture::start("coder-provider-pagination-mutations").await else {
+        return;
+    };
+    for name in ["provider-a", "provider-b", "provider-c", "provider-d"] {
+        create_provider(&fixture, name).await;
+    }
+    sqlx::query(
+        "UPDATE ai_providers SET created_at = '2020-01-01T00:00:00Z'::timestamptz \
+         WHERE organization_id = $1",
+    )
+    .bind(fixture.organization)
+    .execute(&fixture.pool)
+    .await
+    .expect("align provider timestamps");
+    let organization = fixture.organization.to_string();
+    let (status, owner_page) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, None, None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owner_page}");
+    let mut ordered = page_item_ids(&owner_page);
+    ordered.sort();
+
+    let (status, first) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), None),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(page_item_ids(&first), ordered[..2].to_vec());
+    let cursor = page_next_cursor(&first).expect("first page cursor");
+    let deleted_id = ordered[1].clone();
+    let (status, deleted) = call(
+        &fixture.app,
+        "DELETE",
+        format!(
+            "/api/v1/coder-agents/v1/ai/providers/{deleted_id}?expected_revision=1"
+        ),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    let inserted = create_provider(&fixture, "provider-e").await;
+    let inserted_id = inserted["id"].as_str().expect("inserted ID").to_owned();
+
+    let (status, second) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), Some(&cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(page_item_ids(&second), ordered[2..4].to_vec());
+    let second_cursor = page_next_cursor(&second).expect("inserted row remains");
+    let (status, third) = call(
+        &fixture.app,
+        "GET",
+        provider_list_uri(&organization, Some(2), Some(&second_cursor)),
+        &fixture.owner_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(page_item_ids(&third), vec![inserted_id]);
+    assert_eq!(third["next_cursor"], Value::Null);
+
+    let all_ids: Vec<String> = [&first, &second, &third]
+        .into_iter()
+        .flat_map(page_item_ids)
+        .collect();
+    assert_eq!(all_ids.iter().collect::<BTreeSet<_>>().len(), all_ids.len());
+    assert!(!page_item_ids(&second).contains(&deleted_id));
+    assert!(!page_item_ids(&third).contains(&deleted_id));
     fixture.close().await;
 }

@@ -68,6 +68,14 @@ pub trait KeyRing: Send + Sync + fmt::Debug {
     /// The sequence used for newly minted hashes.
     fn active_seq(&self) -> u32;
 
+    /// Whether final credential writes must join the PostgreSQL rotation
+    /// protocol. Durable production rings return `true`; the process-local
+    /// dev/test ring keeps its intentional default `false` exclusion because
+    /// it has no `encryption_keys` row to validate against.
+    fn coordinates_with_durable_rotation(&self) -> bool {
+        false
+    }
+
     /// All sequences that still verify, active first.
     fn live_seqs(&self) -> Vec<u32>;
 
@@ -291,6 +299,10 @@ impl KeyRing for DurableAgentKeyRing {
             .map_or(FIRST_SEQUENCE, |entry| entry.sequence())
     }
 
+    fn coordinates_with_durable_rotation(&self) -> bool {
+        true
+    }
+
     fn live_seqs(&self) -> Vec<u32> {
         let now = SystemTime::now();
         let ring = self.shared.snapshot();
@@ -334,6 +346,17 @@ mod tests {
             root_key,
             deletes_at: Some(Utc::now() - chrono::Duration::seconds(1)),
         }
+    }
+
+    #[test]
+    fn only_durable_rings_join_the_database_rotation_protocol() {
+        assert!(!EphemeralKeyRing::dev().coordinates_with_durable_rotation());
+        let durable = DurableAgentKeyRing::new(durable_shared(vec![durable_entry(
+            1,
+            random_key(),
+            None,
+        )]));
+        assert!(durable.coordinates_with_durable_rotation());
     }
 
     #[test]

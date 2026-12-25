@@ -400,7 +400,17 @@ async fn projected_agent_credentials_carry_the_deployment_token_ttl() {
         return;
     };
     let chain = seed_chain(&pool, "mint").await;
-    let keyring = static_keyring();
+    // Exercise the production durable projector writer, not the ephemeral
+    // dev/test exclusion: sequence 1 exists in encryption_keys before mint.
+    RotationService::new(pool.clone(), None)
+        .with_audit(recorder(&pool))
+        .rotate(Duration::from_secs(3600), |context| {
+            keyring_event(AuditAction::Create, context.signing_sequence)
+        })
+        .await
+        .expect("seed durable sequence 1");
+    let shared = load_into_shared(&pool, None).await.expect("load durable ring");
+    let keyring = Arc::new(DurableAgentKeyRing::new(shared));
     let token = AgentToken::generate().expect("mint agent token");
     let agent_id = Uuid::now_v7();
     let resource_id = Uuid::now_v7();
@@ -768,9 +778,31 @@ async fn unmigrated_old_sequence_credential_dies_at_deletes_at() {
         StatusCode::OK
     );
 
-    // The guard past the schedule: STILL `TokensExist` while the live row
-    // carries the dead prefix. Retirement clearing waits for the row to
-    // drain; it never races the schedule and it was not loosened here.
+    // An UNRELATED later rotation runs the automatic expired sweep. The
+    // stranded live agent still references sequence 1, so expiry must not
+    // clear its material; the old reference-blind sweep failed here and made
+    // the next forced retire degrade to UnknownSequence.
+    let third = service
+        .rotate(Duration::from_secs(3600), |context| {
+            keyring_event(AuditAction::Create, context.signing_sequence)
+        })
+        .await
+        .expect("unrelated rotation to sequence 3");
+    assert_eq!(third.signing_sequence, 3);
+    let retained: Option<String> = sqlx::query_scalar(
+        "SELECT secret FROM encryption_keys WHERE feature = 'token_hash' AND sequence = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read stranded sequence material");
+    assert!(
+        retained.is_some(),
+        "the expired sweep preserves material until the live agent drains"
+    );
+
+    // The guard past the schedule and after that unrelated sweep: STILL
+    // `TokensExist`, never `UnknownSequence`, while the live row carries the
+    // dead prefix. Retirement clearing waits for the row to drain.
     let refusal = service
         .retire(1, |_| keyring_event(AuditAction::Delete, 1))
         .await

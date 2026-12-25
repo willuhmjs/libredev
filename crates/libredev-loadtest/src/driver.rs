@@ -14,10 +14,10 @@
 //!   `GET /workspaces/{id}/external-agent/{name}/credentials` (the only
 //!   route that hands out the build-scoped token), drives the real
 //!   hello/heartbeat/close epoch protocol, and reads connectivity and
-//!   metadata back through `GET /agents/{id}` / `/workspaces/{id}/agent-events`
-//!   — never from sleeps. `as_agent_control()` returns `None` when the
-//!   shape is not wired yet (the fake's knob), and scenarios then report
-//!   those checks `BLOCKED` instead of inventing behavior. When a live
+//!   metadata back through `GET /agents/{id}` and the real
+//!   `/agents/{id}/metadata/watch` projection — never from sleeps. The fake's
+//!   capability knob can still return `None`; scenarios then report those
+//!   checks `BLOCKED` instead of inventing behavior. When a live
 //!   dependency is genuinely missing (no readable agent credential, no
 //!   telemetry endpoint), the driver answers `DriverError::Unsupported`
 //!   with the reason and the scenario blocks that check honestly.
@@ -55,6 +55,19 @@ pub enum DriverError {
 
 /// Result alias for driver calls.
 pub type DriverResult<T> = Result<T, DriverError>;
+
+fn error_with_context(err: DriverError, context: &str) -> DriverError {
+    match err {
+        DriverError::Api(reason) => DriverError::Api(format!("{context}: {reason}")),
+        DriverError::Transport(reason) => {
+            DriverError::Transport(format!("{context}: {reason}"))
+        }
+        DriverError::Unsupported(reason) => {
+            DriverError::Unsupported(format!("{context}: {reason}"))
+        }
+        DriverError::Chaos(reason) => DriverError::Chaos(format!("{context}: {reason}")),
+    }
+}
 
 /// A created workspace awaiting agent observation.
 #[derive(Debug, Clone)]
@@ -169,10 +182,19 @@ pub struct StreamEvent {
     pub seq: Option<u64>,
 }
 
-/// Live SSE follower; drop the handle to cancel the follow task.
+/// Live SSE follower; dropping the handle aborts the follow task and closes
+/// its response socket. The bounded channel applies backpressure instead of
+/// allowing a fast endpoint to grow harness memory without limit.
 #[derive(Debug)]
 pub struct StreamHandle {
-    pub rx: mpsc::UnboundedReceiver<DriverResult<StreamEvent>>,
+    pub rx: mpsc::Receiver<DriverResult<StreamEvent>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// A Prometheus metric fetched from the deployment under test: `total` is
@@ -324,8 +346,10 @@ pub trait AgentControl: Send + Sync {
         timeout: Duration,
     ) -> DriverResult<f64>;
 
-    /// Drive build transitions at `rate_per_s` across `workspaces` for
-    /// `duration`; returns the number actually initiated.
+    /// Drive real build transitions at `rate_per_s` across `workspaces` for
+    /// `duration`; returns the number actually accepted. Participant count,
+    /// duration, in-flight requests, total messages, and drain time are capped;
+    /// any failed request makes the call fail instead of hiding partial loss.
     async fn drive_transitions(
         &self,
         workspaces: &[WorkspaceHandle],
@@ -340,8 +364,10 @@ pub trait AgentControl: Send + Sync {
     /// The content is synthetic — explicitly not a product notification
     /// path (C14) — so every result using it must be labeled synthetic.
     /// Returns the number of messages actually published; `count` is
-    /// clamped to [`MAX_SYNTHETIC_MESSAGES`] and `payload` to
-    /// [`MAX_SYNTHETIC_PAYLOAD_BYTES`].
+    /// clamped to [`MAX_SYNTHETIC_MESSAGES`]. Each complete value, including
+    /// its message suffix, fits [`MAX_SYNTHETIC_PAYLOAD_BYTES`], and the call
+    /// has a hard overall deadline. Subscribers measure actual watch frames;
+    /// publish success alone is not fanout evidence.
     async fn publish_synthetic(
         &self,
         agent: &AgentHandle,
@@ -353,24 +379,47 @@ pub trait AgentControl: Send + Sync {
 /// Poll cadence for every live wait (bounded; waits also carry caller
 /// deadlines so no poll loop can hang a scenario).
 pub const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// Bounded read cap for one agent-API JSON response.
+/// Hard bound for one finite agent-API exchange, including its response body.
+pub const AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound applied even when a caller supplies an excessive wait budget.
+pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(120);
+/// Upper participant bound shared by live waits and scenario fan-out.
+pub const MAX_SCENARIO_PARTICIPANTS: u32 = 1_000;
+/// Maximum simultaneously registered harness-owned agent epochs.
+pub const MAX_HARNESS_AGENT_SESSIONS: usize = MAX_SCENARIO_PARTICIPANTS as usize;
+/// Outer bound for unconditional session teardown in the run pipeline.
+pub const AGENT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded read cap for one agent-API JSON response or SSE event buffer.
 const AGENT_RESPONSE_CAP: usize = 1024 * 1024;
-/// Storage-comfortable bound for one synthetic metadata value.
+const STREAM_BUFFER_CAP: usize = 2 * AGENT_RESPONSE_CAP;
+const STREAM_CHANNEL_CAPACITY: usize = 64;
+/// Maximum frames one metadata-visibility wait will inspect.
+const MAX_METADATA_WATCH_EVENTS: usize = 128;
+/// Storage-comfortable bound for one synthetic metadata value, including its
+/// harness suffix. The suffix is never allowed to push the value over cap.
 pub const MAX_SYNTHETIC_PAYLOAD_BYTES: usize = 1024;
 /// Hard cap on synthetic messages one publish may drive.
 pub const MAX_SYNTHETIC_MESSAGES: u32 = 2_000;
 /// Hard cap on concurrent synthetic fanout subscribers the harness opens.
 pub const MAX_SYNTHETIC_WATCHERS: usize = 8;
+/// Overall bound for one synthetic publish call.
+const SYNTHETIC_PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Participant and message bounds for the live transition pump.
+pub const MAX_TRANSITION_PARTICIPANTS: usize = 256;
+pub const MAX_TRANSITION_MESSAGES: u64 = 10_000;
 /// In-flight build-transition requests the live driver keeps outstanding.
 const MAX_TRANSITION_INFLIGHT: usize = 32;
 /// Minimum pacing tick for `drive_transitions` (guards absurd rates).
 const MIN_TRANSITION_TICK: Duration = Duration::from_millis(5);
-/// Heartbeat pump scheduling granularity (stop latency bound as well).
-const HEARTBEAT_TICK: Duration = Duration::from_millis(50);
-/// Prometheus gauge name for ghost connected rows (the
-/// `MetricNames::ghost_agent_rows` default; the control surface has no
-/// other honest read for deployment-wide ghost rows).
-const GHOST_ROWS_METRIC: &str = "libredev_agent_ghost_rows";
+/// Bound for draining already-issued transition requests after the pump stops.
+const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// External chaos commands are killed and reaped if they exceed this bound.
+const CHAOS_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum metadata entries accepted in one watch frame.
+const MAX_METADATA_ENTRIES: usize = 256;
+/// Harness request bounds for one real metadata report.
+const MAX_METADATA_KEY_BYTES: usize = 128;
+const MAX_METADATA_VALUE_BYTES: usize = 4 * 1024;
 
 // ---------------------------------------------------------------------------
 // Prometheus text parsing (no network; unit-tested)
@@ -461,6 +510,27 @@ fn take_sse_frames(buf: &mut String) -> Vec<SseFrame> {
     frames
 }
 
+/// Byte-buffer counterpart used by the live socket task. Partial UTF-8
+/// codepoints remain buffered until a complete frame arrives; malformed
+/// complete frames are honest protocol errors rather than lossy replacements.
+fn take_sse_byte_frames(buf: &mut Vec<u8>) -> DriverResult<Vec<SseFrame>> {
+    let mut frames = Vec::new();
+    while let Some(pos) = buf.windows(2).position(|window| window == b"\n\n") {
+        let frame: Vec<u8> = buf.drain(..pos + 2).collect();
+        let frame = std::str::from_utf8(&frame)
+            .map_err(|err| DriverError::Api(format!("SSE frame was not UTF-8: {err}")))?;
+        let body = frame.trim_matches('\n');
+        if body.trim().is_empty() {
+            continue;
+        }
+        let frame = parse_sse_frame(body);
+        if frame.id.is_some() || frame.event.is_some() || !frame.data.is_empty() {
+            frames.push(frame);
+        }
+    }
+    Ok(frames)
+}
+
 /// Extract a server emit timestamp from an event payload when present
 /// (`emitted_at`, `updated_at`, or `created_at` RFC 3339 fields).
 fn frame_emitted_at(data: &str) -> Option<f64> {
@@ -520,8 +590,13 @@ pub struct FakeOptions {
     /// harness cannot drive): dependent checks must block honestly
     /// instead of measuring fabricated behavior.
     pub agent_unavailable: bool,
+    /// Test-only unwind injection on the run's direct target-check path.
+    pub panic_in_ensure_target: bool,
     pub disconnect_detection_s: f64,
     pub rehome_s: f64,
+    /// Legacy fake knob retained for source compatibility. Metadata watch
+    /// visibility is now measured from the fake's actual projection and this
+    /// value is deliberately ignored rather than presented as a measurement.
     pub metadata_visible_s: f64,
     pub ghost_rows: u64,
     /// Millisecond RTT gauge values exposed per sample.
@@ -550,6 +625,7 @@ impl Default for FakeOptions {
             emit_resync: false,
             omit_payload_seq: false,
             agent_unavailable: false,
+            panic_in_ensure_target: false,
             disconnect_detection_s: 1.0,
             rehome_s: 1.0,
             metadata_visible_s: 0.5,
@@ -569,11 +645,62 @@ struct FakeState {
     kill_generation: AtomicU64,
     publish_calls: AtomicU64,
     agent_connections: AtomicU64,
+    connection_generations: std::sync::Mutex<HashMap<String, u64>>,
+    release_calls: AtomicU64,
     rollup_started: std::time::Instant,
     /// In-memory analogues of the server log tables, keyed
     /// `"<kind>:<resource_id>"`; streams opened against one resource share
     /// the same rows, so followers cannot pass by reading private streams.
     sources: std::sync::Mutex<HashMap<String, Arc<FakeLogSource>>>,
+    /// Latest-wins agent metadata reports and their wake generation. The
+    /// fake's metadata watch refetches this state just like the product.
+    metadata: std::sync::Mutex<HashMap<String, Arc<FakeMetadataState>>>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeMetadataEntry {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug)]
+struct FakeMetadataState {
+    entries: std::sync::Mutex<Vec<FakeMetadataEntry>>,
+    version: tokio::sync::watch::Sender<u64>,
+}
+
+impl FakeMetadataState {
+    fn new() -> Self {
+        let (version, _) = tokio::sync::watch::channel(0_u64);
+        Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+            version,
+        }
+    }
+
+    fn write(&self, key: &str, value: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.iter_mut().find(|entry| entry.key == key) {
+            existing.value = value.to_owned();
+        } else {
+            entries.push(FakeMetadataEntry {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        drop(entries);
+        self.version.send_modify(|version| *version += 1);
+    }
+
+    fn snapshot(&self) -> Vec<FakeMetadataEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl FakeState {
@@ -588,6 +715,18 @@ impl FakeState {
         let source = Arc::new(FakeLogSource::default());
         sources.insert(key.to_owned(), Arc::clone(&source));
         source
+    }
+
+    fn metadata_state(&self, agent_id: &str) -> Arc<FakeMetadataState> {
+        let mut metadata = self
+            .metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            metadata
+                .entry(agent_id.to_owned())
+                .or_insert_with(|| Arc::new(FakeMetadataState::new())),
+        )
     }
 }
 
@@ -724,6 +863,14 @@ fn fake_row_payload(
                 "seq": seq,
             })
         }
+        StreamKind::MetadataWatch => serde_json::json!([{
+            "key": SYNTHETIC_METADATA_KEY,
+            "display_name": SYNTHETIC_METADATA_KEY,
+            "value": format!("synthetic wake #{seq}"),
+            "error": "",
+            "age_seconds": 0,
+            "collected_at": created_at,
+        }]),
         StreamKind::Notifications => serde_json::json!({
             "id": row_id,
             "created_at": created_at,
@@ -787,6 +934,9 @@ impl FakeDriver {
 #[async_trait]
 impl LoadDriver for FakeDriver {
     async fn ensure_target(&self) -> DriverResult<()> {
+        if self.opts.panic_in_ensure_target {
+            panic!("fake ensure_target unwind injection");
+        }
         if self.opts.target_reachable {
             Ok(())
         } else {
@@ -843,6 +993,9 @@ impl LoadDriver for FakeDriver {
             // caller may count a connected follower.
             return Err(DriverError::Api(format!("stream {path}: HTTP 404 Not Found")));
         }
+        if kind == StreamKind::MetadataWatch {
+            return self.open_fake_metadata_watch(resource_id);
+        }
         let source = self.state.log_source(&format!("{}:{resource_id}", kind.as_str()));
         let cursor = resume
             .and_then(|value| value.parse::<u64>().ok())
@@ -855,7 +1008,7 @@ impl LoadDriver for FakeDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .followers += 1;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let state = Arc::clone(&self.state);
         let gap = self.opts.emit_gap;
         let resync = self.opts.emit_resync;
@@ -937,7 +1090,7 @@ impl LoadDriver for FakeDriver {
             });
         }
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             // Unregisters this follower when the pump ends on any path.
             let _guard = FollowGuard {
                 source: Arc::clone(&source),
@@ -967,6 +1120,7 @@ impl LoadDriver for FakeDriver {
                             emitted_at: Some(row.created_at),
                             seq: (!omit_seq).then_some(row.seq),
                         }))
+                        .await
                         .is_err()
                 {
                     return;
@@ -977,9 +1131,11 @@ impl LoadDriver for FakeDriver {
                     return;
                 }
                 if state.kill_generation.load(Ordering::SeqCst) > opened_generation {
-                    let _ = tx.send(Err(DriverError::Transport(
-                        "fake replica killed mid-stream".to_owned(),
-                    )));
+                    let _ = tx
+                        .send(Err(DriverError::Transport(
+                            "fake replica killed mid-stream".to_owned(),
+                        )))
+                        .await;
                     return;
                 }
                 let batch: Vec<FakeRow> = {
@@ -1001,6 +1157,7 @@ impl LoadDriver for FakeDriver {
                                 emitted_at: None,
                                 seq: None,
                             }))
+                            .await
                             .is_err()
                         {
                             return;
@@ -1018,7 +1175,7 @@ impl LoadDriver for FakeDriver {
                         // real log routes.
                         seq: (!omit_seq).then_some(row.seq),
                     };
-                    if tx.send(Ok(event)).is_err() {
+                    if tx.send(Ok(event)).await.is_err() {
                         return;
                     }
                 }
@@ -1027,7 +1184,7 @@ impl LoadDriver for FakeDriver {
                 }
             }
         });
-        Ok(StreamHandle { rx })
+        Ok(StreamHandle { rx, task })
     }
 
     async fn metric(&self, name: &str) -> DriverResult<PromMetric> {
@@ -1041,7 +1198,7 @@ impl LoadDriver for FakeDriver {
             values: Vec::new(),
         };
         if name.ends_with("publish_total") {
-            let calls = self.state.publish_calls.fetch_add(1, Ordering::SeqCst);
+            let calls = self.state.publish_calls.load(Ordering::SeqCst);
             Ok(PromMetric {
                 total: f64::from(u32::try_from(calls).unwrap_or(u32::MAX)) * self.opts.publish_step,
                 values: vec![self.opts.publish_step],
@@ -1095,6 +1252,16 @@ impl LoadDriver for FakeDriver {
         Ok(())
     }
 
+    async fn release_agent_sessions(&self) -> DriverResult<()> {
+        self.state.release_calls.fetch_add(1, Ordering::SeqCst);
+        self.state
+            .connection_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+
     fn as_agent_control(&self) -> Option<&dyn AgentControl> {
         self.opts.agent_control.then_some(self as &dyn AgentControl)
     }
@@ -1109,17 +1276,26 @@ impl AgentControl for FakeDriver {
 
     async fn kill_connection(&self, conn: &ConnectionHandle) -> DriverResult<()> {
         self.fake_agent_gate()?;
-        // Mirrors the live driver's stale-generation refusal: a handle
-        // older than the newest registered session must never tear down
-        // the newer connection.
-        let newest = self.state.agent_connections.load(Ordering::SeqCst);
-        if conn.generation == 0 || conn.generation > newest {
-            return Err(DriverError::Api(format!(
-                "stale connection handle {}#{} (newest is {newest})",
-                conn.agent_id, conn.generation
-            )));
+        // Mirrors the live driver's per-agent stale-generation refusal.
+        if conn.generation == 0 {
+            return Err(DriverError::Api("invalid zero connection generation".to_owned()));
         }
-        Ok(())
+        let mut sessions = self
+            .state
+            .connection_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get(&conn.agent_id).copied() {
+            Some(current) if current == conn.generation => {
+                sessions.remove(&conn.agent_id);
+                Ok(())
+            }
+            Some(current) => Err(DriverError::Api(format!(
+                "stale connection handle {}#{} (current generation is {current})",
+                conn.agent_id, conn.generation
+            ))),
+            None => Ok(()),
+        }
     }
 
     async fn wait_disconnect_detected(
@@ -1147,22 +1323,46 @@ impl AgentControl for FakeDriver {
 
     async fn write_agent_metadata(
         &self,
-        _agent: &AgentHandle,
-        _key: &str,
-        _value: &str,
+        agent: &AgentHandle,
+        key: &str,
+        value: &str,
     ) -> DriverResult<()> {
-        self.fake_agent_gate()
+        self.fake_agent_gate()?;
+        self.state.metadata_state(&agent.id).write(key, value);
+        self.state.publish_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn watch_metadata_visible(
         &self,
-        _agent: &AgentHandle,
-        _key: &str,
-        _value: &str,
-        _timeout: Duration,
+        agent: &AgentHandle,
+        key: &str,
+        value: &str,
+        timeout: Duration,
     ) -> DriverResult<f64> {
         self.fake_agent_gate()?;
-        Ok(self.opts.metadata_visible_s)
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let mut stream = self.open_fake_metadata_watch(&agent.id)?;
+        for _ in 0..MAX_METADATA_WATCH_EVENTS {
+            let event = tokio::time::timeout_at(deadline, stream.rx.recv())
+                .await
+                .map_err(|_| {
+                    DriverError::Api(format!(
+                        "metadata {key}={value} for agent {} never became visible within {timeout:?}",
+                        agent.id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    DriverError::Transport("fake metadata watch ended".to_owned())
+                })??;
+            if metadata_event_value(&event, key)?.as_deref() == Some(value) {
+                return Ok(started.elapsed().as_secs_f64());
+            }
+        }
+        Err(DriverError::Api(format!(
+            "fake metadata watch exceeded {MAX_METADATA_WATCH_EVENTS} frames before {key}={value} became visible"
+        )))
     }
 
     async fn drive_transitions(
@@ -1177,17 +1377,87 @@ impl AgentControl for FakeDriver {
 
     async fn publish_synthetic(
         &self,
-        _agent: &AgentHandle,
+        agent: &AgentHandle,
         count: u32,
-        _payload: &[u8],
+        payload: &[u8],
     ) -> DriverResult<u64> {
         self.fake_agent_gate()?;
-        self.state.publish_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(u64::from(count.min(MAX_SYNTHETIC_MESSAGES)))
+        let count = count.min(MAX_SYNTHETIC_MESSAGES);
+        let metadata = self.state.metadata_state(&agent.id);
+        for seq in 0..u64::from(count) {
+            metadata.write(
+                SYNTHETIC_METADATA_KEY,
+                &synthetic_metadata_value(payload, seq),
+            );
+        }
+        self.state
+            .publish_calls
+            .fetch_add(u64::from(count), Ordering::SeqCst);
+        Ok(u64::from(count))
     }
 }
 
 impl FakeDriver {
+    #[cfg(test)]
+    pub(crate) fn release_calls(&self) -> u64 {
+        self.state.release_calls.load(Ordering::SeqCst)
+    }
+
+    /// In-memory latest-state metadata watch. Reports reset the same watch
+    /// generation that this follower waits on; no timer manufactures events.
+    fn open_fake_metadata_watch(&self, agent_id: &str) -> DriverResult<StreamHandle> {
+        let state = self.state.metadata_state(agent_id);
+        let mut version = state.version.subscribe();
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let task = tokio::spawn(async move {
+            loop {
+                let entries = state.snapshot();
+                let cursor = *version.borrow();
+                let payload = entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "key": entry.key.as_str(),
+                            "display_name": entry.key.as_str(),
+                            "value": entry.value.as_str(),
+                            "error": "",
+                            "age_seconds": 0,
+                            "collected_at": chrono::Utc::now(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let payload = match serde_json::to_vec(&payload) {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(DriverError::Api(format!(
+                                "encode fake metadata watch: {err}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                if tx
+                    .send(Ok(StreamEvent {
+                        id: Some(cursor.to_string()),
+                        event: Some("agent-metadata".to_owned()),
+                        payload,
+                        emitted_at: None,
+                        seq: None,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if version.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(StreamHandle { rx, task })
+    }
+
     /// Honest-dependency knob: with `agent_unavailable` every control
     /// call answers `Unsupported` (what a deployment without a drivable
     /// agent credential path looks like), so scenarios must block.
@@ -1205,9 +1475,15 @@ impl FakeDriver {
     /// Register a fake session under a fresh generation, mirroring the
     /// live driver's monotonic epoch handling.
     fn fake_register_session(&self, agent_id: &str) -> ConnectionHandle {
+        let generation = self.state.agent_connections.fetch_add(1, Ordering::SeqCst) + 1;
+        self.state
+            .connection_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent_id.to_owned(), generation);
         ConnectionHandle {
             agent_id: agent_id.to_owned(),
-            generation: self.state.agent_connections.fetch_add(1, Ordering::SeqCst) + 1,
+            generation,
         }
     }
 }
@@ -1269,14 +1545,16 @@ fn hello_body(agent: &AgentHandle) -> serde_json::Value {
     })
 }
 
-/// Body of `POST /api/v1/agent/startup` (`StartupRequest`; subsystems are
-/// the wire-enum strings, same set the product agent reports).
+/// Body of `POST /api/v1/agent/startup` (`StartupRequest`). The harness
+/// implements no agent subsystems and owns no agent workspace directory, so
+/// it claims neither; an empty directory leaves the product's prior value
+/// unchanged under the mounted handler's contract.
 fn startup_body(epoch: u64) -> serde_json::Value {
     serde_json::json!({
         "epoch": epoch,
         "version": format!("{}-loadtest", env!("CARGO_PKG_VERSION")),
-        "expanded_directory": "/tmp/libredev-loadtest",
-        "subsystems": ["envbox", "envbuilder", "exectrace"],
+        "expanded_directory": "",
+        "subsystems": [],
     })
 }
 
@@ -1318,7 +1596,7 @@ fn metadata_body(key: &str, value: &str) -> serde_json::Value {
     })
 }
 
-/// One entry of the agent detail view's metadata list
+/// One entry of an `agent-metadata` watch frame
 /// (`libredev_types::AgentMetadataEntry`; only the fields the harness
 /// compares are decoded).
 #[derive(Debug, Deserialize)]
@@ -1328,14 +1606,34 @@ struct AgentMetadataEntryView {
     value: String,
 }
 
-/// The agent detail projection the harness polls (`GET /agents/{id}`):
-/// the server-derived connection status (`AgentConnectionStatus` wire
-/// strings) plus the metadata rows the metadata-report route persists.
+/// Read one key from a real `agent-metadata` watch frame. Non-metadata
+/// frames return `Ok(None)`; malformed or over-cap metadata frames are
+/// errors rather than silently treated as "not visible yet".
+pub fn metadata_event_value(event: &StreamEvent, key: &str) -> DriverResult<Option<String>> {
+    if event.event.as_deref() != Some("agent-metadata") {
+        return Ok(None);
+    }
+    let entries: Vec<AgentMetadataEntryView> = serde_json::from_slice(&event.payload)
+        .map_err(|err| DriverError::Api(format!("decode metadata watch frame: {err}")))?;
+    if entries.len() > MAX_METADATA_ENTRIES {
+        return Err(DriverError::Api(format!(
+            "metadata watch frame carried {} entries, over the {MAX_METADATA_ENTRIES}-entry cap",
+            entries.len()
+        )));
+    }
+    Ok(entries
+        .iter()
+        .rev()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.value.clone()))
+}
+
+/// The agent detail projection the harness polls (`GET /agents/{id}`) for
+/// the server-derived `AgentConnectionStatus` wire value. Metadata visibility
+/// is measured separately through the real watch route, not this detail read.
 #[derive(Debug, Deserialize)]
 struct AgentDetailView {
     status: String,
-    #[serde(default)]
-    metadata: Vec<AgentMetadataEntryView>,
 }
 
 impl AgentDetailView {
@@ -1349,16 +1647,6 @@ impl AgentDetailView {
     /// both mean "the deployment no longer sees this agent connected".
     fn disconnected(&self) -> bool {
         self.status == "disconnected" || self.status == "timeout"
-    }
-
-    /// Latest reported value for `key` (the route persists latest-wins
-    /// per key; scanning back-to-front is belt-and-braces).
-    fn metadata_value(&self, key: &str) -> Option<&str> {
-        self.metadata
-            .iter()
-            .rev()
-            .find(|entry| entry.key == key)
-            .map(|entry| entry.value.as_str())
     }
 }
 
@@ -1398,14 +1686,15 @@ async fn read_capped(response: reqwest::Response, cap: usize) -> DriverResult<St
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|err| DriverError::Transport(err.to_string()))?;
-        if bytes.len() + chunk.len() > cap {
+        if bytes.len().saturating_add(chunk.len()) > cap {
             return Err(DriverError::Api(format!(
                 "response exceeded {cap}-byte harness cap"
             )));
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes)
+        .map_err(|err| DriverError::Api(format!("response was not UTF-8: {err}")))
 }
 
 /// The live agent control plane as a wire client. The credential is the
@@ -1451,13 +1740,22 @@ impl AgentApi {
             // Per-request header wins over the client's default header.
             request = request.bearer_auth(token);
         }
-        let response = request
-            .send()
+        let exchange = async {
+            let response = request
+                .send()
+                .await
+                .map_err(|err| DriverError::Transport(format!("agent api {path}: {err}")))?;
+            let status = response.status();
+            let text = read_capped(response, AGENT_RESPONSE_CAP).await?;
+            Ok((status, text))
+        };
+        tokio::time::timeout(AGENT_REQUEST_TIMEOUT, exchange)
             .await
-            .map_err(|err| DriverError::Transport(format!("agent api {path}: {err}")))?;
-        let status = response.status();
-        let text = read_capped(response, AGENT_RESPONSE_CAP).await?;
-        Ok((status, text))
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "agent api {path}: exchange exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                ))
+            })?
     }
 
     fn decode_error(path: &str, status: reqwest::StatusCode, text: &str) -> DriverError {
@@ -1506,10 +1804,26 @@ impl AgentApi {
     /// plane, which is an honest `Unsupported`, never a fake connect.
     async fn credential(&self, workspace_id: &str, agent_name: &str) -> DriverResult<String> {
         let path = format!("/workspaces/{workspace_id}/external-agent/{agent_name}/credentials");
-        let value = self
-            .get_value("", &path)
-            .await
-            .map_err(|err| unsupported_credential(workspace_id, agent_name, &err.to_string()))?;
+        let value = match self.get_value("", &path).await {
+            Ok(value) => value,
+            Err(err) => {
+                let credential_refused = matches!(
+                    &err,
+                    DriverError::Api(reason)
+                        if ["HTTP 401", "HTTP 403", "HTTP 404"]
+                            .iter()
+                            .any(|status| reason.contains(status))
+                );
+                if credential_refused {
+                    return Err(unsupported_credential(
+                        workspace_id,
+                        agent_name,
+                        &err.to_string(),
+                    ));
+                }
+                return Err(error_with_context(err, "agent credential request failed"));
+            }
+        };
         value
             .get("agent_token")
             .and_then(serde_json::Value::as_str)
@@ -1551,11 +1865,15 @@ impl AgentApi {
         .await
     }
 
-    /// Best-effort graceful close: releasing a session must never fail a
-    /// scenario, and a stale epoch (agent already re-hello'd) is rejected
-    /// server-side by design.
+    async fn close_result(&self, token: &str, epoch: u64) -> DriverResult<()> {
+        self.post_unit(token, "/agent/close", &close_body(epoch)).await
+    }
+
+    /// Best-effort close for error/unwind paths where the original outcome
+    /// must be preserved. Explicit release uses `close_result` and reports
+    /// failure instead of hiding it.
     async fn close(&self, token: &str, epoch: u64) {
-        let _ = self.post_unit(token, "/agent/close", &close_body(epoch)).await;
+        let _ = self.close_result(token, epoch).await;
     }
 
     async fn report_metadata(&self, token: &str, key: &str, value: &str) -> DriverResult<()> {
@@ -1569,6 +1887,30 @@ impl AgentApi {
         serde_json::from_value(value)
             .map_err(|err| DriverError::Api(format!("decode agent detail: {err}")))
     }
+}
+
+fn agent_wait_deadline(started: tokio::time::Instant, timeout: Duration) -> tokio::time::Instant {
+    started + timeout.min(MAX_AGENT_WAIT)
+}
+
+async fn agent_detail_before(
+    api: &AgentApi,
+    agent: &AgentHandle,
+    deadline: tokio::time::Instant,
+) -> DriverResult<AgentDetailView> {
+    tokio::time::timeout_at(deadline, api.agent_detail("", &agent.id))
+        .await
+        .map_err(|_| {
+            DriverError::Api(format!(
+                "agent {} observation deadline elapsed before product state arrived",
+                agent.id
+            ))
+        })?
+}
+
+async fn agent_poll_pause(deadline: tokio::time::Instant) {
+    let next = (tokio::time::Instant::now() + AGENT_POLL_INTERVAL).min(deadline);
+    tokio::time::sleep_until(next).await;
 }
 
 fn unsupported_credential(workspace_id: &str, agent_name: &str, reason: &str) -> DriverError {
@@ -1600,6 +1942,8 @@ pub struct RestDriver {
     /// not need a live lease).
     agent_token_cache: Mutex<HashMap<String, String>>,
     agent_generation: AtomicU64,
+    /// Serializes connect/kill/release so a drain cannot race a new epoch.
+    agent_lifecycle: tokio::sync::Mutex<()>,
 }
 
 /// One harness-held agent control session: the product-side effect is a
@@ -1624,17 +1968,43 @@ impl RestDriver {
             Some(token) => libredev_client::Client::new(base_url, token),
             None => libredev_client::Client::anonymous(base_url),
         };
+        Self::with_client(client, token, target, chaos)
+    }
+
+    /// Construct a driver around an existing gate-117 typed client.
+    ///
+    /// `client` must already be bound to the intended base URL and `token`
+    /// must be that client's bearer credential (or `None` for an anonymous
+    /// client). The typed client retains its reviewed TLS policy, including
+    /// the existing WebSocket connector seam. The independent raw reqwest
+    /// transport used for SSE, agent API, and metrics receives a cloned
+    /// `rustls::ClientConfig` with the same policy contents and replacement
+    /// roots, because reqwest's preconfigured-backend API requires a config
+    /// value rather than the retained `Arc`. This is policy equivalence, not
+    /// a claim that reqwest and the typed/WebSocket transports share one
+    /// allocation.
+    #[must_use]
+    pub fn with_client(
+        client: libredev_client::Client,
+        token: Option<&str>,
+        target: TargetConfig,
+        chaos: ChaosConfig,
+    ) -> Self {
+        let base_url = client.base_url().to_owned();
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = token
             && let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
         {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
-        let http = reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .expect("reqwest client with default builder settings");
-        let agent_api = AgentApi::new(http.clone(), base_url);
+        let mut builder = reqwest::Client::builder().default_headers(headers);
+        if let Some(config) = client.tls_policy() {
+            builder = builder.tls_backend_preconfigured(config.as_ref().clone());
+        }
+        let http = builder.build().expect(
+            "reqwest client with default builder settings and the typed client's reviewed trust policy",
+        );
+        let agent_api = AgentApi::new(http.clone(), &base_url);
         Self {
             client,
             http,
@@ -1644,6 +2014,7 @@ impl RestDriver {
             agent_sessions: Mutex::new(HashMap::new()),
             agent_token_cache: Mutex::new(HashMap::new()),
             agent_generation: AtomicU64::new(0),
+            agent_lifecycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1668,17 +2039,29 @@ impl RestDriver {
         let Some((program, args)) = command.split_first() else {
             return Err(DriverError::Chaos("empty command".to_owned()));
         };
-        let status = tokio::process::Command::new(program)
-            .args(args)
-            .status()
-            .await
+        let mut command = tokio::process::Command::new(program);
+        command.args(args).kill_on_drop(true);
+        let mut child = command
+            .spawn()
             .map_err(|err| DriverError::Chaos(format!("{program}: {err}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(DriverError::Chaos(format!(
+        match tokio::time::timeout(CHAOS_COMMAND_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(DriverError::Chaos(format!(
                 "{program} exited with {status}"
-            )))
+            ))),
+            Ok(Err(err)) => Err(DriverError::Chaos(format!("{program}: {err}"))),
+            Err(_) => {
+                // kill_on_drop is the unwinding backstop; explicitly kill and
+                // reap on the ordinary timeout path before returning.
+                let _ = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, async {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                })
+                .await;
+                Err(DriverError::Chaos(format!(
+                    "{program} exceeded {CHAOS_COMMAND_TIMEOUT:?} and was killed"
+                )))
+            }
         }
     }
 }
@@ -1686,30 +2069,41 @@ impl RestDriver {
 #[async_trait]
 impl LoadDriver for RestDriver {
     async fn ensure_target(&self) -> DriverResult<()> {
-        self.client
-            .health_report()
+        tokio::time::timeout(AGENT_REQUEST_TIMEOUT, self.client.health_report())
             .await
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "target health check exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                ))
+            })?
             .map(|_| ())
             .map_err(|err| DriverError::Transport(err.to_string()))
     }
 
     async fn create_workspace(&self, name: &str) -> DriverResult<WorkspaceHandle> {
         let template_id = self.template_id()?;
-        let workspace = self
-            .client
-            .create_workspace(&libredev_client::types::CreateWorkspaceRequest {
-                name: name.to_owned(),
-                template_id,
-                template_version_id: None,
-                preset_id: None,
-                parameters: Vec::new(),
-                variable_values: None,
-                autostart_schedule: None,
-                ttl_ms: None,
-                secrets: Vec::new(),
-            })
-            .await
-            .map_err(|err| DriverError::Api(err.to_string()))?;
+        let request = libredev_client::types::CreateWorkspaceRequest {
+            name: name.to_owned(),
+            template_id,
+            template_version_id: None,
+            preset_id: None,
+            parameters: Vec::new(),
+            variable_values: None,
+            autostart_schedule: None,
+            ttl_ms: None,
+            secrets: Vec::new(),
+        };
+        let workspace = tokio::time::timeout(
+            AGENT_REQUEST_TIMEOUT,
+            self.client.create_workspace(&request),
+        )
+        .await
+        .map_err(|_| {
+            DriverError::Transport(format!(
+                "create workspace exceeded {AGENT_REQUEST_TIMEOUT:?}"
+            ))
+        })?
+        .map_err(|err| DriverError::Api(err.to_string()))?;
         Ok(WorkspaceHandle {
             id: workspace.id.to_string(),
             name: workspace.name,
@@ -1726,9 +2120,13 @@ impl LoadDriver for RestDriver {
         let Ok(id) = uuid::Uuid::parse_str(id) else {
             return Ok(()); // not a server id; nothing remote to release
         };
-        self.client
-            .delete_workspace(id)
+        tokio::time::timeout(AGENT_REQUEST_TIMEOUT, self.client.delete_workspace(id))
             .await
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "delete workspace {id} exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                ))
+            })?
             .map(|_| ())
             .map_err(|err| DriverError::Api(err.to_string()))
     }
@@ -1742,18 +2140,34 @@ impl LoadDriver for RestDriver {
         let Ok(id) = uuid::Uuid::parse_str(workspace_id) else {
             return Err(DriverError::Api(format!("bad workspace id {workspace_id}")));
         };
+        if count > MAX_SCENARIO_PARTICIPANTS {
+            return Err(DriverError::Unsupported(format!(
+                "agent participant cap is {MAX_SCENARIO_PARTICIPANTS}, got {count}"
+            )));
+        }
         let started = tokio::time::Instant::now();
+        let budget = timeout.min(MAX_AGENT_WAIT);
+        let deadline = agent_wait_deadline(started, budget);
         loop {
-            let workspace = self
-                .client
-                .workspace(id)
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DriverError::Api(format!(
+                    "workspace {workspace_id} agent observation exceeded {budget:?}"
+                )));
+            }
+            let workspace = tokio::time::timeout_at(deadline, self.client.workspace(id))
                 .await
+                .map_err(|_| {
+                    DriverError::Transport(format!(
+                        "workspace {workspace_id} read exceeded its {budget:?} deadline"
+                    ))
+                })?
                 .map_err(|err| DriverError::Api(err.to_string()))?;
             let latest = workspace.latest_build.as_ref();
             let agents: Vec<AgentHandle> = latest
                 .into_iter()
                 .flat_map(|build| build.resources.iter())
                 .flat_map(|resource| resource.agents.iter())
+                .take(MAX_SCENARIO_PARTICIPANTS as usize)
                 .map(|agent| AgentHandle {
                     id: agent.id.to_string(),
                     workspace_id: workspace_id.to_owned(),
@@ -1775,13 +2189,7 @@ impl LoadDriver for RestDriver {
                     "workspace {workspace_id} build {status:?} produced no agents"
                 )));
             }
-            if started.elapsed() >= timeout {
-                return Err(DriverError::Api(format!(
-                    "workspace {workspace_id} showed {} of {count} agents within {timeout:?}",
-                    agents.len()
-                )));
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            agent_poll_pause(deadline).await;
         }
     }
 
@@ -1808,9 +2216,13 @@ impl LoadDriver for RestDriver {
         // handle: an unmounted path, an auth rejection, or a JSON page
         // answered where SSE is required must fail `open_stream` itself,
         // never surface later as a "connected" follower with no events.
-        let response = request
-            .send()
+        let response = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, request.send())
             .await
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "stream {path}: response head exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                ))
+            })?
             .map_err(|err| DriverError::Transport(format!("stream {path}: {err}")))?;
         let status = response.status();
         if !status.is_success() {
@@ -1827,16 +2239,42 @@ impl LoadDriver for RestDriver {
                 "stream {path}: expected text/event-stream, got `{content_type}`"
             )));
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let task = tokio::spawn(async move {
             let mut stream = response.bytes_stream();
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(bytes) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        for frame in take_sse_frames(&mut buf) {
+                        if buf.len().saturating_add(bytes.len()) > STREAM_BUFFER_CAP {
+                            let _ = tx
+                                .send(Err(DriverError::Api(format!(
+                                    "stream exceeded {STREAM_BUFFER_CAP}-byte harness buffer cap"
+                                ))))
+                                .await;
+                            return;
+                        }
+                        buf.extend_from_slice(&bytes);
+                        let frames = match take_sse_byte_frames(&mut buf) {
+                            Ok(frames) => frames,
+                            Err(err) => {
+                                let _ = tx.send(Err(err)).await;
+                                return;
+                            }
+                        };
+                        for frame in frames {
+                            if frame.data.len() > AGENT_RESPONSE_CAP {
+                                let _ = tx
+                                    .send(Err(DriverError::Api(format!(
+                                        "stream event exceeded {AGENT_RESPONSE_CAP}-byte harness cap"
+                                    ))))
+                                    .await;
+                                return;
+                            }
                             let emitted_at = frame_emitted_at(&frame.data);
+                            // This reads a sequence only when the product
+                            // payload actually exposes one. AgentLog/JobLog
+                            // do not, so their payload check remains BLOCKED.
                             let seq = frame_seq(&frame.data);
                             let event = StreamEvent {
                                 id: frame.id,
@@ -1845,39 +2283,50 @@ impl LoadDriver for RestDriver {
                                 emitted_at,
                                 seq,
                             };
-                            if tx.send(Ok(event)).is_err() {
+                            if tx.send(Ok(event)).await.is_err() {
                                 return;
                             }
                         }
                     }
                     Err(err) => {
-                        let _ = tx.send(Err(DriverError::Transport(err.to_string())));
+                        let _ = tx
+                            .send(Err(DriverError::Transport(err.to_string())))
+                            .await;
                         return;
                     }
                 }
             }
-            let _ = tx.send(Err(DriverError::Transport(
-                "stream ended by server".to_owned(),
-            )));
+            let _ = tx
+                .send(Err(DriverError::Transport(
+                    "stream ended by server".to_owned(),
+                )))
+                .await;
         });
-        Ok(StreamHandle { rx })
+        Ok(StreamHandle { rx, task })
     }
 
     async fn metric(&self, name: &str) -> DriverResult<PromMetric> {
         let url = self.target.metrics_url.as_deref().ok_or_else(|| {
             DriverError::Unsupported("target.metrics_url is not configured".to_owned())
         })?;
-        let text = self
-            .http
-            .get(url)
-            .send()
+        let exchange = async {
+            let response = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|err| DriverError::Transport(err.to_string()))?
+                .error_for_status()
+                .map_err(|err| DriverError::Api(err.to_string()))?;
+            read_capped(response, AGENT_RESPONSE_CAP).await
+        };
+        let text = tokio::time::timeout(AGENT_REQUEST_TIMEOUT, exchange)
             .await
-            .map_err(|err| DriverError::Transport(err.to_string()))?
-            .error_for_status()
-            .map_err(|err| DriverError::Api(err.to_string()))?
-            .text()
-            .await
-            .map_err(|err| DriverError::Transport(err.to_string()))?;
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "metric `{name}` exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                ))
+            })??;
         parse_prom_metric(&text, name).ok_or_else(|| {
             DriverError::Unsupported(format!("metric `{name}` not exposed at {url}"))
         })
@@ -1898,13 +2347,13 @@ impl LoadDriver for RestDriver {
     }
 
     async fn release_agent_sessions(&self) -> DriverResult<()> {
+        let _lifecycle = self.lock_agent_lifecycle().await?;
         let closes = self.take_sessions();
         self.agent_token_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        close_agent_sessions(self.agent_api.clone(), closes).await;
-        Ok(())
+        close_agent_sessions(self.agent_api.clone(), closes).await
     }
 
     fn as_agent_control(&self) -> Option<&dyn AgentControl> {
@@ -1913,10 +2362,22 @@ impl LoadDriver for RestDriver {
 }
 
 impl RestDriver {
-    /// Abort every heartbeat task and hand back the (token, epoch) pairs
-    /// still worth a graceful close. The registry ends empty, so no
-    /// session can be torn down twice.
-    fn take_sessions(&self) -> Vec<(String, u64)> {
+    async fn lock_agent_lifecycle(
+        &self,
+    ) -> DriverResult<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(MAX_AGENT_WAIT, self.agent_lifecycle.lock())
+            .await
+            .map_err(|_| {
+                DriverError::Transport(format!(
+                    "agent lifecycle lock exceeded {MAX_AGENT_WAIT:?}"
+                ))
+            })
+    }
+
+    /// Abort and drain every heartbeat registration. The registry ends empty,
+    /// so no session can be torn down twice; the returned sessions retain the
+    /// token/epoch and task handle needed for bounded graceful close.
+    fn take_sessions(&self) -> Vec<AgentSession> {
         let mut sessions = self
             .agent_sessions
             .lock()
@@ -1924,8 +2385,10 @@ impl RestDriver {
         sessions
             .drain()
             .map(|(_, session)| {
+                // Abort before dropping the driver even when no runtime is
+                // available for the asynchronous graceful-close pass.
                 session.heartbeat.abort();
-                (session.token, session.epoch)
+                session
             })
             .collect()
     }
@@ -1934,6 +2397,7 @@ impl RestDriver {
     /// or a fresh fetch through the product credentials route (which
     /// answers `Unsupported` honestly when nothing is drivable).
     async fn agent_token(&self, agent: &AgentHandle) -> DriverResult<String> {
+        let _lifecycle = self.lock_agent_lifecycle().await?;
         if let Some(session) =
             self.agent_sessions
                 .lock()
@@ -1950,6 +2414,16 @@ impl RestDriver {
         {
             return Ok(token.clone());
         }
+        let cache_len = self
+            .agent_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        if cache_len >= MAX_HARNESS_AGENT_SESSIONS {
+            return Err(DriverError::Unsupported(format!(
+                "harness agent-credential cache cap is {MAX_HARNESS_AGENT_SESSIONS}"
+            )));
+        }
         let token = self
             .agent_api
             .credential(&agent.workspace_id, &agent.name)
@@ -1964,9 +2438,18 @@ impl RestDriver {
     /// Register a live session: hello + startup, then a background
     /// lease-renewal pump. A previous session for the same agent is
     /// aborted first, so churn can never leave two pumps racing.
-    async fn register_session(&self, agent: &AgentHandle, token: String) -> DriverResult<ConnectionHandle> {
+    async fn register_session(
+        &self,
+        agent: &AgentHandle,
+        token: String,
+    ) -> DriverResult<ConnectionHandle> {
         let hello = self.agent_api.hello(&token, agent).await?;
-        self.agent_api.startup(&token, hello.epoch).await?;
+        if let Err(err) = self.agent_api.startup(&token, hello.epoch).await {
+            // Hello already opened a product epoch. Do not leave it behind
+            // when the rest of connection establishment fails.
+            self.agent_api.close(&token, hello.epoch).await;
+            return Err(err);
+        }
         let interval = hello.heartbeat_interval();
         let api = self.agent_api.clone();
         let pump_token = token.clone();
@@ -1974,10 +2457,9 @@ impl RestDriver {
         let heartbeat = tokio::spawn(async move {
             let started = tokio::time::Instant::now();
             let mut seq = 0u64;
-            // A couple of transient failures must not fabricate a
-            // disconnect; three in a row means the lease is really gone
-            // (revoked token, stale epoch, dead target) and holding a
-            // zombie pump would only poison the measurement.
+            // Transient failures are not themselves a disconnect measurement.
+            // After three, stop claiming a held harness lease; the product's
+            // own derived state remains authoritative for every wait verdict.
             let mut misses = 0u8;
             loop {
                 tokio::time::sleep(interval).await;
@@ -2009,7 +2491,10 @@ impl RestDriver {
                 },
             );
         if let Some(previous) = previous {
+            // The new hello has already retired the old product epoch. Join
+            // the old pump so no harness task outlives the replacement.
             previous.heartbeat.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), previous.heartbeat).await;
         }
         Ok(ConnectionHandle {
             agent_id: agent.id.clone(),
@@ -2018,23 +2503,81 @@ impl RestDriver {
     }
 }
 
-/// Gracefully close drained sessions, bounded: one short request per
-/// session, all of them raced against a hard 10 s budget, then abandoned
-/// (server-side lease expiry is the backstop). Never fails — releasing a
-/// session must not change the scenario outcome.
-async fn close_agent_sessions(api: AgentApi, closes: Vec<(String, u64)>) {
+fn record_cleanup_error(errors: &Mutex<Vec<String>>, error: String) {
+    let mut errors = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if errors.len() < 16 {
+        errors.push(error);
+    }
+}
+
+/// Gracefully close drained sessions, bounded: every heartbeat is aborted
+/// and joined before its close request, and the whole drain has a hard
+/// deadline. All closes are attempted; any failure is returned honestly.
+/// Server-side lease expiry remains the backstop for a dead target.
+async fn close_agent_sessions(api: AgentApi, sessions: Vec<AgentSession>) -> DriverResult<()> {
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut joins = tokio::task::JoinSet::new();
-    for (token, epoch) in closes {
+    for session in sessions {
         let api = api.clone();
+        let errors = Arc::clone(&errors);
         joins.spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), api.close(&token, epoch)).await;
+            let AgentSession {
+                generation,
+                token,
+                epoch,
+                heartbeat,
+            } = session;
+            match tokio::time::timeout(Duration::from_secs(1), heartbeat).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.is_cancelled() => {}
+                Ok(Err(err)) => record_cleanup_error(
+                    &errors,
+                    format!("heartbeat {generation} join failed: {err}"),
+                ),
+                Err(_) => record_cleanup_error(
+                    &errors,
+                    format!("heartbeat {generation} did not stop within 1s"),
+                ),
+            }
+            match tokio::time::timeout(
+                AGENT_REQUEST_TIMEOUT,
+                api.close_result(&token, epoch),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => record_cleanup_error(&errors, err.to_string()),
+                Err(_) => record_cleanup_error(
+                    &errors,
+                    format!("close epoch {epoch} exceeded {AGENT_REQUEST_TIMEOUT:?}"),
+                ),
+            }
         });
     }
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+    let drained = tokio::time::timeout(AGENT_CLEANUP_TIMEOUT, async {
         while joins.join_next().await.is_some() {}
     })
     .await;
     joins.abort_all();
+    if drained.is_err() {
+        return Err(DriverError::Transport(format!(
+            "agent session close drain exceeded {AGENT_CLEANUP_TIMEOUT:?}; lease expiry is the backstop"
+        )));
+    }
+    let failures = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(DriverError::Api(format!(
+            "agent session cleanup failed (lease expiry is the backstop): {}",
+            failures.join("; ")
+        )))
+    }
 }
 
 impl Drop for RestDriver {
@@ -2051,7 +2594,12 @@ impl Drop for RestDriver {
         // pooled sockets die here, and the server sees hello-lease
         // expiry — the same path a killed agent process takes.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(close_agent_sessions(self.agent_api.clone(), closes));
+            // A runtime already shutting down must not turn unwinding into a
+            // double panic. The aborted pumps and dropped client remain the
+            // no-leak backstop when the close task cannot be spawned.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(handle.spawn(close_agent_sessions(self.agent_api.clone(), closes)));
+            }));
         }
     }
 }
@@ -2060,9 +2608,37 @@ impl Drop for RestDriver {
 /// collector key so wake traffic is attributable to the harness only.
 pub const SYNTHETIC_METADATA_KEY: &str = "loadtest-synthetic-fanout";
 
+/// Build one bounded synthetic metadata value. The message suffix is part of
+/// the byte budget; truncation always lands on a UTF-8 boundary.
+#[must_use]
+pub fn synthetic_metadata_value(payload: &[u8], seq: u64) -> String {
+    let suffix = format!("#{seq}");
+    let text_cap = MAX_SYNTHETIC_PAYLOAD_BYTES.saturating_sub(suffix.len());
+    // Cap before lossy decoding as invalid UTF-8 can expand during decode.
+    let text = String::from_utf8_lossy(&payload[..payload.len().min(text_cap)]);
+    let mut end = text.len().min(text_cap);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &text[..end])
+}
+
 #[async_trait]
 impl AgentControl for RestDriver {
     async fn connect_agent(&self, agent: &AgentHandle) -> DriverResult<ConnectionHandle> {
+        let _lifecycle = self.lock_agent_lifecycle().await?;
+        let session_count = {
+            let sessions = self
+                .agent_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (sessions.len(), sessions.contains_key(&agent.id))
+        };
+        if !session_count.1 && session_count.0 >= MAX_HARNESS_AGENT_SESSIONS {
+            return Err(DriverError::Unsupported(format!(
+                "harness agent-session cap is {MAX_HARNESS_AGENT_SESSIONS}"
+            )));
+        }
         // The credential comes from the product route; a non-external
         // (instance-identity) agent has no readable token and the fetch
         // answers `Unsupported` — never a fake connect.
@@ -2074,25 +2650,44 @@ impl AgentControl for RestDriver {
     }
 
     async fn kill_connection(&self, conn: &ConnectionHandle) -> DriverResult<()> {
-        let mut sessions = self
-            .agent_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match sessions.get(&conn.agent_id) {
-            Some(session) if session.generation == conn.generation => {
-                let session = sessions
-                    .remove(&conn.agent_id)
-                    .expect("just borrowed from this map");
-                // Abrupt on purpose: NO close request. The lease simply
-                // stops renewing, and the deployment must notice.
-                session.heartbeat.abort();
-                Ok(())
+        let _lifecycle = self.lock_agent_lifecycle().await?;
+        if conn.generation == 0 {
+            return Err(DriverError::Api("invalid zero connection generation".to_owned()));
+        }
+        let outcome = {
+            let mut sessions = self
+                .agent_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match sessions.get(&conn.agent_id).map(|session| session.generation) {
+                Some(generation) if generation == conn.generation => {
+                    Ok(sessions.remove(&conn.agent_id))
+                }
+                Some(generation) => Err(DriverError::Api(format!(
+                    "stale connection handle {}#{} (current generation is {generation}); refusing to kill a newer session",
+                    conn.agent_id, conn.generation
+                ))),
+                // Already gone (killed or released): the kill is idempotent.
+                None => Ok(None),
             }
-            Some(session) => Err(DriverError::Api(format!(
-                "stale connection handle {}#{} (current generation is {}); refusing to kill a newer session",
-                conn.agent_id, conn.generation, session.generation
-            ))),
-            // Already gone (killed or released): the kill is idempotent.
+        };
+        match outcome? {
+            Some(session) => {
+                // Abrupt on purpose: NO close request. The lease simply stops
+                // renewing, and the deployment must observe that real state.
+                session.heartbeat.abort();
+                match tokio::time::timeout(Duration::from_secs(1), session.heartbeat).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) if err.is_cancelled() => Ok(()), // expected abort
+                    Ok(Err(err)) => Err(DriverError::Transport(format!(
+                        "heartbeat task join failed: {err}"
+                    ))),
+                    Err(_) => Err(DriverError::Transport(format!(
+                        "heartbeat task for {}#{} did not stop within 1s",
+                        conn.agent_id, conn.generation
+                    ))),
+                }
+            }
             None => Ok(()),
         }
     }
@@ -2106,18 +2701,22 @@ impl AgentControl for RestDriver {
         // predicate, same source the UI and the agent-events watch use)
         // — never a sleep, never an assumed lease window.
         let started = tokio::time::Instant::now();
+        let budget = timeout.min(MAX_AGENT_WAIT);
+        let deadline = agent_wait_deadline(started, budget);
+        let mut last_status = "unknown".to_owned();
         loop {
-            let detail = self.agent_api.agent_detail("", &agent.id).await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DriverError::Api(format!(
+                    "agent {} still reported `{last_status}` after {budget:?}: disconnect was never detected",
+                    agent.id
+                )));
+            }
+            let detail = agent_detail_before(&self.agent_api, agent, deadline).await?;
+            last_status.clone_from(&detail.status);
             if detail.disconnected() {
                 return Ok(started.elapsed().as_secs_f64());
             }
-            if started.elapsed() >= timeout {
-                return Err(DriverError::Api(format!(
-                    "agent {} still reported `{}` after {timeout:?}: disconnect was never detected",
-                    agent.id, detail.status
-                )));
-            }
-            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+            agent_poll_pause(deadline).await;
         }
     }
 
@@ -2126,24 +2725,48 @@ impl AgentControl for RestDriver {
         agent: &AgentHandle,
         timeout: Duration,
     ) -> DriverResult<(f64, ConnectionHandle)> {
-        // Reconnect the way the product agent does: a fresh credential
-        // read (rotation-tolerant), a fresh hello epoch, held lease —
-        // then wait for the deployment to say `connected`, timed from
-        // the reconnect, and hand back the NEW handle for the next cycle.
+        // Reconnect through a fresh credential, hello epoch, and held lease;
+        // only the product's derived `connected` state completes the wait.
         let started = tokio::time::Instant::now();
+        let budget = timeout.min(MAX_AGENT_WAIT);
+        let deadline = agent_wait_deadline(started, budget);
         let conn = self.connect_agent(agent).await?;
+        let mut last_status = "unknown".to_owned();
         loop {
-            let detail = self.agent_api.agent_detail("", &agent.id).await?;
-            if detail.connected() {
-                return Ok((started.elapsed().as_secs_f64(), conn));
-            }
-            if started.elapsed() >= timeout {
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self.kill_connection(&conn).await;
                 return Err(DriverError::Api(format!(
-                    "agent {} did not return `connected` within {timeout:?}",
+                    "agent {} last reported `{last_status}` and did not return `connected` within {budget:?}",
                     agent.id
                 )));
             }
-            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+            let detail = match agent_detail_before(&self.agent_api, agent, deadline).await {
+                Ok(detail) => detail,
+                Err(err) => {
+                    let _ = self.kill_connection(&conn).await;
+                    return Err(err);
+                }
+            };
+            last_status.clone_from(&detail.status);
+            if detail.connected() {
+                let lease_held = self
+                    .agent_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&agent.id)
+                    .is_some_and(|session| {
+                        session.generation == conn.generation && !session.heartbeat.is_finished()
+                    });
+                if lease_held {
+                    return Ok((started.elapsed().as_secs_f64(), conn));
+                }
+                let _ = self.kill_connection(&conn).await;
+                return Err(DriverError::Transport(format!(
+                    "agent {} showed connected but its harness heartbeat lease had stopped",
+                    agent.id
+                )));
+            }
+            agent_poll_pause(deadline).await;
         }
     }
 
@@ -2151,8 +2774,15 @@ impl AgentControl for RestDriver {
         // Deployment-wide ghost rows have no per-agent control-surface
         // read; the Prometheus gauge is the honest source, and an absent
         // metrics endpoint is an honest `Unsupported`.
-        let metric = self.metric(GHOST_ROWS_METRIC).await?;
-        Ok(metric.total.max(0.0).round() as u64)
+        let metric_name = &self.target.metrics.ghost_agent_rows;
+        let metric = self.metric(metric_name).await?;
+        if !metric.total.is_finite() || metric.total < 0.0 {
+            return Err(DriverError::Api(format!(
+                "metric `{metric_name}` returned invalid ghost-row value {}",
+                metric.total
+            )));
+        }
+        Ok(metric.total.round() as u64)
     }
 
     async fn write_agent_metadata(
@@ -2161,6 +2791,16 @@ impl AgentControl for RestDriver {
         key: &str,
         value: &str,
     ) -> DriverResult<()> {
+        if key.is_empty() || key.len() > MAX_METADATA_KEY_BYTES {
+            return Err(DriverError::Api(format!(
+                "metadata key must contain 1..={MAX_METADATA_KEY_BYTES} bytes"
+            )));
+        }
+        if value.len() > MAX_METADATA_VALUE_BYTES {
+            return Err(DriverError::Api(format!(
+                "metadata value exceeded {MAX_METADATA_VALUE_BYTES}-byte harness cap"
+            )));
+        }
         let token = self.agent_token(agent).await?;
         self.agent_api.report_metadata(&token, key, value).await
     }
@@ -2172,23 +2812,54 @@ impl AgentControl for RestDriver {
         value: &str,
         timeout: Duration,
     ) -> DriverResult<f64> {
-        // The metadata projection the UI refetches on wake is exactly
-        // the agent detail view's entry list; timing until the written
-        // value shows there is the product's own visibility path.
+        // Subscribe through the same wake-driven, full-projection SSE route
+        // as the UI. A detail-row poll is not a substitute for this flow.
         let started = tokio::time::Instant::now();
-        loop {
-            let detail = self.agent_api.agent_detail("", &agent.id).await?;
-            if detail.metadata_value(key) == Some(value) {
-                return Ok(started.elapsed().as_secs_f64());
-            }
-            if started.elapsed() >= timeout {
-                return Err(DriverError::Api(format!(
-                    "metadata {key}={value} for agent {} never became visible within {timeout:?}",
-                    agent.id
-                )));
-            }
-            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+        let budget = timeout.min(MAX_AGENT_WAIT);
+        if budget.is_zero() {
+            return Err(DriverError::Api(
+                "metadata visibility wait requires a non-zero deadline".to_owned(),
+            ));
         }
+        let deadline = agent_wait_deadline(started, budget);
+        let mut stream = self
+            .open_stream(StreamKind::MetadataWatch, &agent.id, None)
+            .await?;
+        for _ in 0..MAX_METADATA_WATCH_EVENTS {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let next = tokio::time::timeout_at(deadline, stream.rx.recv())
+                .await
+                .map_err(|_| {
+                    DriverError::Api(format!(
+                        "metadata {key}={value} for agent {} never became visible within {budget:?}",
+                        agent.id
+                    ))
+                })?;
+            match next {
+                Some(Ok(event)) => {
+                    if event.event.as_deref() == Some("resync") {
+                        return Err(DriverError::Transport(
+                            "metadata watch resynced before the value became visible".to_owned(),
+                        ));
+                    }
+                    if metadata_event_value(&event, key)?.as_deref() == Some(value) {
+                        return Ok(started.elapsed().as_secs_f64());
+                    }
+                }
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(DriverError::Transport(
+                        "metadata watch ended before the value became visible".to_owned(),
+                    ));
+                }
+            }
+        }
+        Err(DriverError::Api(format!(
+            "metadata {key}={value} for agent {} was not visible within {budget:?} or {MAX_METADATA_WATCH_EVENTS} frames",
+            agent.id
+        )))
     }
 
     async fn drive_transitions(
@@ -2200,60 +2871,154 @@ impl AgentControl for RestDriver {
         if workspaces.is_empty() || rate_per_s == 0 || duration.is_zero() {
             return Ok(0);
         }
+        if workspaces.len() > MAX_TRANSITION_PARTICIPANTS {
+            return Err(DriverError::Unsupported(format!(
+                "transition participant cap is {MAX_TRANSITION_PARTICIPANTS}, got {}",
+                workspaces.len()
+            )));
+        }
+        if duration > MAX_AGENT_WAIT {
+            return Err(DriverError::Unsupported(format!(
+                "transition duration {duration:?} exceeds the {MAX_AGENT_WAIT:?} harness cap"
+            )));
+        }
+        let ids = workspaces
+            .iter()
+            .map(|workspace| {
+                uuid::Uuid::parse_str(&workspace.id).map_err(|_| {
+                    DriverError::Api(format!("bad workspace id {}", workspace.id))
+                })
+            })
+            .collect::<DriverResult<Vec<_>>>()?;
         let tick = (Duration::from_secs(1) / rate_per_s).max(MIN_TRANSITION_TICK);
         let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_TRANSITION_INFLIGHT));
         let succeeded = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let first_error = Arc::new(Mutex::new(None::<String>));
+        // One async lock per workspace serializes its stop/start cycle; the
+        // global semaphore independently bounds all outstanding requests.
+        let transition_states = (0..ids.len())
+            .map(|_| Arc::new(tokio::sync::Mutex::new(true)))
+            .collect::<Vec<_>>();
         let mut tasks = tokio::task::JoinSet::new();
         let started = tokio::time::Instant::now();
+        let deadline = started + duration;
         let mut next = started;
         let mut index = 0usize;
-        while started.elapsed() < duration {
-            let workspace = &workspaces[index % workspaces.len()];
-            // Alternate stop/start per slot so a cycle is bounded and a
-            // workspace is never left in a state the next request would
-            // reject for being already there (which is counted, not
-            // hidden: only accepted builds count as initiated).
-            let transition = if index % 2 == 0 {
-                libredev_client::types::Transition::Stop
-            } else {
-                libredev_client::types::Transition::Start
-            };
-            index += 1;
-            let Ok(id) = uuid::Uuid::parse_str(&workspace.id) else {
-                return Err(DriverError::Api(format!(
-                    "bad workspace id {}",
-                    workspace.id
+        let mut pump_error = None;
+        while tokio::time::Instant::now() < deadline {
+            if index as u64 >= MAX_TRANSITION_MESSAGES {
+                pump_error = Some(DriverError::Api(format!(
+                    "transition message cap {MAX_TRANSITION_MESSAGES} reached before {duration:?} elapsed"
                 )));
+                break;
+            }
+            let workspace_index = index % ids.len();
+            let permit = match tokio::time::timeout_at(
+                deadline,
+                Arc::clone(&inflight).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    pump_error = Some(DriverError::Api("transition pump closed".to_owned()));
+                    break;
+                }
+                Err(_) => {
+                    pump_error = Some(DriverError::Api(format!(
+                        "transition pump reached its {duration:?} deadline with requests still in flight"
+                    )));
+                    break;
+                }
             };
-            let permit = Arc::clone(&inflight)
-                .acquire_owned()
-                .await
-                .map_err(|_| DriverError::Api("transition pump closed".to_owned()))?;
             let client = self.client.clone();
             let counter = Arc::clone(&succeeded);
+            let failures = Arc::clone(&failed);
+            let error_slot = Arc::clone(&first_error);
+            let state = Arc::clone(&transition_states[workspace_index]);
+            let id = ids[workspace_index];
             tasks.spawn(async move {
                 let _permit = permit;
+                let mut stop_next = state.lock().await;
+                let transition = if *stop_next {
+                    libredev_client::types::Transition::Stop
+                } else {
+                    libredev_client::types::Transition::Start
+                };
                 let request = libredev_client::types::CreateBuildRequest {
                     transition,
                     template_version_id: None,
                     rich_parameter_values: Vec::new(),
                     variable_values: None,
+                    preset_id: None,
+                    dry_run: false,
+                    state: None,
+                    orphan: false,
+                    secrets: Vec::new(),
                 };
-                if client.create_build(id, &request).await.is_ok() {
-                    counter.fetch_add(1, Ordering::SeqCst);
+                let outcome = tokio::time::timeout(
+                    AGENT_REQUEST_TIMEOUT,
+                    client.create_build(id, &request),
+                )
+                .await;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        *stop_next = !*stop_next;
+                    }
+                    Ok(Err(err)) => {
+                        failures.fetch_add(1, Ordering::SeqCst);
+                        let mut slot = error_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(format!("workspace {id}: {err}"));
+                        }
+                    }
+                    Err(_) => {
+                        failures.fetch_add(1, Ordering::SeqCst);
+                        let mut slot = error_slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(format!(
+                                "workspace {id}: request exceeded {AGENT_REQUEST_TIMEOUT:?}"
+                            ));
+                        }
+                    }
                 }
             });
+            index += 1;
             next += tick;
-            tokio::time::sleep_until(next).await;
+            tokio::time::sleep_until(next.min(deadline)).await;
         }
-        // Bounded drain: whatever has not finished within the scenario
-        // budget is abandoned honestly (aborted tasks never counted).
-        let _ = tokio::time::timeout(
-            duration.max(Duration::from_secs(30)),
-            async { while tasks.join_next().await.is_some() {} },
-        )
+        let drained = tokio::time::timeout(TRANSITION_DRAIN_TIMEOUT, async {
+            while tasks.join_next().await.is_some() {}
+        })
         .await;
         tasks.abort_all();
+        if drained.is_err() {
+            return Err(DriverError::Api(format!(
+                "transition drain exceeded {TRANSITION_DRAIN_TIMEOUT:?}; {} requests completed",
+                succeeded.load(Ordering::SeqCst)
+            )));
+        }
+        if let Some(err) = pump_error {
+            return Err(err);
+        }
+        let failures = failed.load(Ordering::SeqCst);
+        if failures > 0 {
+            let detail = first_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or_else(|| "unknown transition error".to_owned());
+            return Err(DriverError::Api(format!(
+                "{failures} transition requests failed after {} successes: {detail}",
+                succeeded.load(Ordering::SeqCst)
+            )));
+        }
         Ok(succeeded.load(Ordering::SeqCst))
     }
 
@@ -2268,16 +3033,32 @@ impl AgentControl for RestDriver {
         // wake, exactly the collector flow. The CONTENT is synthetic
         // (never a product notification, C14 label preserved upstream).
         let count = count.min(MAX_SYNTHETIC_MESSAGES);
-        let payload = &payload[..payload.len().min(MAX_SYNTHETIC_PAYLOAD_BYTES)];
+        if count == 0 {
+            return Ok(0);
+        }
         let token = self.agent_token(agent).await?;
-        let text = String::from_utf8_lossy(payload);
+        let started = tokio::time::Instant::now();
+        let deadline = started + SYNTHETIC_PUBLISH_TIMEOUT;
         let mut published = 0u64;
         for seq in 0..u64::from(count) {
-            let value = format!("{text}#{seq}");
-            self.agent_api
-                .report_metadata(&token, SYNTHETIC_METADATA_KEY, &value)
-                .await?;
-            published += 1;
+            let value = synthetic_metadata_value(payload, seq);
+            let report = self
+                .agent_api
+                .report_metadata(&token, SYNTHETIC_METADATA_KEY, &value);
+            match tokio::time::timeout_at(deadline, report).await {
+                Ok(Ok(())) => published += 1,
+                Ok(Err(err)) => {
+                    return Err(error_with_context(
+                        err,
+                        &format!("synthetic publish failed after {published} real reports"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(DriverError::Api(format!(
+                        "synthetic publish exceeded {SYNTHETIC_PUBLISH_TIMEOUT:?} after {published} real reports"
+                    )));
+                }
+            }
         }
         Ok(published)
     }
@@ -2312,6 +3093,16 @@ mod tests {
     fn sse_multiline_data_joins_with_newline() {
         let frame = parse_sse_frame("data: one\ndata: two");
         assert_eq!(frame.data, "one\ntwo");
+    }
+
+    #[test]
+    fn byte_sse_frames_keep_split_utf8_until_the_frame_is_complete() {
+        let mut buf = b"data: {\"value\":\"\xE2\x82".to_vec();
+        assert!(take_sse_byte_frames(&mut buf).expect("partial frame").is_empty());
+        buf.extend_from_slice(b"\xAC\"}\n\n");
+        let frames = take_sse_byte_frames(&mut buf).expect("complete UTF-8 frame");
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].data.contains('€'));
     }
 
     #[test]
@@ -2572,7 +3363,7 @@ mod tests {
     #[tokio::test]
     async fn rest_driver_follows_mounted_agent_startup_logs_path() {
         let (base_url, captured) = spawn_http_once(
-            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nid: 7004\ndata: {\"id\":7004,\"seq\":2,\"output\":\"line\"}\n\n",
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nid: 7004\ndata: {\"id\":7004,\"output\":\"line\"}\n\n",
         )
         .await;
         let driver = rest_driver(&base_url);
@@ -2592,7 +3383,7 @@ mod tests {
             .expect("open")
             .expect("stream");
         assert_eq!(event.id.as_deref(), Some("7004"));
-        assert_eq!(event.seq, Some(2));
+        assert_eq!(event.seq, None, "real AgentLog payloads have no payload seq");
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 //! handlers never decrypt credentials: only [`CredentialBroker`] opens sealed
 //! rows for a future runtime adapter.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Extension, Json, Router,
@@ -16,6 +16,8 @@ use axum::{
     http::{StatusCode, request::Parts},
     routing::{get, post, put},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, KeyInit, Mac};
 use libredev_crypto::envelope::Keyring;
 use libredev_types::coder_agents::{
     AiProvider, AiProviderCredentialSummary, CoderAgentPage, CreateAiProvider, CredentialWrite,
@@ -23,6 +25,7 @@ use libredev_types::coder_agents::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -43,9 +46,23 @@ use crate::{
 };
 
 use super::{
-    CoderAgentStore, CredentialBroker, CredentialBrokerError, ProviderWrite, SqlCoderAgentStore,
-    StoreError, authorize_create, resolve_coder_agents_actor, store::validate_provider_config,
+    CoderAgentStore, CredentialBroker, CredentialBrokerError, ProviderCursor, ProviderWrite,
+    SqlCoderAgentStore, StoreError, authorize_create, resolve_coder_agents_actor,
+    store::validate_provider_config,
 };
+
+const DEFAULT_PROVIDER_PAGE_SIZE: usize = 50;
+const MAX_PROVIDER_PAGE_SIZE: usize = 100;
+const PROVIDER_SCAN_BATCH_SIZE: usize = 100;
+const PROVIDER_CURSOR_VERSION: u8 = 1;
+const PROVIDER_CURSOR_PAYLOAD_BYTES: usize = 45;
+const PROVIDER_CURSOR_SIGNATURE_BYTES: usize = 32;
+const PROVIDER_CURSOR_BYTES: usize =
+    PROVIDER_CURSOR_PAYLOAD_BYTES + PROVIDER_CURSOR_SIGNATURE_BYTES;
+const PROVIDER_CURSOR_MAC_DOMAIN: &[u8] = b"libredev/coder-agents/provider-list-cursor/v1";
+const PROVIDER_CURSOR_KEY_DOMAIN: &[u8] = b"libredev/coder-agents/provider-list-cursor-key/v1";
+
+type ProviderCursorHmac = Hmac<Sha256>;
 
 /// Request-scoped dependencies for the provider routes. Tests may inject the
 /// same store/broker with a Postgres pool for the real RBAC probe; production
@@ -55,6 +72,7 @@ pub struct ProviderRouteService {
     pool: PgPool,
     store: Arc<dyn CoderAgentStore>,
     broker: Arc<CredentialBroker>,
+    cursor_key: [u8; 32],
 }
 
 impl ProviderRouteService {
@@ -68,6 +86,7 @@ impl ProviderRouteService {
             pool,
             store,
             broker,
+            cursor_key: ephemeral_provider_cursor_key(),
         }
     }
 
@@ -92,17 +111,49 @@ impl ProviderRouteService {
             )
         });
         let broker = Arc::new(CredentialBroker::new_shared(store.clone(), keyring));
+        let cursor_key = state.config.secret_key.as_ref().map_or_else(
+            ephemeral_provider_cursor_key,
+            |key| derive_provider_cursor_key(key.reveal()),
+        );
         Ok(Self {
             pool,
             store,
             broker,
+            cursor_key,
         })
     }
 }
 
-/// Mount the provider and self-service personal-key surface. The exact DTO
-/// and query handoff is intentionally left to the surface owner; these are
-/// the implemented server routes, not placeholder operations.
+fn ephemeral_provider_cursor_key() -> [u8; 32] {
+    // Keyless development state has no durable root from which to derive a
+    // cursor key. A process-stable random key still authenticates cursors;
+    // restarting that ephemeral deployment honestly invalidates old cursors.
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).expect("operating-system entropy");
+        key
+    })
+}
+
+fn derive_provider_cursor_key(root_key: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(PROVIDER_CURSOR_KEY_DOMAIN);
+    hash.update(root_key);
+    hash.finalize().into()
+}
+
+fn provider_cursor_mac(key: &[u8; 32], payload: &[u8]) -> ProviderCursorHmac {
+    let mut mac = <ProviderCursorHmac as KeyInit>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(PROVIDER_CURSOR_MAC_DOMAIN);
+    mac.update(payload);
+    mac
+}
+
+/// Mount the provider and self-service personal-key surface. The HTTP query
+/// and response contract is implemented here; generated OpenAPI/SDK updates
+/// remain with the surface owner. These are real routes, not placeholders.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -136,9 +187,13 @@ pub fn routes() -> Router<AppState> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProviderListQuery {
-    organization_id: Uuid,
+    /// Existing UUID organization IDs remain valid; canonical organization
+    /// slugs are resolved case-insensitively before any provider query.
+    organization_id: String,
     #[serde(default)]
     cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,6 +467,136 @@ async fn record_audit(
     }
 }
 
+fn invalid_provider_cursor() -> ApiError {
+    validation("Invalid provider pagination cursor.")
+}
+
+fn encode_provider_cursor(
+    key: &[u8; 32],
+    organization_id: Uuid,
+    cursor: ProviderCursor,
+) -> String {
+    // version || organization UUID || seconds || nanoseconds || provider UUID
+    // The seconds/nanoseconds representation is exact for both Postgres
+    // timestamptz values and the in-memory store's UTC timestamps.
+    let mut payload = Vec::with_capacity(PROVIDER_CURSOR_PAYLOAD_BYTES);
+    payload.push(PROVIDER_CURSOR_VERSION);
+    payload.extend_from_slice(organization_id.as_bytes());
+    payload.extend_from_slice(&cursor.created_at.timestamp().to_be_bytes());
+    payload.extend_from_slice(&cursor.created_at.timestamp_subsec_nanos().to_be_bytes());
+    payload.extend_from_slice(cursor.id.as_bytes());
+    let signature = provider_cursor_mac(key, &payload).finalize().into_bytes();
+    let mut bytes = Vec::with_capacity(PROVIDER_CURSOR_BYTES);
+    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(&signature);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn decode_provider_cursor(
+    key: &[u8; 32],
+    organization_id: Uuid,
+    raw: &str,
+) -> ApiResult<ProviderCursor> {
+    // Bound decoder work before checking the exact authenticated binary shape.
+    if raw.is_empty() || raw.len() > 128 {
+        return Err(invalid_provider_cursor());
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw)
+        .map_err(|_| invalid_provider_cursor())?;
+    if bytes.len() != PROVIDER_CURSOR_BYTES || URL_SAFE_NO_PAD.encode(&bytes) != raw {
+        return Err(invalid_provider_cursor());
+    }
+    let (payload, signature) = bytes.split_at(PROVIDER_CURSOR_PAYLOAD_BYTES);
+    provider_cursor_mac(key, payload)
+        .verify_slice(signature)
+        .map_err(|_| invalid_provider_cursor())?;
+    if payload[0] != PROVIDER_CURSOR_VERSION {
+        return Err(invalid_provider_cursor());
+    }
+    let cursor_organization = Uuid::from_bytes(
+        payload[1..17]
+            .try_into()
+            .expect("cursor payload has a complete organization UUID"),
+    );
+    if cursor_organization != organization_id {
+        return Err(invalid_provider_cursor());
+    }
+    let seconds = i64::from_be_bytes(
+        payload[17..25]
+            .try_into()
+            .expect("cursor payload has complete timestamp seconds"),
+    );
+    let nanoseconds = u32::from_be_bytes(
+        payload[25..29]
+            .try_into()
+            .expect("cursor payload has complete timestamp nanoseconds"),
+    );
+    let created_at = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanoseconds)
+        .ok_or_else(invalid_provider_cursor)?;
+    let id = Uuid::from_bytes(
+        payload[29..45]
+            .try_into()
+            .expect("cursor payload has a complete provider UUID"),
+    );
+    Ok(ProviderCursor { created_at, id })
+}
+
+async fn resolve_provider_organization(
+    service: &ProviderRouteService,
+    raw: &str,
+) -> ApiResult<Uuid> {
+    // Match the canonical organization resolver's ID-first behavior. A UUID
+    // never falls back to a slug lookup, and only live organizations resolve.
+    if let Ok(organization_id) = Uuid::parse_str(raw) {
+        return sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM organizations WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(organization_id)
+        .fetch_optional(&service.pool)
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(not_found);
+    }
+
+    // Slugs are canonical `organizations.name` values, never display-name
+    // aliases. Input case is irrelevant, while grammar and length stay bounded.
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(validation(
+            "organization_id must be a UUID or 1-64 ASCII letters, digits, '-' or '_'.",
+        ));
+    }
+    let matches = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM organizations \
+         WHERE lower(name) = lower($1) AND deleted_at IS NULL LIMIT 2",
+    )
+    .bind(raw)
+    .fetch_all(&service.pool)
+    .await
+    .map_err(|_| internal())?;
+    match matches.as_slice() {
+        [] => Err(not_found()),
+        [organization_id] => Ok(*organization_id),
+        _ => Err(conflict("Organization slug is ambiguous.")),
+    }
+}
+
+fn provider_page_limit(raw: Option<u32>) -> ApiResult<usize> {
+    let limit = raw.map_or(DEFAULT_PROVIDER_PAGE_SIZE, |value| {
+        usize::try_from(value).unwrap_or(usize::MAX)
+    });
+    if limit == 0 || limit > MAX_PROVIDER_PAGE_SIZE {
+        Err(validation("Provider list limit must be between 1 and 100."))
+    } else {
+        Ok(limit)
+    }
+}
+
 async fn list_providers(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -420,36 +605,68 @@ async fn list_providers(
 ) -> ApiResult<Json<CoderAgentPage<AiProvider>>> {
     let service = service(&state, extension)?;
     let Query(query) = query.map_err(|_| validation("Invalid organization collection query."))?;
-    if query.cursor.is_some() {
-        return Err(validation(
-            "Cursor pagination is not supported for this collection.",
-        ));
-    }
+    let limit = provider_page_limit(query.limit)?;
+    let organization_id = resolve_provider_organization(&service, &query.organization_id).await?;
     let resolved = resolved(&service, &auth).await?;
-    if !resolved.actor.is_member_of(query.organization_id) && !resolved.actor.deployment_owner {
+    if !resolved.actor.is_member_of(organization_id) && !resolved.actor.deployment_owner {
         return Err(not_found());
     }
-    let providers = service
-        .store
-        .list_providers(query.organization_id)
-        .await
-        .map_err(map_store_error)?;
-    let mut visible = Vec::new();
-    for provider in providers {
-        let facts = match provider_facts(&service, provider.id).await {
-            Ok(facts) => facts,
-            Err(error) if error.status() == StatusCode::NOT_FOUND => continue,
-            Err(error) => return Err(error),
+    // Authentication and organization membership are checked before cursor
+    // details are examined. Every subsequent page repeats both checks and
+    // re-evaluates every row against the current actor and credential scope.
+    let mut after = query
+        .cursor
+        .as_deref()
+        .map(|raw| decode_provider_cursor(&service.cursor_key, organization_id, raw))
+        .transpose()?;
+    let mut visible: Vec<AiProvider> = Vec::with_capacity(limit);
+    let mut next_cursor = None;
+
+    // Filter before paginating. Bounded keyset batches skip denied rows without
+    // consuming page slots; one extra readable row proves that a next page exists.
+    'scan: loop {
+        let rows = service
+            .store
+            .list_providers_batch(organization_id, after, PROVIDER_SCAN_BATCH_SIZE)
+            .await
+            .map_err(map_store_error)?;
+        let Some(last) = rows.last() else {
+            break;
         };
-        let resource = provider_resource(provider.id, &facts);
-        if allowed(&resolved, &resource, Action::Read) {
+        let scanned = ProviderCursor::from(last);
+        let batch_len = rows.len();
+        for provider in rows {
+            let facts = match provider_facts(&service, provider.id).await {
+                Ok(facts) => facts,
+                Err(error) if error.status() == StatusCode::NOT_FOUND => continue,
+                Err(error) => return Err(error),
+            };
+            let resource = provider_resource(provider.id, &facts);
+            if !allowed(&resolved, &resource, Action::Read) {
+                continue;
+            }
+            if visible.len() == limit {
+                next_cursor = visible.last().map(|provider| {
+                    encode_provider_cursor(
+                        &service.cursor_key,
+                        organization_id,
+                        ProviderCursor::from(provider),
+                    )
+                });
+                break 'scan;
+            }
             visible.push(project_provider(provider, &resolved, &resource));
         }
+        if batch_len < PROVIDER_SCAN_BATCH_SIZE {
+            break;
+        }
+        after = Some(scanned);
     }
+
     Ok(Json(CoderAgentPage {
         schema_version: 1,
         items: visible,
-        next_cursor: None,
+        next_cursor,
     }))
 }
 

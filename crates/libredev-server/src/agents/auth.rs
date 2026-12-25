@@ -171,7 +171,14 @@ impl FromRequestParts<AppState> for AuthenticatedAgent {
         if matched_seq.is_some_and(|seq| seq != service.keyring.active_seq())
             && let Ok(current) = service.keyring.hash(&token)
         {
-            rehash_token_best_effort(pool, agent_id, &current).await;
+            rehash_token_best_effort(
+                pool,
+                agent_id,
+                &stored_hash,
+                &current,
+                service.keyring.as_ref(),
+            )
+            .await;
         }
 
         let Some(context) = load_agent_context(pool, agent_id).await? else {

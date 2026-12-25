@@ -48,6 +48,9 @@ pub mod scripts;
 pub mod shutdown;
 pub mod stats;
 
+#[cfg(test)]
+mod firewall_runtime_tests;
+
 pub use api::{AgentApi, ApiError, ExternalAuthResponse, GitSshKeyResponse, HttpAgentApi};
 pub use config::AgentConfig;
 pub use credentials::{
@@ -167,6 +170,14 @@ async fn run_with_api_and_identity(
         cfg.spool_bytes,
     ));
     let conn = Arc::new(connreport::ConnReporter::new());
+    // One agent-runtime network session survives connection epochs. Its
+    // sequence queue therefore replays after redial without reuse or gaps,
+    // while each epoch owns and tears down only the worker that drains it.
+    let firewall_reporter = Arc::new(firewall::FirewallReporter::new(
+        api.clone(),
+        uuid::Uuid::now_v7().to_string(),
+        "libredev-agent",
+    ));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_signal_handler(shutdown_tx);
@@ -217,6 +228,7 @@ async fn run_with_api_and_identity(
             &api,
             &log_sender,
             &conn,
+            &firewall_reporter,
             shutdown_rx.clone(),
             pty_host.clone(),
         )
@@ -295,6 +307,7 @@ async fn run_epoch(
     api: &Arc<dyn AgentApi>,
     log_sender: &Arc<LogSender>,
     conn: &Arc<connreport::ConnReporter>,
+    firewall_reporter: &Arc<firewall::FirewallReporter>,
     mut shutdown_rx: watch::Receiver<bool>,
     pty_host: Option<ptyhost::PtyHost>,
 ) -> anyhow::Result<EpochOutcome> {
@@ -406,10 +419,19 @@ async fn run_epoch(
     // credential stays out of reach of workspace apps.
     let forward_reporter = conn.clone();
     let app_status = appstatus::AppStatusReporter::new(api.clone(), &manifest);
+    // Install the last published policy before any epoch socket or dial worker
+    // starts. A first-pull failure leaves the intentional disabled/fail-open
+    // engine in place; later failures retain the last good published version.
+    if firewall_reporter.refresh_policy().await.is_err() {
+        tracing::warn!(
+            "firewall policy refresh failed; retaining the last published policy"
+        );
+    }
     let local_api = Arc::new(
         localapi::LocalApi::new(&cfg.state_dir)
             .with_connection_event_hook(Arc::new(move |event| forward_reporter.report(event)))
             .with_app_status(Arc::clone(&app_status))
+            .with_firewall(Arc::clone(firewall_reporter))
             .with_debug_logs(debuglogs::debug_log_root(&cfg.log_dir)),
     );
 
@@ -440,6 +462,7 @@ async fn run_epoch(
                 manifest.disable_direct_connections,
                 acceptor.clone(),
                 Arc::clone(&stats_counters),
+                Arc::clone(firewall_reporter),
             ) {
                 Ok(attachment) => Some(attachment),
                 Err(error) => {
@@ -539,6 +562,10 @@ async fn run_epoch(
     let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<HeartbeatControl>();
 
     let mut stop_tasks = vec![
+        // The reporter and its queue survive redial, but this worker does not:
+        // it belongs to the same stop class and cancellation path as the
+        // sockets and dial workers whose decisions it services.
+        tokio::spawn(firewall_reporter.clone().run(stop_rx.clone())),
         tokio::spawn(stats::run_with_counters(
             api.clone(),
             hello.epoch,
@@ -1088,9 +1115,10 @@ pub(crate) mod testutil {
     use super::*;
     use async_trait::async_trait;
     use libredev_agent_api::{
-        Ack, AppHealthRequest, AppStatusRequest, ConnectionEventsRequest, HeartbeatResponse,
-        HelloResponse, LifecycleResponse, LogBatchRequest, LogBatchResponse, LogSource,
-        LogSourcesResponse, MetadataRequest, ScriptTimingsRequest, StatsResponse,
+        Ack, AppHealthRequest, AppStatusRequest, ConnectionEventsRequest, FirewallLogsRequest,
+        FirewallRulesResponse, HeartbeatResponse, HelloResponse, LifecycleResponse, LogBatchRequest,
+        LogBatchResponse, LogSource, LogSourcesResponse, MetadataRequest, ScriptTimingsRequest,
+        StatsResponse,
     };
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1111,6 +1139,10 @@ pub(crate) mod testutil {
         pub manifest_response: Mutex<Option<Manifest>>,
         pub git_ssh_response: Mutex<Option<api::GitSshKeyResponse>>,
         pub git_ssh_calls: AtomicU64,
+        firewall_rules: Mutex<VecDeque<Result<FirewallRulesResponse, ApiError>>>,
+        firewall_reports: Mutex<Vec<FirewallLogsRequest>>,
+        firewall_report_results: Mutex<VecDeque<Result<Ack, ApiError>>>,
+        firewall_report_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl Default for MockApi {
@@ -1129,6 +1161,10 @@ pub(crate) mod testutil {
                 manifest_response: Mutex::new(None),
                 git_ssh_response: Mutex::new(None),
                 git_ssh_calls: AtomicU64::new(0),
+                firewall_rules: Mutex::new(VecDeque::new()),
+                firewall_reports: Mutex::new(Vec::new()),
+                firewall_report_results: Mutex::new(VecDeque::new()),
+                firewall_report_gate: Mutex::new(None),
             }
         }
     }
@@ -1178,6 +1214,38 @@ pub(crate) mod testutil {
 
         pub fn app_health_calls(&self) -> u64 {
             self.app_health_calls.load(Ordering::SeqCst)
+        }
+
+        pub fn push_firewall_rules(
+            &self,
+            result: Result<FirewallRulesResponse, ApiError>,
+        ) {
+            self.firewall_rules
+                .lock()
+                .expect("mock lock poisoned")
+                .push_back(result);
+        }
+
+        pub fn push_firewall_report_result(&self, result: Result<Ack, ApiError>) {
+            self.firewall_report_results
+                .lock()
+                .expect("mock lock poisoned")
+                .push_back(result);
+        }
+
+        pub fn firewall_reports(&self) -> Vec<FirewallLogsRequest> {
+            self.firewall_reports
+                .lock()
+                .expect("mock lock poisoned")
+                .clone()
+        }
+
+        pub fn set_firewall_report_gate(&self, gate: Option<Arc<tokio::sync::Notify>>) {
+            let mut slot = self
+                .firewall_report_gate
+                .lock()
+                .expect("mock lock poisoned");
+            *slot = gate;
         }
     }
 
@@ -1313,6 +1381,37 @@ pub(crate) mod testutil {
                 ));
             }
             Ok(Ack::ok())
+        }
+
+        async fn firewall_rules(&self) -> api::Result<FirewallRulesResponse> {
+            self.firewall_rules
+                .lock()
+                .expect("mock lock poisoned")
+                .pop_front()
+                .unwrap_or_else(|| Ok(FirewallRulesResponse::default()))
+        }
+
+        async fn report_firewall_logs(
+            &self,
+            req: FirewallLogsRequest,
+        ) -> api::Result<Ack> {
+            self.firewall_reports
+                .lock()
+                .expect("mock lock poisoned")
+                .push(req);
+            let gate = self
+                .firewall_report_gate
+                .lock()
+                .expect("mock lock poisoned")
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            self.firewall_report_results
+                .lock()
+                .expect("mock lock poisoned")
+                .pop_front()
+                .unwrap_or_else(|| Ok(Ack::ok()))
         }
 
         async fn stats(

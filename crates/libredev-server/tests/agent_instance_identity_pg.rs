@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
@@ -27,10 +28,14 @@ use libredev_agent_api::HelloRequest;
 use libredev_agent_token::AgentToken;
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_server::agents::{
-    AgentService, AwsInstanceIdentityVerifier, AzureInstanceIdentityVerifier, EphemeralKeyRing,
-    GoogleInstanceIdentityVerifier, IdentityReject, IdentityVerifiers, KeyRing,
+    AgentService, AwsInstanceIdentityVerifier, AzureInstanceIdentityVerifier, DurableAgentKeyRing,
+    EphemeralKeyRing, GoogleInstanceIdentityVerifier, IdentityReject, IdentityVerifiers, KeyRing,
     agent_routes_with_verifiers,
 };
+use libredev_server::audit::{
+    AuditAction, AuditEvent, AuditRecorder, AuditResource, AuditResourceType, SqlAuditStore,
+};
+use libredev_server::authn::rotation::{RotationError, RotationService, load_into_shared};
 use libredev_server::shutdown::NoopRegistry;
 use libredev_server::{AppState, ServerOptions};
 use serde_json::{Value, json};
@@ -159,7 +164,7 @@ impl Fakes {
         }
     }
 
-    fn mount(self, keyring: Arc<EphemeralKeyRing>, pool: PgPool) -> Router {
+    fn mount(self, keyring: Arc<dyn KeyRing>, pool: PgPool) -> Router {
         let service = Arc::new(AgentService::new(keyring));
         let verifiers = Arc::new(IdentityVerifiers::new(
             Arc::new(self.aws),
@@ -499,6 +504,24 @@ fn session_token(body: &Value) -> &str {
 /// `AgentToken::as_str` returns an owned `String`; borrow it for the wire.
 fn token_str(token: &AgentToken) -> String {
     token.as_str()
+}
+
+fn rotation_recorder(pool: &PgPool) -> AuditRecorder {
+    AuditRecorder::new(Arc::new(SqlAuditStore::new(pool.clone()))).without_exporters()
+}
+
+fn rotation_event(action: AuditAction, sequence: u32) -> AuditEvent {
+    AuditEvent::background(
+        action,
+        AuditResource::new(
+            AuditResourceType::from("encryption_key"),
+            format!("token_hash/{sequence}"),
+        ),
+    )
+}
+
+fn stored_sequence(stored: &[u8]) -> u32 {
+    u32::from_be_bytes([stored[0], stored[1], stored[2], stored[3]])
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1146,141 @@ async fn exchange_rotates_and_each_token_works_exactly_until_the_next_exchange()
         StatusCode::UNAUTHORIZED,
         "plaintext is one-time: rotation supersedes it"
     );
+}
+
+#[tokio::test]
+async fn exchange_rehashes_after_rotation_before_returning_plaintext() {
+    let pg = match TestPg::start_or_skip().await {
+        Ok(Some(pg)) => pg,
+        Ok(None) => return,
+        Err(error) => panic!("postgres dependency failed: {error}"),
+    };
+    let db = pg.fresh_db("aws-rotation-race").await.expect("fresh database");
+    let pool = db.pool().await.expect("pool");
+    let migrations = bundled_migrations().expect("bundled migrations");
+    migrate(&pool, &migrations, MigrateDirection::Up)
+        .await
+        .expect("migrate");
+    let chain = seed_chain(&pool, 90).await;
+
+    let rotation = RotationService::new(pool.clone(), None)
+        .with_audit(rotation_recorder(&pool));
+    rotation
+        .rotate(Duration::from_secs(3600), |context| {
+            rotation_event(AuditAction::Create, context.signing_sequence)
+        })
+        .await
+        .expect("seed sequence 1");
+    let shared = load_into_shared(&pool, None).await.expect("load sequence 1");
+    let keyring = Arc::new(DurableAgentKeyRing::new(Arc::clone(&shared)));
+    let rotation = rotation.with_shared_ring(shared);
+
+    // Start from the ordinary reachable population: a live agent credential
+    // minted under sequence 1. The first retirement must refuse while this
+    // row still carries that reference; only the guarded exchange can drain it.
+    let initial = AgentToken::generate().expect("mint initial agent token");
+    let initial_hash = keyring.hash(&initial).expect("hash initial agent token");
+    assert_eq!(stored_sequence(&initial_hash), 1);
+    let agent = insert_agent(&pool, chain.resource, "agent-race", &initial_hash).await;
+    register_instance(&pool, agent, "i-race").await;
+    let mut fakes = Fakes::new();
+    fakes.aws.accept(
+        aws_credential(&aws_document("i-race"), "sig-ok"),
+        "i-race",
+    );
+    let app = fakes.mount(keyring, pool.clone());
+
+    // Hold only the agent row lock. The real exchange generates its sequence-1
+    // hash and then blocks before the final write; rotation/retirement do not
+    // take agent row locks and can therefore commit in this interval.
+    let mut blocker = pool.begin().await.expect("begin blocker");
+    sqlx::query("SELECT id FROM workspace_agents WHERE id = $1 FOR UPDATE")
+        .bind(agent)
+        .execute(&mut *blocker)
+        .await
+        .expect("lock agent row");
+    let pending_app = app.clone();
+    let pending = tokio::spawn(async move {
+        exchange(
+            &pending_app,
+            "aws",
+            &aws_payload("i-race", "sig-ok", None),
+        )
+        .await
+    });
+
+    // Wait until the exchange is actually blocked on workspace_agents, which
+    // proves its pre-write hash already exists. No server test hook is added.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiting = sqlx::query_scalar::<_, i64>(
+            "SELECT count(*)::bigint FROM pg_stat_activity
+              WHERE datname = current_database() AND pid <> pg_backend_pid()
+                AND wait_event_type = 'Lock' AND query LIKE '%workspace_agents%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read lock wait");
+        if waiting > 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "exchange never blocked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    rotation
+        .rotate(Duration::from_secs(3600), |context| {
+            rotation_event(AuditAction::Create, context.signing_sequence)
+        })
+        .await
+        .expect("rotate to sequence 2 while exchange is delayed");
+    let refusal = rotation
+        .retire(1, |_| rotation_event(AuditAction::Delete, 1))
+        .await;
+    assert!(
+        matches!(
+            refusal,
+            Err(RotationError::TokensExist {
+                sequence: 1,
+                count: 1
+            })
+        ),
+        "the pre-exchange sequence-1 row still blocks retirement"
+    );
+    blocker.commit().await.expect("release agent row");
+
+    let (status, body) = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("exchange completion")
+        .expect("exchange task");
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let plaintext = session_token(&body).to_owned();
+    let stored = agent_hash(&pool, agent).await;
+    assert_eq!(
+        stored_sequence(&stored),
+        2,
+        "the delayed writer rejects its stale sequence-1 hash and retries under sequence 2"
+    );
+    assert_eq!(
+        hello(&app, &plaintext).await,
+        StatusCode::OK,
+        "plaintext is returned only after its guarded sequence-2 write commits"
+    );
+
+    // The guarded replacement drained sequence 1, so the same forced retire
+    // now succeeds and clears material without invalidating the returned token.
+    rotation
+        .retire(1, |_| rotation_event(AuditAction::Delete, 1))
+        .await
+        .expect("retire after the exchange drains sequence 1");
+    assert_eq!(hello(&app, &plaintext).await, StatusCode::OK);
+    let cleared: Option<String> = sqlx::query_scalar(
+        "SELECT secret FROM encryption_keys WHERE feature = 'token_hash' AND sequence = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read retired material");
+    assert!(cleared.is_none());
 }
 
 #[tokio::test]

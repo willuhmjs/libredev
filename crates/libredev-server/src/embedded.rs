@@ -302,6 +302,14 @@ pub mod cli_install {
     const MANIFEST_PATH: &str = "cli/manifest.json";
     const INSTALL_TEMPLATE_PATH: &str = "install.sh";
     const MAX_FORWARDED_BYTES: usize = 8 * 1024;
+    const PLATFORMS: &[&str] = &[
+        "linux-x86_64",
+        "linux-aarch64",
+        "macos-x86_64",
+        "macos-aarch64",
+        "windows-x86_64",
+        "windows-aarch64",
+    ];
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum ReleaseError {
@@ -327,6 +335,7 @@ pub mod cli_install {
     struct Manifest {
         version: String,
         commit: String,
+        #[serde(deserialize_with = "deserialize_artifacts")]
         artifacts: BTreeMap<String, Artifact>,
     }
 
@@ -334,6 +343,40 @@ pub mod cli_install {
     struct Artifact {
         path: String,
         sha256: String,
+    }
+
+    /// JSON objects with duplicate platform keys are ambiguous even when a
+    /// map deserializer would otherwise keep only the last value.
+    fn deserialize_artifacts<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, Artifact>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ArtifactsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ArtifactsVisitor {
+            type Value = BTreeMap<String, Artifact>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of unique CLI artifact platforms")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut artifacts = BTreeMap::new();
+                while let Some((platform, artifact)) = map.next_entry::<String, Artifact>()? {
+                    if artifacts.insert(platform.clone(), artifact).is_some() {
+                        return Err(serde::de::Error::custom("duplicate CLI artifact platform"));
+                    }
+                }
+                Ok(artifacts)
+            }
+        }
+
+        deserializer.deserialize_map(ArtifactsVisitor)
     }
 
     #[derive(Debug)]
@@ -591,23 +634,30 @@ pub mod cli_install {
         }
         if !safe_component(&manifest.version)
             || !safe_component(&manifest.commit)
-            || manifest.artifacts.is_empty()
+            || manifest.artifacts.len() != PLATFORMS.len()
+            || manifest
+                .artifacts
+                .keys()
+                .any(|platform| !PLATFORMS.contains(&platform.as_str()))
         {
             return Err(ReleaseError::InvalidManifest);
         }
-        let prefix = format!("cli/{}/{}/", manifest.version, manifest.commit);
-        for (platform, artifact) in &manifest.artifacts {
-            let (os, _) = platform_parts(platform).ok_or(ReleaseError::InvalidManifest)?;
-            let filename = artifact
-                .path
-                .strip_prefix(prefix.as_str())
+        for platform in PLATFORMS {
+            let artifact = manifest
+                .artifacts
+                .get(*platform)
                 .ok_or(ReleaseError::InvalidManifest)?;
-            let expected_filename = if os == "windows" {
+            let (os, _) = platform_parts(platform).ok_or(ReleaseError::InvalidManifest)?;
+            let filename = if os == "windows" {
                 "libredev.exe"
             } else {
                 "libredev"
             };
-            if filename != expected_filename
+            let expected_path = format!(
+                "cli/{}/{}/{}/{}",
+                manifest.version, manifest.commit, platform, filename
+            );
+            if artifact.path != expected_path
                 || !safe_relative_path(&artifact.path)
                 || !valid_sha256(&artifact.sha256)
             {
@@ -715,6 +765,7 @@ pub mod cli_install {
 
     fn safe_component(value: &str) -> bool {
         !value.is_empty()
+            && value != "."
             && !value.contains("..")
             && value.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
@@ -730,8 +781,17 @@ pub mod cli_install {
             })
     }
 
-    /// Replace only the three explicitly marked shell assignments. Values are
-    /// single-quote escaped; unresolved markers fail closed.
+    fn install_digest_marker(platform: &str) -> String {
+        format!(
+            "__LIBREDEV_SHA256_{}__",
+            platform.replace('-', "_").to_ascii_uppercase()
+        )
+    }
+
+    /// Replace only the explicitly marked origin, identity, and six platform
+    /// digest assignments. Values are single-quote escaped; missing or
+    /// unresolved markers fail closed so the client never falls back to a
+    /// sidecar-only trust decision.
     fn render_install_script(
         template: &str,
         origin: &str,
@@ -752,6 +812,20 @@ pub mod cli_install {
             (markers[2], shell_quote(&release.commit)),
         ] {
             rendered = rendered.replace(marker, value.as_str());
+        }
+        for platform in PLATFORMS {
+            let artifact = release
+                .artifacts
+                .get(*platform)
+                .ok_or(ReleaseError::InvalidManifest)?;
+            if !valid_sha256(&artifact.sha256) {
+                return Err(ReleaseError::InvalidManifest);
+            }
+            let marker = install_digest_marker(platform);
+            if !template.contains(&marker) {
+                return Err(ReleaseError::InvalidManifest);
+            }
+            rendered = rendered.replace(&marker, shell_quote(&artifact.sha256).as_str());
         }
         if rendered.contains("__LIBREDEV_") {
             return Err(ReleaseError::InvalidManifest);
@@ -895,15 +969,6 @@ pub mod cli_install {
         use axum::http::Method;
         use tempfile::TempDir;
 
-        const PLATFORMS: &[&str] = &[
-            "linux-x86_64",
-            "linux-aarch64",
-            "macos-x86_64",
-            "macos-aarch64",
-            "windows-x86_64",
-            "windows-aarch64",
-        ];
-
         fn request(headers: &[(&str, &str)]) -> Request {
             let mut builder = Request::builder()
                 .method(Method::GET)
@@ -912,6 +977,18 @@ pub mod cli_install {
                 builder = builder.header(*name, *value);
             }
             builder.body(Body::empty()).expect("request")
+        }
+
+        fn install_template() -> String {
+            let mut template = "ORIGIN=__LIBREDEV_ORIGIN__\nVERSION=__LIBREDEV_VERSION__\nCOMMIT=__LIBREDEV_COMMIT__\n".to_owned();
+            for platform in PLATFORMS {
+                let variable = platform.replace('-', "_").to_ascii_uppercase();
+                template.push_str(&format!(
+                    "SHA256_{variable}={}\n",
+                    install_digest_marker(platform)
+                ));
+            }
+            template
         }
 
         fn write_release(root: &Path, version: &str, commit: &str) {
@@ -951,11 +1028,23 @@ pub mod cli_install {
                 serde_json::to_vec(&manifest).expect("manifest"),
             )
             .expect("manifest file");
-            std::fs::write(
-                root.join(INSTALL_TEMPLATE_PATH),
-                "ORIGIN=__LIBREDEV_ORIGIN__\nVERSION=__LIBREDEV_VERSION__\nCOMMIT=__LIBREDEV_COMMIT__\n",
+            std::fs::write(root.join(INSTALL_TEMPLATE_PATH), install_template())
+                .expect("install template");
+        }
+
+        fn read_manifest(root: &Path) -> serde_json::Value {
+            serde_json::from_slice(
+                &std::fs::read(root.join(MANIFEST_PATH)).expect("manifest file"),
             )
-            .expect("install template");
+            .expect("manifest JSON")
+        }
+
+        fn write_manifest(root: &Path, manifest: &serde_json::Value) {
+            std::fs::write(
+                root.join(MANIFEST_PATH),
+                serde_json::to_vec(manifest).expect("manifest JSON"),
+            )
+            .expect("manifest file");
         }
 
         fn temp_release() -> (TempDir, String, String) {
@@ -1034,6 +1123,11 @@ pub mod cli_install {
             assert!(body.contains("'https://canonical.example'"));
             assert!(body.contains(format!("'{version}'").as_str()));
             assert!(body.contains(format!("'{commit}'").as_str()));
+            let release = load_release(dir.path()).expect("valid staged release");
+            assert_eq!(release.artifacts.len(), PLATFORMS.len());
+            for artifact in release.artifacts.values() {
+                assert!(body.contains(&shell_quote(&artifact.sha256)));
+            }
             assert!(!body.contains("evil.example"));
             assert!(!body.contains("__LIBREDEV_"));
         }
@@ -1109,19 +1203,156 @@ pub mod cli_install {
         }
 
         #[test]
+        fn staged_release_requires_exact_platform_aware_paths() {
+            assert!(!safe_component("."));
+            assert!(!safe_component(".."));
+            let (dir, version, commit) = temp_release();
+            let release = load_release(dir.path()).expect("correctly staged release");
+            for platform in PLATFORMS {
+                let (os, _) = platform_parts(platform).expect("test platform");
+                let filename = if os == "windows" {
+                    "libredev.exe"
+                } else {
+                    "libredev"
+                };
+                assert_eq!(
+                    release.artifacts[*platform].path,
+                    format!("cli/{version}/{commit}/{platform}/{filename}")
+                );
+            }
+            let mut config = libredev_config::Deployment::default();
+            config.access_url = Some(Url::parse("https://canonical.example").expect("URL"));
+            let metadata = metadata_for(&config, Some(dir.path()), &request(&[]));
+            assert!(metadata.available, "staged release must be available");
+            assert_eq!(metadata.reason, None);
+            assert_eq!(metadata.artifacts.len(), PLATFORMS.len());
+            for artifact in &metadata.artifacts {
+                let approved = release.artifacts.get(&artifact.platform).expect("platform");
+                assert_eq!(artifact.url, format!("/{}", approved.path));
+            }
+
+            let mutations = [
+                (
+                    "linux-x86_64",
+                    format!("cli/{version}/{commit}/libredev"),
+                ),
+                (
+                    "linux-x86_64",
+                    format!("cli/9.9.9/{commit}/linux-x86_64/libredev"),
+                ),
+                (
+                    "linux-x86_64",
+                    format!("cli/{version}/wrong-commit/linux-x86_64/libredev"),
+                ),
+                (
+                    "linux-x86_64",
+                    format!("cli/{version}/{commit}/linux-aarch64/libredev"),
+                ),
+                (
+                    "windows-x86_64",
+                    format!("cli/{version}/{commit}/windows-x86_64/libredev"),
+                ),
+                (
+                    "linux-x86_64",
+                    format!("cli/{version}/{commit}/linux-x86_64/../libredev"),
+                ),
+                (
+                    "linux-x86_64",
+                    format!("cli/{version}/{commit}/linux-x86_64/libredev/extra"),
+                ),
+            ];
+            for (platform, wrong_path) in mutations {
+                let (dir, _, _) = temp_release();
+                let mut manifest = read_manifest(dir.path());
+                manifest["artifacts"][platform]["path"] = serde_json::json!(wrong_path);
+                write_manifest(dir.path(), &manifest);
+                assert!(
+                    matches!(
+                        load_release(dir.path()),
+                        Err(ReleaseError::InvalidManifest)
+                    ),
+                    "ambiguous artifact path was accepted for {platform}"
+                );
+            }
+        }
+
+        #[test]
+        fn staged_release_rejects_missing_unknown_and_duplicate_platforms() {
+            let (dir, _, _) = temp_release();
+            let mut manifest = read_manifest(dir.path());
+            manifest["artifacts"]
+                .as_object_mut()
+                .expect("artifact map")
+                .remove("macos-aarch64");
+            write_manifest(dir.path(), &manifest);
+            assert!(matches!(
+                load_release(dir.path()),
+                Err(ReleaseError::InvalidManifest)
+            ));
+
+            let (dir, _, _) = temp_release();
+            let mut manifest = read_manifest(dir.path());
+            let artifacts = manifest["artifacts"].as_object_mut().expect("artifact map");
+            let artifact = artifacts.remove("linux-x86_64").expect("linux artifact");
+            artifacts.insert("plan9-x86_64".to_owned(), artifact);
+            write_manifest(dir.path(), &manifest);
+            assert!(matches!(
+                load_release(dir.path()),
+                Err(ReleaseError::InvalidManifest)
+            ));
+
+            let (dir, _, _) = temp_release();
+            let manifest = read_manifest(dir.path());
+            let mut raw = serde_json::to_string(&manifest).expect("manifest JSON");
+            let duplicate = serde_json::json!({
+                "path": "cli/duplicate/libredev",
+                "sha256": "0".repeat(64),
+            });
+            let entry = format!("\"linux-x86_64\":{duplicate},");
+            raw = raw.replacen(
+                "\"artifacts\":{",
+                &format!("\"artifacts\":{{{entry}"),
+                1,
+            );
+            std::fs::write(dir.path().join(MANIFEST_PATH), raw).expect("duplicate manifest");
+            assert!(matches!(
+                load_release(dir.path()),
+                Err(ReleaseError::InvalidManifest)
+            ));
+        }
+
+        #[test]
+        fn script_refuses_a_missing_platform_digest_marker() {
+            let (dir, _, _) = temp_release();
+            let template_path = dir.path().join(INSTALL_TEMPLATE_PATH);
+            let template = std::fs::read_to_string(&template_path).expect("install template");
+            let marker = install_digest_marker("linux-x86_64");
+            std::fs::write(&template_path, template.replace(&marker, "'missing'"))
+                .expect("incomplete template");
+            let mut config = libredev_config::Deployment::default();
+            config.access_url = Some(Url::parse("https://canonical.example").expect("URL"));
+            assert_eq!(
+                script_for(&config, Some(dir.path()), &request(&[])).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        #[test]
         fn shell_quoting_does_not_leave_template_markers() {
-            let release = Release {
-                version: "1.2.3".to_owned(),
-                commit: "abc123".to_owned(),
-                artifacts: BTreeMap::new(),
-            };
+            let (dir, _, _) = temp_release();
+            let release = load_release(dir.path()).expect("valid staged release");
+            let template = std::fs::read_to_string(dir.path().join(INSTALL_TEMPLATE_PATH))
+                .expect("install template");
             let rendered = render_install_script(
-                "ORIGIN=__LIBREDEV_ORIGIN__\nVERSION=__LIBREDEV_VERSION__\nCOMMIT=__LIBREDEV_COMMIT__\n",
+                &template,
                 "https://canonical.example",
                 &release,
             )
             .expect("render");
             assert!(rendered.contains("'https://canonical.example'"));
+            for artifact in release.artifacts.values() {
+                assert!(rendered.contains(&shell_quote(&artifact.sha256)));
+            }
             assert!(!rendered.contains("__LIBREDEV_"));
             assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
         }

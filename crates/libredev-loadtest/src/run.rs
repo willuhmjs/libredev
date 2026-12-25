@@ -19,8 +19,10 @@ use crate::config::{
     ScenarioParams, StreamFanoutParams,
 };
 use crate::driver::{
-    AgentHandle, ChaosCommand, ConnectionHandle, LoadDriver, StreamHandle, StreamKind,
-    WorkspaceHandle,
+    metadata_event_value, AgentHandle, ChaosCommand, ConnectionHandle, DriverError, LoadDriver,
+    StreamHandle, StreamKind, WorkspaceHandle, AGENT_CLEANUP_TIMEOUT, AGENT_REQUEST_TIMEOUT,
+    MAX_AGENT_WAIT, MAX_SCENARIO_PARTICIPANTS, MAX_SYNTHETIC_MESSAGES, MAX_SYNTHETIC_WATCHERS,
+    SYNTHETIC_METADATA_KEY,
 };
 use crate::metrics::{MetricSet, p99};
 use crate::report::{
@@ -37,6 +39,22 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+const MAX_METADATA_KEYS_PER_AGENT: u32 = 100;
+const MAX_METADATA_WRITES_PER_AGENT: u32 = 2_000;
+const MAX_METADATA_SAMPLES_PER_AGENT: usize = 64;
+const MAX_SCENARIO_ERRORS: usize = 16;
+const SYNTHETIC_WATCH_DEADLINE: Duration = Duration::from_secs(90);
+const SYNTHETIC_WATCH_JOIN_GRACE: Duration = Duration::from_secs(5);
+
+fn record_scenario_error(errors: &Mutex<Vec<String>>, error: String) {
+    let mut errors = errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if errors.len() < MAX_SCENARIO_ERRORS {
+        errors.push(error);
+    }
+}
+
 /// Everything a scenario body may touch.
 #[derive(Clone)]
 pub struct RunContext {
@@ -44,6 +62,43 @@ pub struct RunContext {
     pub identity: RunIdentity,
     pub cleanup: Arc<CleanupQueue>,
     pub metric_names: MetricNames,
+}
+
+/// Best-effort asynchronous session release during panic unwinding. Normal
+/// runs disarm this guard only after their explicit, reported release finishes.
+struct AgentSessionReleaseGuard {
+    driver: Option<Arc<dyn LoadDriver>>,
+}
+
+impl AgentSessionReleaseGuard {
+    fn new(driver: Arc<dyn LoadDriver>) -> Self {
+        Self {
+            driver: Some(driver),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.driver = None;
+    }
+}
+
+impl Drop for AgentSessionReleaseGuard {
+    fn drop(&mut self) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(handle.spawn(async move {
+                    let _ = tokio::time::timeout(
+                        AGENT_CLEANUP_TIMEOUT + AGENT_REQUEST_TIMEOUT,
+                        driver.release_agent_sessions(),
+                    )
+                    .await;
+                }));
+            }));
+        }
+    }
 }
 
 /// What a scenario body produces before cleanup and finalization.
@@ -82,6 +137,9 @@ async fn create_workspaces(
     count: u32,
     parallelism: u32,
 ) -> (Vec<WorkspaceHandle>, Vec<f64>, u32) {
+    // The original requested count remains in each scenario's threshold, so
+    // clamping can never turn an over-cap request into a green run.
+    let count = count.min(MAX_SCENARIO_PARTICIPANTS);
     let semaphore = Arc::new(Semaphore::new(parallelism.max(1) as usize));
     let mut set = JoinSet::new();
     for index in 0..count {
@@ -216,6 +274,9 @@ struct FollowerResult {
     opened: bool,
     resume_failed: bool,
     frames: Vec<LogFrame>,
+    /// Every non-resync event received, including event cursors that are not
+    /// numeric log-row ids and therefore do not belong in `frames`.
+    events_delivered: u64,
     /// Reopens whose first row did not land strictly after the resume
     /// cursor the follower sent.
     resume_violations: u64,
@@ -236,6 +297,7 @@ async fn run_follower(
         opened: false,
         resume_failed: false,
         frames: Vec::new(),
+        events_delivered: 0,
         resume_violations: 0,
         resyncs: 0,
         reconnect_secs: Vec::new(),
@@ -256,6 +318,8 @@ async fn run_follower(
             Ok(Some(Ok(event))) => {
                 if event.event.as_deref() == Some("resync") {
                     out.resyncs += 1;
+                } else {
+                    out.events_delivered += 1;
                 }
                 if let Some(row_id) = event.id.as_deref().and_then(|id| id.parse::<u64>().ok()) {
                     if let Some(cursor) = resume_cursor.take()
@@ -317,7 +381,10 @@ fn spawn_followers(
     kill_time: &Arc<Mutex<Option<tokio::time::Instant>>>,
 ) -> JoinSet<FollowerResult> {
     let mut set = JoinSet::new();
-    for (kind, target) in targets {
+    for (kind, target) in targets
+        .into_iter()
+        .take(MAX_SCENARIO_PARTICIPANTS as usize)
+    {
         let driver = Arc::clone(&ctx.driver);
         let kill_time = Arc::clone(kill_time);
         set.spawn(run_follower(driver, kind, target, deadline, kill_time));
@@ -475,6 +542,7 @@ pub(crate) async fn reconnect_churn(
 
     let mut live: Vec<(AgentHandle, Option<ConnectionHandle>)> = Vec::new();
     let mut reconnect_failures = 0u32;
+    let mut unsupported_reason: Option<String> = None;
     for agent in &agents {
         match control.connect_agent(agent).await {
             Ok(conn) => live.push((agent.clone(), Some(conn))),
@@ -494,6 +562,7 @@ pub(crate) async fn reconnect_churn(
 
     let mut detection_times = Vec::new();
     let mut ghost_rows: Option<u64> = None;
+    let mut ghost_error: Option<String> = None;
     for cycle in 0..params.cycles {
         if cycle > 0 {
             tokio::time::sleep(Duration::from_secs(params.interval_secs)).await;
@@ -503,8 +572,14 @@ pub(crate) async fn reconnect_churn(
         for &index in &victims {
             let conn = live[index].1.take();
             match conn {
-                Some(conn) if control.kill_connection(&conn).await.is_ok() => killed.push(index),
-                _ => reconnect_failures += 1,
+                Some(conn) => match control.kill_connection(&conn).await {
+                    Ok(()) => killed.push(index),
+                    Err(DriverError::Unsupported(reason)) => {
+                        unsupported_reason = Some(reason);
+                    }
+                    Err(_) => reconnect_failures += 1,
+                },
+                None => reconnect_failures += 1,
             }
         }
         for index in killed {
@@ -529,28 +604,46 @@ pub(crate) async fn reconnect_churn(
                             draft.metrics.record("rehome_s", rehome);
                             live[index].1 = Some(conn);
                         }
+                        Err(DriverError::Unsupported(reason)) => {
+                            unsupported_reason = Some(reason);
+                        }
                         Err(_) => reconnect_failures += 1,
                     }
+                }
+                Err(DriverError::Unsupported(reason)) => {
+                    unsupported_reason = Some(reason);
                 }
                 Err(_) => reconnect_failures += 1,
             }
         }
         match control.ghost_agent_rows().await {
             Ok(rows) => ghost_rows = Some(ghost_rows.unwrap_or(0).max(rows)),
-            Err(_) => reconnect_failures += 1,
+            Err(err) => ghost_error = Some(err.to_string()),
         }
     }
 
-    draft
-        .checks
-        .push(evaluate(&detection_check, p99(&detection_times)));
-    draft
-        .checks
-        .push(evaluate(&ghost_check, ghost_rows.map(|rows| rows as f64)));
-    draft.checks.push(evaluate(
-        &reconnect_check,
-        Some(f64::from(reconnect_failures)),
-    ));
+    if let Some(reason) = &unsupported_reason {
+        draft.checks.push(blocked_check(&detection_check, reason));
+    } else {
+        draft
+            .checks
+            .push(evaluate(&detection_check, p99(&detection_times)));
+    }
+    if let Some(reason) = ghost_error {
+        draft.checks.push(blocked_check(&ghost_check, &reason));
+    } else {
+        draft
+            .checks
+            .push(evaluate(&ghost_check, ghost_rows.map(|rows| rows as f64)));
+    }
+    if let Some(reason) = &unsupported_reason {
+        draft.checks.push(blocked_check(&reconnect_check, reason));
+    } else {
+        draft.checks.push(evaluate(
+            &reconnect_check,
+            Some(f64::from(reconnect_failures)),
+        ));
+    }
     draft
 }
 
@@ -891,55 +984,108 @@ pub(crate) async fn metadata_batch(
         draft.error = Some("metadata storm requires at least one agent".to_owned());
         return draft;
     }
+    if params.agents > MAX_SCENARIO_PARTICIPANTS {
+        draft.error = Some(format!(
+            "metadata participant request {} exceeded cap {MAX_SCENARIO_PARTICIPANTS}",
+            params.agents
+        ));
+    }
+    if params.keys_per_agent > MAX_METADATA_KEYS_PER_AGENT {
+        draft.error = Some(format!(
+            "metadata key request {} exceeded per-agent cap {MAX_METADATA_KEYS_PER_AGENT}",
+            params.keys_per_agent
+        ));
+    }
+    if params.duration_secs > MAX_AGENT_WAIT.as_secs() {
+        draft.error = Some(format!(
+            "metadata duration {}s exceeded cap {}s",
+            params.duration_secs,
+            MAX_AGENT_WAIT.as_secs()
+        ));
+    }
 
     let baseline = counter(ctx, &ctx.metric_names.publish_total).await.ok();
     let (sample_tx, mut sample_rx) = tokio::sync::mpsc::unbounded_channel::<f64>();
+    let write_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let visibility_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let measure_every = (agents.len() / 10).max(1);
-    let workload_deadline = tokio::time::Instant::now() + Duration::from_secs(params.duration_secs);
+    let workload_started = tokio::time::Instant::now();
+    let duration = Duration::from_secs(params.duration_secs).min(MAX_AGENT_WAIT);
+    let workload_deadline = workload_started + duration;
+    let keys = params.keys_per_agent.min(MAX_METADATA_KEYS_PER_AGENT);
     let mut writers = JoinSet::new();
     for (index, agent) in agents.into_iter().enumerate() {
         let driver = Arc::clone(&ctx.driver);
         let tx = sample_tx.clone();
-        let keys = params.keys_per_agent;
+        let write_errors = Arc::clone(&write_errors);
+        let visibility_errors = Arc::clone(&visibility_errors);
         let interval = Duration::from_secs(params.change_interval_secs);
         let measured = index % measure_every == 0;
         writers.spawn(async move {
             let Some(control) = driver.as_agent_control() else {
+                record_scenario_error(&write_errors, "agent control capability disappeared".to_owned());
                 return;
             };
             let mut iteration = 0u64;
+            let mut writes = 0u32;
+            let mut samples = 0usize;
             while tokio::time::Instant::now() < workload_deadline {
                 iteration += 1;
                 let mut last_write: Option<(String, String)> = None;
                 for key in 0..keys {
+                    if writes >= MAX_METADATA_WRITES_PER_AGENT {
+                        record_scenario_error(
+                            &write_errors,
+                            format!("agent {} exceeded {MAX_METADATA_WRITES_PER_AGENT} writes", agent.id),
+                        );
+                        return;
+                    }
                     let name = format!("k{key}");
                     let value = format!("v{iteration}");
-                    if control
-                        .write_agent_metadata(&agent, &name, &value)
-                        .await
-                        .is_ok()
-                    {
-                        last_write = Some((name, value));
+                    if let Err(err) = control.write_agent_metadata(&agent, &name, &value).await {
+                        record_scenario_error(
+                            &write_errors,
+                            format!("agent {} metadata {name}: {err}", agent.id),
+                        );
+                        return;
                     }
+                    writes += 1;
+                    last_write = Some((name, value));
                 }
-                if measured
+                if measured && samples < MAX_METADATA_SAMPLES_PER_AGENT
                     && let Some((name, value)) = &last_write
-                    && let Ok(secs) = control
+                {
+                    match control
                         .watch_metadata_visible(&agent, name, value, Duration::from_secs(30))
                         .await
-                {
-                    let _ = tx.send(secs);
+                    {
+                        Ok(secs) => {
+                            samples += 1;
+                            if tx.send(secs).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            record_scenario_error(
+                                &visibility_errors,
+                                format!("agent {} metadata {name}: {err}", agent.id),
+                            );
+                            return;
+                        }
+                    }
                 }
-                tokio::time::sleep(interval).await;
+                let next = (tokio::time::Instant::now() + interval).min(workload_deadline);
+                tokio::time::sleep_until(next).await;
             }
         });
     }
     drop(sample_tx);
-    let workload_started = tokio::time::Instant::now();
     while let Some(joined) = writers.join_next().await {
-        let _ = joined;
+        if let Err(err) = joined {
+            record_scenario_error(&write_errors, format!("metadata writer join failed: {err}"));
+        }
     }
-    let elapsed = workload_started.elapsed().as_secs_f64().max(1.0);
+    let elapsed = workload_started.elapsed().as_secs_f64();
 
     let mut visibility = Vec::new();
     while let Ok(secs) = sample_rx.try_recv() {
@@ -949,11 +1095,38 @@ pub(crate) async fn metadata_batch(
         .metrics
         .record_all("metadata_visibility_s", &visibility);
 
+    let mut execution_errors = write_errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    execution_errors.extend(
+        visibility_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned(),
+    );
+    if !execution_errors.is_empty() {
+        let reason = execution_errors.join("; ");
+        draft.checks.push(blocked_check(&notify_check, &reason));
+        draft.checks.push(blocked_check(&visibility_check, &reason));
+        return draft;
+    }
+
     let notify_rate = match (
         baseline,
         counter(ctx, &ctx.metric_names.publish_total).await.ok(),
     ) {
-        (Some(before), Some(after)) => Some((after - before) / elapsed),
+        (Some(before), Some(after)) if after >= before && elapsed > 0.0 => {
+            Some((after - before) / elapsed)
+        }
+        (Some(_), Some(_)) => {
+            draft.checks.push(blocked_check(
+                &notify_check,
+                "pubsub publish counter moved backwards or elapsed time was zero",
+            ));
+            None
+        }
         _ => None,
     };
     match notify_rate {
@@ -961,6 +1134,7 @@ pub(crate) async fn metadata_batch(
             draft.metrics.record("notify_rate_per_s", rate);
             draft.checks.push(evaluate(&notify_check, Some(rate)));
         }
+        None if draft.checks.iter().any(|check| check.name == "notify_rate") => {}
         None => draft.checks.push(blocked_check(
             &notify_check,
             "pubsub publish counter unavailable; the NOTIFY ceiling cannot be proven",
@@ -1004,6 +1178,7 @@ pub(crate) async fn stream_fanout(params: &StreamFanoutParams, ctx: &RunContext)
         f64::from(params.transitions_per_s),
         "transitions/s",
     );
+    let drive_started = tokio::time::Instant::now();
     let drive_result = match ctx.driver.as_agent_control() {
         Some(control) => Some(
             control
@@ -1012,6 +1187,7 @@ pub(crate) async fn stream_fanout(params: &StreamFanoutParams, ctx: &RunContext)
         ),
         None => None,
     };
+    let drive_elapsed = drive_started.elapsed().as_secs_f64();
 
     let results = collect_followers(followers, Duration::from_secs(30)).await;
     let opened = results.iter().filter(|result| result.opened).count();
@@ -1022,7 +1198,7 @@ pub(crate) async fn stream_fanout(params: &StreamFanoutParams, ctx: &RunContext)
         .collect();
     let delivered: u64 = results
         .iter()
-        .map(|result| result.frames.len() as u64)
+        .map(|result| result.events_delivered)
         .sum();
     draft.metrics.record("watchers_connected", opened as f64);
     draft.metrics.record("events_delivered", delivered as f64);
@@ -1042,11 +1218,15 @@ pub(crate) async fn stream_fanout(params: &StreamFanoutParams, ctx: &RunContext)
         Some(opened as f64),
     ));
     match drive_result {
-        Some(Ok(driven)) => {
-            let rate = driven as f64 / duration.as_secs_f64().max(1.0);
+        Some(Ok(driven)) if drive_elapsed > 0.0 => {
+            let rate = driven as f64 / drive_elapsed;
             draft.metrics.record("transitions_per_s", rate);
             draft.checks.push(evaluate(&transitions_check, Some(rate)));
         }
+        Some(Ok(_)) => draft.checks.push(blocked_check(
+            &transitions_check,
+            "transition call returned without a measurable elapsed interval",
+        )),
         Some(Err(err)) => draft
             .checks
             .push(blocked_check(&transitions_check, &err.to_string())),
@@ -1127,10 +1307,93 @@ pub(crate) async fn rollup_under_load(
     draft
 }
 
+struct SyntheticWatcherResult {
+    delivered: u64,
+    overflow: u64,
+    latencies: Vec<f64>,
+    errors: Vec<String>,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn collect_synthetic_watcher(
+    mut stream: StreamHandle,
+    prefix: String,
+    started: Arc<Mutex<Option<tokio::time::Instant>>>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> SyntheticWatcherResult {
+    let mut result = SyntheticWatcherResult {
+        delivered: 0,
+        overflow: 0,
+        latencies: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut frames = 0usize;
+    loop {
+        if frames >= MAX_SYNTHETIC_MESSAGES as usize {
+            result.errors.push(format!(
+                "synthetic watcher exceeded {MAX_SYNTHETIC_MESSAGES}-frame cap"
+            ));
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {
+                result.errors.push("synthetic watcher reached its hard deadline".to_owned());
+                break;
+            }
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            next = stream.rx.recv() => {
+                frames += 1;
+                match next {
+                    Some(Ok(event)) => {
+                        if event.event.as_deref() == Some("resync") {
+                            result.overflow += 1;
+                            continue;
+                        }
+                        match metadata_event_value(&event, SYNTHETIC_METADATA_KEY) {
+                            Ok(Some(value)) if value.starts_with(&prefix) => {
+                                result.delivered += 1;
+                                let started = started
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone();
+                                if let Some(started) = started {
+                                    result.latencies.push(started.elapsed().as_secs_f64());
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                result.errors.push(err.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        result.errors.push(err.to_string());
+                        break;
+                    }
+                    None => {
+                        if !*stop.borrow() {
+                            result.errors.push("synthetic watch ended before stop".to_owned());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Spec 21 s.3 #5: blocked end-to-end under C14 (no notification
-// product). The synthetic variant measures pubsub fanout only; every
-/// synthetic check carries the synthetic label so it can never be read as
-/// product notification evidence.
+// product). The synthetic variant measures real metadata publish/watch flow
+/// only; every synthetic check carries the synthetic label so it can never be
+/// read as product notification evidence.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn notify_burst(params: &NotifyBurstParams, ctx: &RunContext) -> ScenarioDraft {
     let mut draft = ScenarioDraft::new(Vec::new());
     draft.checks.push(evaluate(
@@ -1146,32 +1409,188 @@ pub(crate) async fn notify_burst(params: &NotifyBurstParams, ctx: &RunContext) -
         1.0,
         "completions",
     );
+    let mut delivered_check = ThresholdCheck::synthetic(
+        "synthetic_fanout_delivered",
+        Comparator::Gte,
+        1.0,
+        "watchers with matching frames",
+    );
     let overflow_check = ThresholdCheck::synthetic(
         "synthetic_fanout_overflow",
         Comparator::Eq,
         0.0,
         "dropped signals",
     );
-    let burst = (u64::from(params.notifications_per_min) * params.duration_secs / 60)
-        .min(u64::from(u32::MAX)) as u32;
-    let published = match ctx.driver.as_agent_control() {
-        Some(control) => control
-            .publish_synthetic(
-                "synthetic:loadtest-fanout",
-                burst,
-                b"synthetic wake; not a product notification",
-            )
-            .await
-            .map(|()| 1.0)
-            .ok(),
-        None => None,
+    if ctx.driver.as_agent_control().is_none() {
+        let reason = "agent control plane is not wired for synthetic metadata publish";
+        draft.checks.push(blocked_check(&published_check, reason));
+        draft.checks.push(blocked_check(&delivered_check, reason));
+        draft.checks.push(blocked_check(&overflow_check, reason));
+        return draft;
+    }
+    let requested_burst =
+        u64::from(params.notifications_per_min).saturating_mul(params.duration_secs) / 60;
+    let burst = requested_burst.min(u64::from(MAX_SYNTHETIC_MESSAGES));
+    if requested_burst > burst {
+        draft.error = Some(format!(
+            "synthetic message request {requested_burst} exceeded cap {MAX_SYNTHETIC_MESSAGES}"
+        ));
+    }
+    if burst == 0 {
+        let reason = "configuration produces zero synthetic messages; no measurement was attempted";
+        draft.checks.push(blocked_check(&published_check, reason));
+        draft.checks.push(blocked_check(&delivered_check, reason));
+        draft.checks.push(blocked_check(&overflow_check, reason));
+        return draft;
+    }
+
+    let (handles, _, _) = create_workspaces(ctx, 1, 1).await;
+    let (agents, _, _) = wait_for_agents(ctx, &handles, Duration::from_secs(120)).await;
+    let Some(agent) = agents.first().cloned() else {
+        let reason = "synthetic fanout requires one real workspace agent";
+        draft.checks.push(blocked_check(&published_check, reason));
+        draft.checks.push(blocked_check(&delivered_check, reason));
+        draft.checks.push(blocked_check(&overflow_check, reason));
+        return draft;
     };
-    draft.checks.push(evaluate(&published_check, published));
-    let dropped = sample_gauge(ctx, &ctx.metric_names.dropped_total, 1, Duration::ZERO)
-        .await
-        .map(|values| values.iter().copied().fold(0.0f64, f64::max))
-        .ok();
-    draft.checks.push(evaluate(&overflow_check, dropped));
+    let watcher_count = params.users.max(1).min(MAX_SYNTHETIC_WATCHERS as u32) as usize;
+    delivered_check.limit = watcher_count as f64;
+    if params.users as usize > MAX_SYNTHETIC_WATCHERS {
+        draft.error = Some(format!(
+            "synthetic watcher request {} exceeded cap {MAX_SYNTHETIC_WATCHERS}",
+            params.users
+        ));
+    }
+    let mut streams = Vec::with_capacity(watcher_count);
+    for _ in 0..watcher_count {
+        match ctx
+            .driver
+            .open_stream(StreamKind::MetadataWatch, &agent.id, None)
+            .await
+        {
+            Ok(stream) => streams.push(stream),
+            Err(err) => {
+                let reason = err.to_string();
+                draft.checks.push(blocked_check(&published_check, &reason));
+                draft.checks.push(blocked_check(&delivered_check, &reason));
+                draft.checks.push(blocked_check(&overflow_check, &reason));
+                return draft;
+            }
+        }
+    }
+    draft
+        .metrics
+        .record("synthetic_watchers_connected", streams.len() as f64);
+
+    let prefix = format!(
+        "synthetic wake {}; not a product notification",
+        ctx.identity.run_tag
+    );
+    let started = Arc::new(Mutex::new(None::<tokio::time::Instant>));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let deadline = tokio::time::Instant::now() + SYNTHETIC_WATCH_DEADLINE;
+    let mut watchers = JoinSet::new();
+    for stream in streams {
+        let prefix = prefix.clone();
+        let started = Arc::clone(&started);
+        let stop = stop_rx.clone();
+        watchers.spawn(collect_synthetic_watcher(
+            stream, prefix, started, stop, deadline,
+        ));
+    }
+
+    *started
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(tokio::time::Instant::now());
+    let publish_result = match ctx.driver.as_agent_control() {
+        Some(control) => control
+            .publish_synthetic(&agent, burst as u32, prefix.as_bytes())
+            .await
+            .map_err(|err| err.to_string()),
+        None => Err("agent control capability disappeared".to_owned()),
+    };
+    if publish_result.is_ok() {
+        // This is only an observation window. Events and latencies below come
+        // from the actual subscribers, never from the sleep itself.
+        tokio::time::sleep(Duration::from_secs(params.duration_secs.clamp(1, 15))).await;
+    }
+    let _ = stop_tx.send(true);
+    let mut observations = Vec::new();
+    let mut collection_errors = Vec::new();
+    let joined = tokio::time::timeout(SYNTHETIC_WATCH_JOIN_GRACE, async {
+        while let Some(joined) = watchers.join_next().await {
+            match joined {
+                Ok(observation) => observations.push(observation),
+                Err(err) => collection_errors.push(format!("synthetic watcher join: {err}")),
+            }
+        }
+    })
+    .await;
+    if joined.is_err() {
+        watchers.abort_all();
+        collection_errors.push(format!(
+            "synthetic watcher drain exceeded {SYNTHETIC_WATCH_JOIN_GRACE:?}"
+        ));
+    }
+
+    let mut delivered = 0u64;
+    let mut watchers_with_delivery = 0u64;
+    let mut overflow = 0u64;
+    let mut latencies = Vec::new();
+    for observation in observations {
+        delivered += observation.delivered;
+        if observation.delivered > 0 {
+            watchers_with_delivery += 1;
+        }
+        overflow += observation.overflow;
+        latencies.extend(observation.latencies);
+        collection_errors.extend(observation.errors);
+    }
+    draft
+        .metrics
+        .record("synthetic_fanout_frames", delivered as f64);
+    draft.metrics.record(
+        "synthetic_watchers_with_delivery",
+        watchers_with_delivery as f64,
+    );
+    draft
+        .metrics
+        .record("synthetic_fanout_overflow", overflow as f64);
+    draft
+        .metrics
+        .record_all("synthetic_fanout_observation_s", &latencies);
+
+    match publish_result {
+        Ok(published) => {
+            draft
+                .metrics
+                .record("synthetic_messages_published", published as f64);
+            draft.checks.push(evaluate(
+                &published_check,
+                Some(if published == burst { 1.0 } else { 0.0 }),
+            ));
+        }
+        Err(reason) => {
+            draft.checks.push(blocked_check(&published_check, &reason));
+            draft.checks.push(blocked_check(&delivered_check, &reason));
+            draft.checks.push(blocked_check(&overflow_check, &reason));
+            return draft;
+        }
+    }
+    if !collection_errors.is_empty() {
+        let reason = collection_errors.join("; ");
+        draft.checks.push(blocked_check(&delivered_check, &reason));
+        draft.checks.push(blocked_check(&overflow_check, &reason));
+        return draft;
+    }
+    draft.checks.push(evaluate(
+        &delivered_check,
+        Some(watchers_with_delivery as f64),
+    ));
+    draft
+        .checks
+        .push(evaluate(&overflow_check, Some(overflow as f64)));
     draft
 }
 
@@ -1201,6 +1620,7 @@ pub async fn run(
     build_digest: &str,
 ) -> RunReport {
     let started_at = chrono::Utc::now();
+    let mut agent_session_guard = AgentSessionReleaseGuard::new(Arc::clone(&driver));
     let identity = RunIdentity::new(config.scenario());
     let cleanup = Arc::new(CleanupQueue::new());
     let mut checks: Vec<CheckResult> = Vec::new();
@@ -1231,8 +1651,32 @@ pub async fn run(
         }
     }
 
-    // Unconditional teardown on every path.
-    let cleanup_report: CleanupReport = cleanup.run(driver.as_ref()).await;
+    // Unconditional teardown on every path. Agent epochs close before their
+    // workspaces are deleted; the outer timeout covers a wedged close exchange.
+    let session_cleanup_budget = AGENT_CLEANUP_TIMEOUT + AGENT_REQUEST_TIMEOUT;
+    let session_cleanup = tokio::time::timeout(
+        session_cleanup_budget,
+        driver.release_agent_sessions(),
+    )
+    .await;
+    agent_session_guard.disarm();
+    let mut cleanup_report: CleanupReport = cleanup.run(driver.as_ref()).await;
+    match session_cleanup {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            cleanup_report.failed += 1;
+            cleanup_report
+                .failures
+                .insert(0, format!("agent sessions: {err}"));
+        }
+        Err(_) => {
+            cleanup_report.failed += 1;
+            cleanup_report.failures.insert(
+                0,
+                format!("agent sessions: release exceeded {session_cleanup_budget:?}"),
+            );
+        }
+    }
     checks.push(direct_check(
         "cleanup_complete",
         cleanup_report.is_clean(),
@@ -1339,6 +1783,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_releases_agent_sessions_on_success_and_target_error() {
+        for target_reachable in [true, false] {
+            let driver = Arc::new(FakeDriver::new(FakeOptions {
+                target_reachable,
+                ..FakeOptions::default()
+            }));
+            let trait_driver: Arc<dyn LoadDriver> = driver.clone();
+            let config = config_for(
+                "scenario = \"connect_storm\"\nworkspaces = 1\nparallelism = 1\nconnect_window_secs = 1\nhold_secs = 0\n",
+            );
+            let _ = run(&config, trait_driver, None, "sha256:test").await;
+            assert_eq!(driver.release_calls(), 1, "target_reachable={target_reachable}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_unwind_guard_releases_sessions_when_scenario_panics() {
+        use futures_util::FutureExt as _;
+
+        let driver = Arc::new(FakeDriver::new(FakeOptions {
+            panic_in_ensure_target: true,
+            ..FakeOptions::default()
+        }));
+        let trait_driver: Arc<dyn LoadDriver> = driver.clone();
+        let config = config_for(
+            "scenario = \"connect_storm\"\nworkspaces = 1\nparallelism = 1\nconnect_window_secs = 1\nhold_secs = 0\n",
+        );
+        let unwind = std::panic::AssertUnwindSafe(run(
+            &config,
+            trait_driver,
+            None,
+            "sha256:test",
+        ))
+        .catch_unwind()
+        .await;
+        assert!(unwind.is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while driver.release_calls() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unwind guard releases the retained driver");
+        assert_eq!(driver.release_calls(), 1);
+    }
+
+    #[tokio::test]
     async fn unreachable_target_is_blocked_never_green() {
         let options = FakeOptions {
             target_reachable: false,
@@ -1360,7 +1851,7 @@ mod tests {
     #[tokio::test]
     async fn notify_burst_is_always_blocked_with_c14_label() {
         let config = config_for(
-            "scenario = \"notify_burst\"\nusers = 10\nnotifications_per_min = 50\nduration_secs = 1\nsynthetic_pubsub_only = true\n",
+            "scenario = \"notify_burst\"\nusers = 2\nnotifications_per_min = 60\nduration_secs = 1\nsynthetic_pubsub_only = true\n",
         );
         let report = run_with(FakeDriver::default(), &config).await;
         let outcome = &report.scenarios[0];
@@ -1379,10 +1870,18 @@ mod tests {
             .iter()
             .find(|check| check.name == "synthetic_fanout_overflow")
             .expect("synthetic check");
+        assert_eq!(synthetic.status, CheckStatus::Pass, "{synthetic:?}");
         assert_eq!(
             synthetic.detail.as_deref(),
             Some("synthetic pubsub only - not product evidence")
         );
+        let delivered = outcome
+            .checks
+            .iter()
+            .find(|check| check.name == "synthetic_fanout_delivered")
+            .expect("real fake watch delivery check");
+        assert_eq!(delivered.status, CheckStatus::Pass, "{delivered:?}");
+        assert!(delivered.observed.unwrap_or_default() >= 2.0);
     }
 
     #[tokio::test]
@@ -1441,6 +1940,32 @@ mod tests {
                 .expect("cursor check present");
             assert_eq!(check.status, CheckStatus::Pass, "{name}: {outcome:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn real_log_shape_without_payload_seq_remains_blocked() {
+        let options = FakeOptions {
+            omit_payload_seq: true,
+            ..FakeOptions::default()
+        };
+        let config = config_for(
+            "scenario = \"log_stream\"\nfollowers = 2\nduration_secs = 1\nrestart_at_secs = 0\n",
+        );
+        let report = run_with(FakeDriver::new(options), &config).await;
+        let payload = report.scenarios[0]
+            .checks
+            .iter()
+            .find(|check| check.name == "log_payload_gaps")
+            .expect("payload gaps check");
+        assert_eq!(payload.status, CheckStatus::Blocked, "{payload:?}");
+        assert!(payload.observed.is_none());
+        assert!(
+            payload
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no stream payload exposed a per-source sequence")
+        );
     }
 
     #[tokio::test]

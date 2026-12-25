@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { templateDeleteConfirmationMatches } from '$lib/template-settings';
 
 const page = readFileSync(new URL('./+page.svelte', import.meta.url), 'utf8');
 
@@ -55,6 +56,13 @@ describe('template lifecycle-policy editor', () => {
 	it('states the honest propagation semantics after a successful save', () => {
 		expect(page).toContain('policiesSavedNotice()');
 	});
+
+	it('states owner-role-only running cancellation and the pending exception', () => {
+		expect(page).toContain('ONLY the deployment owner role overrides the running-job restriction');
+		expect(page).toContain('Workspace ownership alone does not');
+		expect(page).toContain('pending-job cancellation remains exempt');
+		expect(page).not.toContain('owners and pending-job cancellation are unaffected');
+	});
 });
 
 /**
@@ -74,5 +82,39 @@ describe('template browser-only connection checkbox', () => {
 		expect(page).toContain('The dashboard in a browser');
 		expect(page).toContain('apply to existing workspaces at their next');
 		expect(page).toContain('deployment configured browser-only refuses');
+	});
+});
+
+describe('template delete confirmation dialog', () => {
+	it('declares deleteOpen as accessible component state, not as commented-out code', () => {
+		expect(page).toMatch(/^\s*let deleteOpen = \$state\(false\);$/m);
+		expect(page).not.toMatch(/\/\/[^\n]*let deleteOpen = \$state/);
+		expect(page).toContain('<Dialog bind:open={deleteOpen}');
+	});
+
+	it('preserves open, cancel, confirmation, and workspace-conflict interactions', () => {
+		expect(page).toMatch(
+			/function openDeleteDialog\(\) \{\s*deleteName = '';\s*forcedDelete = false;\s*deleteOpen = true;\s*\}/
+		);
+		expect(page).toContain('onclick={() => (deleteOpen = false)}');
+		expect(page).toContain('if (!deleteConfirmed) return;');
+		expect(page).toMatch(
+			/await remove\.mutateAsync\(\{ force: forcedDelete \}\);\s*deleteOpen = false;/
+		);
+		expect(page).toContain('bind:value={deleteName}');
+		expect(page).toContain('bind:checked={forcedDelete}');
+		expect(page).toContain('disabled={!deleteConfirmed || (deleteBlocked && !forcedDelete)}');
+		expect(page).toContain('Delete failed: {deleteError}');
+	});
+
+	// This is the real predicate only; Node SSR cannot fire the page's local
+	// deleteOpen open/cancel/confirm handlers (see the gate-153 handoff report).
+	it('executes the exact-name confirmation gate used by the resolved template', () => {
+		const resolvedName = 'coder';
+		expect(templateDeleteConfirmationMatches('', resolvedName)).toBe(false);
+		expect(templateDeleteConfirmationMatches('Coder', resolvedName)).toBe(false);
+		expect(templateDeleteConfirmationMatches(' coder', resolvedName)).toBe(false);
+		expect(templateDeleteConfirmationMatches('coder', resolvedName)).toBe(true);
+		expect(templateDeleteConfirmationMatches('coder', undefined)).toBe(false);
 	});
 });

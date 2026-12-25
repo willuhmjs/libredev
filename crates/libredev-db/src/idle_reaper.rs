@@ -20,8 +20,10 @@
 //! arithmetic, the waiter priority, and the shutdown edge are unit-testable
 //! without a Postgres; [`spawn`] wires the seam to a real [`sqlx::PgPool`].
 //! The reaper holds a pool handle for the loop's lifetime and stops once
-//! [`Pool::close`] has been called (immediately, via the pool close event),
-//! so the server's shutdown pool-close is also the reaper's stop signal.
+//! [`Pool::close`] has been called explicitly, waking its close-event wait
+//! immediately. [`crate::pool::ManagedPool::shutdown`] retains and joins the
+//! spawn handle; unmanaged constructors still detach it. This does not establish
+//! that any particular server shutdown path calls [`Pool::close`].
 //!
 //! Interaction with `min_connections`: SQLx's own maintenance task keeps the
 //! pool at or above its minimum. A bound below that minimum would make the
@@ -95,16 +97,25 @@ impl IdlePool for SqlxIdlePool {
 
 /// Spawn the bounded reaper for a connected pool: every `interval` (and
 /// immediately at start), close idle connections beyond `max_idle`. One task
-/// per pool, spawned by [`crate::pool::connect`] only when a bound is
-/// configured; a never-bound pool keeps the pre-lane SQLx surface exactly.
-pub(crate) fn spawn(pool: PgPool, max_idle: u32, interval: Duration) {
+/// per pool, spawned by the pool constructors only when a bound is configured;
+/// a never-bound pool keeps the pre-lane SQLx surface exactly.
+///
+/// The returned handle is retained by [`crate::pool::ManagedPool`] for managed
+/// connections. Unmanaged constructors immediately drop it, which retains
+/// SQLx's existing detach-on-drop behavior; dropping a handle is not a stop or
+/// join operation.
+pub(crate) fn spawn(
+    pool: PgPool,
+    max_idle: u32,
+    interval: Duration,
+) -> crate::pool::TaskHandle {
     let interval = interval.max(Duration::from_millis(1));
     tracing::debug!(
         max_idle,
         ?interval,
         "database idle-connection reaper started"
     );
-    sqlx::__rt::spawn(run(SqlxIdlePool(pool), max_idle, interval));
+    sqlx::__rt::spawn(run(SqlxIdlePool(pool), max_idle, interval))
 }
 
 /// The loop itself, generic over [`IdlePool`] for unit testing: trim the
@@ -127,8 +138,11 @@ async fn run(pool: impl IdlePool, max_idle: u32, interval: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
 
     use super::*;
 
@@ -312,24 +326,87 @@ mod tests {
         assert_eq!(observed.attempts(), 0, "a closed pool is never touched");
     }
 
+    /// Test-only decorator that reports when the real SQLx close wait is pending.
+    struct SignaledSqlxPool {
+        inner: SqlxIdlePool,
+        wait_pending: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl IdlePool for SignaledSqlxPool {
+        fn num_idle(&self) -> usize {
+            self.inner.num_idle()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.inner.is_closed()
+        }
+
+        async fn try_reap_one(&self) -> bool {
+            self.inner.try_reap_one().await
+        }
+
+        async fn wait_closed(&self, budget: Duration) -> bool {
+            let mut wait = Box::pin(self.inner.wait_closed(budget));
+            poll_fn(|cx| match std::future::Future::poll(wait.as_mut(), cx) {
+                Poll::Ready(closed) => Poll::Ready(closed),
+                Poll::Pending => {
+                    if let Some(signal) = self
+                        .wait_pending
+                        .lock()
+                        .expect("close-wait signal lock should not be poisoned")
+                        .take()
+                    {
+                        let _ = signal.send(());
+                    }
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
     #[tokio::test]
     async fn pool_close_interrupts_sqlx_reaper_wait() {
         // A lazy pool opens no connections, so this exercises the real
         // close_event() path without requiring a database or network access.
         let pool = PgPool::connect_lazy("postgres://postgres@localhost/postgres")
             .expect("lazy pool URL should parse");
+        let (wait_pending_tx, wait_pending_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(run(
-            SqlxIdlePool(pool.clone()),
+            SignaledSqlxPool {
+                inner: SqlxIdlePool(pool.clone()),
+                wait_pending: Mutex::new(Some(wait_pending_tx)),
+            },
             0,
             Duration::from_secs(60),
         ));
-        tokio::task::yield_now().await;
-        pool.close().await;
 
-        tokio::time::timeout(Duration::from_secs(1), handle)
+        // A yield only lets the task run; it does not prove that the task reached
+        // wait_closed. Wait until the real SQLx wait future has returned Pending,
+        // so close() interrupts an existing wait rather than winning the initial
+        // is_closed check or racing the task's first scheduled poll.
+        tokio::time::timeout(Duration::from_secs(1), wait_pending_rx)
             .await
-            .expect("pool close must interrupt the reaper's long wait")
-            .expect("reaper task does not panic");
+            .expect("reaper must enter its SQLx close-event wait before pool close")
+            .expect("reaper exited before entering its SQLx close-event wait");
+
+        // Bound the close side as well as the join. If close itself exceeds its
+        // guard, abort is only test cleanup; the subsequent bounded join ensures
+        // that this failure path cannot leave an unbounded await in the test.
+        let close_result =
+            tokio::time::timeout(Duration::from_secs(1), pool.close()).await;
+        if close_result.is_err() {
+            handle.abort();
+        }
+        let join_result = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        match (close_result, join_result) {
+            (Ok(()), Ok(Ok(()))) => {}
+            (Err(_), _) => panic!("pool close did not complete within its one-second guard"),
+            (Ok(()), Err(_)) => {
+                panic!("pool close did not interrupt the reaper's long wait before the join guard")
+            }
+            (Ok(()), Ok(Err(error))) => panic!("reaper task failed during join: {error}"),
+        }
     }
 
     #[tokio::test]

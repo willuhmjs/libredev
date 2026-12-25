@@ -22,7 +22,7 @@
 //!   they could ride in on, and the source query
 //!   ([`PG_STAT_STATEMENTS_SQL`]) never projects the `query` text column.
 //!   Digest collection requires the extension; [`probe_db_queries_source`]
-//!   lets boot refuse the switch explicitly when it is unavailable instead
+//!   lets serve refuse the switch explicitly when it is unavailable instead
 //!   of exporting silence.
 //! - [`COLLECTOR_AGENT_STATS`] (`collect_agent_stats`) — agent connection,
 //!   latency, and app-session series. Read **exclusively through the
@@ -70,16 +70,20 @@
 //! enabled collector id, so cadence, staleness (`time() - last_refresh`),
 //! and refresh failure counts are all first-class series.
 //!
-//! ## Attachment (documented handoff)
+//! ## Attachment
 //!
 //! This module registers into the *existing* shared [`prometheus::Registry`]
 //! that [`crate::middleware::Metrics`] owns, and the ops metrics listener
-//! already renders exactly what that registry holds. Boot-side attachment
-//! (one install + one spawn per process, before `serve_ops_listeners`) is
-//! the boot lane's call site — see `reports/metrics-collection-switches.md`
-//! §6. With all three switches at their shipped defaults (off) this module
-//! registers nothing at all and the exposition is byte-for-byte what it was
-//! before.
+//! already renders exactly what that registry holds. The production
+//! [`serve`](crate::serve) path probes the real pool for
+//! `collect_db_queries`, calls [`MetricsCollectors::install`] and
+//! [`MetricsCollectors::spawn_refreshers`] before spawning
+//! `serve_ops_listeners`, and owns the resulting tasks in a
+//! [`MetricsCollectorAttachment`]. `serve` stops the shared [`OpsStop`] and
+//! joins that attachment during drain, so no refresher is left detached.
+//! With all three switches at their shipped defaults (off), attachment
+//! registers nothing, starts no tasks, and leaves the exposition byte-for-byte
+//! what it was before.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -211,8 +215,8 @@ pub enum CollectorError {
         collector: &'static str,
     },
     /// Per-query collection cannot run in this deployment (probed up front
-    /// by [`probe_db_queries_source`]): the refusal is loud at boot instead
-    /// of a silently empty family forever.
+    /// by [`probe_db_queries_source`]): the refusal is loud at serve startup
+    /// instead of a silently empty family forever.
     #[error("per-query database collection is unavailable here: {0}")]
     DbSourceUnavailable(String),
     /// A collector name is already registered in this registry (a second
@@ -457,12 +461,12 @@ impl DbQueryStatsSource for PgStatStatementsSource {
     }
 }
 
-/// Boot-lane convenience: refuse `collect_db_queries` up front when the
+/// Serve-boundary convenience: refuse `collect_db_queries` up front when the
 /// digest source cannot run here, instead of installing a collector that
 /// refresh-fails forever. The collector install itself stays usable without
 /// the probe (families exist, failures are counted and freshness stalls —
-/// visible, not silent); this is the *loud* gate documented in
-/// `reports/metrics-collection-switches.md` §6.
+/// visible, not silent); the production serve boundary uses this as its loud
+/// startup gate (`reports/metrics-collector-serve-attachment.md`).
 ///
 /// # Errors
 ///
@@ -1083,10 +1087,10 @@ fn top_n_keep(rows: &[(String, i64)], limit: usize) -> (Vec<(String, i64)>, Opti
     (kept, overflow_present.then_some(folded))
 }
 
-/// Source injection for [`MetricsCollectors::install`]. Production boot
-/// passes only the pool; tests (and unusual integrations) inject sources so
-/// the collectors, their bounds, and their cadence are exercised without a
-/// database or the `pg_stat_statements` extension.
+/// Source injection for [`MetricsCollectors::install`]. The production serve
+/// boundary passes only the pool; tests (and unusual integrations) inject
+/// sources so the collectors, their bounds, and their cadence are exercised
+/// without a database or the `pg_stat_statements` extension.
 #[derive(Clone, Default)]
 pub struct CollectorSources {
     /// The control-plane pool (`AppState::db`). Every enabled collector
@@ -1134,6 +1138,88 @@ pub struct MetricsCollectors {
     db_queries: Option<Arc<DbQueryCollector>>,
     agent_stats: Option<Arc<AgentStatsCollector>>,
     workspace_stats: Option<Arc<WorkspaceStatsCollector>>,
+}
+
+/// Ownership of the collectors and refresher tasks attached to one `serve`
+/// call. The attachment is deliberately separate from [`MetricsCollectors`]:
+/// installing a registry family and owning its background tasks are different
+/// lifecycle steps, and production must join the latter during shutdown.
+///
+/// Dropping an attachment aborts any tasks that were not joined. The normal
+/// production path calls [`Self::join`] after [`OpsStop::stop`], which also
+/// cancels an in-flight source refresh rather than waiting for a stalled
+/// database query to finish.
+pub struct MetricsCollectorAttachment {
+    collectors: Arc<MetricsCollectors>,
+    refreshers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MetricsCollectorAttachment {
+    /// Assemble ownership after the serve boundary has installed and spawned
+    /// the existing collectors. Kept crate-visible so the lifecycle orchestration
+    /// remains in `lib.rs` rather than duplicating it in the collector module.
+    pub(crate) fn new(
+        collectors: Arc<MetricsCollectors>,
+        refreshers: Vec<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            collectors,
+            refreshers,
+        }
+    }
+
+    /// The collector ids installed by the config switches.
+    #[must_use]
+    pub fn enabled(&self) -> Vec<&'static str> {
+        self.collectors.enabled()
+    }
+
+    /// The validated cadence shared by the attached refreshers.
+    #[must_use]
+    pub fn refresh_interval(&self) -> Duration {
+        self.collectors.refresh_interval()
+    }
+
+    /// Number of owned refresher tasks (one per enabled collector).
+    #[must_use]
+    pub fn refresher_count(&self) -> usize {
+        self.refreshers.len()
+    }
+
+    /// Join every refresher after the shared ops stop has fired.
+    ///
+    /// The handles are retained in `self` while awaiting so cancellation of
+    /// this cleanup future still lets [`Drop`] abort every task, including the
+    /// one currently being awaited. Join failures are logged and do not prevent
+    /// the remaining tasks from being joined.
+    pub async fn join(mut self) {
+        for refresher in &mut self.refreshers {
+            if let Err(error) = refresher.await {
+                tracing::error!(%error, "metrics collector refresher failed during shutdown");
+            }
+        }
+    }
+}
+
+impl Drop for MetricsCollectorAttachment {
+    fn drop(&mut self) {
+        // `serve` joins on every normal return. This is a final guard for
+        // cancellation or an early caller return: dropping a JoinHandle alone
+        // would detach the task and let it outlive the ops lifecycle.
+        for refresher in &self.refreshers {
+            refresher.abort();
+        }
+    }
+}
+
+impl std::fmt::Debug for MetricsCollectorAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricsCollectorAttachment")
+            .field("enabled", &self.enabled())
+            .field("refresh_interval", &self.refresh_interval())
+            .field("refresher_count", &self.refreshers.len())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for MetricsCollectors {
@@ -1329,9 +1415,13 @@ impl MetricsCollectors {
     /// Start one refresher task per installed collector: refresh on the
     /// cadence (first tick immediate — families are live at the first
     /// scrape), stop when `stop` fires (the shared ops-stop keeps the
-    /// refreshers inside the boot drain order). Refresh errors never end a
-    /// task: the failure counter and the frozen freshness gauge are the
-    /// signal, and the next tick is always attempted.
+    /// refreshers inside the serve drain order). The stop future is selected
+    /// against both the source refresh and the between-tick sleep, so shutdown
+    /// cancels an in-flight refresh instead of waiting indefinitely for a
+    /// stalled database. Refresh errors never end a task: the failure counter
+    /// and the frozen freshness gauge are the signal, and the next tick is
+    /// always attempted. Sleeping after each completed refresh prevents catch-up
+    /// bursts and keeps at most one refresh in flight per collector.
     #[must_use]
     pub fn spawn_refreshers(self: &Arc<Self>, stop: &OpsStop) -> Vec<tokio::task::JoinHandle<()>> {
         let mut handles = Vec::with_capacity(self.enabled().len());
@@ -1339,11 +1429,18 @@ impl MetricsCollectors {
         if let Some(collector) = self.db_queries.clone() {
             let stop = stop.clone();
             handles.push(tokio::spawn(async move {
+                let stopped = stop.subscribe();
+                tokio::pin!(stopped);
                 loop {
-                    collector.refresh().await;
                     tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
+                        () = collector.refresh() => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
                         () = tokio::time::sleep(interval) => {}
-                        () = stop.subscribe() => return,
                     }
                 }
             }));
@@ -1351,11 +1448,18 @@ impl MetricsCollectors {
         if let Some(collector) = self.agent_stats.clone() {
             let stop = stop.clone();
             handles.push(tokio::spawn(async move {
+                let stopped = stop.subscribe();
+                tokio::pin!(stopped);
                 loop {
-                    collector.refresh().await;
                     tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
+                        () = collector.refresh() => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
                         () = tokio::time::sleep(interval) => {}
-                        () = stop.subscribe() => return,
                     }
                 }
             }));
@@ -1363,11 +1467,18 @@ impl MetricsCollectors {
         if let Some(collector) = self.workspace_stats.clone() {
             let stop = stop.clone();
             handles.push(tokio::spawn(async move {
+                let stopped = stop.subscribe();
+                tokio::pin!(stopped);
                 loop {
-                    collector.refresh().await;
                     tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
+                        () = collector.refresh() => {}
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut stopped => return,
                         () = tokio::time::sleep(interval) => {}
-                        () = stop.subscribe() => return,
                     }
                 }
             }));
@@ -1378,7 +1489,12 @@ impl MetricsCollectors {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{
+        collections::VecDeque,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -1467,6 +1583,38 @@ mod tests {
             queue
                 .pop_front()
                 .unwrap_or_else(|| Err("fake digest source queue empty".to_owned()))
+        }
+    }
+
+    struct CountingDbSource {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DbQueryStatsSource for CountingDbSource {
+        async fn sample(&self) -> Result<Vec<QueryStatSample>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok((1..=200i64)
+                .map(|id| QueryStatSample {
+                    query_id: Some(id),
+                    calls: 1,
+                    total_exec_micros: 1_000,
+                })
+                .collect())
+        }
+    }
+
+    struct BlockingDbSource {
+        started: Arc<Notify>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DbQueryStatsSource for BlockingDbSource {
+        async fn sample(&self) -> Result<Vec<QueryStatSample>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            std::future::pending::<Result<Vec<QueryStatSample>, String>>().await
         }
     }
 
@@ -2160,5 +2308,101 @@ mod tests {
         // shipped cadence clears the refusal floor.
         assert_eq!(MetricsConfig::default().refresh_interval, Duration::from_secs(60));
         assert!(MetricsConfig::default().refresh_interval >= MIN_REFRESH_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresher_honors_the_configured_cadence_without_catch_up_bursts() {
+        let registry = Registry::new();
+        let source = Arc::new(CountingDbSource {
+            calls: AtomicUsize::new(0),
+        });
+        let collectors = MetricsCollectors::install_into(
+            &registry,
+            &db_config(),
+            CollectorSources::default().with_db_source(source.clone()),
+        )
+        .expect("install")
+        .expect("db collector enabled");
+        let stop = OpsStop::new();
+        let handles = collectors.spawn_refreshers(&stop);
+        assert_eq!(handles.len(), 1);
+
+        // First tick is immediate; the next one is one full configured
+        // interval later, not a tight loop or a catch-up burst.
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            family(&registry, DB_QUERY_EXECUTIONS).len(),
+            MAX_QUERY_LABEL_SETS + 1,
+            "the production refresher preserves the digest cap plus overflow"
+        );
+        tokio::time::advance(Duration::from_secs(89)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+        stop.stop();
+        for handle in handles {
+            handle.await.expect("refresher joins on OpsStop");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_before_refresher_subscription_is_latched() {
+        let registry = Registry::new();
+        let source = Arc::new(CountingDbSource {
+            calls: AtomicUsize::new(0),
+        });
+        let collectors = MetricsCollectors::install_into(
+            &registry,
+            &db_config(),
+            CollectorSources::default().with_db_source(source.clone()),
+        )
+        .expect("install")
+        .expect("db collector enabled");
+        let stop = OpsStop::new();
+        stop.stop();
+        let handles = collectors.spawn_refreshers(&stop);
+        for handle in handles {
+            tokio::time::timeout(Duration::from_secs(1), handle)
+                .await
+                .expect("latched stop reaches a later subscriber")
+                .expect("refresher exits");
+        }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_an_in_flight_refresh_and_attachment_join_leaves_no_task() {
+        let handle = crate::middleware::Metrics::default().into_handle();
+        let source = Arc::new(BlockingDbSource {
+            started: Arc::new(Notify::new()),
+            calls: AtomicUsize::new(0),
+        });
+        let stop = OpsStop::new();
+        let collectors = MetricsCollectors::install(
+            &handle,
+            &db_config(),
+            CollectorSources::default().with_db_source(source.clone()),
+        )
+        .expect("injected source installs")
+        .expect("db collector enabled");
+        let refreshers = collectors.spawn_refreshers(&stop);
+        let attachment = MetricsCollectorAttachment::new(collectors, refreshers);
+        assert_eq!(attachment.refresher_count(), 1);
+
+        tokio::time::timeout(Duration::from_secs(1), source.started.notified())
+            .await
+            .expect("refresh started");
+        stop.stop();
+        // The source never resolves. Join can finish only because OpsStop is
+        // selected against the refresh itself; awaiting the attachment also
+        // proves the task was joined rather than detached.
+        tokio::time::timeout(Duration::from_secs(1), attachment.join())
+            .await
+            .expect("stop cancels the blocked refresh and join completes");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     }
 }

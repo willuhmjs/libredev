@@ -78,6 +78,26 @@ fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
         .with("LIBREDEV_CONFIG_DIR", config_dir.to_str().unwrap())
 }
 
+async fn mount_current_user(
+    server: &MockServer,
+    id: &str,
+    username: &str,
+    expected: u64,
+) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "username": username,
+                "organization": ORG_ID,
+            })),
+        )
+        .expect(expected)
+        .mount(server)
+        .await;
+}
+
 /// A throwaway self-signed CA PEM for `--client-tls-ca-file` fixtures (the
 /// same rcgen shape the notify/mesh TLS suites use).
 fn test_ca_pem() -> String {
@@ -499,12 +519,14 @@ async fn clap_help_and_version_use_stdout() {
 
 #[tokio::test]
 async fn version_json_shape() {
+    let build = libredev_common::buildinfo::BuildInfo::current();
     let (code, out, _) = run(&["version", "-o", "json"], &Env::default()).await;
     assert_eq!(code, 0);
     let value: serde_json::Value = serde_json::from_str(&out).expect("version json");
-    assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
-    assert!(value["os"].is_string());
-    assert!(value["arch"].is_string());
+    assert_eq!(value["version"], json!(build.version));
+    assert_eq!(value["commit"], json!(build.commit));
+    assert_eq!(value["os"], json!(build.target_os));
+    assert_eq!(value["arch"], json!(build.target_arch));
     let (code, out, _) = run(&["version"], &Env::default()).await;
     assert_eq!(code, 0);
     assert!(out.contains("libredev v"));
@@ -1337,12 +1359,18 @@ async fn bare_workspace_names_default_to_the_caller_and_mismatched_rows_are_reje
         .and(query_param("name", "dev"))
         .and(query_param("limit", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{"id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"}],
+            "items": [{
+                "id": WORKSPACE_ID,
+                "name": "DEV",
+                "organization_id": ORG_ID,
+                "owner": {"id": USER_ID, "username": "ALICE"}
+            }],
             "next_cursor": null
         })))
         .expect(1)
         .mount(&server)
         .await;
+    mount_current_user(&server, USER_ID, "alice", 1).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
@@ -1362,6 +1390,7 @@ async fn bare_workspace_names_default_to_the_caller_and_mismatched_rows_are_reje
     )
     .await;
     assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
     server.verify().await;
 
     // An owner-qualified lookup verifies the row's identity: a server (or
@@ -1378,6 +1407,7 @@ async fn bare_workspace_names_default_to_the_caller_and_mismatched_rows_are_reje
         .expect(1)
         .mount(&server)
         .await;
+    mount_current_user(&server, USER_ID, "alice", 0).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .respond_with(ResponseTemplate::new(200))
@@ -1391,6 +1421,48 @@ async fn bare_workspace_names_default_to_the_caller_and_mismatched_rows_are_reje
     .await;
     assert_eq!(code, 1);
     assert!(err.contains("no workspace"), "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn bare_workspace_names_reject_foreign_rows_in_the_configured_organization() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "me"))
+        .and(query_param("name", "dev"))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("after"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": WORKSPACE_ID,
+                "name": "dev",
+                "organization_id": ORG_ID,
+                "owner": {"id": OTHER_USER_ID, "username": "mallory"}
+            }],
+            "next_cursor": "never-followed"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Sharing the configured organization does not make mallory the caller.
+    mount_current_user(&server, USER_ID, "alice", 1).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["ws", "start", "dev", "--no-wait"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no workspace"), "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
     server.verify().await;
 }
 
@@ -1413,13 +1485,20 @@ async fn uuid_shaped_workspace_names_fall_back_to_the_name_lookup_after_an_id_mi
         .and(path("/api/v1/workspaces"))
         .and(query_param("owner", "me"))
         .and(query_param("name", name))
+        .and(query_param("limit", "2"))
+        .and(query_param_is_missing("after"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{"id": WORKSPACE_ID, "name": name}],
+            "items": [{
+                "id": WORKSPACE_ID,
+                "name": name,
+                "owner": {"id": USER_ID, "username": "alice"}
+            }],
             "next_cursor": null
         })))
         .expect(1)
         .mount(&server)
         .await;
+    mount_current_user(&server, USER_ID, "alice", 1).await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .and(body_json(json!({
@@ -1439,6 +1518,7 @@ async fn uuid_shaped_workspace_names_fall_back_to_the_name_lookup_after_an_id_mi
     )
     .await;
     assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
     server.verify().await;
 }
 
@@ -1462,6 +1542,7 @@ async fn an_id_read_denial_is_reported_without_a_name_retry() {
         .expect(0)
         .mount(&server)
         .await;
+    mount_current_user(&server, USER_ID, "alice", 0).await;
 
     let dir = tempfile::tempdir().unwrap();
     let (code, _out, err) = run(

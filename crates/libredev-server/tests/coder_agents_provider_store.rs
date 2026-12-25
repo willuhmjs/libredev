@@ -1,6 +1,6 @@
 //! Focused in-memory store contracts for provider metadata and sealed rows.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use libredev_server::coder_agents::*;
 use libredev_types::coder_agents::*;
@@ -224,4 +224,151 @@ async fn provider_configuration_is_validated_at_the_store_boundary() {
         store.list_providers(organization).await.unwrap(),
         Vec::new()
     );
+}
+
+#[tokio::test]
+async fn provider_keyset_batches_cover_first_middle_last_and_empty_pages() {
+    let store = InMemoryCoderAgentStore::new();
+    let organization = Uuid::now_v7();
+    let empty_organization = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    store.seed_organization(organization);
+    store.seed_organization(empty_organization);
+    store.seed_membership(owner, organization);
+    store.seed_membership(owner, empty_organization);
+    for name in ["provider-a", "provider-b", "provider-c", "provider-d", "provider-e"] {
+        provider(&store, organization, owner, name).await;
+    }
+
+    let all = store.list_providers(organization).await.unwrap();
+    let expected: Vec<Uuid> = all.iter().map(|provider| provider.id).collect();
+    let first = store
+        .list_providers_batch(organization, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.iter().map(|provider| provider.id).collect::<Vec<_>>(),
+        expected[..2].to_vec()
+    );
+    let middle = store
+        .list_providers_batch(
+            organization,
+            Some(ProviderCursor::from(first.last().expect("first page row"))),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        middle
+            .iter()
+            .map(|provider| provider.id)
+            .collect::<Vec<_>>(),
+        expected[2..4].to_vec()
+    );
+    let last = store
+        .list_providers_batch(
+            organization,
+            Some(ProviderCursor::from(middle.last().expect("middle page row"))),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last.iter().map(|provider| provider.id).collect::<Vec<_>>(),
+        expected[4..].to_vec()
+    );
+    assert!(
+        store
+            .list_providers_batch(
+                organization,
+                Some(ProviderCursor::from(last.last().expect("last page row"))),
+                2,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_providers_batch(empty_organization, None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for limit in [0, 257, usize::MAX] {
+        assert!(matches!(
+            store
+                .list_providers_batch(organization, None, limit)
+                .await,
+            Err(StoreError::Invalid(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn provider_keyset_position_survives_cursor_row_delete_and_later_insert() {
+    let store = InMemoryCoderAgentStore::new();
+    let organization = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    store.seed_organization(organization);
+    store.seed_membership(owner, organization);
+    for name in ["provider-a", "provider-b", "provider-c", "provider-d"] {
+        provider(&store, organization, owner, name).await;
+    }
+    let first = store
+        .list_providers_batch(organization, None, 2)
+        .await
+        .unwrap();
+    let cursor = ProviderCursor::from(first.last().expect("cursor row"));
+
+    store
+        .write_provider(
+            organization,
+            owner,
+            ProviderWrite::Delete {
+                id: cursor.id,
+                expected_revision: first.last().expect("cursor row").revision,
+            },
+        )
+        .await
+        .expect("delete cursor row after issuing its position");
+    let inserted = provider(&store, organization, owner, "provider-e").await;
+
+    let mut remaining = Vec::new();
+    let mut after = Some(cursor);
+    loop {
+        let batch = store
+            .list_providers_batch(organization, after, 2)
+            .await
+            .unwrap();
+        let batch_len = batch.len();
+        let Some(last) = batch.last() else {
+            break;
+        };
+        after = Some(ProviderCursor::from(last));
+        remaining.extend(batch.into_iter().map(|provider| provider.id));
+        if batch_len < 2 {
+            break;
+        }
+    }
+
+    let expected: Vec<Uuid> = store
+        .list_providers(organization)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|provider| {
+            (provider.created_at, provider.id) > (cursor.created_at, cursor.id)
+        })
+        .map(|provider| provider.id)
+        .collect();
+    assert_eq!(remaining, expected);
+    assert_eq!(
+        remaining.contains(&inserted.id),
+        (inserted.created_at, inserted.id) > (cursor.created_at, cursor.id)
+    );
+    assert!(!remaining.contains(&cursor.id));
+    assert!(!remaining.contains(&first[0].id));
+    assert_eq!(remaining.iter().collect::<BTreeSet<_>>().len(), remaining.len());
 }

@@ -661,7 +661,7 @@ describe('user default schedule bulk scope contract', () => {
 		});
 	});
 
-	it('walks every cursor page so the scope selector sees all owned workspaces', async () => {
+	it('walks every bounded cursor page with the owner filter intact', async () => {
 		const first = { items: [workspace('alice', 'dev')], next_cursor: 'cursor-2' };
 		const second = { items: [workspace('alice', 'lab')], next_cursor: null };
 		const fetchMock = vi.fn<Fetch>(async (input) => {
@@ -670,12 +670,53 @@ describe('user default schedule bulk scope contract', () => {
 		});
 		vi.stubGlobal('fetch', fetchMock);
 
-		const all = await listAllWorkspaces();
+		const all = await listAllWorkspaces({ owner: 'me' });
 
 		expect(all.map((item) => item.name)).toEqual(['dev', 'lab']);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		const firstUrl = new URL(String(fetchMock.mock.calls[0][0]), 'http://control.test');
-		expect(firstUrl.searchParams.get('limit')).toBe('255');
+		for (const call of fetchMock.mock.calls) {
+			const url = new URL(String(call[0]), 'http://control.test');
+			expect(url.searchParams.get('limit')).toBe('255');
+			expect(url.searchParams.get('owner')).toBe('me');
+		}
+		const secondUrl = new URL(String(fetchMock.mock.calls[1][0]), 'http://control.test');
+		expect(secondUrl.searchParams.get('after')).toBe('cursor-2');
+	});
+
+	it('rejects an immediately repeated cursor instead of returning partial rows', async () => {
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(
+				jsonResponse({ items: [workspace('alice', 'dev')], next_cursor: 'repeat' })
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({ items: [workspace('alice', 'lab')], next_cursor: 'repeat' })
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(listAllWorkspaces({ owner: 'me' })).rejects.toThrow(
+			/repeated a cursor.*incomplete workspace list/i
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it('detects a multi-page cursor cycle and never resolves accumulated partial data', async () => {
+		const pages = {
+			first: { items: [workspace('alice', 'dev')], next_cursor: 'cursor-a' },
+			a: { items: [workspace('alice', 'lab')], next_cursor: 'cursor-b' },
+			b: { items: [workspace('alice', 'partial')], next_cursor: 'cursor-a' },
+		};
+		const fetchMock = vi.fn<Fetch>(async (input) => {
+			const url = new URL(String(input), 'http://control.test');
+			const after = url.searchParams.get('after');
+			if (after === 'cursor-a') return jsonResponse(pages.a);
+			if (after === 'cursor-b') return jsonResponse(pages.b);
+			return jsonResponse(pages.first);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(listAllWorkspaces({ owner: 'me' })).rejects.toThrow(/repeated a cursor/i);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
 
 	it('names malformed exclusion ids so the form reports instead of losing them', () => {

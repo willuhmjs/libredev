@@ -3,7 +3,7 @@
 //! request data.
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{ApiError, AppState};
@@ -208,21 +208,112 @@ pub(crate) async fn purge_agent_logs_tx(
     Ok(result.rows_affected())
 }
 
-/// Replace `auth_token_hash` after a successful verification against a
-/// non-active keyring sequence (spec 35 section 3.3 sliding re-hash).
-/// Best-effort: failures are logged, never fatal. Deliberately does NOT
-/// touch `auth_token_expires_at`: re-hashing migrates the storage form of
-/// the same credential, it never extends the credential's life.
-pub(crate) async fn rehash_token_best_effort(pool: &PgPool, agent_id: Uuid, new_hash: &[u8]) {
-    let result = sqlx::query(
-        "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now() WHERE id = $1",
+/// Bounded re-hash attempts for a mint whose first hash became stale while
+/// waiting for the rotation lock. The plaintext token is generated once and
+/// only returned after a guarded write commits.
+pub(crate) const CREDENTIAL_MINT_ATTEMPTS: usize = 3;
+
+/// Lock one live agent row, then join the durable rotation protocol when the
+/// ring requires it. Row -> rotation is the updating-writer lock order;
+/// rotation/retirement never take agent row locks, so there is no cycle.
+/// Returns false when the agent disappeared or was soft-deleted before lock.
+pub(crate) async fn lock_agent_credential_write(
+    tx: &mut Transaction<'_, Postgres>,
+    agent_id: Uuid,
+    keyring: &dyn super::KeyRing,
+) -> Result<bool, ApiError> {
+    let found = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM workspace_agents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(agent_id)
-    .bind(new_hash)
-    .execute(pool)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?
+    .is_some();
+    if found && keyring.coordinates_with_durable_rotation() {
+        crate::authn::rotation::lock_credential_writer(&mut **tx)
+            .await
+            .map_err(internal)?;
+    }
+    Ok(found)
+}
+
+/// Validate an already-computed hash against the durable signing row. The
+/// caller must already hold the rotation lock for durable rings. Ephemeral
+/// dev/test rings deliberately bypass this database check.
+pub(crate) async fn agent_hash_is_signing(
+    conn: &mut PgConnection,
+    stored_hash: &[u8],
+    keyring: &dyn super::KeyRing,
+) -> Result<bool, ApiError> {
+    if !keyring.coordinates_with_durable_rotation() {
+        return Ok(true);
+    }
+    crate::authn::rotation::token_hash_is_signing(conn, stored_hash)
+        .await
+        .map_err(internal)
+}
+
+/// Error after all stale-sequence re-hash attempts. No plaintext is returned
+/// with this error; callers can retry with a converged ring.
+pub(crate) fn credential_retry_exhausted() -> ApiError {
+    ApiError::from(libredev_common::Error::conflict(
+        "The agent credential keyring changed repeatedly during mint; retry the request.",
+    ))
+}
+
+/// Replace `auth_token_hash` after a successful verification against a
+/// non-active keyring sequence (spec 35 section 3.3 sliding re-hash).
+/// Best-effort: failures are logged, never fatal. The final write takes the
+/// agent row then rotation lock, proves the new hash is still signing, and
+/// compare-and-swaps the exact hash that authenticated. Deliberately does NOT
+/// touch `auth_token_expires_at`: re-hashing migrates the storage form of the
+/// same credential, it never extends the credential's life.
+pub(crate) async fn rehash_token_best_effort(
+    pool: &PgPool,
+    agent_id: Uuid,
+    expected_hash: &[u8],
+    new_hash: &[u8],
+    keyring: &dyn super::KeyRing,
+) {
+    let result: Result<bool, ApiError> = async {
+        let mut tx = pool.begin().await.map_err(internal)?;
+        if !lock_agent_credential_write(&mut tx, agent_id, keyring).await? {
+            return Ok(false);
+        }
+        if !agent_hash_is_signing(&mut tx, new_hash, keyring).await? {
+            tx.rollback().await.map_err(internal)?;
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now() \
+             WHERE id = $1 AND auth_token_hash = $3 AND deleted_at IS NULL",
+        )
+        .bind(agent_id)
+        .bind(new_hash)
+        .bind(expected_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await.map_err(internal)?;
+            return Ok(false);
+        }
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
+    }
     .await;
-    if let Err(error) = result {
-        tracing::warn!(%agent_id, %error, "agent token sliding re-hash failed; token still valid");
+    match result {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            %agent_id,
+            "agent token sliding re-hash was stale or superseded; token still valid"
+        ),
+        Err(error) => tracing::warn!(
+            %agent_id,
+            %error,
+            "agent token sliding re-hash failed; token still valid"
+        ),
     }
 }
 

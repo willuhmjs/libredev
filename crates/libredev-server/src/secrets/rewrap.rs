@@ -12,14 +12,14 @@
 //! with the exact same AAD row binding ([`super::atrest`], table + row UUID +
 //! purpose), so a rewrapped row is byte-different but semantically identical.
 //!
-//! Covered today: `vault_secrets.encrypted_value` and
-//! `workspace_secrets.value` (the two 0013 mirror tables). Not covered here:
-//! `user_identities.oauth_access_token` / `oauth_refresh_token`; the OIDC
-//! store seals those columns and exports no rewrap seam, so re-wrapping them
-//! from here would duplicate a mid-review module's format logic. That is a
-//! recorded hand-off to the OIDC lane (its read-upgrade CAS covers legacy
-//! plaintext only; envelopes at retired versions converge only when a login
-//! refresh carries new token material).
+//! Covered today: `vault_secrets.encrypted_value`,
+//! `workspace_secrets.value` (the two 0013 mirror tables), and
+//! `user_identities.oauth_access_token` / `oauth_refresh_token`. OIDC candidates
+//! use the self-describing envelope version because that table has no mirror
+//! column; opening and sealing go through `oidc::store`'s crypto seam so the
+//! purpose, row AAD, and wire format cannot drift. Legacy OIDC plaintext is
+//! deliberately not a background candidate: its existing read-upgrade CAS
+//! remains the owner of that separate migration path.
 //!
 //! # Safety model
 //!
@@ -27,29 +27,30 @@
 //!   `LockSection::SecretRewrap` (`libredev_db::coord`): every replica
 //!   ticks, `coord::acquire` elects exactly one worker per run,
 //!   losers return [`RewrapOutcome::Locked`] and no-op (spec 21 section 2.6).
-//!   The election transaction also bounds the run: the work is
+//!   The election transaction also bounds the run: each source fetches at most
 //!   `max_batches * batch_rows` rows, so the lock (and the open transaction
-//!   holding it) can never be held for an unbounded backlog.
+//!   holding it) cannot be held for an unbounded backlog.
 //! - **Never clobbers a concurrent writer.** Every rewrite is a CAS against
-//!   the exact old value and old `key_version` mirror just read
-//!   (`WHERE id = ... AND value = old AND key_version = old`). A concurrent
-//!   `update_vault_secret` / `put_workspace_secret` that committed in
-//!   between makes the CAS match zero rows; the pass counts the row as a
-//!   skip and moves on. Both write paths seal at the active version, so the
-//!   two paths always converge and never fight: whichever write commits
-//!   last simply produced the current envelope, and every committed row is
-//!   the output of a full seal under some keyring version that still opens.
-//!   This is the same compare-and-set idiom as the OIDC store's
-//!   `upgrade_legacy_token` read-upgrade; a future read-path upgrade for
-//!   these tables can coexist with this pass unchanged.
+//!   the exact old value just read, plus the old `key_version` mirror where one
+//!   exists. A concurrent
+//!   `update_vault_secret` / `put_workspace_secret` / OIDC `refresh_identity`
+//!   that committed in between makes the CAS match zero rows; the pass counts
+//!   the value as a skip and moves on. Mirror tables compare both the exact old
+//!   blob and old `key_version`; OIDC has no mirror, so its CAS compares the
+//!   exact old self-describing text. Every write path seals at the active
+//!   version, so the paths converge and never fight: whichever write commits
+//!   last produced the current envelope, and no stale plaintext is written
+//!   over concurrent token material. This is the same compare-and-set idiom as
+//!   the OIDC store's `upgrade_legacy_token` read-upgrade.
 //! - **Never re-wraps under an unknown version.** A row whose envelope
 //!   version is absent from this process' keyring (retired key, or a peer
 //!   already rotated ahead) fails to open and is counted
-//!   [`RewrapReport::unreadable`], never rewritten. The candidate filter is
-//!   `key_version < active`, so rows sealed at a *newer* version than this
-//!   process even knows never enter the scan. A row whose mirror and blob
-//!   disagree fails [`super::atrest::check_key_version`] and is likewise
-//!   left untouched (spec 18 item 12 fail-closed).
+//!   [`RewrapReport::unreadable`], never rewritten. Mirror-table candidates
+//!   use `key_version < active`; OIDC candidates compare the numeric version in
+//!   the self-describing text with the active version. Rows sealed at a *newer*
+//!   version than this process even knows never enter the scan. A mirror row
+//!   whose column and blob disagree fails [`super::atrest::check_key_version`]
+//!   and is likewise left untouched (spec 18 item 12 fail-closed).
 //! - **No keyring, no pass.** A process constructed without the deployment
 //!   root key ([`SecretRewrapper::new`] with `None`, mirroring
 //!   `PgOidcStore::new`) warns once at construction and every run returns
@@ -57,25 +58,24 @@
 //!
 //! # Batching and pacing rationale
 //!
-//! Steady state the candidate scan finds nothing; its cost per tick is two
-//! index-range probes on `key_version` plus two `UPDATE`-free round trips.
-//! Only right after a rotation is there real work, and the ceiling below
-//! trades convergence speed against per-run impact:
+//! Steady state the candidate scans find nothing: two index-range probes on
+//! the mirror columns plus one `UPDATE`-free OIDC candidate query. OIDC has no
+//! version mirror, so its self-describing text predicate cannot use the 0013
+//! indexes; the batch ceilings below bound fetched rows, crypto, and CAS work,
+//! not the database's internal candidate-discovery scan. Only right after a
+//! rotation is there real work:
 //!
-//! - [`DEFAULT_BATCH_ROWS`] (200 rows): one batch is at most 200 AEAD open +
-//!   seal pairs (microseconds each) and 200 single-row UPDATEs, keeping the
-//!   WAL burst and the round-trip count small without drowning the pass in
-//!   batch bookkeeping.
-//! - [`DEFAULT_MAX_BATCHES`] (8 batches): hard cap of 1600 rows per tick, so
-//!   one guarded transaction (and the advisory lock inside it) cannot run
-//!   long on a huge backlog; a tick boundary hands the rest to the next run
-//!   (`truncated` says so). Convergence after a rotation is therefore
-//!   1600 rows per [`DEFAULT_TICK`], and the pass is idempotent: rows already
-//!   at the active version are not candidates.
+//! - [`DEFAULT_BATCH_ROWS`] (200 rows): one batch fetches at most 200 rows.
+//!   Vault/workspace batches perform at most 200 open + seal pairs and CAS
+//!   writes; an OIDC batch can perform twice that many because each identity
+//!   has independent access and refresh columns.
+//! - [`DEFAULT_MAX_BATCHES`] (8 batches per source): at most 1600 vault rows,
+//!   1600 workspace rows, and 1600 OIDC identity rows (3200 token values) are
+//!   fetched per tick. A tick boundary hands the rest to the next run
+//!   (`truncated` says so), and active-version rows are not candidates.
 //! - [`BATCH_PAUSE`] (250 ms): spreads CPU and WAL write bursts *inside* the
-//!   guarded transaction (which stays open across batches by design, see the
-//!   election note); it caps the run at ~1.75 s of sleep plus work and keeps
-//!   the transaction's xmin horizon contribution bounded.
+//!   guarded transaction. Each source has at most seven pauses per run, so the
+//!   transaction's sleep and xmin-horizon contribution remain bounded.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,8 +91,8 @@ use super::error::SecretsError;
 use super::store;
 
 /// Default sweeper cadence. Rotation is a rare administrative event, so the
-/// steady-state tick is cheap and slow; after a rotation the bounded passes
-/// drain the backlog across ticks (see the module's batching rationale).
+/// steady-state tick is slow; after a rotation the bounded passes drain the
+/// backlog across ticks (see the module's batching rationale).
 pub const DEFAULT_TICK: Duration = Duration::from_secs(300);
 
 /// Rows re-sealed per batch (per SELECT + per-row CAS round).
@@ -128,15 +128,18 @@ impl Default for RewrapLimits {
 }
 
 /// Counts from one guarded run (live or dry). Live runs fill `rewrapped`
-/// and `concurrent_skips`; dry runs fill `would_rewrap` instead.
+/// and `concurrent_skips`; dry runs fill `would_rewrap` instead. OIDC access
+/// and refresh values count independently because each has its own CAS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RewrapReport {
-    /// Candidate rows considered (old-version rows fetched).
+    /// Candidate values considered (old-version rows fetched; two per OIDC
+    /// identity when both token columns are retired).
     pub scanned: u64,
     /// Dry-run only: rows that opened cleanly at an old version and would
     /// have been CAS-rewrapped.
     pub would_rewrap: u64,
-    /// Live only: rows whose CAS wrote the re-sealed envelope (1 row each).
+    /// Live only: values whose CAS wrote the re-sealed envelope (one per
+    /// vault/workspace row or OIDC token column).
     pub rewrapped: u64,
     /// Live only: CAS matched zero rows because a concurrent write won; the
     /// pass never clobbered it.
@@ -145,7 +148,7 @@ pub struct RewrapReport {
     /// (retired/unknown version, mirror-vs-blob disagreement, tamper, or an
     /// undecodable blob). Never rewritten.
     pub unreadable: u64,
-    /// Batches fetched across both tables.
+    /// Batches fetched across vault, workspace, and OIDC identity rows.
     pub batches: u32,
     /// The run hit [`RewrapLimits::max_batches`] on at least one table;
     /// older-version rows may remain and will be picked up next tick.
@@ -231,6 +234,56 @@ const WORKSPACE_REWRAP_SQL: &str = "
     UPDATE workspace_secrets
        SET value = $2, key_version = $3
      WHERE id = $1 AND value = $4 AND key_version = $5";
+
+/// OIDC has no key-version mirror, so discover retired envelopes from the
+/// numeric version segment in their self-describing text. The regex keeps the
+/// cast away from legacy plaintext; `numeric` avoids overflowing during SQL
+/// discovery, while the Rust decoder remains the authoritative u32/parser and
+/// format check. Keyset pagination advances even past unreadable rows.
+const OIDC_CANDIDATES_SQL: &str = "
+    SELECT id, oauth_access_token, oauth_refresh_token
+      FROM user_identities
+     WHERE method = 'oidc' AND id > $2 AND (
+           (oauth_access_token ~ '^ldv1[.][0-9]+[.]'
+            AND split_part(oauth_access_token, '.', 2)::numeric < $1::text::numeric)
+        OR (oauth_refresh_token ~ '^ldv1[.][0-9]+[.]'
+            AND split_part(oauth_refresh_token, '.', 2)::numeric < $1::text::numeric))
+     ORDER BY id
+     LIMIT $3";
+
+/// OIDC CAS compares the exact old text. There is no mirror column to compare,
+/// and a concurrent refresh that installs new token material therefore wins.
+const OIDC_ACCESS_REWRAP_SQL: &str = "
+    UPDATE user_identities
+       SET oauth_access_token = $2, updated_at = now()
+     WHERE id = $1 AND oauth_access_token = $3";
+
+const OIDC_REFRESH_REWRAP_SQL: &str = "
+    UPDATE user_identities
+       SET oauth_refresh_token = $2, updated_at = now()
+     WHERE id = $1 AND oauth_refresh_token = $3";
+
+#[derive(Clone, Copy)]
+enum OidcTokenColumn {
+    Access,
+    Refresh,
+}
+
+impl OidcTokenColumn {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Access => OIDC_ACCESS_REWRAP_SQL,
+            Self::Refresh => OIDC_REFRESH_REWRAP_SQL,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Access => "oauth_access_token",
+            Self::Refresh => "oauth_refresh_token",
+        }
+    }
+}
 
 impl SecretRewrapper {
     /// Construct with the deployment envelope keyring, or `None` when the
@@ -362,6 +415,8 @@ impl SecretRewrapper {
         self.drain_vault(tx, keyring, active, dry_run, report)
             .await?;
         self.drain_workspace(tx, keyring, active, dry_run, report)
+            .await?;
+        self.drain_oidc(tx, keyring, active, dry_run, report)
             .await
     }
 
@@ -500,6 +555,124 @@ impl SecretRewrapper {
                 return Ok(());
             }
             tokio::time::sleep(self.limits.batch_pause).await;
+        }
+        Ok(())
+    }
+
+    /// Drain retired OIDC access/refresh envelopes in the same guarded
+    /// transaction as the mirror tables. Legacy plaintext and active/newer
+    /// envelopes are not candidates; each retired column is opened with its
+    /// original version and row AAD, sealed at the keyring's active version,
+    /// then CAS-written against the exact text just read.
+    #[allow(clippy::too_many_arguments, reason = "pass-through sweep context")]
+    async fn drain_oidc(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        keyring: &Keyring,
+        active: i32,
+        dry_run: bool,
+        report: &mut RewrapReport,
+    ) -> Result<(), SecretsError> {
+        let mut cursor = Uuid::nil();
+        for batch_index in 0..self.limits.max_batches {
+            let rows = sqlx::query(OIDC_CANDIDATES_SQL)
+                .bind(active.to_string())
+                .bind(cursor)
+                .bind(i64::from(self.limits.batch_rows))
+                .fetch_all(&mut **tx)
+                .await?;
+            report.batches += 1;
+            let mut fetched = 0_u32;
+            for row in &rows {
+                fetched += 1;
+                let id: Uuid = row.try_get("id")?;
+                cursor = id;
+                let access: String = row.try_get("oauth_access_token")?;
+                let refresh: String = row.try_get("oauth_refresh_token")?;
+                Self::rewrap_oidc_column(
+                    &mut *tx,
+                    keyring,
+                    id,
+                    OidcTokenColumn::Access,
+                    &access,
+                    dry_run,
+                    report,
+                )
+                .await?;
+                Self::rewrap_oidc_column(
+                    &mut *tx,
+                    keyring,
+                    id,
+                    OidcTokenColumn::Refresh,
+                    &refresh,
+                    dry_run,
+                    report,
+                )
+                .await?;
+            }
+            if fetched < self.limits.batch_rows {
+                return Ok(());
+            }
+            if batch_index + 1 == self.limits.max_batches {
+                report.truncated = true;
+                return Ok(());
+            }
+            tokio::time::sleep(self.limits.batch_pause).await;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "one column in the sweep context")]
+    async fn rewrap_oidc_column(
+        tx: &mut Transaction<'_, Postgres>,
+        keyring: &Keyring,
+        row_id: Uuid,
+        column: OidcTokenColumn,
+        stored: &str,
+        dry_run: bool,
+        report: &mut RewrapReport,
+    ) -> Result<(), SecretsError> {
+        let Some((key_version, ciphertext)) =
+            crate::oidc::store::retired_token_parts(stored, keyring.active_version())
+        else {
+            return Ok(());
+        };
+        report.scanned += 1;
+        let plaintext = match crate::oidc::store::open_token_with_keyring(
+            keyring,
+            row_id,
+            key_version,
+            &ciphertext,
+        ) {
+            Ok(plaintext) => plaintext,
+            Err(error) => {
+                report.unreadable += 1;
+                tracing::warn!(
+                    table = crate::oidc::store::IDENTITY_TABLE,
+                    column = column.name(),
+                    %row_id,
+                    %error,
+                    "OIDC token rewrap could not open the retired envelope; leaving it as-is"
+                );
+                return Ok(());
+            }
+        };
+        let new_stored = crate::oidc::store::seal_token_with_keyring(keyring, row_id, &plaintext)
+            .map_err(|error| SecretsError::Crypto(error.to_string()))?;
+        if dry_run {
+            report.would_rewrap += 1;
+            return Ok(());
+        }
+        let updated = sqlx::query(column.sql())
+            .bind(row_id)
+            .bind(&new_stored)
+            .bind(stored)
+            .execute(&mut **tx)
+            .await?;
+        if updated.rows_affected() == 1 {
+            report.rewrapped += 1;
+        } else {
+            report.concurrent_skips += 1;
         }
         Ok(())
     }

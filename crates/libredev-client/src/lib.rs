@@ -30,6 +30,8 @@ pub mod agent_events;
 // server's `workspaces/autostart_preflight.rs` route (no `endpoints.rs`
 // growth; DTOs shared through `libredev-types`).
 pub mod autostart;
+// Value-free build-secret metadata read; shared DTO through `libredev-types`.
+pub mod build_secrets;
 pub mod deployment;
 // Dotfiles server-route lane (reports/dotfiles-server-route.md): typed
 // self-service read/write beside the server's `users/dotfiles.rs` route;

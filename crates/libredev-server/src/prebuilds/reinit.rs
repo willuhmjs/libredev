@@ -4,10 +4,11 @@
 //! claim transaction itself (see [`super::claim::claim_one_pool`]): the row
 //! commits or rolls back with the ownership rewrite, the consumed member,
 //! and the claim build, so a rolled-back claim can never leave a phantom
-//! intent and a committed claim always has its durable reinit record. This
-//! module is the substrate only — stamping `emitted_at` on claim-build
-//! success and waking waiters belong to the projector slice, and the
-//! agent-facing stream slice reads through [`load_reinit_record`] later.
+//! intent and a committed claim always has its durable reinit record. The
+//! projector helpers below stamp `emitted_at` on claim-build success (or
+//! `terminal_status = 'failed'` on fail/cancel) and issue the transactional
+//! wake in that same terminal transaction. The agent-facing stream slice reads
+//! through [`load_reinit_record`] later; wake payloads never replace that read.
 //!
 //! `superseded` is never stored: a row is superseded exactly when the
 //! workspace has a build with a higher `build_number`, which readers derive
@@ -38,7 +39,7 @@ pub struct ReinitRecord {
     pub owner_id: Uuid,
     pub reason: String,
     pub claimed_at: DateTime<Utc>,
-    /// Set by the projector slice when the claim build's job succeeds.
+    /// Set by the projector when the claim build's job succeeds.
     pub emitted_at: Option<DateTime<Utc>>,
     /// `'failed'` once the projector fail/cancel-terminalizes the claim
     /// build; NULL while pending (or after success).
@@ -75,6 +76,120 @@ pub(crate) async fn insert_reinit_intent_tx(
     .await
     .map(|_| ())
     .map_err(|error| db_err("insert prebuild claim reinit intent", error))
+}
+
+/// The claim build terminal outcomes that can advance its durable reinit row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectionOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// Mark a successful claim build emitted and publish its identity wake on the
+/// projector's transaction. Returns `true` only when this call advanced a
+/// pending, exactly matching intent; the caller must then run
+/// [`publish_reinit_local`] after commit for authoritative in-process delivery.
+///
+/// A no-match is an ordinary build, a different build for the workspace, or an
+/// already-terminal intent. In particular, replay cannot stamp a second
+/// emission or publish a second transactional NOTIFY. A publish error returns
+/// through the projector and rolls back both this UPDATE and the projection.
+pub(crate) async fn emit_reinit_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    build_id: Uuid,
+    build_number: i32,
+) -> Result<bool, libredev_common::Error> {
+    complete_reinit_tx(
+        tx,
+        workspace_id,
+        build_id,
+        build_number,
+        ProjectionOutcome::Succeeded,
+    )
+    .await
+}
+
+/// Mark a failed/canceled claim build terminal and publish the same identity
+/// wake on the projector's transaction. Consumers re-read the row to derive
+/// `claim_build_failed`; the payload deliberately carries no status or error.
+/// Returns the same post-commit local-wake signal as [`emit_reinit_tx`].
+pub(crate) async fn fail_reinit_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    build_id: Uuid,
+    build_number: i32,
+) -> Result<bool, libredev_common::Error> {
+    complete_reinit_tx(
+        tx,
+        workspace_id,
+        build_id,
+        build_number,
+        ProjectionOutcome::Failed,
+    )
+    .await
+}
+
+/// Advance at most one pending intent and ride its NOTIFY on the caller's
+/// transaction. The build id and number predicates prevent a later build from
+/// emitting the claim's event; the NULL predicates make success/failure
+/// mutually exclusive even if a projector is explicitly replayed.
+async fn complete_reinit_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: Uuid,
+    build_id: Uuid,
+    build_number: i32,
+    outcome: ProjectionOutcome,
+) -> Result<bool, libredev_common::Error> {
+    let (update, context) = match outcome {
+        ProjectionOutcome::Succeeded => (
+            "UPDATE prebuild_claim_reinits
+             SET emitted_at = now()
+             WHERE workspace_id = $1
+               AND build_id = $2
+               AND build_number = $3
+               AND emitted_at IS NULL
+               AND terminal_status IS NULL
+             RETURNING workspace_id",
+            "emit prebuild claim reinit",
+        ),
+        ProjectionOutcome::Failed => (
+            "UPDATE prebuild_claim_reinits
+             SET terminal_status = 'failed'
+             WHERE workspace_id = $1
+               AND build_id = $2
+               AND build_number = $3
+               AND emitted_at IS NULL
+               AND terminal_status IS NULL
+             RETURNING workspace_id",
+            "fail prebuild claim reinit",
+        ),
+    };
+    let transitioned = sqlx::query_scalar::<_, Uuid>(update)
+        .bind(workspace_id)
+        .bind(build_id)
+        .bind(build_number)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| db_err(context, error))?
+        .is_some();
+    if !transitioned {
+        return Ok(false);
+    }
+
+    let topic = crate::realtime::Topic::prebuild_reinit(workspace_id);
+    let payload = crate::realtime::wake::prebuild_reinit(workspace_id, build_id);
+    crate::realtime::wake::publish_in_tx(tx, &topic, &payload).await?;
+    Ok(true)
+}
+
+/// Authoritative process-local re-wake after the projector commits. The
+/// in-transaction helper has already issued `pg_notify`; this separate call is
+/// required for memory transports and closes their pre-commit read race.
+pub(crate) async fn publish_reinit_local(workspace_id: Uuid, build_id: Uuid) {
+    let topic = crate::realtime::Topic::prebuild_reinit(workspace_id);
+    let payload = crate::realtime::wake::prebuild_reinit(workspace_id, build_id);
+    crate::realtime::wake::publish_local(&topic, &payload).await;
 }
 
 /// The single authoritative read of a workspace's reinit intent: `None` for

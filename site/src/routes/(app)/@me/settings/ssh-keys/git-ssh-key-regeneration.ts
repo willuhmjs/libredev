@@ -1,5 +1,8 @@
 import type { GitSshKey } from '$lib/api/ssh-keys';
 
+// Preserve the existing confirmation-helper import while sharing one runtime projection.
+export { publicGitSshKey } from '$lib/api/ssh-keys';
+
 export interface GitSshKeyRegenerationState {
 	open: boolean;
 	pending: boolean;
@@ -52,16 +55,6 @@ export async function confirmGitSshKeyRegeneration(
 	} finally {
 		state.pending = false;
 	}
-}
-
-/** Keep only the public metadata in the query cache and rendered output. */
-export function publicGitSshKey(key: GitSshKey): GitSshKey {
-	return {
-		user_id: key.user_id,
-		public_key: key.public_key,
-		created_at: key.created_at,
-		updated_at: key.updated_at
-	};
 }
 
 export interface FocusTrapControl {

@@ -169,6 +169,13 @@ impl SseWriter {
         self.deliver(event).await
     }
 
+    /// Resolve when the response receiver has gone away. Stream pumps can
+    /// select on this alongside wakes so an idle disconnected client does not
+    /// leave its subscription and permit behind until the next data event.
+    pub(crate) async fn wait_disconnected(&self) {
+        self.tx.closed().await;
+    }
+
     /// Emit the terminal `resync` and end the stream.
     pub(crate) async fn resync_and_close(&mut self, reason: &str) {
         if self.closed {

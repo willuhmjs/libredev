@@ -20,6 +20,7 @@
 //! | `Topic::agent_metadata` | `agent_metadata:<uuid>`          | none (signal)  |
 //! | `Topic::agent_metadata_batch` | `agent_metadata:batch`     | changed-agent-id set (batched, 8 KB chunks) |
 //! | `Topic::notification`   | `notification:<uuid>`            | JSON notification |
+//! | `Topic::prebuild_reinit` | `prebuild_reinit:<uuid>`       | `{workspace_id, build_id, change}` wake |
 //! | `Topic::coordination_wake` | `coordination:wake:<shard>`  | `{agent_id}` hint (R5.3-B seam) |
 //! | `Topic::probe`          | `pubsub:probe`                   | probe sequence |
 
@@ -119,6 +120,14 @@ impl Topic {
         Self::typed("notification", user_id)
     }
 
+    /// Prebuild-claim reinit watch: `prebuild_reinit:<workspace_id>`.
+    /// The payload is only an identity hint; consumers re-read the durable
+    /// reinit row before deriving an event or terminal conflict.
+    #[must_use]
+    pub fn prebuild_reinit(workspace_id: Uuid) -> Self {
+        Self::typed("prebuild_reinit", workspace_id)
+    }
+
     /// Mesh coordination wake for shard `shard` (`coordination:wake:<n>`);
     /// consumed by the R5.3-B coordination/mesh lanes.
     #[must_use]
@@ -165,6 +174,7 @@ impl Topic {
             "agent_logs:",
             "agent_metadata:",
             "notification:",
+            "prebuild_reinit:",
         ] {
             if let Some(rest) = raw.strip_prefix(prefix) {
                 return parse_uuid(rest).map(|canonical| Self(format!("{prefix}{canonical}")));
@@ -237,12 +247,33 @@ mod tests {
             Topic::agent_metadata(id),
             Topic::agent_metadata_batch(),
             Topic::notification(id),
+            Topic::prebuild_reinit(id),
             Topic::coordination_wake(7),
             Topic::probe(),
         ] {
             let parsed = Topic::parse(topic.as_str()).expect("constructor output parses");
             assert_eq!(parsed, topic);
         }
+    }
+
+    #[test]
+    fn prebuild_reinit_topics_are_workspace_scoped_and_require_one_uuid() {
+        let workspace_a = Uuid::now_v7();
+        let workspace_b = Uuid::now_v7();
+        let topic_a = Topic::prebuild_reinit(workspace_a);
+        assert_eq!(
+            topic_a.as_str(),
+            format!("prebuild_reinit:{workspace_a}")
+        );
+        assert_ne!(topic_a, Topic::prebuild_reinit(workspace_b));
+        assert_eq!(
+            Topic::parse("prebuild_reinit:not-a-uuid"),
+            Err(TopicError::UnknownShape)
+        );
+        assert_eq!(
+            Topic::parse(&format!("prebuild_reinit:{workspace_a}:extra")),
+            Err(TopicError::UnknownShape)
+        );
     }
 
     #[test]

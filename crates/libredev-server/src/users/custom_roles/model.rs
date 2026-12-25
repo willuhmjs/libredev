@@ -64,6 +64,10 @@ pub const PERMISSION_CATALOG: &[PermissionOption] = &[
         actions: &["read", "create", "update", "delete", "assign", "unassign"],
     },
     PermissionOption {
+        resource_type: crate::authorization::resources::IDPSYNC_SETTINGS,
+        actions: &["read", "update"],
+    },
+    PermissionOption {
         resource_type: crate::authorization::resources::AUDIT_LOG,
         actions: &["read"],
     },
@@ -400,6 +404,50 @@ mod tests {
                 "reader",
                 None,
                 vec![input("allow", "*", "read"), input("deny", "workspace", "*")]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn idpsync_settings_delegation_is_narrow_and_separate_from_role_assignment() {
+        for action in ["read", "update"] {
+            let role = validate_role(
+                "idpsync-settings",
+                None,
+                vec![input("allow", "idpsync_settings", action)],
+            )
+            .expect("catalog accepts the planned IdP-sync grant");
+            assert_eq!(role.grants.len(), 1);
+            assert_eq!(role.grants[0].level, "org");
+            assert_eq!(role.grants[0].resource_type, "idpsync_settings");
+            assert_eq!(role.grants[0].action, action);
+            assert!(
+                role.grants
+                    .iter()
+                    .all(|grant| grant.resource_type != "assign_org_role"),
+                "idpsync_settings delegation must not implicitly grant role assignment"
+            );
+        }
+
+        for action in ["create", "delete", "assign", "unassign"] {
+            assert!(
+                validate_role(
+                    "idpsync-settings",
+                    None,
+                    vec![input("allow", "idpsync_settings", action)],
+                )
+                .is_err(),
+                "unexpected IdP-sync custom-role action: {action}"
+            );
+        }
+
+        // Assignment authority remains its own explicitly delegated grant.
+        assert!(
+            validate_role(
+                "idpsync-role-delegate",
+                None,
+                vec![input("allow", "assign_org_role", "update")],
             )
             .is_ok()
         );

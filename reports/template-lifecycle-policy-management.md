@@ -184,3 +184,23 @@ matrix. Re-run when the tree compiles:
   longer holds for the policy columns — the settings page now edits them
   through the typed merge contract; `default_ttl_ms`/`autostop_warn_ms`
   editors remain that lane's scope.
+
+---
+
+## 2026-12-25 addendum — gate 143 contract correction
+
+The cancellation paragraph above is retained as history but its shorthand was
+ambiguous. The enforced and now-documented rule is: when
+`allow_user_cancel_jobs=false`, ONLY a caller who passes the normal
+authorization ceiling AND has the **deployment owner role** may override the
+running-job restriction. Workspace ownership alone does not override it, and
+pending-job cancellation remains exempt. Generic dual ceilings, fail-closed
+behavior, and the owner-role-only enforcement in `builds/cancel_policy.rs` are
+unchanged.
+
+The same addendum records two deadline-contract repairs: live autostart
+eligibility now gates the shared autostart+effective-TTL refinement, and a
+100-year management ceiling plus legacy policy-load validation prevents
+`i64::MAX` durations from silently becoming absent deadlines. See
+`reports/cancellation-deadline-contract-repair.md` for exact semantics, tests
+written but not run, and surface/validation handoffs.

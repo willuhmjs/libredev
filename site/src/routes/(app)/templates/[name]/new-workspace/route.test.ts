@@ -151,4 +151,34 @@ describe('template embed destination contracts', () => {
 		expect(page).not.toContain('templateByNameQueryOptions(');
 		expect(page).not.toContain('href={$page.url.search}');
 	});
+
+	it('gates automatic consent on resolved requirements for the actual build version', () => {
+		expect(page).toContain('WorkspaceCreationExternalAuth');
+		expect(page).toContain('versionId={buildVersionId}');
+		expect(page).toContain('externalAuthResolved &&');
+		expect(page).toContain('externalAuthReady &&');
+		expect(page).toContain('? !externalAuthResolved || !externalAuthReady');
+		expect(page).toContain('disabled={!automaticReady}');
+		expect(page).toContain('if (!automaticReady || automaticCreationStarted) return;');
+		expect(page).toContain('No workspace has been created yet.');
+		expect(page).toContain('Review and edit instead');
+	});
+
+	it('resets external-auth state across version, owner, and destination identity changes', () => {
+		expect(page).toContain('{#key externalAuthContextKey}');
+		expect(page).toContain(
+			'workspaceExternalAuthContext(buildVersionId, targetOwner ?? \'\', delegating)'
+		);
+		expect(page).toContain('externalAuthReadyKey = \'\'');
+		expect(page).toContain('externalAuthResolvedKey = \'\'');
+		expect(page).toContain('ownerUsername={targetOwner ?? \'\'}');
+	});
+
+	it('keeps delegated manual creation server-checked without enabling automatic creation', () => {
+		expect(page).toContain('delegating || (externalAuthResolved && externalAuthReady)');
+		expect(page).toContain(': !externalAuthCreationReady)');
+		expect(page).toContain('automaticRequest && !automaticIdentityMatches');
+		expect(page).toContain('await creationForUser.mutateAsync({ user: targetOwner, input })');
+		expect(page).not.toContain('templateExternalAuth(targetOwner');
+	});
 });

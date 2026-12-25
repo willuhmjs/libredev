@@ -22,7 +22,7 @@ use libredev_server::authn::{AuthService, InMemoryAuthStore};
 use libredev_server::builds::{self, BuildProjector, PepperedAgentTokenHasher};
 use libredev_server::workspaces::{self, external_agent};
 use prost::Message as _;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tower_http::add_extension::AddExtensionLayer;
 use uuid::Uuid;
@@ -304,6 +304,63 @@ impl Fixture {
         value
     }
 
+    /// Create a workspace and project one real external or ordinary build.
+    /// The returned create view predates projection; callers use its ids and
+    /// re-read the list/get views when asserting the projected flag.
+    async fn create_projected_workspace(
+        &self,
+        name: &str,
+        resource_type: &str,
+    ) -> serde_json::Value {
+        let created = self.create_workspace(name).await;
+        let build_id = Uuid::parse_str(
+            created["latest_build"]["id"]
+                .as_str()
+                .expect("build id"),
+        )
+        .expect("build uuid");
+        let job_id = self.job_for_build(build_id).await;
+        let agent_id = Uuid::now_v7();
+        let token = AgentToken::generate()
+            .expect("mint agent token")
+            .to_string();
+        let external = matches!(
+            resource_type,
+            "libredev_external_agent" | "coder_external_agent"
+        );
+        let state_type = if external {
+            resource_type
+        } else {
+            "libredev_agent"
+        };
+        let state = Self::agent_state(state_type, agent_id, &token, "token");
+        self.complete(
+            job_id,
+            resource_type,
+            Uuid::now_v7(),
+            agent_id,
+            "linux",
+            state,
+        )
+        .await;
+        assert_eq!(
+            self.projector().project_pending(10).await.expect("project"),
+            1,
+            "project {name}"
+        );
+        assert_eq!(self.build_has_external_agent(build_id).await, external);
+        created
+    }
+
+    async fn set_build_has_external_agent(&self, build_id: Uuid, value: bool) {
+        sqlx::query("UPDATE workspace_builds SET has_external_agent = $2 WHERE id = $1")
+            .bind(build_id)
+            .bind(value)
+            .execute(&self.pool)
+            .await
+            .expect("set latest-build external-agent projection");
+    }
+
     async fn job_for_build(&self, build_id: Uuid) -> Uuid {
         sqlx::query_scalar("SELECT job_id FROM workspace_builds WHERE id = $1")
             .bind(build_id)
@@ -457,6 +514,298 @@ impl Fixture {
 
 fn credentials_path(workspace: Uuid, agent: &str) -> String {
     format!("/api/v1/workspaces/{workspace}/external-agent/{agent}/credentials")
+}
+
+fn created_workspace_id(created: &Value) -> Uuid {
+    Uuid::parse_str(created["id"].as_str().expect("workspace id")).expect("workspace uuid")
+}
+
+fn created_build_id(created: &Value) -> Uuid {
+    Uuid::parse_str(created["latest_build"]["id"].as_str().expect("build id"))
+        .expect("build uuid")
+}
+
+async fn list_json(f: &Fixture, path: &str, token: &str) -> (StatusCode, Value) {
+    let response = f.get_with(path, token).await;
+    let status = response.status();
+    let body = response.json().await.expect("workspace list JSON");
+    (status, body)
+}
+
+fn item_names(page: &Value) -> Vec<&str> {
+    page["items"]
+        .as_array()
+        .expect("workspace list items")
+        .iter()
+        .map(|item| item["name"].as_str().expect("workspace name"))
+        .collect()
+}
+
+#[tokio::test]
+async fn workspace_list_external_agent_filter_tri_state_composition_and_cursor_pages() {
+    let Some(f) = Fixture::start("extagent_list_filter").await else {
+        return;
+    };
+    for (name, resource_type) in [
+        ("charlie-external", "libredev_external_agent"),
+        ("alpha-external", "coder_external_agent"),
+        ("delta-cloud", "libredev_instance"),
+        ("bravo-cloud", "libredev_instance"),
+        ("echo-external", "libredev_external_agent"),
+    ] {
+        f.create_projected_workspace(name, resource_type).await;
+    }
+
+    let (status, all) = list_json(
+        &f,
+        "/api/v1/workspaces?limit=10",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        item_names(&all),
+        [
+            "alpha-external",
+            "bravo-cloud",
+            "charlie-external",
+            "delta-cloud",
+            "echo-external",
+        ],
+        "omitting the new filter preserves the ordinary listing"
+    );
+
+    let (status, external) = list_json(
+        &f,
+        "/api/v1/workspaces?limit=10&has_external_agent=true",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        item_names(&external),
+        ["alpha-external", "charlie-external", "echo-external"]
+    );
+    let (status, ordinary) = list_json(
+        &f,
+        "/api/v1/workspaces?limit=10&has_external_agent=false",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&ordinary), ["bravo-cloud", "delta-cloud"]);
+
+    let alpha: Uuid = sqlx::query_scalar("SELECT id FROM workspaces WHERE name = 'alpha-external'")
+        .fetch_one(&f.pool)
+        .await
+        .expect("alpha id");
+    let bravo: Uuid = sqlx::query_scalar("SELECT id FROM workspaces WHERE name = 'bravo-cloud'")
+        .fetch_one(&f.pool)
+        .await
+        .expect("bravo id");
+    sqlx::query("UPDATE workspaces SET favorite = true WHERE id = ANY($1)")
+        .bind(vec![alpha, bravo])
+        .execute(&f.pool)
+        .await
+        .expect("star one external and one ordinary workspace");
+
+    let (status, combined) = list_json(
+        &f,
+        "/api/v1/workspaces?owner=me&name=alpha-external&favorites=true&has_external_agent=true",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&combined), ["alpha-external"]);
+    let (status, wrong_flag) = list_json(
+        &f,
+        "/api/v1/workspaces?owner=me&name=alpha-external&favorites=true&has_external_agent=false",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&wrong_flag).is_empty());
+    let (status, starred_external) = list_json(
+        &f,
+        "/api/v1/workspaces?owner=ada&favorites=true&has_external_agent=true",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        item_names(&starred_external),
+        ["alpha-external"],
+        "favorites and the external predicate both narrow the same candidates"
+    );
+    let (status, favorites_false) = list_json(
+        &f,
+        "/api/v1/workspaces?favorites=false&has_external_agent=true",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        item_names(&favorites_false),
+        ["alpha-external", "charlie-external", "echo-external"],
+        "favorites=false retains its existing meaning: no favorites narrowing"
+    );
+    let (status, foreign_owner) = list_json(
+        &f,
+        "/api/v1/workspaces?owner=someone-else&has_external_agent=true",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&foreign_owner).is_empty());
+
+    // Nonexternal rows sort between external rows. Filtering in the candidate
+    // SQL before the unchanged (lower(name), id) keyset must not consume page
+    // slots, duplicate rows, or omit the tail.
+    let mut path = "/api/v1/workspaces?limit=1&has_external_agent=true".to_owned();
+    let mut paged = Vec::new();
+    let mut pages = 0_usize;
+    loop {
+        let (status, page) = list_json(&f, &path, &f.session_token).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {page}");
+        pages += 1;
+        paged.extend(
+            item_names(&page)
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let next = page["next_cursor"].as_str().map(str::to_owned);
+        let Some(cursor) = next else {
+            break;
+        };
+        path = format!("/api/v1/workspaces?limit=1&has_external_agent=true&after={cursor}");
+        assert!(pages < 3, "cursor cycle did not terminate: {paged:?}");
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        paged,
+        ["alpha-external", "charlie-external", "echo-external"]
+    );
+
+    let (status, invalid) = list_json(
+        &f,
+        "/api/v1/workspaces?has_external_agent=maybe",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["validations"][0]["field"], "has_external_agent");
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn workspace_list_external_agent_filter_uses_latest_build_and_existing_rbac() {
+    let Some(f) = Fixture::start("extagent_list_latest_rbac").await else {
+        return;
+    };
+    let created = f
+        .create_projected_workspace("metal", "libredev_external_agent")
+        .await;
+    let workspace = created_workspace_id(&created);
+    let first_build = created_build_id(&created);
+    let path = "/api/v1/workspaces?has_external_agent=true";
+
+    for token in [&f.peer_session, &f.outsider_session] {
+        let (status, page) = list_json(&f, path, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            item_names(&page).is_empty(),
+            "the external predicate must not widen read visibility"
+        );
+    }
+    f.set_workspace_acl(workspace, json!({ f.peer_id.to_string(): ["read"] }))
+        .await;
+    let (status, peer_page) = list_json(&f, path, &f.peer_session).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&peer_page), ["metal"]);
+    let (status, peer_ordinary) = list_json(
+        &f,
+        "/api/v1/workspaces?has_external_agent=false",
+        &f.peer_session,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&peer_ordinary).is_empty());
+
+    let under_scoped = f.owner_pat("list-no-read", Vec::new()).await;
+    let (status, _) = list_json(&f, path, &under_scoped).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let read_scoped = f.owner_pat("list-read", vec!["read".to_owned()]).await;
+    let (status, scoped_page) = list_json(&f, path, &read_scoped).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&scoped_page), ["metal"]);
+
+    // A newer ordinary build supersedes an older external one. The predicate
+    // follows the same highest-build_number relationship as latest_build in
+    // the response, rather than matching any historical external build.
+    let first_job = f.job_for_build(first_build).await;
+    sqlx::query("UPDATE provisioner_jobs SET completed_at = now(), error = '' WHERE id = $1")
+        .bind(first_job)
+        .execute(&f.pool)
+        .await
+        .expect("complete first build");
+    let response = reqwest::Client::new()
+        .post(f.url(&format!("/api/v1/workspaces/{workspace}/builds")))
+        .bearer_auth(&f.session_token)
+        .json(&json!({"transition": "stop"}))
+        .send()
+        .await
+        .expect("create second build");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let second: Value = response.json().await.expect("second build JSON");
+    let second_build = Uuid::parse_str(second["id"].as_str().expect("second build id"))
+        .expect("second build uuid");
+    assert!(!f.build_has_external_agent(second_build).await);
+    let (status, latest_ordinary) = list_json(&f, path, &f.session_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&latest_ordinary).is_empty());
+    let (status, latest_ordinary) = list_json(
+        &f,
+        "/api/v1/workspaces?has_external_agent=false",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&latest_ordinary), ["metal"]);
+
+    f.set_build_has_external_agent(second_build, true).await;
+    let (status, latest_external) = list_json(&f, path, &f.session_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&latest_external), ["metal"]);
+    let (status, latest_not_ordinary) = list_json(
+        &f,
+        "/api/v1/workspaces?has_external_agent=false",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&latest_not_ordinary).is_empty());
+
+    // With no build there is no latest-build external projection, so the
+    // defined false branch includes the workspace and true excludes it.
+    sqlx::query("DELETE FROM workspace_builds WHERE workspace_id = $1")
+        .bind(workspace)
+        .execute(&f.pool)
+        .await
+        .expect("remove builds for no-latest-build case");
+    let (status, no_build_external) = list_json(&f, path, &f.session_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(item_names(&no_build_external).is_empty());
+    let (status, no_build_ordinary) = list_json(
+        &f,
+        "/api/v1/workspaces?has_external_agent=false",
+        &f.session_token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(item_names(&no_build_ordinary), ["metal"]);
+
+    f.finish().await;
 }
 
 /// End-to-end happy path: an external agent projects `has_external_agent`

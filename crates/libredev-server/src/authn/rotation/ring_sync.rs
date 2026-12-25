@@ -24,10 +24,12 @@
 //!    ([`refresh_shared`]), every (re)connect resyncs to close missed
 //!    notifies, and a periodic backstop refresh bounds staleness even if a
 //!    notification is lost between reconnects. The payload is the durable
-//!    ring epoch from `store::publish_epoch`; listeners reload on any
-//!    change and the reload itself validates rows through the rotation
-//!    lane's fail-closed loader, so a replica can never adopt a ring the
-//!    database does not have.
+//!    ring epoch from `store::publish_epoch`: a fixed-size SHA-256 fingerprint
+//!    of every sequence's identity, starts/deletes bounds, and secret-presence
+//!    state. Payloads are advisory hints; listeners compare their own locally
+//!    observed pre-reload epochs and reload on any change. The reload itself
+//!    validates rows through the rotation lane's fail-closed loader, so a
+//!    replica can never adopt a ring the database does not have.
 
 use std::{sync::Arc, time::Duration};
 
@@ -104,7 +106,9 @@ pub async fn refresh_shared(
 /// - on every (re)connect, resync — closes notifications missed while the
 ///   connection was down;
 /// - every `backstop` interval, re-read the durable epoch and reload when
-///   it moved, bounding missed-notify staleness;
+///   it moved, bounding missed-notify staleness; the comparison epoch is
+///   always sampled locally BEFORE its associated reload, so a racing mutation
+///   causes an extra reload rather than being marked known without adoption;
 /// - listener failures retry with exponential backoff; the last adopted
 ///   ring stays active throughout, and a FAILED reload also backs off
 ///   rather than thrashing (the old ring keeps verifying).
@@ -140,6 +144,24 @@ pub async fn spawn_ring_listener(
     }))
 }
 
+/// Read the local durable epoch BEFORE reloading. Recording that pre-reload
+/// observation is deliberately conservative: a mutation racing the reload
+/// either causes one extra reload or remains different at the next backstop;
+/// it can never be marked known without having been visible to the reload.
+async fn refresh_at_observed_epoch(
+    pool: &PgPool,
+    keyring: Option<&Keyring>,
+    shared: &SharedTokenRing,
+) -> Result<String, sqlx::Error> {
+    let epoch = store::ring_epoch(pool, FEATURE_TOKEN_HASH)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string().into()))?;
+    refresh_shared(pool, keyring, shared)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string().into()))?;
+    Ok(epoch)
+}
+
 async fn listen_once(
     pool: &PgPool,
     keyring: Option<&Keyring>,
@@ -148,13 +170,15 @@ async fn listen_once(
 ) -> Result<(), sqlx::Error> {
     let mut listener = sqlx::postgres::PgListener::connect_with(pool).await?;
     listener.listen(TOKEN_RING_CHANNEL).await?;
-    // Resync on every (re)connect: closes the missed-notify window.
-    if let Err(error) = refresh_shared(pool, keyring, shared).await {
-        tracing::warn!(%error, "token-hash keyring resync on listener connect failed");
-    }
-    let mut known_epoch = store::ring_epoch(pool, FEATURE_TOKEN_HASH)
-        .await
-        .map_err(|error| sqlx::Error::Protocol(error.to_string().into()))?;
+    // Resync on every (re)connect. None forces the first backstop to retry a
+    // failed resync instead of incorrectly treating the durable epoch as known.
+    let mut known_epoch = match refresh_at_observed_epoch(pool, keyring, shared).await {
+        Ok(epoch) => Some(epoch),
+        Err(error) => {
+            tracing::warn!(%error, "token-hash keyring resync on listener connect failed");
+            None
+        }
+    };
     let mut tick = tokio::time::interval(backstop.max(Duration::from_millis(1)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -165,23 +189,28 @@ async fn listen_once(
                     epoch = %notification.payload(),
                     "token-hash keyring epoch notification received"
                 );
-                if let Err(error) = refresh_shared(pool, keyring, shared).await {
-                    // A failed reload must not kill the listener: keep the
-                    // current ring and let the backstop retry the adoption.
-                    tracing::warn!(%error, "token-hash keyring reload failed after notify");
-                } else {
-                    known_epoch = notification.payload().to_owned();
+                // The payload is only a hint. Use our own pre-reload fingerprint
+                // so mixed-version payloads cannot poison the comparison state.
+                match refresh_at_observed_epoch(pool, keyring, shared).await {
+                    Ok(epoch) => known_epoch = Some(epoch),
+                    Err(error) => {
+                        // Keep the previous ring and comparison state: the
+                        // backstop must retry rather than mark the epoch known.
+                        tracing::warn!(%error, "token-hash keyring reload failed after notify");
+                    }
                 }
             }
             _ = tick.tick() => {
                 let epoch = store::ring_epoch(pool, FEATURE_TOKEN_HASH)
                     .await
                     .map_err(|error| sqlx::Error::Protocol(error.to_string().into()))?;
-                if epoch != known_epoch {
+                if known_epoch.as_deref() != Some(epoch.as_str()) {
                     refresh_shared(pool, keyring, shared).await.map_err(|error| {
                         sqlx::Error::Protocol(error.to_string().into())
                     })?;
-                    known_epoch = epoch;
+                    // `epoch` was read before this reload, preserving the same
+                    // fail-safe racing-mutation contract as the notify path.
+                    known_epoch = Some(epoch);
                 }
             }
         }

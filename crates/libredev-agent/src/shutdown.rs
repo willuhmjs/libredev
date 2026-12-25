@@ -157,9 +157,17 @@ pub async fn close(mut ctx: CloseContext<'_>) -> (Vec<ShutdownStep>, AgentLifecy
     let _ = tokio::time::timeout(LOG_DRAIN_WAIT, ctx.log_sender.flush_all()).await;
     record(ShutdownStep::AwaitLogDrain, &mut trace);
 
-    // 9. Force-cancel everything else.
-    for task in &ctx.stop_class_tasks {
+    // 9. Force-cancel everything else and reap every handle. Dropping an
+    // aborted JoinHandle without awaiting it would leave teardown detached
+    // from the epoch (notably for a firewall API wait that ignored stop).
+    for task in &mut ctx.stop_class_tasks {
+        // Step 3 may already have awaited this handle to completion. Only
+        // unfinished work needs cancellation and a second teardown barrier.
+        if task.is_finished() {
+            continue;
+        }
         task.abort();
+        let _ = task.await;
     }
     record(ShutdownStep::ForceCancel, &mut trace);
 

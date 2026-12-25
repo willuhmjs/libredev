@@ -27,6 +27,7 @@
 
 use base64::Engine as _;
 use chrono::{Duration, Utc};
+use std::future::Future;
 use uuid::Uuid;
 
 use crate::authn::AuthContext;
@@ -40,8 +41,8 @@ use crate::authorization::{Action, Grant, Level, Resource, evaluate};
 
 use super::error::OAuth2Error;
 use super::store::{
-    ClientSecretRow, CodeExchangeParams, OAuth2Client, ProviderStore, RefreshRotationParams,
-    StoreError,
+    ClientSecretRow, CodeExchangeParams, IssuedValidity, OAuth2Client, ProviderStore,
+    RefreshRotationParams, StoreError,
 };
 
 /// Authorization-code lifetime (spec 10: short-lived, single use).
@@ -50,6 +51,10 @@ pub const CODE_TTL: Duration = Duration::minutes(10);
 pub const ACCESS_TTL_SECS: i64 = 3_600;
 /// Refresh-token lifetime (30 days, session refresh default).
 pub const REFRESH_TTL: Duration = Duration::days(30);
+/// Maximum number of attempt-local plaintext mints for one token request.
+/// Every retry follows a fully rolled-back store attempt; reuse, binding, and
+/// ordinary credential failures are never retried.
+pub(crate) const SUCCESSOR_MINT_ATTEMPTS: usize = 3;
 /// Grant types this provider implements (spec 10).
 pub const GRANT_TYPES: &[&str] = &["authorization_code", "refresh_token"];
 /// The redirect-based flow: registration requires redirect URIs, and it
@@ -170,6 +175,103 @@ pub struct TokenResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     pub scope: String,
+}
+
+/// Plaintext exists only inside one bounded attempt. It is dropped on every
+/// error path and moves into `TokenResponse` only after commit and a final
+/// freshness check.
+struct MintedSuccessor {
+    api_key_id: String,
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+impl MintedSuccessor {
+    fn mint(include_refresh: bool) -> Result<Self, OAuth2Error> {
+        let (api_key_id, _secret, access_token) =
+            tokens::mint("at").map_err(|_| server_error("token minting"))?;
+        let refresh_token = if include_refresh {
+            Some(format!(
+                "{REFRESH_PREFIX}_{}_{}",
+                random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
+                random_base64url_string()?
+            ))
+        } else {
+            None
+        };
+        Ok(Self {
+            api_key_id,
+            access_token,
+            refresh_token,
+        })
+    }
+}
+
+enum IssuanceError {
+    Store(StoreError),
+    OAuth(OAuth2Error),
+}
+
+fn retryable_successor_error(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::StaleAccessSequence
+            | StoreError::StaleRefreshSequence
+            | StoreError::SuccessorExpired
+    )
+}
+
+fn retryable_issuance_error(error: &IssuanceError) -> bool {
+    match error {
+        IssuanceError::Store(error) => retryable_successor_error(error),
+        IssuanceError::OAuth(_) => false,
+    }
+}
+
+/// Run an explicit bounded fresh-mint path. The attempt closure must create
+/// new plaintext and let the store recompute every digest and validity window;
+/// returning the final retryable error lets the caller answer without any
+/// plaintext. Non-retryable outcomes (especially `RefreshReuse`) return
+/// immediately.
+async fn bounded_fresh_retry<T, E, F, Fut>(
+    mut attempt: F,
+    retryable: fn(&E) -> bool,
+) -> Result<T, E>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut attempt_number = 1;
+    loop {
+        match attempt(attempt_number).await {
+            Err(error)
+                if retryable(&error) && attempt_number < SUCCESSOR_MINT_ATTEMPTS =>
+            {
+                attempt_number += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn token_response(
+    minted: MintedSuccessor,
+    scopes: Vec<String>,
+    validity: IssuedValidity,
+) -> Result<TokenResponse, OAuth2Error> {
+    // This is deliberately AFTER commit and deliberately NOT retried: the
+    // predecessor may already be consumed. Never emit plaintext for a
+    // credential that reached exact expiry while the response was constructed.
+    if !validity.is_fresh_at(Utc::now()) {
+        return Err(server_error("token issuance"));
+    }
+    Ok(TokenResponse {
+        access_token: minted.access_token,
+        token_type: "Bearer",
+        expires_in: ACCESS_TTL_SECS,
+        refresh_token: minted.refresh_token,
+        scope: scopes.join(" "),
+    })
 }
 
 /// Validate-then-consent payload returned to the dedicated browser consent
@@ -867,45 +969,51 @@ impl OAuth2Provider {
         app_secret_id: Option<Uuid>,
     ) -> Result<TokenResponse, OAuth2Error> {
         require_grant(client, GRANT_AUTHORIZATION_CODE)?;
-        let (api_key_id, _secret, access_token) =
-            tokens::mint("at").map_err(|_| server_error("token minting"))?;
-        let refresh_token = if client.grant_types.iter().any(|g| g == GRANT_REFRESH_TOKEN) {
-            Some(format!(
-                "{REFRESH_PREFIX}_{}_{}",
-                random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
-                random_base64url_string()?
-            ))
-        } else {
-            None
-        };
-        let now = Utc::now();
+        let include_refresh = client
+            .grant_types
+            .iter()
+            .any(|grant| grant == GRANT_REFRESH_TOKEN);
         let family_id = Uuid::now_v7();
-        let params = CodeExchangeParams {
-            code,
-            client_pk: client.id,
-            client_public_id: &client.client_id,
-            redirect_uri,
-            code_verifier,
-            api_key_id: &api_key_id,
-            access_token: &access_token,
-            access_secs: ACCESS_TTL_SECS,
-            family_id,
-            refresh_token: refresh_token.as_deref(),
-            refresh_expires_at: refresh_token.as_ref().map(|_| now + REFRESH_TTL),
-            app_secret_id,
-        };
-        let scopes = self
-            .store
-            .exchange_code(&params, &self.hasher)
-            .await
-            .map_err(exchange_error)?;
-        Ok(TokenResponse {
-            access_token,
-            token_type: "Bearer",
-            expires_in: ACCESS_TTL_SECS,
-            refresh_token,
-            scope: scopes.join(" "),
-        })
+        let attempted = bounded_fresh_retry(
+            move |_| async move {
+                // Fresh plaintext on EVERY attempt; the previous attempt's
+                // plaintext and digests are never reused after a stale result.
+                let minted = MintedSuccessor::mint(include_refresh)
+                    .map_err(IssuanceError::OAuth)?;
+                let params = CodeExchangeParams {
+                    code,
+                    client_pk: client.id,
+                    client_public_id: &client.client_id,
+                    redirect_uri,
+                    code_verifier,
+                    api_key_id: &minted.api_key_id,
+                    access_token: &minted.access_token,
+                    access_secs: ACCESS_TTL_SECS,
+                    family_id,
+                    refresh_token: minted.refresh_token.as_deref(),
+                    refresh_ttl: minted.refresh_token.as_ref().map(|_| REFRESH_TTL),
+                    app_secret_id,
+                };
+                let outcome = self
+                    .store
+                    .exchange_code(&params, &self.hasher)
+                    .await
+                    .map_err(IssuanceError::Store)?;
+                Ok((minted, outcome))
+            },
+            retryable_issuance_error,
+        )
+        .await;
+        match attempted {
+            Ok((minted, outcome)) => {
+                token_response(minted, outcome.scopes, outcome.validity)
+            }
+            Err(IssuanceError::OAuth(error)) => Err(error),
+            Err(IssuanceError::Store(error)) if retryable_successor_error(&error) => {
+                Err(server_error("token issuance"))
+            }
+            Err(IssuanceError::Store(error)) => Err(exchange_error(error)),
+        }
     }
 
     /// `grant_type=refresh_token`: the client must be registered for the
@@ -924,46 +1032,50 @@ impl OAuth2Provider {
         app_secret_id: Option<Uuid>,
     ) -> Result<TokenResponse, OAuth2Error> {
         require_grant(client, GRANT_REFRESH_TOKEN)?;
-        let (api_key_id, _secret, access_token) =
-            tokens::mint("at").map_err(|_| server_error("token minting"))?;
-        let successor = format!(
-            "{REFRESH_PREFIX}_{}_{}",
-            random_from_alphabet::<12>(CODE_PREFIX_ALPHABET)?,
-            random_base64url_string()?
-        );
-        let now = Utc::now();
-        let params = RefreshRotationParams {
-            refresh_token,
-            client_pk: client.id,
-            client_public_id: &client.client_id,
-            api_key_id: &api_key_id,
-            access_token: &access_token,
-            access_secs: ACCESS_TTL_SECS,
-            successor_refresh_token: Some(&successor),
-            refresh_expires_at: Some(now + REFRESH_TTL),
-            app_secret_id,
-        };
-        let outcome = match self.store.rotate_refresh(&params, &self.hasher).await {
-            Ok(outcome) => outcome,
-            Err(StoreError::RefreshReuse) => {
-                // Best-effort family revoke; the caller always learns
-                // only invalid_grant.
+        let attempted = bounded_fresh_retry(
+            move |_| async move {
+                let minted = MintedSuccessor::mint(true).map_err(IssuanceError::OAuth)?;
+                let params = RefreshRotationParams {
+                    refresh_token,
+                    client_pk: client.id,
+                    client_public_id: &client.client_id,
+                    api_key_id: &minted.api_key_id,
+                    access_token: &minted.access_token,
+                    access_secs: ACCESS_TTL_SECS,
+                    successor_refresh_token: minted.refresh_token.as_deref(),
+                    refresh_ttl: Some(REFRESH_TTL),
+                    app_secret_id,
+                };
+                let outcome = self
+                    .store
+                    .rotate_refresh(&params, &self.hasher)
+                    .await
+                    .map_err(IssuanceError::Store)?;
+                Ok((minted, outcome))
+            },
+            retryable_issuance_error,
+        )
+        .await;
+        match attempted {
+            Ok((minted, outcome)) => {
+                token_response(minted, outcome.scopes, outcome.validity)
+            }
+            Err(IssuanceError::Store(StoreError::RefreshReuse)) => {
+                // Reuse is never a retryable stale-artifact failure. Preserve
+                // family revocation and the uniform non-leaking answer.
                 if let Ok(Some(family)) = self.reuse_family(refresh_token).await {
                     let _ = self.store.revoke_family(family).await;
                 }
-                return Err(OAuth2Error::invalid_grant(
+                Err(OAuth2Error::invalid_grant(
                     "Refresh token reuse detected; the token family was revoked.",
-                ));
+                ))
             }
-            Err(error) => return Err(refresh_error(error)),
-        };
-        Ok(TokenResponse {
-            access_token,
-            token_type: "Bearer",
-            expires_in: ACCESS_TTL_SECS,
-            refresh_token: Some(successor),
-            scope: outcome.scopes.join(" "),
-        })
+            Err(IssuanceError::OAuth(error)) => Err(error),
+            Err(IssuanceError::Store(error)) if retryable_successor_error(&error) => {
+                Err(server_error("token issuance"))
+            }
+            Err(IssuanceError::Store(error)) => Err(refresh_error(error)),
+        }
     }
 
     async fn reuse_family(&self, refresh_token: &str) -> Result<Option<Uuid>, StoreError> {
@@ -1475,5 +1587,67 @@ mod subject_authorization_tests {
             any_resource: false,
         });
         assert!(evaluate(&actor, &floor, Action::Read, &own).is_deny());
+    }
+}
+
+#[cfg(test)]
+mod successor_freshness_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_artifacts_retry_with_fresh_material_within_the_bound() {
+        let mut attempts = 0;
+        let result = bounded_fresh_retry(
+            |attempt| {
+                attempts += 1;
+                async move {
+                    match attempt {
+                        1 => Err(StoreError::StaleAccessSequence),
+                        2 => Err(StoreError::StaleRefreshSequence),
+                        _ => Ok("fresh attempt plaintext"),
+                    }
+                }
+            },
+            retryable_successor_error,
+        )
+        .await;
+
+        assert_eq!(
+            result.expect("third fresh attempt succeeds"),
+            "fresh attempt plaintext"
+        );
+        assert_eq!(attempts, SUCCESSOR_MINT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn repeated_stale_artifacts_exhaust_the_bound_without_success_material() {
+        let mut attempts = 0;
+        let result: Result<&str, StoreError> = bounded_fresh_retry(
+            |_| {
+                attempts += 1;
+                async { Err(StoreError::SuccessorExpired) }
+            },
+            retryable_successor_error,
+        )
+        .await;
+
+        assert!(matches!(result, Err(StoreError::SuccessorExpired)));
+        assert_eq!(attempts, SUCCESSOR_MINT_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn refresh_reuse_is_never_retried_as_a_stale_artifact() {
+        let mut attempts = 0;
+        let result: Result<&str, StoreError> = bounded_fresh_retry(
+            |_| {
+                attempts += 1;
+                async { Err(StoreError::RefreshReuse) }
+            },
+            retryable_successor_error,
+        )
+        .await;
+
+        assert!(matches!(result, Err(StoreError::RefreshReuse)));
+        assert_eq!(attempts, 1);
     }
 }

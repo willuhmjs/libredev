@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
 	MAX_TTL_MS,
 	MIN_TTL_MS,
+	autostopModeForTtl,
+	buildScheduleTtlUpdate,
 	buildScheduleUpdate,
 	normalizeAutostartCron,
 	quietHoursCron,
@@ -46,9 +48,41 @@ describe('workspace TTL validation', () => {
 		expect(() => ttlHoursToMs(hours)).toThrow();
 	});
 
-	it('uses durable zero for an explicit disable', () => {
-		expect(scheduleTtlMs(false, '')).toBe(0);
-		expect(scheduleTtlMs(true, '2')).toBe(2 * 60 * 60 * 1000);
+	it('preserves inheritance, explicit disable, and enabled duration as distinct states', () => {
+		expect(autostopModeForTtl(null)).toBe('inherit');
+		expect(autostopModeForTtl(undefined)).toBe('inherit');
+		expect(autostopModeForTtl(0)).toBe('disabled');
+		expect(autostopModeForTtl(MIN_TTL_MS)).toBe('enabled');
+		expect(scheduleTtlMs('inherit', '')).toBeNull();
+		expect(scheduleTtlMs('disabled', '')).toBe(0);
+		expect(scheduleTtlMs('enabled', '2')).toBe(2 * 60 * 60 * 1000);
+		expect(() => scheduleTtlMs('enabled', '')).toThrow(/positive number/i);
+	});
+});
+
+describe('buildScheduleTtlUpdate', () => {
+	const eightHours = 8 * 60 * 60 * 1000;
+
+	it('omits unchanged TTL state so unrelated saves preserve inheritance and overrides', () => {
+		expect(buildScheduleTtlUpdate('inherit', '', null)).toEqual({});
+		expect(buildScheduleTtlUpdate('inherit', '', undefined)).toEqual({});
+		expect(buildScheduleTtlUpdate('disabled', '', 0)).toEqual({});
+		expect(buildScheduleTtlUpdate('enabled', '8', eightHours)).toEqual({});
+	});
+
+	it('sends null only for an intentional clear back to template inheritance', () => {
+		expect(buildScheduleTtlUpdate('inherit', '', eightHours)).toEqual({ ttl_ms: null });
+		expect(buildScheduleTtlUpdate('inherit', '', 0)).toEqual({ ttl_ms: null });
+	});
+
+	it('keeps explicit zero and enabled duration changes distinct from clearing', () => {
+		expect(buildScheduleTtlUpdate('disabled', '', eightHours)).toEqual({ ttl_ms: 0 });
+		expect(buildScheduleTtlUpdate('enabled', '2', null)).toEqual({
+			ttl_ms: 2 * 60 * 60 * 1000,
+		});
+		expect(buildScheduleTtlUpdate('enabled', '4', eightHours)).toEqual({
+			ttl_ms: 4 * 60 * 60 * 1000,
+		});
 	});
 });
 

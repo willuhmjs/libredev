@@ -27,6 +27,9 @@ use sqlx::postgres::PgPoolOptions;
 use tower_http::add_extension::AddExtensionLayer;
 use uuid::Uuid;
 
+const MIN_WORKSPACE_TTL_MS: i64 = 60_000;
+const MAX_WORKSPACE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 #[derive(Clone)]
 struct Actor {
     id: Uuid,
@@ -512,6 +515,18 @@ impl Fixture {
         .expect("inbox rows")
     }
 
+    async fn create_mutation_counts(&self) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*)::bigint FROM workspaces),
+                    (SELECT count(*)::bigint FROM workspace_builds),
+                    (SELECT count(*)::bigint FROM provisioner_jobs),
+                    (SELECT count(*)::bigint FROM audit_logs)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .expect("workspace create mutation counts")
+    }
+
     /// Seed a preset on the template's ACTIVE version.
     async fn seed_preset(&self, name: &str) -> Uuid {
         let preset_id = Uuid::now_v7();
@@ -675,6 +690,23 @@ async fn seed_person(
 fn row_uuid(row: &sqlx::postgres::PgRow, column: &str) -> Uuid {
     use sqlx::Row as _;
     row.try_get(column).expect(column)
+}
+
+async fn create_with_optional_ttl(
+    f: &Fixture,
+    delegated: bool,
+    name: &str,
+    ttl_ms: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut body = f.create_body(name);
+    if let Some(ttl_ms) = ttl_ms {
+        body["ttl_ms"] = ttl_ms;
+    }
+    if delegated {
+        f.delegated_create(&f.root, "target", body).await
+    } else {
+        f.self_create(&f.plain, body).await
+    }
 }
 
 #[tokio::test]
@@ -1112,5 +1144,98 @@ async fn delegated_inline_claim_rewrites_onto_owner_and_keeps_initiator() {
             .await
             .expect("pool states");
     assert_eq!(pool_state, vec!["claimed".to_owned()]);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn create_ttl_boundaries_are_shared_by_direct_and_delegated_routes() {
+    let Some(f) = Fixture::start("workspace_create_ttl_boundaries").await else {
+        return;
+    };
+    const INHERITED_TTL_MS: i64 = 7_200_000;
+    f.seed_user_default(f.plain.id, "", INHERITED_TTL_MS).await;
+    f.seed_user_default(f.target.id, "", INHERITED_TTL_MS).await;
+
+    for delegated in [false, true] {
+        let route = if delegated { "delegated" } else { "direct" };
+        let owner = if delegated { "target" } else { "plain" };
+        let initiator = if delegated { f.root.id } else { f.plain.id };
+
+        for (label, ttl_ms, expected) in [
+            ("zero", 0, 0),
+            ("minimum", MIN_WORKSPACE_TTL_MS, MIN_WORKSPACE_TTL_MS),
+            ("maximum", MAX_WORKSPACE_TTL_MS, MAX_WORKSPACE_TTL_MS),
+        ] {
+            let name = format!("{route}-{label}");
+            let (status, created) =
+                create_with_optional_ttl(&f, delegated, &name, Some(json!(ttl_ms))).await;
+            assert_eq!(status, StatusCode::CREATED, "{route} {label}: {created}");
+            assert_eq!(created["ttl_ms"], json!(expected), "{route} {label}");
+            assert_eq!(created["owner"]["username"], owner, "{route} owner");
+            assert_eq!(
+                f.latest_build_initiator(&name).await,
+                initiator,
+                "{route} build initiator"
+            );
+        }
+
+        // Create differs from a scheduling merge: both an omitted and an
+        // explicit null TTL inherit the OWNER's saved default. Zero above is
+        // the explicit disable and must not inherit this value.
+        for (label, ttl_ms) in [
+            ("absent", None),
+            ("null", Some(serde_json::Value::Null)),
+        ] {
+            let name = format!("{route}-{label}");
+            let (status, created) =
+                create_with_optional_ttl(&f, delegated, &name, ttl_ms).await;
+            assert_eq!(status, StatusCode::CREATED, "{route} {label}: {created}");
+            assert_eq!(
+                created["ttl_ms"],
+                json!(INHERITED_TTL_MS),
+                "{route} {label} must inherit the owner's default"
+            );
+            assert_eq!(created["owner"]["username"], owner, "{route} owner");
+            assert_eq!(f.latest_build_initiator(&name).await, initiator);
+        }
+    }
+
+    let before_refusals = f.create_mutation_counts().await;
+    for delegated in [false, true] {
+        let route = if delegated { "delegated" } else { "direct" };
+        for (label, ttl_ms, detail) in [
+            ("negative", -1, "must not be negative"),
+            ("below-minimum", 59_999, "must be at least one minute"),
+            // Scheduling truncates to whole minutes before applying its
+            // ceiling, so the next whole minute over 30 days is refused.
+            (
+                "over-maximum",
+                MAX_WORKSPACE_TTL_MS + MIN_WORKSPACE_TTL_MS,
+                "must not exceed 30 days",
+            ),
+            ("i64-max", i64::MAX, "must not exceed 30 days"),
+        ] {
+            let name = format!("{route}-invalid-{label}");
+            let (status, body) =
+                create_with_optional_ttl(&f, delegated, &name, Some(json!(ttl_ms))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {label}: {body}");
+            assert_eq!(body["code"], "VALIDATION_FAILED");
+            assert_eq!(body["message"], "Invalid workspace scheduling document.");
+            assert_eq!(
+                body["validations"],
+                json!([{ "field": "ttl_ms", "detail": detail }]),
+                "{route} {label} error shape"
+            );
+
+            // Refusal happens before the create transaction. These counts are
+            // the rollback/no-side-effect assertion: no workspace, first
+            // build, provisioner job, or audit row can be left behind.
+            assert_eq!(
+                f.create_mutation_counts().await,
+                before_refusals,
+                "{route} {label} wrote durable mutation rows"
+            );
+        }
+    }
     f.finish().await;
 }

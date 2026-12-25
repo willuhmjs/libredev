@@ -96,7 +96,8 @@ const SELECT_TOKEN_COLUMNS: &str = "SELECT token_id, kind::text AS kind, user_id
 
 /// Section 3.3 persistence step; parameter 1 is the re-hashed 36-byte value.
 const UPDATE_TOKEN_HASH_SQL: &str =
-    "UPDATE api_keys SET hashed_secret = $1, updated_at = now() WHERE token_id = $2";
+    "UPDATE api_keys SET hashed_secret = $1, updated_at = now() \
+     WHERE token_id = $2 AND hashed_secret = $3";
 
 const REVOKE_TOKEN_SQL: &str = "UPDATE api_keys SET revoked_at = now(), updated_at = now() WHERE token_id = $1 AND revoked_at IS NULL";
 
@@ -409,6 +410,19 @@ pub struct ConsumedOneTimeKey {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A newly minted credential is live only while both of its expiries are
+/// strictly later than the validity check. This is the same boundary used by
+/// authentication (`expires_at <= now` is already dead), including the
+/// absolute ceiling when one is present.
+fn token_validity_is_live(
+    expires_at: &DateTime<Utc>,
+    absolute_expires_at: Option<&DateTime<Utc>>,
+    checked_at: &DateTime<Utc>,
+) -> bool {
+    expires_at > checked_at
+        && absolute_expires_at.is_none_or(|absolute| absolute > checked_at)
+}
+
 /// Durable Postgres credential store (spec 35 section 5).
 #[derive(Clone)]
 pub struct PgAuthStore {
@@ -646,30 +660,59 @@ impl PgAuthStore {
             .hasher
             .rehash_if_stale(presented_secret, &record.hashed_secret)
         {
-            let mut landed = false;
-            match decode_text(&refreshed) {
-                Ok(bytes) => {
-                    if let Err(error) = sqlx::query(UPDATE_TOKEN_HASH_SQL)
-                        .bind(bytes)
-                        .bind(&record.id)
-                        .execute(&self.pool)
-                        .await
-                    {
-                        tracing::warn!(
-                            token_id = %record.id,
-                            %error,
-                            "token hash re-hash persistence failed (spec 35 3.3, best effort)"
-                        );
-                    } else {
-                        landed = true;
-                    }
+            let persisted: Result<bool, StoreError> = async {
+                let previous = decode_text(&record.hashed_secret).map_err(|error| {
+                    StoreError::Internal(format!("stored token hash is not canonical: {error}"))
+                })?;
+                let bytes = decode_text(&refreshed).map_err(|error| {
+                    StoreError::Internal(format!("re-hashed token is not canonical: {error}"))
+                })?;
+                let mut tx = self.pool.begin().await.map_err(internal)?;
+                // Credential row -> rotation is the updating-writer order.
+                let found = sqlx::query_scalar::<_, String>(
+                    "SELECT token_id FROM api_keys WHERE token_id = $1 FOR UPDATE",
+                )
+                .bind(&record.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .is_some();
+                if !found {
+                    tx.rollback().await.map_err(internal)?;
+                    return Ok(false);
                 }
-                Err(error) => tracing::warn!(
-                    token_id = %record.id,
-                    %error,
-                    "token hash re-hash produced a non-canonical value"
-                ),
+                crate::authn::rotation::lock_credential_writer(&mut tx)
+                    .await?;
+                if !crate::authn::rotation::api_token_hash_is_signing(&mut tx, &bytes).await? {
+                    tx.rollback().await.map_err(internal)?;
+                    return Ok(false);
+                }
+                let updated = sqlx::query(UPDATE_TOKEN_HASH_SQL)
+                    .bind(bytes)
+                    .bind(&record.id)
+                    .bind(previous)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(internal)?;
+                if updated.rows_affected() != 1 {
+                    tx.rollback().await.map_err(internal)?;
+                    return Ok(false);
+                }
+                tx.commit().await.map_err(internal)?;
+                Ok(true)
             }
+            .await;
+            let landed = match persisted {
+                Ok(landed) => landed,
+                Err(error) => {
+                    tracing::warn!(
+                        token_id = %record.id,
+                        %error,
+                        "token hash re-hash persistence failed (spec 35 3.3, best effort)"
+                    );
+                    false
+                }
+            };
             self.observe(if landed {
                 RehashOutcome::StaleAndRefreshed
             } else {
@@ -1195,17 +1238,37 @@ impl AuthStore for PgAuthStore {
         let stored = decode_text(&row.hashed_secret).map_err(|_| {
             StoreError::Internal("token hash must be the canonical v1: text form".to_owned())
         })?;
+        // The record's canonical `scopes` carry `resource:<uuid>` allow-list
+        // entries; the durable home is the `allowed_resources uuid[]` column
+        // (0028), so the write splits them out and the reads rejoin them.
+        let (plain_scopes, allowed_resources) = split_scopes(&row.scopes);
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        crate::authn::rotation::lock_credential_writer(&mut tx).await?;
+        if !crate::authn::rotation::api_token_hash_is_signing(&mut tx, &stored).await? {
+            tx.rollback().await.map_err(internal)?;
+            return Err(StoreError::Conflict(
+                "token hash sequence is stale; retry credential mint".to_owned(),
+            ));
+        }
         // Postgres stores `timestamptz` at microsecond precision; round the
         // mint instant so the echoed record and the stored row agree exactly.
+        // Stamp validity only after the rotation wait: time spent queued for
+        // that lock must not consume the new credential's TTL.
         let created_at = Utc::now().round_subsecs(6);
         let expires_at = created_at + chrono::Duration::seconds(row.lifetime_secs);
         let absolute_expires_at = row
             .absolute_lifetime_secs
             .map(|seconds| created_at + chrono::Duration::seconds(seconds));
-        // The record's canonical `scopes` carry `resource:<uuid>` allow-list
-        // entries; the durable home is the `allowed_resources uuid[]` column
-        // (0028), so the write splits them out and the reads rejoin them.
-        let (plain_scopes, allowed_resources) = split_scopes(&row.scopes);
+        if !token_validity_is_live(
+            &expires_at,
+            absolute_expires_at.as_ref(),
+            &Utc::now(),
+        ) {
+            tx.rollback().await.map_err(internal)?;
+            return Err(StoreError::Conflict(
+                "token validity window must end in the future".to_owned(),
+            ));
+        }
         sqlx::query(INSERT_TOKEN_SQL)
             .bind(id)
             .bind(kind_to_text(row.kind))
@@ -1221,7 +1284,7 @@ impl AuthStore for PgAuthStore {
             .bind(i16::from(row.amr.0))
             .bind(&row.csrf_token)
             .bind(row.pending_mfa)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|error| {
                 if is_unique_violation(&error) {
@@ -1230,6 +1293,7 @@ impl AuthStore for PgAuthStore {
                     internal(error)
                 }
             })?;
+        tx.commit().await.map_err(internal)?;
         Ok(TokenRecord {
             id: id.to_owned(),
             user_id: row.user_id,
@@ -1417,6 +1481,16 @@ mod tests {
 
     fn at(secs: i64) -> DateTime<Utc> {
         Utc.timestamp_opt(secs, 0).single().expect("valid")
+    }
+
+    #[test]
+    fn token_validity_uses_a_strict_future_boundary_for_both_expiries() {
+        let now = at(1_000);
+        let live = at(1_001);
+        assert!(!token_validity_is_live(&now, None, &now));
+        assert!(token_validity_is_live(&live, None, &now));
+        assert!(!token_validity_is_live(&live, Some(&now), &now));
+        assert!(token_validity_is_live(&live, Some(&live), &now));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use libredev_types::coder_agents::{
     AclGrant, AclMutation, AclMutationGrant, AclView, AiProvider, AiProviderCredentialSummary,
-    AiProviderModel, AttachmentUploadReceipt, Chat, ChatAclView, ChatAttachment, ChatEventFrame,
+    AiProviderModel, AttachmentUploadReceipt, Chat, ChatAclMutation, ChatAclView, ChatAttachment,
+    ChatEventFrame,
     ChatEventKind, ChatMessage, ChatRun, ChatRunStatus, CreateAiProvider, CreateChat,
     CreateChatMessage, CreateMcpServer, CreateOrganizationSkill, CreateUserSkill, McpServer,
     OrganizationSkill, SkillPreference, SkillSettings, UpdateAiProvider, UpdateChat,
@@ -26,6 +27,15 @@ use super::security::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::authorization::model::Action;
+
+pub(crate) const MAX_CHAT_TITLE_CHARS: usize = 256;
+pub(crate) const MAX_CHAT_MODEL_CHARS: usize = 256;
+pub(crate) const MAX_CHAT_MESSAGE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CHAT_MESSAGE_REFERENCES: usize = 64;
+pub(crate) const MAX_CHAT_ACL_GRANTS_PER_KIND: usize = 128;
+pub(crate) const MAX_CHAT_STORE_BATCH_SIZE: usize = 256;
 
 /// Storage failures shared by Postgres and the in-memory test backend.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -241,6 +251,46 @@ pub struct OAuthTokenRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Keyset position in the chat list's stable `(created_at, id)` order.
+///
+/// HTTP cursors additionally authenticate the organization and optional
+/// workspace filter. The store accepts only the decoded position, so deleting
+/// the row at an issued cursor does not invalidate subsequent traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl From<&Chat> for ChatCursor {
+    fn from(chat: &Chat) -> Self {
+        Self {
+            created_at: chat.created_at,
+            id: chat.id,
+        }
+    }
+}
+
+/// Keyset position in the provider list's stable `(created_at, id)` order.
+///
+/// The route authenticates and encodes this value as an opaque cursor. Stores
+/// accept the decoded position so a cursor remains usable even when its row
+/// was soft-deleted after the preceding page was returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderCursor {
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl From<&AiProvider> for ProviderCursor {
+    fn from(provider: &AiProvider) -> Self {
+        Self {
+            created_at: provider.created_at,
+            id: provider.id,
+        }
+    }
+}
+
 /// Provider create/update/delete command. Update and delete carry the
 /// organization in the method argument; `acl` is applied in the same
 /// revision-checked transaction as the metadata patch.
@@ -312,6 +362,21 @@ pub trait CoderAgentStore: Send + Sync {
         organization_id: Uuid,
         chat_id: Uuid,
     ) -> Result<Option<Chat>, StoreError>;
+    /// Read one bounded candidate batch in `(created_at, id)` order. The HTTP
+    /// layer applies chat and linked-workspace RBAC while scanning these
+    /// batches, so denied rows never consume response page slots.
+    async fn list_chats_batch(
+        &self,
+        organization_id: Uuid,
+        workspace_id: Option<Uuid>,
+        after: Option<ChatCursor>,
+        limit: usize,
+    ) -> Result<Vec<Chat>, StoreError>;
+    async fn get_chat_acl(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+    ) -> Result<Option<ChatAclView>, StoreError>;
     async fn update_chat(
         &self,
         organization_id: Uuid,
@@ -353,6 +418,16 @@ pub trait CoderAgentStore: Send + Sync {
         &self,
         organization_id: Uuid,
         chat_id: Uuid,
+    ) -> Result<Vec<ChatMessage>, StoreError>;
+    /// Read one bounded message batch in ascending per-chat message-number
+    /// order. Unlike the legacy whole-history port, missing parents are an
+    /// error and callers must supply a strict `1..=256` limit.
+    async fn list_messages_batch(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+        after: Option<u64>,
+        limit: usize,
     ) -> Result<Vec<ChatMessage>, StoreError>;
 
     /// Create a run and its normalized status event atomically.
@@ -428,6 +503,15 @@ pub trait CoderAgentStore: Send + Sync {
     ) -> Result<AiProvider, StoreError>;
     /// List live providers in exactly one explicit organization.
     async fn list_providers(&self, organization_id: Uuid) -> Result<Vec<AiProvider>, StoreError>;
+    /// Read one bounded candidate batch in `(created_at, id)` order. The HTTP
+    /// layer applies RBAC while scanning these batches, so denied rows never
+    /// consume response page slots or determine `next_cursor`.
+    async fn list_providers_batch(
+        &self,
+        organization_id: Uuid,
+        after: Option<ProviderCursor>,
+        limit: usize,
+    ) -> Result<Vec<AiProvider>, StoreError>;
     async fn get_provider(
         &self,
         organization_id: Uuid,
@@ -1057,9 +1141,209 @@ pub(crate) fn len_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+pub(crate) fn validate_provider_batch_limit(limit: usize) -> Result<(), StoreError> {
+    // The route uses batches of 100. Keep the storage port bounded for other
+    // callers too rather than allowing an accidental unbounded list query.
+    if limit == 0 || limit > 256 {
+        return Err(StoreError::Invalid(
+            "provider batch limit must be between 1 and 256".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn db_revision(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value)
         .map_err(|_| StoreError::Invalid("revision exceeds the storage range".to_owned()))
+}
+
+fn validate_schema_version(version: u32) -> Result<(), StoreError> {
+    if version == libredev_types::coder_agents::CODER_AGENTS_SCHEMA_VERSION {
+        Ok(())
+    } else {
+        Err(StoreError::Invalid(
+            "unsupported coder-agents schema version".to_owned(),
+        ))
+    }
+}
+
+pub(crate) fn validate_chat_title(title: &str) -> Result<(), StoreError> {
+    if title.trim().is_empty()
+        || title.chars().count() > MAX_CHAT_TITLE_CHARS
+        || title.chars().any(char::is_control)
+    {
+        return Err(StoreError::Invalid(
+            "chat title must contain 1..=256 non-control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_chat_model_id(model_id: &str) -> Result<(), StoreError> {
+    if model_id.is_empty()
+        || model_id.chars().count() > MAX_CHAT_MODEL_CHARS
+        || model_id
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(StoreError::Invalid(
+            "chat model_id must contain 1..=256 non-whitespace characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_model_selection(
+    enabled: bool,
+    model_allowlist: &[String],
+    model_id: &str,
+) -> Result<(), StoreError> {
+    validate_chat_model_id(model_id)?;
+    if !enabled
+        || (!model_allowlist.is_empty() && !model_allowlist.iter().any(|model| model == model_id))
+    {
+        return Err(StoreError::Invalid(
+            "chat model must use an enabled provider and an allowed model".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_chat_create(input: &CreateChat) -> Result<(), StoreError> {
+    validate_schema_version(input.schema_version)?;
+    if input.organization_id == Uuid::nil()
+        || input.provider_id == Uuid::nil()
+        || input.workspace_id == Some(Uuid::nil())
+    {
+        return Err(StoreError::Invalid(
+            "chat organization, provider, and workspace IDs must be non-nil UUIDs".to_owned(),
+        ));
+    }
+    validate_chat_title(&input.title)?;
+    validate_chat_model_id(&input.model_id)
+}
+
+pub(crate) fn validate_chat_update(patch: &UpdateChat) -> Result<(), StoreError> {
+    validate_schema_version(patch.schema_version)?;
+    if patch.provider_id == Some(Uuid::nil()) {
+        return Err(StoreError::Invalid(
+            "chat provider_id must be a non-nil UUID".to_owned(),
+        ));
+    }
+    if let Some(title) = &patch.title {
+        validate_chat_title(title)?;
+    }
+    if let Some(model_id) = &patch.model_id {
+        validate_chat_model_id(model_id)?;
+    }
+    if patch.status == Some(libredev_types::coder_agents::ChatStatus::Unknown) {
+        return Err(StoreError::Invalid("unknown chat status".to_owned()));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_message_content(content: &str) -> Result<(), StoreError> {
+    if content.trim().is_empty()
+        || content.len() > MAX_CHAT_MESSAGE_BYTES
+        || content.chars().any(|character| {
+            character.is_control() && !matches!(character, '\n' | '\r' | '\t')
+        })
+    {
+        return Err(StoreError::Invalid(
+            "message content must be non-empty UTF-8 text of at most 65536 bytes".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_message_references(
+    attachment_ids: &[Uuid],
+    skill_ids: &[Uuid],
+) -> Result<(), StoreError> {
+    for ids in [attachment_ids, skill_ids] {
+        if ids.len() > MAX_CHAT_MESSAGE_REFERENCES
+            || ids.contains(&Uuid::nil())
+            || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(StoreError::Invalid(
+                "message references must be unique non-nil UUIDs, at most 64 per kind".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_chat_message_create(
+    input: &CreateChatMessage,
+) -> Result<(), StoreError> {
+    validate_schema_version(input.schema_version)?;
+    validate_message_content(&input.content)?;
+    validate_message_references(&input.attachment_ids, &input.skill_ids)
+}
+
+pub(crate) fn validate_chat_message_update(
+    patch: &UpdateChatMessage,
+) -> Result<(), StoreError> {
+    validate_schema_version(patch.schema_version)?;
+    if let Some(content) = &patch.content {
+        validate_message_content(content)?;
+    }
+    match (&patch.attachment_ids, &patch.skill_ids) {
+        (Some(attachments), Some(skills)) => validate_message_references(attachments, skills)?,
+        (Some(attachments), None) => validate_message_references(attachments, &[])?,
+        (None, Some(skills)) => validate_message_references(&[], skills)?,
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_chat_acl(input: &ChatAclMutation) -> Result<(), StoreError> {
+    validate_schema_version(input.schema_version)?;
+    fn grants(items: &[AclMutationGrant]) -> Result<(), StoreError> {
+        if items.len() > MAX_CHAT_ACL_GRANTS_PER_KIND {
+            return Err(StoreError::Invalid(
+                "chat ACL exceeds 128 grants per principal kind".to_owned(),
+            ));
+        }
+        let mut principals = std::collections::BTreeSet::new();
+        for grant in items {
+            if grant.principal_id == Uuid::nil() || !principals.insert(grant.principal_id) {
+                return Err(StoreError::Invalid(
+                    "chat ACL principals must be unique non-nil UUIDs".to_owned(),
+                ));
+            }
+            if grant.actions.is_empty() {
+                return Err(StoreError::Invalid(
+                    "chat ACL grants require at least one action".to_owned(),
+                ));
+            }
+            let mut actions = std::collections::BTreeSet::new();
+            for raw in &grant.actions {
+                let action = raw
+                    .parse::<Action>()
+                    .map_err(|_| StoreError::Invalid("unknown chat ACL action".to_owned()))?;
+                if !super::rbac::CHAT_SHARE_ACTIONS.contains(&action)
+                    || !actions.insert(action.as_str())
+                {
+                    return Err(StoreError::Invalid(
+                        "chat ACL actions must be unique and grantable".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    grants(&input.acl.user_grants)?;
+    grants(&input.acl.group_grants)
+}
+
+pub(crate) fn validate_chat_batch_limit(limit: usize) -> Result<(), StoreError> {
+    if limit == 0 || limit > MAX_CHAT_STORE_BATCH_SIZE {
+        return Err(StoreError::Invalid(
+            "chat store batch limit must be between 1 and 256".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn wire_enum<T: DeserializeOwned>(raw: &str) -> T {

@@ -196,9 +196,14 @@ async fn mint_state_token(state: &AppState, tag: &str) -> (String, String) {
     (id, secret)
 }
 
-/// Persist a PAT row under an EXACT hash text (built by a caller-held
-/// hasher, e.g. a retired sequence's frozen ring). Returns the token id.
-async fn insert_token_row(state: &AppState, tag: &str, hashed_secret: &str) -> String {
+/// Attempt a PAT row under an EXACT hash text (built by a caller-held
+/// hasher, e.g. a retired sequence's frozen ring). Durable coordination must
+/// reject a stale sequence rather than fabricating a row with cleared material.
+async fn try_insert_token_row(
+    state: &AppState,
+    tag: &str,
+    hashed_secret: &str,
+) -> Result<String, libredev_server::authn::store::StoreError> {
     let store = state.auth.store();
     let user = store
         .create_user(&format!("{tag}@example.com"), tag, "phc:stored", Role::Member)
@@ -207,9 +212,8 @@ async fn insert_token_row(state: &AppState, tag: &str, hashed_secret: &str) -> S
     let (id, _secret, _full) = tokens::mint("pat").expect("mint");
     store
         .create_token(&id, new_token(user.id, hashed_secret.to_owned()))
-        .await
-        .expect("create token row");
-    id
+        .await?;
+    Ok(id)
 }
 
 /// The middleware's verification path (`require_session` downcasts the
@@ -543,8 +547,9 @@ async fn boot_after_retirement_skips_cleared_rows_and_refuses_retired_hashes() {
     );
     assert!(ring.entry(FEATURE_TOKEN_HASH, 2).is_some());
 
-    // A row (re)hashed under the retired sequence 1 refuses; sequence 2
-    // verifies — both through the durable store, i.e. the middleware path.
+    // A delayed mint under retired sequence 1 is rejected rather than
+    // fabricating a live row with cleared material; a fresh sequence-2 mint
+    // verifies through the durable store, i.e. the middleware path.
     let retired_hash = TokenHasher::with_ring(
         KeyRing::new([KeyEntry::new(
             FEATURE_TOKEN_HASH,
@@ -555,10 +560,13 @@ async fn boot_after_retirement_skips_cleared_rows_and_refuses_retired_hashes() {
     )
     .hash_secret("retired-secret")
     .expect("hash under the retired sequence");
-    let retired_id = insert_token_row(&state_b, "bootring_retired", &retired_hash).await;
+    let retired = try_insert_token_row(&state_b, "bootring_retired", &retired_hash).await;
     assert!(
-        !verify_through_durable_store(&state_b, &retired_id, "retired-secret").await,
-        "a retired sequence's rows stop verifying (spec 35 section 3.2) on the next boot"
+        matches!(
+            retired,
+            Err(libredev_server::authn::store::StoreError::Conflict(_))
+        ),
+        "a retired sequence cannot accept a newly minted row on the next boot"
     );
     let (live_id, live_secret) = mint_state_token(&state_b, "bootring_live").await;
     assert!(verify_through_durable_store(&state_b, &live_id, &live_secret).await);

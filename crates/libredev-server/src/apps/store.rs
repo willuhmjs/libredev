@@ -1053,11 +1053,31 @@ pub(crate) async fn delete_port_share(
     Ok(row.as_ref().map(PortShareStoreRow::to_view))
 }
 
+/// Read the newest state for one agent-owned app before inserting its next
+/// transition. The agent/app predicate keeps another tenant's history from
+/// steering the workspace-activity decision; ordering matches
+/// [`latest_statuses`] so both paths agree on the current row.
+pub(crate) async fn previous_app_status_state(
+    db: &PgPool,
+    agent_id: Uuid,
+    app_id: Uuid,
+) -> Result<Option<String>, ApiError> {
+    let sql = "SELECT state FROM workspace_app_statuses \
+               WHERE agent_id = $1 AND app_id = $2 \
+               ORDER BY created_at DESC LIMIT 1";
+    sqlx::query_scalar(sql)
+        .bind(agent_id)
+        .bind(app_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| db_err("apps:previous_app_status_state", error))
+}
+
 /// Record one app status transition reported by the agent
-/// (`POST /api/v1/agent/app-status`). The row is advisory: `latest_statuses`
-/// surfaces only the newest row per app, and no reading path depends on
-/// history. `state` must already be validated against the `AppStatusState`
-/// vocabulary.
+/// (`POST /api/v1/agent/app-status`). `latest_statuses` surfaces only the
+/// newest row per app; the handler separately reads the previous state to
+/// recognize transitions away from `working`. `state` must already be
+/// validated against the `AppStatusState` vocabulary.
 pub(crate) async fn insert_app_status(
     db: &PgPool,
     workspace_id: Uuid,

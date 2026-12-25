@@ -2,7 +2,10 @@
 	import { createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import { ApiError } from '$lib/api/client';
 	import { copyPublicKey, regenerateGitSshKey, type GitSshKey } from '$lib/api/ssh-keys';
-	import { currentGitSshKeyQueryOptions, gitSshKeys } from '$lib/api/queries/ssh-keys';
+	import {
+		currentGitSshKeyQueryOptions,
+		setCurrentGitSshKeyQueryData
+	} from '$lib/api/queries/ssh-keys';
 	import Button from '$lib/components/ui/button.svelte';
 	import Card from '$lib/components/ui/card.svelte';
 	import EmptyState from '$lib/components/empty-state.svelte';
@@ -14,7 +17,6 @@
 		createGitSshKeyRegenerationState,
 		escapeGitSshKeyRegeneration,
 		openGitSshKeyRegeneration,
-		publicGitSshKey,
 		type GitSshKeyRegenerationState
 	} from './git-ssh-key-regeneration';
 
@@ -53,8 +55,7 @@
 			return;
 		}
 
-		const publicKey = publicGitSshKey(key);
-		queryClient.setQueryData(gitSshKeys.current(), publicKey);
+		setCurrentGitSshKeyQueryData(queryClient, key);
 		copied = false;
 		regenerationSuccess =
 			'Git SSH key regenerated. Git providers must be updated with the new public key; affected workspaces may need to be rebuilt.';

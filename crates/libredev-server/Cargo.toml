@@ -51,6 +51,7 @@ hcl-rs = { workspace = true }
 hmac = "0.13"
 hkdf = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
 libredev-agent-api = { path = "../libredev-agent-api" }
 libredev-agent-token = { path = "../libredev-agent-token" }
 libredev-common = { path = "../libredev-common" }

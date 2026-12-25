@@ -17,6 +17,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use axum::http::StatusCode;
+use chrono::{DateTime, Duration, DurationRound, Utc};
 use libredev_crypto::envelope::Keyring;
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
 use libredev_server::AppState;
@@ -528,6 +529,68 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .expect("seed extra build");
+    }
+
+    async fn mark_latest_build_stopped(&self, workspace_id: Uuid) {
+        sqlx::query(
+            "UPDATE provisioner_jobs SET completed_at = now(), error = '' \
+             WHERE id = (SELECT job_id FROM workspace_builds \
+                         WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1)",
+        )
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .expect("succeed latest job");
+        sqlx::query(
+            "UPDATE workspace_builds SET transition = 'stop' \
+             WHERE id = (SELECT id FROM workspace_builds \
+                         WHERE workspace_id = $1 ORDER BY build_number DESC LIMIT 1)",
+        )
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .expect("mark latest build stopped");
+    }
+
+    async fn latest_deadline_and_next(
+        &self,
+        workspace_id: Uuid,
+    ) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        sqlx::query_as(
+            "SELECT b.deadline_at, w.next_start_at \
+             FROM workspace_builds b JOIN workspaces w ON w.id = b.workspace_id \
+             WHERE b.workspace_id = $1 ORDER BY b.build_number DESC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .fetch_one(&self.pool)
+        .await
+        .expect("latest deadline and autostart cursor")
+    }
+
+    async fn build_count(&self, workspace_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*)::bigint FROM workspace_builds WHERE workspace_id = $1")
+            .bind(workspace_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("workspace build count")
+    }
+
+    async fn record_activity(
+        &self,
+        now: DateTime<Utc>,
+        workspace_id: Uuid,
+    ) -> Result<workspaces::usage::ActivityOutcome, libredev_common::Error> {
+        workspaces::usage::record_activity(
+            &self.pool,
+            now,
+            &workspaces::usage::ActivityFacts {
+                workspace_id,
+                agent_id: None,
+                user_id: Some(self.creator_id),
+            },
+            workspaces::usage::ActivitySource::Terminal,
+        )
+        .await
     }
 
     async fn finish(self) {
@@ -2629,6 +2692,444 @@ async fn schedule_contract_reads_merges_and_refuses_lifecycle_policies() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "VALIDATION_FAILED");
     assert_eq!(policy_row(&f, f.template_id).await, (0, 60_000, 0, 0, false));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn deadline_duration_i64_max_is_refused_by_create_patch_and_schedule_put() {
+    let Some(f) = Fixture::start("lifecycle_policy_i64_max").await else {
+        return;
+    };
+    let template_fields = [
+        "default_ttl_ms",
+        "autostop_warn_ms",
+        "failure_ttl_ms",
+        "dormant_after_ms",
+        "auto_delete_when_dormant_ms",
+        "activity_bump_ms",
+    ];
+
+    for field in template_fields {
+        let name = format!("overflow-{field}");
+        let (status, body) = f
+            .send(
+                &f.creator,
+                "POST",
+                "/api/v1/templates",
+                Some(json!({
+                    "name": name,
+                    "organization_name": "alpha",
+                    field: i64::MAX,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        assert_eq!(body["code"], "VALIDATION_FAILED");
+        assert!(
+            body["validations"].as_array().is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry["field"].as_str() == Some(field))),
+            "create refusal names {field}: {body}"
+        );
+    }
+    let orphan_creates: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM templates WHERE name LIKE 'overflow-%'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .expect("count refused overflow creates");
+    assert_eq!(orphan_creates, 0);
+
+    let path = format!("/api/v1/templates/{}", f.template_id);
+    let before: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT default_ttl_ms, autostop_warn_ms, failure_ttl_ms, dormant_after_ms, \
+                auto_delete_when_dormant_ms, activity_bump_ms \
+         FROM templates WHERE id = $1",
+    )
+    .bind(f.template_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("durations before refused PATCHes");
+    let audit_before = audit_rows(&f, f.template_id).await.len();
+    for field in template_fields {
+        let (status, body) = f
+            .send(
+                &f.creator,
+                "PATCH",
+                &path,
+                Some(json!({ field: i64::MAX })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        assert_eq!(body["code"], "VALIDATION_FAILED");
+        assert!(
+            body["validations"].as_array().is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry["field"].as_str() == Some(field))),
+            "PATCH refusal names {field}: {body}"
+        );
+    }
+    let after: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT default_ttl_ms, autostop_warn_ms, failure_ttl_ms, dormant_after_ms, \
+                auto_delete_when_dormant_ms, activity_bump_ms \
+         FROM templates WHERE id = $1",
+    )
+    .bind(f.template_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("durations after refused PATCHes");
+    assert_eq!(after, before, "refused PATCHes leave every duration unchanged");
+    assert_eq!(audit_rows(&f, f.template_id).await.len(), audit_before);
+
+    let schedule_path = format!("/api/v1/templates/{}/schedule", f.template_id);
+    for field in [
+        "failure_ttl_ms",
+        "dormant_after_ms",
+        "auto_delete_when_dormant_ms",
+        "activity_bump_ms",
+    ] {
+        let (status, body) = f
+            .send(
+                &f.creator,
+                "PUT",
+                &schedule_path,
+                Some(json!({ field: i64::MAX })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+        assert_eq!(body["code"], "VALIDATION_FAILED");
+        assert!(
+            body["validations"].as_array().is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry["field"].as_str() == Some(field))),
+            "schedule PUT refusal names {field}: {body}"
+        );
+    }
+    let after_schedule: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT default_ttl_ms, autostop_warn_ms, failure_ttl_ms, dormant_after_ms, \
+                auto_delete_when_dormant_ms, activity_bump_ms \
+         FROM templates WHERE id = $1",
+    )
+    .bind(f.template_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("durations after refused schedule PUTs");
+    assert_eq!(after_schedule, before);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn schedule_put_autostart_flag_live_updates_activity_on_existing_workspace() {
+    let Some(f) = Fixture::start("lifecycle_autostart_activity_live").await else {
+        return;
+    };
+    sqlx::query("UPDATE templates SET default_ttl_ms = $2, activity_bump_ms = $3 WHERE id = $1")
+        .bind(f.template_id)
+        .bind(Duration::hours(8).num_milliseconds())
+        .bind(Duration::hours(1).num_milliseconds())
+        .execute(&f.pool)
+        .await
+        .expect("seed deadline windows");
+    let now = Utc::now()
+        .duration_trunc(Duration::minutes(1))
+        .expect("minute clock")
+        + Duration::minutes(5);
+    let next = now + Duration::minutes(30);
+    let workspace_id = f
+        .seed_workspace("existing-activity", f.creator_id, f.version_two)
+        .await;
+    sqlx::query(
+        "UPDATE workspaces SET autostart_cron = '0 9 * * *', next_start_at = $2, \
+         last_used_at = $3 WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .bind(next)
+    .bind(now - Duration::days(1))
+    .execute(&f.pool)
+    .await
+    .expect("seed existing autostart");
+    sqlx::query("UPDATE workspace_builds SET deadline_at = $2 WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .bind(now - Duration::minutes(1))
+        .execute(&f.pool)
+        .await
+        .expect("seed existing deadline");
+
+    let schedule_path = format!("/api/v1/templates/{}/schedule", f.template_id);
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "PUT",
+            &schedule_path,
+            Some(json!({ "allow_user_autostart": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let outcome = f
+        .record_activity(now, workspace_id)
+        .await
+        .expect("allowed autostart activity");
+    assert!(outcome.deadline_bumped);
+    assert_eq!(outcome.deadline_at, Some(next + Duration::hours(8)));
+
+    let later = now + Duration::minutes(1);
+    sqlx::query("UPDATE workspace_builds SET deadline_at = $2 WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .bind(later - Duration::minutes(1))
+        .execute(&f.pool)
+        .await
+        .expect("reset deadline before restricted activity");
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "PUT",
+            &schedule_path,
+            Some(json!({ "allow_user_autostart": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let outcome = f
+        .record_activity(later, workspace_id)
+        .await
+        .expect("restricted autostart activity");
+    assert!(outcome.deadline_bumped);
+    assert_eq!(
+        outcome.deadline_at,
+        Some(later + Duration::hours(1)),
+        "false removes only the autostart refinement, not the ordinary bump"
+    );
+
+    let latest = later + Duration::minutes(1);
+    sqlx::query("UPDATE workspace_builds SET deadline_at = $2 WHERE workspace_id = $1")
+        .bind(workspace_id)
+        .bind(latest - Duration::minutes(1))
+        .execute(&f.pool)
+        .await
+        .expect("reset deadline before re-enabled activity");
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "PUT",
+            &schedule_path,
+            Some(json!({ "allow_user_autostart": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let outcome = f
+        .record_activity(latest, workspace_id)
+        .await
+        .expect("re-enabled autostart activity");
+    assert_eq!(outcome.deadline_at, Some(next + Duration::hours(8)));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn schedule_put_autostart_flag_live_updates_enqueue_on_existing_workspace() {
+    let Some(f) = Fixture::start("lifecycle_autostart_enqueue_live").await else {
+        return;
+    };
+    sqlx::query("UPDATE templates SET default_ttl_ms = $2 WHERE id = $1")
+        .bind(f.template_id)
+        .bind(Duration::hours(8).num_milliseconds())
+        .execute(&f.pool)
+        .await
+        .expect("seed enqueue TTL");
+    let workspace_id = f
+        .seed_workspace("existing-enqueue", f.creator_id, f.version_two)
+        .await;
+    f.mark_latest_build_stopped(workspace_id).await;
+    sqlx::query(
+        "UPDATE workspaces SET autostart_cron = '* * * * *', next_start_at = $2 WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .bind(Utc::now())
+    .execute(&f.pool)
+    .await
+    .expect("seed per-minute autostart");
+    let schedule_path = format!("/api/v1/templates/{}/schedule", f.template_id);
+    let build_path = format!("/api/v1/workspaces/{workspace_id}/builds");
+
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "PUT",
+            &schedule_path,
+            Some(json!({ "allow_user_autostart": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "POST",
+            &build_path,
+            Some(json!({ "transition": "start" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (deadline, next) = f.latest_deadline_and_next(workspace_id).await;
+    let next = next.expect("advanced autostart cursor");
+    assert_eq!(
+        deadline,
+        Some(next + Duration::hours(8)),
+        "allowed autostart refines the initial deadline"
+    );
+
+    f.mark_latest_build_stopped(workspace_id).await;
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "PUT",
+            &schedule_path,
+            Some(json!({ "allow_user_autostart": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "POST",
+            &build_path,
+            Some(json!({ "transition": "start" })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "manual start remains available when automatic start is disallowed: {body}"
+    );
+    let (deadline, next) = f.latest_deadline_and_next(workspace_id).await;
+    let deadline = deadline.expect("ordinary TTL deadline");
+    let next = next.expect("advanced autostart cursor");
+    assert_ne!(
+        deadline,
+        next + Duration::hours(8),
+        "false must omit the autostart refinement"
+    );
+    let remaining = deadline.signed_duration_since(Utc::now());
+    assert!(
+        remaining > Duration::hours(7) + Duration::minutes(59)
+            && remaining <= Duration::hours(8),
+        "false retains the ordinary eight-hour window: {remaining}"
+    );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn legacy_i64_max_deadlines_fail_enqueue_and_activity_without_writes() {
+    let Some(f) = Fixture::start("lifecycle_deadline_i64_max").await else {
+        return;
+    };
+
+    // Out-of-band/legacy SQL can still place i64::MAX in the row even though
+    // every management write now refuses it. Enqueue must fail and roll back,
+    // never insert a start build whose overflow became a NULL deadline.
+    sqlx::query("UPDATE templates SET default_ttl_ms = $2 WHERE id = $1")
+        .bind(f.template_id)
+        .bind(i64::MAX)
+        .execute(&f.pool)
+        .await
+        .expect("seed legacy enqueue overflow");
+    let enqueue_workspace = f
+        .seed_workspace("legacy-enqueue-overflow", f.creator_id, f.version_two)
+        .await;
+    f.mark_latest_build_stopped(enqueue_workspace).await;
+    sqlx::query(
+        "UPDATE workspaces SET autostart_cron = '* * * * *', next_start_at = $2 WHERE id = $1",
+    )
+    .bind(enqueue_workspace)
+    .bind(Utc::now())
+    .execute(&f.pool)
+    .await
+    .expect("seed overflow autostart");
+    let (_, next_before) = f.latest_deadline_and_next(enqueue_workspace).await;
+    let builds_before = f.build_count(enqueue_workspace).await;
+    let build_path = format!("/api/v1/workspaces/{enqueue_workspace}/builds");
+    let (status, body) = f
+        .send(
+            &f.creator,
+            "POST",
+            &build_path,
+            Some(json!({ "transition": "start" })),
+        )
+        .await;
+    assert!(
+        status.is_server_error(),
+        "overflow must be an explicit enqueue error: {status} {body}"
+    );
+    assert_eq!(f.build_count(enqueue_workspace).await, builds_before);
+    let (deadline, next_after) = f.latest_deadline_and_next(enqueue_workspace).await;
+    assert_eq!(deadline, None, "overflow never records a NULL-deadline build");
+    assert_eq!(next_after, next_before, "the failed start rolls back its cursor");
+
+    // Activity uses the same loaded-policy guard. The ping, last-used move,
+    // and deadline update share one transaction, so all three roll back.
+    sqlx::query("UPDATE templates SET default_ttl_ms = $2, activity_bump_ms = $3 WHERE id = $1")
+        .bind(f.template_id)
+        .bind(Duration::hours(8).num_milliseconds())
+        .bind(i64::MAX)
+        .execute(&f.pool)
+        .await
+        .expect("seed legacy activity overflow");
+    let activity_workspace = f
+        .seed_workspace("legacy-activity-overflow", f.creator_id, f.version_two)
+        .await;
+    let now = Utc::now()
+        .duration_trunc(Duration::minutes(1))
+        .expect("minute clock")
+        + Duration::minutes(5);
+    let original_deadline = now - Duration::minutes(1);
+    let original_last_used = now - Duration::days(1);
+    sqlx::query(
+        "UPDATE workspaces SET autostart_cron = '0 9 * * *', next_start_at = $2, \
+         last_used_at = $3 WHERE id = $1",
+    )
+    .bind(activity_workspace)
+    .bind(now + Duration::minutes(30))
+    .bind(original_last_used)
+    .execute(&f.pool)
+    .await
+    .expect("seed overflow activity workspace");
+    sqlx::query("UPDATE workspace_builds SET deadline_at = $2 WHERE workspace_id = $1")
+        .bind(activity_workspace)
+        .bind(original_deadline)
+        .execute(&f.pool)
+        .await
+        .expect("seed overflow activity deadline");
+    let pings_before: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM workspace_usage_pings WHERE workspace_id = $1",
+    )
+    .bind(activity_workspace)
+    .fetch_one(&f.pool)
+    .await
+    .expect("activity pings before overflow");
+    f.record_activity(now, activity_workspace)
+        .await
+        .expect_err("activity overflow must not become a no-op");
+    let stored_deadline: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT deadline_at FROM workspace_builds WHERE workspace_id = $1 \
+         ORDER BY build_number DESC LIMIT 1",
+    )
+    .bind(activity_workspace)
+    .fetch_one(&f.pool)
+    .await
+    .expect("deadline after refused activity");
+    assert_eq!(stored_deadline, Some(original_deadline));
+    let stored_last_used: DateTime<Utc> =
+        sqlx::query_scalar("SELECT last_used_at FROM workspaces WHERE id = $1")
+            .bind(activity_workspace)
+            .fetch_one(&f.pool)
+            .await
+            .expect("last-used after refused activity");
+    assert_eq!(stored_last_used, original_last_used);
+    let pings_after: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM workspace_usage_pings WHERE workspace_id = $1",
+    )
+    .bind(activity_workspace)
+    .fetch_one(&f.pool)
+    .await
+    .expect("activity pings after overflow");
+    assert_eq!(pings_after, pings_before);
     f.finish().await;
 }
 

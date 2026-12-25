@@ -43,10 +43,7 @@ use std::{
 };
 use uuid::Uuid;
 
-use libredev_crypto::{
-    envelope::{FORMAT_VERSION, Keyring, MIN_CIPHERTEXT_LEN, Purpose},
-    ring::FIRST_SEQUENCE,
-};
+use libredev_crypto::envelope::{FORMAT_VERSION, Keyring, MIN_CIPHERTEXT_LEN, Purpose};
 
 use crate::{
     authn::store::{Role, StoreError, StoreHandle, UserRecord},
@@ -465,6 +462,9 @@ impl OidcStore for InMemoryOidcStore {
 pub struct PgOidcStore {
     pool: PgPool,
     keyring: Option<Arc<Keyring>>,
+    /// Invalid explicit configuration is a fail-closed store error, never a
+    /// reason to reinterpret the deployment as ephemeral plaintext mode.
+    keyring_error: Option<String>,
 }
 
 impl PgOidcStore {
@@ -476,6 +476,7 @@ impl PgOidcStore {
         Self {
             pool,
             keyring: Some(keyring),
+            keyring_error: None,
         }
     }
 
@@ -493,20 +494,38 @@ impl PgOidcStore {
         Self {
             pool,
             keyring: None,
+            keyring_error: None,
+        }
+    }
+
+    /// Construct a fail-closed store for invalid explicit key configuration.
+    /// This is distinct from [`PgOidcStore::new`]: configuration mistakes must
+    /// never turn into plaintext writes or legacy-plaintext reads.
+    #[must_use]
+    pub(crate) fn invalid(pool: PgPool, error: String) -> Self {
+        tracing::error!(%error, "oidc envelope keyring configuration is invalid");
+        Self {
+            pool,
+            keyring: None,
+            keyring_error: Some(error),
         }
     }
 }
 
-/// The envelope keyring for token columns, derived exactly the way
-/// `boot::assemble` builds the [`crate::secrets::SecretsService`] keyring:
-/// a single-version [`Keyring`] at [`FIRST_SEQUENCE`] over the deployment
-/// root key, so blobs from either service sit under the same material.
-/// `None` when the deployment carries no root key (ephemeral development
-/// mode; see [`PgOidcStore::new`]).
-#[must_use]
-pub fn envelope_keyring(deployment: &libredev_config::Deployment) -> Option<Arc<Keyring>> {
-    let root = deployment.secret_key.as_ref()?.reveal();
-    Some(Arc::new(Keyring::new(FIRST_SEQUENCE, *root)))
+/// Assemble the shared envelope keyring for token columns. Boot passes the
+/// resulting same `Arc` through [`crate::secrets::SecretsService`] and this
+/// store; state-only fixtures may call this directly. Legacy root-only config
+/// remains single-version v1, explicit config retains exactly its listed keys,
+/// and rootless ephemeral config returns `Ok(None)`.
+///
+/// # Errors
+///
+/// Returns a credential-free assembly error for invalid explicit version sets
+/// or an explicit ring without the still-required legacy deployment root.
+pub fn envelope_keyring(
+    deployment: &libredev_config::Deployment,
+) -> Result<Option<Arc<Keyring>>, crate::secrets::EnvelopeKeyringError> {
+    crate::secrets::deployment_envelope_keyring(deployment)
 }
 
 /// Encode a sealed token for the text columns, matching the
@@ -553,6 +572,61 @@ fn decode_token_text(text: &str) -> Result<(u32, Vec<u8>), StoreError> {
 /// or the unset marker.
 fn looks_like_envelope(stored: &str) -> bool {
     decode_token_text(stored).is_ok()
+}
+
+/// Return the version and ciphertext when `stored` is a valid envelope sealed
+/// below `active_version`. Active/newer envelopes, empty sentinels, and legacy
+/// plaintext are not background-rewrap candidates. In particular, this does
+/// not reclassify malformed `ldv1.` text: the established read path treats
+/// anything that is not a valid envelope as legacy plaintext, and the sweep
+/// must not rewrite that material behind its back.
+pub(crate) fn retired_token_parts(
+    stored: &str,
+    active_version: u32,
+) -> Option<(u32, Vec<u8>)> {
+    let (key_version, ciphertext) = decode_token_text(stored).ok()?;
+    (key_version < active_version).then_some((key_version, ciphertext))
+}
+
+/// Seal token text with the supplied deployment keyring. Keeping this beside
+/// the token wire format lets the bounded rewrap sweep reuse the exact OIDC
+/// purpose, AAD, and encoding instead of implementing a second crypto format.
+pub(crate) fn seal_token_with_keyring(
+    keyring: &Keyring,
+    row_id: Uuid,
+    plaintext: &str,
+) -> Result<String, StoreError> {
+    let (key_version, ciphertext) = atrest::seal(
+        keyring,
+        IDENTITY_TABLE,
+        row_id,
+        OAUTH_TOKEN_PURPOSE,
+        plaintext.as_bytes(),
+    )
+    .map_err(|error| StoreError::Internal(error.to_string()))?;
+    Ok(encode_token_text(key_version, &ciphertext))
+}
+
+/// Open token ciphertext with the supplied deployment keyring and the exact
+/// identity-row AAD. Old key versions remain usable when the caller's keyring
+/// retains them; unknown versions and authentication failures stay errors.
+pub(crate) fn open_token_with_keyring(
+    keyring: &Keyring,
+    row_id: Uuid,
+    key_version: u32,
+    ciphertext: &[u8],
+) -> Result<String, StoreError> {
+    let plaintext = atrest::open(
+        keyring,
+        IDENTITY_TABLE,
+        row_id,
+        OAUTH_TOKEN_PURPOSE,
+        key_version,
+        ciphertext,
+    )
+    .map_err(|error| StoreError::Internal(error.to_string()))?;
+    String::from_utf8(plaintext)
+        .map_err(|_| StoreError::Internal("stored oidc token is not valid UTF-8".to_owned()))
 }
 
 /// Advisory-lock namespace for first-user provisioning, mirroring Coder's
@@ -908,32 +982,35 @@ impl OidcStore for PgOidcStore {
 }
 
 impl PgOidcStore {
+    fn require_valid_keyring(&self) -> Result<(), StoreError> {
+        if let Some(error) = &self.keyring_error {
+            return Err(StoreError::Internal(format!(
+                "oidc envelope keyring configuration is invalid: {error}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Seal one token for storage. The empty string is the column sentinel
     /// for "unset / keep previous" and is stored as-is; only real token
     /// material is encrypted. Without a keyring the value passes through
     /// unchanged ([`PgOidcStore::new`] semantics).
     fn seal_token(&self, row_id: Uuid, token: Option<&str>) -> Result<String, StoreError> {
+        self.require_valid_keyring()?;
         let Some(token) = token.filter(|token| !token.is_empty()) else {
             return Ok(String::new());
         };
         let Some(keyring) = &self.keyring else {
             return Ok(token.to_owned());
         };
-        let (key_version, ciphertext) = atrest::seal(
-            keyring,
-            IDENTITY_TABLE,
-            row_id,
-            OAUTH_TOKEN_PURPOSE,
-            token.as_bytes(),
-        )
-        .map_err(|error| StoreError::Internal(error.to_string()))?;
-        Ok(encode_token_text(key_version, &ciphertext))
+        seal_token_with_keyring(keyring, row_id, token)
     }
 
     /// Open one stored token. Envelope-shaped values are authenticated and
     /// decrypted (fail closed on any mismatch); anything else is a legacy
     /// plaintext row and is returned verbatim.
     fn open_token(&self, row_id: Uuid, stored: &str) -> Result<String, StoreError> {
+        self.require_valid_keyring()?;
         if stored.is_empty() || !looks_like_envelope(stored) {
             return Ok(stored.to_owned());
         }
@@ -944,17 +1021,7 @@ impl PgOidcStore {
                     .to_owned(),
             )
         })?;
-        let plaintext = atrest::open(
-            keyring,
-            IDENTITY_TABLE,
-            row_id,
-            OAUTH_TOKEN_PURPOSE,
-            key_version,
-            &ciphertext,
-        )
-        .map_err(|error| StoreError::Internal(error.to_string()))?;
-        String::from_utf8(plaintext)
-            .map_err(|_| StoreError::Internal("stored oidc token is not valid UTF-8".to_owned()))
+        open_token_with_keyring(keyring, row_id, key_version, &ciphertext)
     }
 
     /// Re-encrypt-on-read upgrade: a legacy plaintext column read with a key
@@ -1027,5 +1094,107 @@ fn row_to_identity(row: sqlx::postgres::PgRow) -> IdentityRecord {
         issuer: row.get("issuer"),
         external_id: row.get("external_id"),
         linked_at: row.get("linked_at"),
+    }
+}
+
+#[cfg(test)]
+mod versioned_keyring_tests {
+    use super::*;
+
+    fn rotated_keyring() -> Keyring {
+        let mut keyring = Keyring::new(2, [0x22; 32]);
+        keyring.add_key(1, [0x11; 32]).expect("retain v1");
+        keyring
+    }
+
+    #[test]
+    fn oidc_seal_open_uses_active_version_and_retains_original_version_aad() {
+        let row_id = Uuid::now_v7();
+        let legacy = Keyring::new(1, [0x11; 32]);
+        let old = seal_token_with_keyring(&legacy, row_id, "old-token").expect("seal v1");
+        assert!(old.starts_with("ldv1.1."));
+
+        let rotated = rotated_keyring();
+        assert_eq!(
+            open_token_with_keyring(
+                &rotated,
+                row_id,
+                1,
+                &decode_token_text(&old).expect("old envelope").1,
+            )
+            .expect("retained v1 open"),
+            "old-token"
+        );
+        assert!(
+            open_token_with_keyring(
+                &rotated,
+                Uuid::now_v7(),
+                1,
+                &decode_token_text(&old).expect("old envelope").1,
+            )
+            .is_err(),
+            "opening under a different row AAD must fail"
+        );
+
+        let new = seal_token_with_keyring(&rotated, row_id, "new-token").expect("seal v2");
+        assert!(new.starts_with("ldv1.2."));
+        let (version, ciphertext) = decode_token_text(&new).expect("new envelope");
+        assert_eq!(version, 2);
+        assert_eq!(
+            open_token_with_keyring(&rotated, row_id, version, &ciphertext)
+                .expect("active v2 open"),
+            "new-token"
+        );
+
+        let unknown = encode_token_text(99, &ciphertext);
+        let (unknown_version, unknown_ciphertext) =
+            decode_token_text(&unknown).expect("unknown-version envelope");
+        assert!(
+            open_token_with_keyring(&rotated, row_id, unknown_version, &unknown_ciphertext)
+                .is_err(),
+            "unknown versions fail closed rather than trying the active key"
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_no_keyring_passthrough_and_sealed_read_refusal_are_unchanged() {
+        tokio::task::yield_now().await;
+        let pool = PgPool::connect_lazy("postgres://invalid.invalid/unused")
+            .expect("lazy ephemeral test pool");
+        let store = PgOidcStore::new(pool);
+        let row_id = Uuid::now_v7();
+        assert_eq!(
+            store
+                .seal_token(row_id, Some("ephemeral-plaintext"))
+                .expect("ephemeral passthrough"),
+            "ephemeral-plaintext"
+        );
+        assert_eq!(
+            store
+                .open_token(row_id, "legacy-plaintext")
+                .expect("legacy plaintext read"),
+            "legacy-plaintext"
+        );
+
+        let sealed = seal_token_with_keyring(&rotated_keyring(), row_id, "sealed")
+            .expect("sealed fixture");
+        assert!(
+            store.open_token(row_id, &sealed).is_err(),
+            "a keyringless process must not return ciphertext as plaintext"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_ring_fails_closed_instead_of_becoming_ephemeral() {
+        tokio::task::yield_now().await;
+        let pool = PgPool::connect_lazy("postgres://invalid.invalid/unused")
+            .expect("lazy invalid-config test pool");
+        let store = PgOidcStore::invalid(pool, "duplicate envelope key version 1".to_owned());
+        let row_id = Uuid::now_v7();
+        assert!(store.seal_token(row_id, Some("must-not-leak")).is_err());
+        assert!(
+            store.open_token(row_id, "legacy-plaintext").is_err(),
+            "invalid config must not silently enable legacy plaintext reads"
+        );
     }
 }

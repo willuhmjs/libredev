@@ -67,8 +67,9 @@
 		<h2 id="platform-heading" class="text-content text-lg font-semibold">Choose your platform</h2>
 		<p class="text-content-muted mt-1 text-sm">
 			Supported artifact platforms are Linux, macOS, and Windows on x86_64 (amd64) and aarch64
-			(arm64). The installer detects its host; native Windows uses the PowerShell commands below,
-			while MSYS/Cygwin can use the same checked script.
+			(arm64). Linux and macOS use the verified manual binary commands below; native Windows uses
+			PowerShell. Do not download or execute <code>install.sh</code>: no installer-script execution
+			is part of these instructions.
 		</p>
 		<div class="mt-4 flex flex-wrap gap-4">
 			<div>
@@ -153,8 +154,8 @@
 			<h2 id="verify-heading" class="text-content font-semibold">Verify the installation</h2>
 			<ol class="text-content-muted mt-3 list-decimal space-y-2 pl-5 text-sm">
 				<li>
-					Run <code>libredev version</code>. It must report version
-					<code>{metadata?.version}</code>{#if metadata?.commit}, commit <code>{metadata?.commit}</code>{/if}.
+					Run <code>libredev version</code>. It must produce exactly one line and no other output:
+					<code>libredev v{metadata?.version}{#if metadata?.commit} ({metadata?.commit}){/if}</code>.
 				</li>
 				<li>
 					Use the existing <a class="text-action hover:underline" href="/cli-auth">CLI authentication

@@ -198,21 +198,17 @@ async fn ensure_provider_tx(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: Uuid,
     provider_id: Uuid,
-) -> Result<(), StoreError> {
-    let provider = sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM ai_providers \
+) -> Result<ProviderRow, StoreError> {
+    sqlx::query_as::<_, ProviderRow>(
+        "SELECT * FROM ai_providers \
          WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL FOR UPDATE",
     )
     .bind(provider_id)
     .bind(organization_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(StoreError::from)?;
-    if provider.is_some() {
-        Ok(())
-    } else {
-        Err(StoreError::Isolation)
-    }
+    .map_err(StoreError::from)?
+    .ok_or(StoreError::Isolation)
 }
 
 async fn ensure_workspace_tx(
@@ -383,14 +379,12 @@ async fn ensure_preference_skill_ids_tx(
 #[async_trait]
 impl CoderAgentStore for SqlCoderAgentStore {
     async fn create_chat(&self, owner_id: Uuid, input: &CreateChat) -> Result<Chat, StoreError> {
-        if input.organization_id == Uuid::nil() {
-            return Err(StoreError::Invalid(
-                "organization_id is required".to_owned(),
-            ));
-        }
+        validate_chat_create(input)?;
         let row = in_tx!(self, tx, {
             ensure_org_owner_tx(&mut tx, input.organization_id, owner_id).await?;
-            ensure_provider_tx(&mut tx, input.organization_id, input.provider_id).await?;
+            let provider =
+                ensure_provider_tx(&mut tx, input.organization_id, input.provider_id).await?;
+            validate_model_selection(provider.enabled, &provider.model_allowlist, &input.model_id)?;
             if let Some(workspace_id) = input.workspace_id {
                 ensure_workspace_tx(&mut tx, input.organization_id, workspace_id).await?;
             }
@@ -429,16 +423,109 @@ impl CoderAgentStore for SqlCoderAgentStore {
         Ok(row.map(|row| row.to_dto()))
     }
 
+    async fn list_chats_batch(
+        &self,
+        organization_id: Uuid,
+        workspace_id: Option<Uuid>,
+        after: Option<ChatCursor>,
+        limit: usize,
+    ) -> Result<Vec<Chat>, StoreError> {
+        validate_chat_batch_limit(limit)?;
+        let rows = match (workspace_id, after) {
+            (None, None) => {
+                sqlx::query_as::<_, ChatRow>(
+                    "SELECT * FROM coder_chats \
+                     WHERE organization_id = $1 AND deleted_at IS NULL \
+                     ORDER BY created_at, id LIMIT $2",
+                )
+                .bind(organization_id)
+                .bind(len_i64(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(StoreError::from)?
+            }
+            (None, Some(after)) => {
+                sqlx::query_as::<_, ChatRow>(
+                    "SELECT * FROM coder_chats \
+                     WHERE organization_id = $1 AND deleted_at IS NULL \
+                       AND (created_at, id) > ($2::timestamptz, $3::uuid) \
+                     ORDER BY created_at, id LIMIT $4",
+                )
+                .bind(organization_id)
+                .bind(after.created_at)
+                .bind(after.id)
+                .bind(len_i64(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(StoreError::from)?
+            }
+            (Some(workspace_id), None) => {
+                sqlx::query_as::<_, ChatRow>(
+                    "SELECT * FROM coder_chats \
+                     WHERE organization_id = $1 AND workspace_id = $2 AND deleted_at IS NULL \
+                     ORDER BY created_at, id LIMIT $3",
+                )
+                .bind(organization_id)
+                .bind(workspace_id)
+                .bind(len_i64(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(StoreError::from)?
+            }
+            (Some(workspace_id), Some(after)) => {
+                sqlx::query_as::<_, ChatRow>(
+                    "SELECT * FROM coder_chats \
+                     WHERE organization_id = $1 AND workspace_id = $2 AND deleted_at IS NULL \
+                       AND (created_at, id) > ($3::timestamptz, $4::uuid) \
+                     ORDER BY created_at, id LIMIT $5",
+                )
+                .bind(organization_id)
+                .bind(workspace_id)
+                .bind(after.created_at)
+                .bind(after.id)
+                .bind(len_i64(limit))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(StoreError::from)?
+            }
+        };
+        Ok(rows.iter().map(ChatRow::to_dto).collect())
+    }
+
+    async fn get_chat_acl(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+    ) -> Result<Option<ChatAclView>, StoreError> {
+        let row = sqlx::query_as::<_, ChatRow>(
+            "SELECT * FROM coder_chats \
+             WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(chat_id)
+        .bind(organization_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        Ok(row.map(|row| row.to_acl_dto()))
+    }
+
     async fn update_chat(
         &self,
         organization_id: Uuid,
         chat_id: Uuid,
         patch: &UpdateChat,
     ) -> Result<Chat, StoreError> {
+        validate_chat_update(patch)?;
         db_revision(patch.expected_revision)?;
         let row = in_tx!(self, tx, {
             let mut row = lock_chat(&mut tx, organization_id, chat_id).await?;
             check_revision(patch.expected_revision, row.revision)?;
+            if patch.provider_id.is_some() || patch.model_id.is_some() {
+                let provider_id = patch.provider_id.unwrap_or(row.provider_id);
+                let model_id = patch.model_id.as_deref().unwrap_or(&row.model_id);
+                let provider = ensure_provider_tx(&mut tx, organization_id, provider_id).await?;
+                validate_model_selection(provider.enabled, &provider.model_allowlist, model_id)?;
+            }
             if let Some(title) = &patch.title {
                 row.title = title.clone();
             }
@@ -452,7 +539,6 @@ impl CoderAgentStore for SqlCoderAgentStore {
                 };
             }
             if let Some(provider_id) = patch.provider_id {
-                ensure_provider_tx(&mut tx, organization_id, provider_id).await?;
                 row.provider_id = provider_id;
             }
             if let Some(model_id) = &patch.model_id {
@@ -486,6 +572,7 @@ impl CoderAgentStore for SqlCoderAgentStore {
         chat_id: Uuid,
         expected_revision: u64,
     ) -> Result<Chat, StoreError> {
+        db_revision(expected_revision)?;
         let row = in_tx!(self, tx, {
             let mut row = lock_chat(&mut tx, organization_id, chat_id).await?;
             check_revision(expected_revision, row.revision)?;
@@ -514,6 +601,8 @@ impl CoderAgentStore for SqlCoderAgentStore {
         chat_id: Uuid,
         input: &libredev_types::coder_agents::ChatAclMutation,
     ) -> Result<ChatAclView, StoreError> {
+        validate_chat_acl(input)?;
+        db_revision(input.expected_revision)?;
         let row = in_tx!(self, tx, {
             let mut row = lock_chat(&mut tx, organization_id, chat_id).await?;
             check_revision(input.expected_revision, row.revision)?;
@@ -547,6 +636,7 @@ impl CoderAgentStore for SqlCoderAgentStore {
         chat_id: Uuid,
         input: &CreateChatMessage,
     ) -> Result<(ChatMessage, ChatEventFrame), StoreError> {
+        validate_chat_message_create(input)?;
         let (message, event) = in_tx!(self, tx, {
             let _chat = lock_chat(&mut tx, organization_id, chat_id).await?;
             ensure_membership_tx(&mut tx, actor_id, organization_id).await?;
@@ -588,6 +678,7 @@ impl CoderAgentStore for SqlCoderAgentStore {
         message_id: Uuid,
         patch: &UpdateChatMessage,
     ) -> Result<(ChatMessage, ChatEventFrame), StoreError> {
+        validate_chat_message_update(patch)?;
         db_revision(patch.expected_revision)?;
         let (message, event) = in_tx!(self, tx, {
             let _chat = lock_chat(&mut tx, organization_id, chat_id).await?;
@@ -602,7 +693,24 @@ impl CoderAgentStore for SqlCoderAgentStore {
             .await
             .map_err(StoreError::from)?
             .ok_or(StoreError::NotFound)?;
+            if message.role != "user" {
+                return Err(StoreError::Conflict(
+                    "only user messages can be edited".to_owned(),
+                ));
+            }
             check_revision(patch.expected_revision, message.revision)?;
+            let active = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM coder_chat_runs \
+                 WHERE chat_id = $1 AND deleted_at IS NULL \
+                   AND status IN ('queued', 'running')",
+            )
+            .bind(chat_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(StoreError::from)?;
+            if active > 0 {
+                return Err(StoreError::ActiveRun);
+            }
             let references = CreateChatMessage {
                 schema_version: 1,
                 content: patch
@@ -618,6 +726,7 @@ impl CoderAgentStore for SqlCoderAgentStore {
                     .clone()
                     .unwrap_or_else(|| message.skill_ids.clone()),
             };
+            validate_chat_message_create(&references)?;
             ensure_message_references_tx(&mut tx, actor_id, organization_id, chat_id, &references)
                 .await?;
             message.content = references.content;
@@ -680,6 +789,53 @@ impl CoderAgentStore for SqlCoderAgentStore {
         .fetch_all(&self.pool)
         .await
         .map_err(StoreError::from)?;
+        Ok(rows.iter().map(MessageRow::to_dto).collect())
+    }
+
+    async fn list_messages_batch(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, StoreError> {
+        validate_chat_batch_limit(limit)?;
+        let chat = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM coder_chats \
+             WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        )
+        .bind(chat_id)
+        .bind(organization_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(StoreError::from)?;
+        if chat == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let rows = if let Some(after) = after {
+            sqlx::query_as::<_, MessageRow>(
+                "SELECT * FROM coder_chat_messages \
+                 WHERE chat_id = $1 AND deleted_at IS NULL AND message_number > $2 \
+                 ORDER BY message_number LIMIT $3",
+            )
+            .bind(chat_id)
+            .bind(db_revision(after)?)
+            .bind(len_i64(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from)?
+        } else {
+            sqlx::query_as::<_, MessageRow>(
+                "SELECT * FROM coder_chat_messages \
+                 WHERE chat_id = $1 AND deleted_at IS NULL \
+                 ORDER BY message_number LIMIT $2",
+            )
+            .bind(chat_id)
+            .bind(len_i64(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from)?
+        };
         Ok(rows.iter().map(MessageRow::to_dto).collect())
     }
 
@@ -1240,6 +1396,46 @@ impl CoderAgentStore for SqlCoderAgentStore {
         .fetch_all(&self.pool)
         .await
         .map_err(StoreError::from)?;
+        let mut providers = Vec::with_capacity(rows.len());
+        for row in rows {
+            providers.push(self.provider_dto(&row).await?);
+        }
+        Ok(providers)
+    }
+
+    async fn list_providers_batch(
+        &self,
+        organization_id: Uuid,
+        after: Option<ProviderCursor>,
+        limit: usize,
+    ) -> Result<Vec<AiProvider>, StoreError> {
+        validate_provider_batch_limit(limit)?;
+        let rows = if let Some(after) = after {
+            sqlx::query_as::<_, ProviderRow>(
+                "SELECT * FROM ai_providers \
+                 WHERE organization_id = $1 AND deleted_at IS NULL \
+                   AND (created_at, id) > ($2::timestamptz, $3::uuid) \
+                 ORDER BY created_at, id LIMIT $4",
+            )
+            .bind(organization_id)
+            .bind(after.created_at)
+            .bind(after.id)
+            .bind(len_i64(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from)?
+        } else {
+            sqlx::query_as::<_, ProviderRow>(
+                "SELECT * FROM ai_providers \
+                 WHERE organization_id = $1 AND deleted_at IS NULL \
+                 ORDER BY created_at, id LIMIT $2",
+            )
+            .bind(organization_id)
+            .bind(len_i64(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StoreError::from)?
+        };
         let mut providers = Vec::with_capacity(rows.len());
         for row in rows {
             providers.push(self.provider_dto(&row).await?);

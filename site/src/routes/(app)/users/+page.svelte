@@ -1,3 +1,55 @@
+<script module lang="ts">
+	import type { User } from '$lib/api/types.gen';
+
+	export type UserPage = { items: User[]; next_cursor: string | null };
+	export type OlderUserPageResult =
+		| { status: 'terminal' }
+		| { status: 'page'; page: UserPage }
+		| { status: 'repeated-cursor' };
+
+	export const REPEATED_USER_CURSOR_ERROR =
+		'The server repeated a pagination cursor while loading users. Loading more has stopped because the directory may be incomplete; reload or change the filters to try again.';
+
+	/** The oldest loaded page owns the cursor; null is terminal, not a fallback. */
+	export function oldestUserCursor(
+		firstPage: UserPage | undefined,
+		olderPages: UserPage[]
+	): string | null {
+		return olderPages.length > 0
+			? (olderPages.at(-1)?.next_cursor ?? null)
+			: (firstPage?.next_cursor ?? null);
+	}
+
+	function hasUserCursor(
+		firstPage: UserPage | undefined,
+		olderPages: UserPage[],
+		cursor: string
+	): boolean {
+		return (
+			firstPage?.next_cursor === cursor || olderPages.some((page) => page.next_cursor === cursor)
+		);
+	}
+
+	/** Fetch one older page, refusing to append a page that repeats a cursor. */
+	export async function loadOlderUserPage(
+		firstPage: UserPage | undefined,
+		olderPages: UserPage[],
+		fetchPage: (after: string) => Promise<UserPage>
+	): Promise<OlderUserPageResult> {
+		const after = oldestUserCursor(firstPage, olderPages);
+		if (after === null) return { status: 'terminal' };
+
+		const page = await fetchPage(after);
+		if (
+			page.next_cursor !== null &&
+			(page.next_cursor === after || hasUserCursor(firstPage, olderPages, page.next_cursor))
+		) {
+			return { status: 'repeated-cursor' };
+		}
+		return { status: 'page', page };
+	}
+</script>
+
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
@@ -9,7 +61,6 @@
 	import { authorizationCheckQueryOptions } from '$lib/api/queries/auth';
 	import { listUsers } from '$lib/api/users';
 	import { usersPageQueryOptions } from '$lib/api/queries/users';
-	import type { User } from '$lib/api/types.gen';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
 	import { accountLabel } from '$lib/user-admin';
@@ -33,29 +84,39 @@
 	);
 	const createDisabled = $derived(createPermission.data?.allowed === false);
 
-	type UserPage = { items: User[]; next_cursor: string | null };
 	let olderPages = $state<UserPage[]>([]);
 	let loadingMore = $state(false);
+	let paginationError = $state<string | null>(null);
 
 	const items = $derived([
 		...(firstPage.data?.items ?? []),
 		...olderPages.flatMap((page) => page.items),
 	]);
-	const oldestCursor = $derived(
-		olderPages.at(-1)?.next_cursor ?? firstPage.data?.next_cursor ?? null
-	);
+	const oldestCursor = $derived(oldestUserCursor(firstPage.data, olderPages));
+
+	function resetPagination() {
+		olderPages = [];
+		paginationError = null;
+	}
 
 	async function loadOlder() {
-		if (!oldestCursor || loadingMore) return;
+		if (!oldestCursor || loadingMore || paginationError) return;
 		loadingMore = true;
 		try {
-			const page = await listUsers({
-				limit: 50,
-				after: oldestCursor,
-				q: search.trim() || undefined,
-				status: status || undefined,
-			});
-			olderPages = [...olderPages, page];
+			const result = await loadOlderUserPage(firstPage.data, olderPages, (after) =>
+				listUsers({
+					limit: 50,
+					after,
+					q: search.trim() || undefined,
+					status: status || undefined,
+				})
+			);
+			if (result.status === 'terminal') return;
+			if (result.status === 'repeated-cursor') {
+				paginationError = REPEATED_USER_CURSOR_ERROR;
+				return;
+			}
+			olderPages = [...olderPages, result.page];
 		} catch {
 			// The Load more button stays visible; the first page is unaffected.
 		} finally {
@@ -88,17 +149,13 @@
 				bind:value={search}
 				autocomplete="off"
 				placeholder="Search name, username, email"
-				onchange={() => {
-					olderPages = [];
-				}}
+				onchange={resetPagination}
 			/>
 			<select
 				class="border-line bg-surface text-content h-9 rounded-md border px-3 text-sm focus-visible:ring-2 focus-visible:ring-[var(--ld-focus-ring)] focus-visible:outline-none"
 				name="status"
 				bind:value={status}
-				onchange={() => {
-					olderPages = [];
-				}}
+				onchange={resetPagination}
 			>
 				<option value="">All statuses</option>
 				<option value="active">Active</option>
@@ -124,6 +181,15 @@
 		</Button>
 	</div>
 </div>
+
+{#if paginationError}
+	<div
+		class="mb-4 rounded-md border border-[var(--ld-danger)] p-3 text-sm text-[var(--ld-danger)]"
+		role="alert"
+	>
+		{paginationError}
+	</div>
+{/if}
 
 <QueryState
 	pending={firstPage.isPending}
@@ -183,7 +249,7 @@
 	</Table>
 
 	<div class="mt-4">
-		{#if oldestCursor}
+		{#if oldestCursor && !paginationError}
 			<Button variant="outline" disabled={loadingMore} onclick={() => void loadOlder()}>
 				{loadingMore ? 'Loading…' : 'Load more'}
 			</Button>

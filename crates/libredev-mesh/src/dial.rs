@@ -40,6 +40,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::coordinator::{ConnectionHandle, Coordinator, FrameOutcome};
@@ -1308,6 +1309,116 @@ pub trait DialHandler: Send + Sync + 'static {
     async fn handle(&self, dial: IncomingDial) -> Result<(), DialError>;
 }
 
+/// Connection tasks belonging to one dial accept loop. The accept task and
+/// its owner share this set so the owner can abort and join every handshake
+/// and accepted session after the accept task has stopped.
+type ConnectionTasks = Arc<Mutex<JoinSet<()>>>;
+
+/// Owns a running dial accept loop and all of its per-connection tasks.
+///
+/// Unlike dropping a raw [`JoinHandle`], dropping this handle never leaves a
+/// detached accept loop: it aborts the accept task immediately and, on the
+/// current runtime, schedules the same join-and-drain used by
+/// [`Self::shutdown`]. That drop path covers task cancellation and panic
+/// unwinding. Explicit shutdown is preferred because it is an awaitable
+/// teardown barrier.
+pub struct DialServerHandle {
+    task: Option<JoinHandle<Result<(), DialError>>>,
+    connections: ConnectionTasks,
+    accept_abort_requested: bool,
+    connections_drained: bool,
+}
+
+impl DialServerHandle {
+    /// Abort and await the accept task, then abort and await every inbound
+    /// handshake and accepted session. No new connection can be registered
+    /// after the accept task has been joined. Successful shutdown leaves the
+    /// handle inert. If the caller is cancelled during either await, `Drop`
+    /// resumes only the unfinished step and never polls a joined accept handle
+    /// or requests accept-task abortion a second time.
+    pub async fn shutdown(&mut self) {
+        if self.connections_drained {
+            return;
+        }
+        if let Some(task) = self.task.as_mut() {
+            if !self.accept_abort_requested {
+                task.abort();
+                self.accept_abort_requested = true;
+            }
+            join_accept_task(task).await;
+            // Do not leave a completed JoinHandle to be polled again if the
+            // connection drain below is cancelled.
+            self.task = None;
+        }
+        abort_connections(&self.connections).await;
+        self.connections_drained = true;
+    }
+}
+
+impl Drop for DialServerHandle {
+    fn drop(&mut self) {
+        let task = self.task.take();
+        if task.is_none() && self.connections_drained {
+            return;
+        }
+        let connections = Arc::clone(&self.connections);
+        // Mark the accept task cancelled before scheduling any asynchronous
+        // cleanup, including when its owner is itself being aborted. The flag
+        // also covers cancellation part-way through an explicit shutdown.
+        if let Some(task) = &task
+            && !self.accept_abort_requested
+        {
+            task.abort();
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Dropping this JoinHandle detaches only the cleanup waiter; the
+            // waiter owns and joins any unfinished accept/connection steps.
+            let _cleanup = runtime.spawn(async move {
+                if let Some(mut task) = task {
+                    join_accept_task(&mut task).await;
+                }
+                abort_connections(&connections).await;
+            });
+        } else if let Ok(mut tasks) = connections.try_lock() {
+            // There is no runtime on which to await joins during drop. Abort
+            // synchronously; dropping the final set reference also aborts any
+            // tasks if the accept task still holds the lock.
+            tasks.abort_all();
+        }
+    }
+}
+
+/// Join an accept task whose cancellation has already been requested. Its
+/// mutex guard is released before the caller locks the set for draining, and
+/// no concurrent producer can add another task after this join completes.
+async fn join_accept_task(task: &mut JoinHandle<Result<(), DialError>>) {
+    match task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "dial accept loop ended with an error");
+        }
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => {
+            tracing::debug!(%error, "dial accept loop panicked");
+        }
+    }
+}
+
+/// Abort and join all connection tasks. Call only after the accept task has
+/// stopped; connection tasks never lock this set, so draining cannot deadlock
+/// behind a handler or transport operation.
+async fn abort_connections(connections: &ConnectionTasks) {
+    let mut tasks = connections.lock().await;
+    tasks.abort_all();
+    while let Some(joined) = tasks.join_next().await {
+        if let Err(error) = joined
+            && !error.is_cancelled()
+        {
+            tracing::debug!(%error, "dial connection task failed during teardown");
+        }
+    }
+}
+
 /// Accepts dial requests on inbound mesh streams for one local node.
 #[derive(Clone)]
 pub struct DialHost {
@@ -1354,30 +1465,90 @@ impl DialHost {
 
     /// Accept streams until the listener closes ([`DialError::Closed`]
     /// ends the loop successfully). Each stream is processed on its own
-    /// task after the request frame has been read under `request_timeout`.
+    /// owned task after the request frame has been read under
+    /// `request_timeout`. Listener exit aborts and joins those tasks.
     pub async fn serve(
         self: Arc<Self>,
         listener: Arc<dyn StreamListener>,
     ) -> Result<(), DialError> {
-        loop {
-            match listener.accept().await {
-                Ok(stream) => {
-                    let host = Arc::clone(&self);
-                    tokio::spawn(async move { host.handle_stream(stream).await });
-                }
-                Err(DialError::Closed) => return Ok(()),
-                Err(error) => return Err(error),
-            }
+        let connections: ConnectionTasks = Arc::new(Mutex::new(JoinSet::new()));
+        let result = self
+            .serve_inner(listener, Arc::clone(&connections))
+            .await;
+        abort_connections(&connections).await;
+        result
+    }
+
+    /// Spawn an accept loop whose connection tasks can be explicitly joined.
+    /// The returned handle must be retained for the whole serving epoch.
+    #[must_use]
+    pub fn spawn_managed(
+        self: Arc<Self>,
+        listener: Arc<dyn StreamListener>,
+    ) -> DialServerHandle {
+        let connections: ConnectionTasks = Arc::new(Mutex::new(JoinSet::new()));
+        let task_connections = Arc::clone(&connections);
+        let task = tokio::spawn(async move {
+            let result = self
+                .serve_inner(listener, Arc::clone(&task_connections))
+                .await;
+            // Natural listener closure/error is also a final server path.
+            // Explicit handle shutdown remains responsible for cancellation
+            // and panic paths, where this post-await cleanup cannot run.
+            abort_connections(&task_connections).await;
+            result
+        });
+        DialServerHandle {
+            task: Some(task),
+            connections,
+            accept_abort_requested: false,
+            connections_drained: false,
         }
     }
 
     /// Spawn [`Self::serve`] on the local runtime.
+    ///
+    /// This raw-handle API remains for existing embedders. Epoch owners that
+    /// must prove accepted sessions are gone should use [`Self::spawn_managed`]
+    /// and await [`DialServerHandle::shutdown`] instead of detaching a handle.
     #[must_use]
     pub fn spawn(
         self: Arc<Self>,
         listener: Arc<dyn StreamListener>,
-    ) -> tokio::task::JoinHandle<Result<(), DialError>> {
+    ) -> JoinHandle<Result<(), DialError>> {
         tokio::spawn(async move { self.serve(listener).await })
+    }
+
+    async fn serve_inner(
+        self: Arc<Self>,
+        listener: Arc<dyn StreamListener>,
+        connections: ConnectionTasks,
+    ) -> Result<(), DialError> {
+        loop {
+            // Holding the set lock across accept makes registration and
+            // reaping serial. Teardown first aborts and joins this task, which
+            // releases the guard before it locks the set for draining.
+            let mut tasks = connections.lock().await;
+            tokio::select! {
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok(stream) => {
+                            let host = Arc::clone(&self);
+                            tasks.spawn(async move { host.handle_stream(stream).await });
+                        }
+                        Err(DialError::Closed) => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(error)) = joined
+                        && !error.is_cancelled()
+                    {
+                        tracing::debug!(%error, "dial connection task failed");
+                    }
+                }
+            }
+        }
     }
 
     async fn handle_stream(self: Arc<Self>, mut stream: ByteStream) {

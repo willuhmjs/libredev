@@ -210,7 +210,8 @@
 
 	// Deletion is irreversible for the template, so one click never mutates:
 	// the dialog demands the exact name. A 409 keeps the dialog open with the
-	// live-workspace list plus an explicit force escape hatch.	let deleteOpen = $state(false);
+	// live-workspace list plus an explicit force escape hatch.
+	let deleteOpen = $state(false);
 	let deleteName = $state('');
 	let forcedDelete = $state(false);
 	const deleteConfirmed = $derived(
@@ -444,8 +445,9 @@
 					<span>Workspace users may cancel running jobs</span>
 				</label>
 				<span class="text-content-faint text-xs">
-					When unchecked, non-owners cannot cancel running jobs of workspaces built from
-					this template; owners and pending-job cancellation are unaffected.
+					When unchecked, ONLY the deployment owner role overrides the running-job restriction,
+					and only after the normal authorization ceiling. Workspace ownership alone does not
+					override it; pending-job cancellation remains exempt.
 				</span>
 			</dl>
 		</Card>

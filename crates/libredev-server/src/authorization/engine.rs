@@ -382,6 +382,203 @@ mod tests {
         assert_eq!(denied.reason_code(), "scope_denied");
     }
 
+    #[test]
+    fn idpsync_settings_owner_admin_and_member_boundaries() {
+        let organization = Uuid::new_v4();
+        let other_organization = Uuid::new_v4();
+        let deployment = Resource::new(resources::IDPSYNC_SETTINGS);
+        let org_settings = Resource::new(resources::IDPSYNC_SETTINGS).in_org(organization);
+        let other_settings =
+            Resource::new(resources::IDPSYNC_SETTINGS).in_org(other_organization);
+
+        let owner = user_actor(Uuid::new_v4());
+        let owner_grants = vec![Grant::allow(Level::Site, "*", "*", None)];
+        for action in [Action::Read, Action::Update] {
+            assert!(
+                evaluate(&owner, &owner_grants, action, &deployment).is_allow(),
+                "deployment owner must retain site-wide {action}"
+            );
+            assert!(evaluate(&owner, &owner_grants, action, &org_settings).is_allow());
+            assert!(evaluate(&owner, &owner_grants, action, &other_settings).is_allow());
+        }
+
+        let mut admin = user_actor(Uuid::new_v4());
+        admin.memberships.push(organization);
+        let admin_grants = vec![
+            Grant::allow(
+                Level::Org,
+                resources::IDPSYNC_SETTINGS,
+                "read",
+                Some(organization),
+            ),
+            Grant::allow(
+                Level::Org,
+                resources::IDPSYNC_SETTINGS,
+                "update",
+                Some(organization),
+            ),
+        ];
+        for action in [Action::Read, Action::Update] {
+            assert!(
+                evaluate(&admin, &admin_grants, action, &org_settings).is_allow(),
+                "an explicit organization-admin grant allows {action} in its org"
+            );
+            assert!(
+                evaluate(&admin, &admin_grants, action, &deployment).is_deny(),
+                "organization authority must not open deployment settings"
+            );
+            assert!(
+                evaluate(&admin, &admin_grants, action, &other_settings).is_deny(),
+                "organization authority must not cross organization boundaries"
+            );
+        }
+
+        let mut member = user_actor(Uuid::new_v4());
+        member.memberships.push(organization);
+        for action in [Action::Read, Action::Update] {
+            assert!(evaluate(&member, &[], action, &deployment).is_deny());
+            assert!(evaluate(&member, &[], action, &org_settings).is_deny());
+        }
+    }
+
+    #[test]
+    fn idpsync_settings_pat_scope_intersects_role_allow_exactly() {
+        let organization = Uuid::new_v4();
+        let deployment = Resource::new(resources::IDPSYNC_SETTINGS);
+        let org_settings = Resource::new(resources::IDPSYNC_SETTINGS).in_org(organization);
+        let assignment = Resource::new(resources::ASSIGN_ORG_ROLE).in_org(organization);
+        let grants = vec![Grant::allow(Level::Site, "*", "*", None)];
+        let mut actor = user_actor(Uuid::new_v4());
+
+        actor.scope = Some(Scope {
+            name: "idpsync-read".to_owned(),
+            allow: vec![(resources::IDPSYNC_SETTINGS.to_owned(), "read".to_owned())],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &grants, Action::Read, &deployment).is_allow());
+        assert!(evaluate(&actor, &grants, Action::Read, &org_settings).is_allow());
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Update, &deployment).reason_code(),
+            "scope_denied"
+        );
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Update, &assignment).reason_code(),
+            "scope_denied"
+        );
+
+        actor.scope = Some(Scope {
+            name: "idpsync-update".to_owned(),
+            allow: vec![(
+                resources::IDPSYNC_SETTINGS.to_owned(),
+                "update".to_owned(),
+            )],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &grants, Action::Update, &org_settings).is_allow());
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Read, &org_settings).reason_code(),
+            "scope_denied"
+        );
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Update, &assignment).reason_code(),
+            "scope_denied",
+            "settings update alone must not satisfy the delegation guard"
+        );
+
+        actor.scope = Some(Scope {
+            name: "idpsync-update-with-delegation".to_owned(),
+            allow: vec![
+                (
+                    resources::IDPSYNC_SETTINGS.to_owned(),
+                    "update".to_owned(),
+                ),
+                ("*".to_owned(), "update".to_owned()),
+            ],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        assert!(evaluate(&actor, &grants, Action::Update, &org_settings).is_allow());
+        assert!(evaluate(&actor, &grants, Action::Update, &assignment).is_allow());
+        assert_eq!(
+            evaluate(&actor, &grants, Action::Read, &org_settings).reason_code(),
+            "scope_denied"
+        );
+    }
+
+    #[test]
+    fn idpsync_role_mapping_delegation_groundwork_checks_every_change() {
+        let organization = Uuid::new_v4();
+        let other_organization = Uuid::new_v4();
+        let settings = Resource::new(resources::IDPSYNC_SETTINGS).in_org(organization);
+        let assignment = Resource::new(resources::ASSIGN_ORG_ROLE).in_org(organization);
+        let other_assignment =
+            Resource::new(resources::ASSIGN_ORG_ROLE).in_org(other_organization);
+        let mut actor = user_actor(Uuid::new_v4());
+        actor.memberships.push(organization);
+        let mut grants = vec![Grant::allow(
+            Level::Org,
+            resources::IDPSYNC_SETTINGS,
+            "update",
+            Some(organization),
+        )];
+
+        // Settings authority alone is insufficient. The later handler runs
+        // this second check for every added and removed role-mapping row.
+        for _changed_row in ["add", "remove"] {
+            assert!(evaluate(&actor, &grants, Action::Update, &settings).is_allow());
+            assert_eq!(
+                evaluate(&actor, &grants, Action::Update, &assignment).reason_code(),
+                "not_permitted"
+            );
+        }
+
+        grants.push(Grant::allow(
+            Level::Org,
+            resources::ASSIGN_ORG_ROLE,
+            "update",
+            Some(organization),
+        ));
+        actor.scope = Some(Scope {
+            name: "settings-only".to_owned(),
+            allow: vec![(
+                resources::IDPSYNC_SETTINGS.to_owned(),
+                "update".to_owned(),
+            )],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        for _changed_row in ["add", "remove"] {
+            assert!(evaluate(&actor, &grants, Action::Update, &settings).is_allow());
+            assert_eq!(
+                evaluate(&actor, &grants, Action::Update, &assignment).reason_code(),
+                "scope_denied"
+            );
+        }
+
+        actor.scope = Some(Scope {
+            name: "settings-and-delegation".to_owned(),
+            allow: vec![
+                (
+                    resources::IDPSYNC_SETTINGS.to_owned(),
+                    "update".to_owned(),
+                ),
+                ("*".to_owned(), "update".to_owned()),
+            ],
+            resources: Vec::new(),
+            any_resource: true,
+        });
+        for _changed_row in ["add", "remove"] {
+            assert!(evaluate(&actor, &grants, Action::Update, &settings).is_allow());
+            assert!(evaluate(&actor, &grants, Action::Update, &assignment).is_allow());
+        }
+        assert!(
+            evaluate(&actor, &grants, Action::Update, &other_assignment).is_deny(),
+            "the delegation check is bound to the path organization"
+        );
+    }
+
     fn self_service_actor() -> Actor {
         let mut actor = Actor::user(Uuid::new_v4());
         actor.memberships.push(Uuid::new_v4());

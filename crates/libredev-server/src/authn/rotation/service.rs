@@ -143,8 +143,9 @@ pub struct RotateOutcome {
     /// encoding and got envelope re-wrapped by this transaction (spec 35
     /// section 2.4's convergence; empty once the table is fully wrapped).
     pub rewrapped: Vec<u32>,
-    /// Rows whose announced retirement schedule had been reached and whose
-    /// key material this transaction cleared.
+    /// Unreferenced rows whose announced retirement schedule had been reached
+    /// and whose key material this transaction cleared. Expired rows with
+    /// API-key or live-agent references are deliberately retained.
     pub cleared_expired: u64,
 }
 
@@ -280,7 +281,8 @@ impl RotationService {
     /// can neither double-schedule nor retire anything early. Within the
     /// same transaction, rows still in the legacy plain-base64url encoding
     /// are envelope re-wrapped (compare-and-swap on the loaded text) and
-    /// rows past their announced `deletes_at` lose their key material. The
+    /// unreferenced rows past their announced `deletes_at` lose their key
+    /// material; referenced expired rows remain until they drain. The
     /// audit event is written on this transaction via
     /// [`AuditRecorder::record_tx`] (row + export outbox atomically), and
     /// the new ring epoch is `pg_notify`-ed with commit-bound delivery —
@@ -310,9 +312,11 @@ impl RotationService {
         let audit = self.audit.clone().ok_or(RotationError::NotWired)?;
         let secret = libredev_crypto::rng::random::<32>()
             .map_err(|error| StoreError::Internal(error.to_string()))?;
-        let now = SystemTime::now();
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         store::lock_rotation(&mut tx).await?;
+        // Read the clock after any lock wait so the inserted lifecycle bounds
+        // describe the serialized apply, not the time the request arrived.
+        let now = SystemTime::now();
         // Fresh committed view through the fail-closed dual-format loader
         // (unknown row formats abort instead of poisoning the plan): every
         // concurrent rotator waits on the lock above, so this read is the
@@ -405,16 +409,21 @@ impl RotationService {
     /// `workspace_agents` rows, which authenticate through the same
     /// durable ring.
     ///
-    /// The token-count guard reads outside the lock, which is sound: only
-    /// the signing sequence gains new rows, and it is refused above, so the
-    /// count of a non-signing sequence only ever decreases concurrently.
-    /// That decrease is the agent re-hash-before-clear path: rotation
-    /// schedules `deletes_at = now + keep_old`, and every live agent row
-    /// that authenticates inside the window slides its stored hash to the
-    /// signing sequence (`agents::auth` sliding re-hash, adopted because
-    /// minting and verification share this ring). A forced retirement that
-    /// still sees agent rows refuses — the grace window, not silent
-    /// revocation of running workspaces, is what resolves them.
+    /// The ring decision and token-count guard are both read inside the
+    /// transaction after acquiring the same advisory lock used by rotation
+    /// and every durable credential writer. Hashing can occur before that
+    /// lock, but a writer's final insert/update must prove its hash still
+    /// carries the durable signing sequence while holding it. Thus a delayed
+    /// writer either lands before retirement and is counted, or revalidates
+    /// after retirement and rejects/re-hashes instead of recreating a reference
+    /// to cleared material. Sliding re-hash likewise conditionally replaces
+    /// only the exact row hash it authenticated.
+    ///
+    /// Expiry ends verification at `deletes_at`; it does not erase references.
+    /// Both the automatic sweep and the target update retain material until
+    /// API-key and live-agent rows drain, so a forced retirement that still
+    /// sees agent rows refuses rather than silently revoking running
+    /// workspaces or degrading to `UnknownSequence` after an earlier sweep.
     ///
     /// # Errors
     ///
@@ -425,34 +434,50 @@ impl RotationService {
         F: FnOnce(DateTime<Utc>) -> AuditEvent,
     {
         let audit = self.audit.clone().ok_or(RotationError::NotWired)?;
+        let mut tx = self.pool.begin().await.map_err(store_err)?;
+        store::lock_rotation(&mut tx).await?;
         let now = SystemTime::now();
+        // Every decision input is read after the coordination lock. In
+        // particular, do not retain the old pre-lock pool count: a delayed
+        // mint/exchange/re-hash may have committed while this call waited.
         let snapshot =
-            store::load_ring(&self.pool, FEATURE_TOKEN_HASH, self.keyring.as_deref()).await?;
+            store::load_ring(&mut *tx, FEATURE_TOKEN_HASH, self.keyring.as_deref()).await?;
         let decision = snapshot.ring.rotation_decision(FEATURE_TOKEN_HASH, now);
         if decision.signing == Some(sequence) {
             return Err(RotationError::RefusesSigning(sequence));
         }
-        if snapshot.ring.entry(FEATURE_TOKEN_HASH, sequence).is_none() {
-            return Err(RotationError::UnknownSequence(sequence));
-        }
-        let references = store::tokens_by_sequence(&self.pool)
-            .await?
-            .into_iter()
-            .find(|(counted, _)| *counted == sequence)
-            .map_or(0, |(_, count)| count);
+        let references = store::token_references(&mut tx, sequence).await?;
         if references > 0 {
+            // Check references before the loader's cleared-row omission. A row
+            // affected by the old reference-blind sweep can therefore still
+            // answer TokensExist rather than misreporting UnknownSequence.
             return Err(RotationError::TokensExist {
                 sequence,
                 count: references,
             });
         }
-        let mut tx = self.pool.begin().await.map_err(store_err)?;
-        store::lock_rotation(&mut tx).await?;
-        // Retiring one sequence also sweeps the rest: every row past its
-        // announced schedule loses material in the same transaction.
+        if snapshot.ring.entry(FEATURE_TOKEN_HASH, sequence).is_none() {
+            return Err(RotationError::UnknownSequence(sequence));
+        }
+        // Retiring one sequence also sweeps the rest, but expiry alone never
+        // clears material while either credential population references it.
         store::clear_expired_material(&mut tx, FEATURE_TOKEN_HASH).await?;
-        let (deletes_at, changed) =
-            store::retire_row(&mut tx, FEATURE_TOKEN_HASH, sequence, now).await?;
+        let (deletes_at, changed) = match store::retire_row(
+            &mut tx,
+            FEATURE_TOKEN_HASH,
+            sequence,
+            now,
+        )
+        .await?
+        {
+            store::RetireRowOutcome::Updated(deletes_at, changed) => (deletes_at, changed),
+            store::RetireRowOutcome::Referenced(count) => {
+                return Err(RotationError::TokensExist {
+                    sequence,
+                    count,
+                });
+            }
+        };
         let event = event(deletes_at);
         audit
             .record_tx(&mut *tx, &event)

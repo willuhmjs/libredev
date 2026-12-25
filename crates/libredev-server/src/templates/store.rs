@@ -18,6 +18,7 @@ use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 use crate::ApiError;
+use crate::workspaces::deadline::MAX_DEADLINE_DURATION_MS;
 
 /// Content-addressed upload record (the `files` row; bytes stay in the
 /// store). `inserted` reports a fresh row versus a de-duplicated hit.
@@ -69,12 +70,16 @@ pub struct TemplateRecord {
     pub auto_delete_when_dormant_ms: i64,
     /// Activity-bump window in milliseconds (0 = usage pings never extend the
     /// autostop deadline; column `activity_bump_ms`, schema default one hour).
-    /// Live-read by the usage-ping deadline bump.
+    /// Ordinary `now + bump` targets become `autostart + effective TTL` only on
+    /// a strict crossing of a future allowed autostart; existing deadlines move
+    /// forward only and remain max-capped. Live-read by each usage ping.
     pub activity_bump_ms: i64,
     /// Whether workspace users may cancel running jobs of this template's
     /// workspaces (column `allow_user_cancel_jobs`, schema default true).
-    /// Owner and pending-job cancellation semantics are unaffected; the
-    /// enforcement lane consumes the column live at request time.
+    /// When false, ONLY the deployment owner role overrides a running-job denial
+    /// after the normal authorization ceiling; workspace ownership alone does
+    /// NOT override it. Pending-job cancellation remains exempt. Enforcement
+    /// consumes the column live at request time.
     pub allow_user_cancel_jobs: bool,
     /// Whether workspaces built from this template refuse non-browser
     /// connections (column `browser_only`, schema default false — the
@@ -258,8 +263,10 @@ pub struct TemplatePatch {
     /// value unchanged; zero explicitly disables the usage-ping bump.
     pub activity_bump_ms: Option<i64>,
     /// New running-job cancellation policy. `None` leaves the stored value
-    /// unchanged. `Some(false)` restricts non-owner cancellation of running
-    /// jobs; owner and pending-job semantics stay unchanged.
+    /// unchanged. With `Some(false)`, ONLY the deployment owner role overrides
+    /// the running-job restriction after the normal authorization ceiling;
+    /// workspace ownership alone does NOT override it. Pending-job cancellation
+    /// remains exempt.
     pub allow_user_cancel_jobs: Option<bool>,
     /// New browser-only connection policy. `None` leaves the stored value
     /// unchanged. `Some(true)` makes this template's workspaces refuse
@@ -273,6 +280,60 @@ pub struct TemplatePatch {
     /// New maximum delegated port-sharing level. Changing it reconciles
     /// existing port shares in the same transaction as the template update.
     pub max_port_share_level: Option<AppSharingLevel>,
+}
+
+fn validate_deadline_duration(
+    field: &'static str,
+    value: Option<i64>,
+) -> Result<(), StoreError> {
+    let Some(milliseconds) = value else {
+        return Ok(());
+    };
+    if milliseconds < 0 {
+        return Err(StoreError::InvalidField {
+            field,
+            detail: "must not be negative".to_owned(),
+        });
+    }
+    if milliseconds > MAX_DEADLINE_DURATION_MS {
+        return Err(StoreError::InvalidField {
+            field,
+            detail: format!("must not exceed {MAX_DEADLINE_DURATION_MS} ms (100 years)"),
+        });
+    }
+    Ok(())
+}
+
+/// Enforce the deadline-duration ceiling at the store boundary as well as the
+/// HTTP handlers. This covers SQL and in-memory stores, transaction-joined
+/// create/PATCH calls, and any future management caller that forgets a local
+/// check. Zero remains the explicit disabled value.
+pub(super) fn validate_new_template_durations(input: &NewTemplate) -> Result<(), StoreError> {
+    for (field, value) in [
+        ("default_ttl_ms", input.default_ttl_ms),
+        ("autostop_warn_ms", input.autostop_warn_ms),
+        ("failure_ttl_ms", input.failure_ttl_ms),
+        ("dormant_after_ms", input.dormant_after_ms),
+        ("auto_delete_when_dormant_ms", input.auto_delete_when_dormant_ms),
+        ("activity_bump_ms", input.activity_bump_ms),
+    ] {
+        validate_deadline_duration(field, value)?;
+    }
+    Ok(())
+}
+
+fn validate_template_patch_durations(patch: &TemplatePatch) -> Result<(), StoreError> {
+    for (field, value) in [
+        ("default_ttl_ms", patch.default_ttl_ms),
+        ("autostop_warn_ms", patch.autostop_warn_ms),
+        ("failure_ttl_ms", patch.failure_ttl_ms),
+        ("dormant_after_ms", patch.dormant_after_ms),
+        ("auto_delete_when_dormant_ms", patch.auto_delete_when_dormant_ms),
+        ("activity_bump_ms", patch.activity_bump_ms),
+    ] {
+        validate_deadline_duration(field, value)?;
+    }
+    Ok(())
 }
 
 /// Result of a template metadata patch.
@@ -337,6 +398,12 @@ pub enum StoreError {
     /// example an override for a parameter the version does not declare).
     #[error("template input rejected: {0}")]
     Invalid(String),
+    /// A management field failed validation; preserve its wire field name.
+    #[error("template input rejected for {field}: {detail}")]
+    InvalidField {
+        field: &'static str,
+        detail: String,
+    },
 }
 
 impl From<StoreError> for ApiError {
@@ -344,6 +411,10 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::Conflict(message) => Self::from(libredev_common::Error::conflict(message)),
             StoreError::Invalid(message) => Self::from(libredev_common::Error::validation(message)),
+            StoreError::InvalidField { field, detail } => Self::from(
+                libredev_common::Error::validation("Invalid template lifecycle duration.")
+                    .with_validation(field, detail),
+            ),
             StoreError::Internal(message) => Self::from(
                 libredev_common::Error::internal("Template store failed.").with_detail(message),
             ),
@@ -1857,6 +1928,7 @@ async fn update_template_on(
     template_id: Uuid,
     patch: &TemplatePatch,
 ) -> Result<UpdateTemplateOutcome, StoreError> {
+    validate_template_patch_durations(patch)?;
     // The rename gate is read under the same lock as the update so a
     // concurrent enable cannot race a rejected rename through.
     let existing: Option<(String, bool, String)> = sqlx::query_as(
@@ -2114,6 +2186,7 @@ async fn create_template_on(
     organization_id: Uuid,
     input: &NewTemplate,
 ) -> Result<TemplateRecord, StoreError> {
+    validate_new_template_durations(input)?;
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO templates (organization_id, name, display_name, description, icon, \
          provisioner, created_by, max_port_sharing_level, default_ttl_ms, autostop_warn_ms, \
@@ -2620,6 +2693,7 @@ impl TemplateStore for InMemoryTemplateStore {
         organization_id: Uuid,
         input: &NewTemplate,
     ) -> Result<TemplateRecord, StoreError> {
+        validate_new_template_durations(input)?;
         let mut inner = self.lock();
         if !inner.organizations.contains_key(&organization_id) {
             return Err(StoreError::Internal("unknown organization".to_owned()));
@@ -2889,6 +2963,7 @@ impl TemplateStore for InMemoryTemplateStore {
         template_id: Uuid,
         patch: &TemplatePatch,
     ) -> Result<UpdateTemplateOutcome, StoreError> {
+        validate_template_patch_durations(patch)?;
         let mut inner = self.lock();
         let Some(template) = inner.templates.get(&template_id).cloned() else {
             return Ok(UpdateTemplateOutcome::NotFound);
@@ -3160,6 +3235,38 @@ mod tests {
             username: "ada".to_owned(),
             email: "ada@example.com".to_owned(),
         }
+    }
+
+    #[test]
+    fn management_duration_validation_rejects_i64_max_at_the_store_boundary() {
+        for field in [
+            "default_ttl_ms",
+            "autostop_warn_ms",
+            "failure_ttl_ms",
+            "dormant_after_ms",
+            "auto_delete_when_dormant_ms",
+            "activity_bump_ms",
+        ] {
+            let error = validate_deadline_duration(field, Some(i64::MAX))
+                .expect_err("i64::MAX must be rejected before any write");
+            assert!(matches!(
+                error,
+                StoreError::InvalidField {
+                    field: actual,
+                    ..
+                } if actual == field
+            ));
+        }
+        assert!(validate_deadline_duration("default_ttl_ms", Some(0)).is_ok());
+        assert!(
+            validate_deadline_duration("activity_bump_ms", Some(MAX_DEADLINE_DURATION_MS)).is_ok()
+        );
+
+        let patch = TemplatePatch {
+            default_ttl_ms: Some(i64::MAX),
+            ..Default::default()
+        };
+        assert!(validate_template_patch_durations(&patch).is_err());
     }
 
     fn template(org: Uuid) -> TemplateRecord {

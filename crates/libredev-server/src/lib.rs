@@ -716,6 +716,11 @@ pub enum ServeError {
     /// The serving loop returned an IO error.
     #[error("serve error: {0}")]
     Serve(#[from] std::io::Error),
+    /// An opt-in metrics collector could not be attached or its required
+    /// database source is unavailable. This refuses startup instead of
+    /// exporting a permanently empty or misleading family.
+    #[error("metrics collector attachment failed: {0}")]
+    MetricsCollector(#[from] metrics::collectors::CollectorError),
 }
 
 /// Outcome of a completed [`serve`] call.
@@ -739,12 +744,15 @@ pub enum ServeOutcome {
 /// `config.metrics.enable` or [`ServerOptions::metrics_enable`] is set. If
 /// either ops listener cannot bind or dies, the main listener drains:
 /// an instance that cannot answer its own probes leaves the pool instead
-/// of keeping traffic.
+/// of keeping traffic. Before either ops listener starts, the independent
+/// `metrics.collect_*` switches attach their existing collectors and
+/// refreshers; a required source that is unavailable refuses the serve call.
 ///
 /// # Errors
 ///
-/// Returns [`ServeError::Tls`] when configured TLS material is invalid and
-/// [`ServeError::Serve`] when the serving loop fails.
+/// Returns [`ServeError::Tls`] when configured TLS material is invalid,
+/// [`ServeError::MetricsCollector`] when an enabled collector cannot be
+/// attached or probed, and [`ServeError::Serve`] when the serving loop fails.
 pub async fn serve(state: AppState, listener: TcpListener) -> Result<ServeOutcome, ServeError> {
     serve_with_optional_redirect(state, listener, None).await
 }
@@ -755,13 +763,68 @@ pub async fn serve(state: AppState, listener: TcpListener) -> Result<ServeOutcom
 ///
 /// # Errors
 ///
-/// Returns the same TLS, bind, and serving errors as [`serve`].
+/// Returns the same TLS, collector-attachment, bind, and serving errors as
+/// [`serve`].
 pub async fn serve_with_redirect_listener(
     state: AppState,
     listener: TcpListener,
     redirect_listener: TcpListener,
 ) -> Result<ServeOutcome, ServeError> {
     serve_with_optional_redirect(state, listener, Some(redirect_listener)).await
+}
+
+/// Attach the opt-in collectors before either ops listener starts. Keeping
+/// this as a small serve-boundary seam lets focused tests inject the existing
+/// source traits while production always supplies `AppState::db` and therefore
+/// exercises the real `pg_stat_statements` probe.
+async fn attach_ops_metrics_collectors(
+    state: &AppState,
+    stop: &metrics::OpsStop,
+    sources: metrics::collectors::CollectorSources,
+) -> Result<Option<metrics::collectors::MetricsCollectorAttachment>, ServeError> {
+    let probe_pool = sources.pool.clone();
+    attach_ops_metrics_collectors_with_probe(state, stop, sources, move || async move {
+        match probe_pool {
+            Some(pool) => metrics::collectors::probe_db_queries_source(&pool).await,
+            None => Err(metrics::collectors::CollectorError::MissingDatabase {
+                collector: metrics::collectors::COLLECTOR_DB_QUERIES,
+            }),
+        }
+    })
+    .await
+}
+
+/// The probe-injectable form of the serve boundary. Production uses the real
+/// probe above; tests can script failure without a database. The original
+/// collector entry points remain the only installation and refresh
+/// implementation.
+async fn attach_ops_metrics_collectors_with_probe<F, Fut>(
+    state: &AppState,
+    stop: &metrics::OpsStop,
+    sources: metrics::collectors::CollectorSources,
+    probe: F,
+) -> Result<Option<metrics::collectors::MetricsCollectorAttachment>, ServeError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<(), metrics::collectors::CollectorError>,
+    >,
+{
+    if state.config.metrics.collect_db_queries && sources.db_queries.is_none() {
+        probe().await?;
+    }
+    let Some(collectors) = metrics::collectors::MetricsCollectors::install(
+        &state.metrics,
+        &state.config.metrics,
+        sources,
+    )? else {
+        return Ok(None);
+    };
+    let refreshers = collectors.spawn_refreshers(stop);
+    Ok(Some(metrics::collectors::MetricsCollectorAttachment::new(
+        collectors,
+        refreshers,
+    )))
 }
 
 async fn serve_with_optional_redirect(
@@ -773,6 +836,17 @@ async fn serve_with_optional_redirect(
     // subscriber, so the compatibility notices land here (spec 17 section 2.5).
     ops::log_config_warnings(&state.config_warnings);
     let ops_stop = metrics::OpsStop::new();
+    // Collection switches are independent of the metrics-listener switch:
+    // each collect_* flag installs only its existing collector, while
+    // metrics.enable / ServerOptions::metrics_enable below controls exposure.
+    // Attachment precedes both ops listeners so probe/install failures refuse
+    // startup before a scrape can observe a partially configured exporter.
+    let collector_attachment = attach_ops_metrics_collectors(
+        &state,
+        &ops_stop,
+        metrics::collectors::CollectorSources::new(state.db.clone()),
+    )
+    .await?;
     let (ops_failed_tx, ops_failed_rx) = tokio::sync::oneshot::channel();
     let health_spec = metrics::OpsListenerSpec {
         name: "health",
@@ -817,7 +891,13 @@ async fn serve_with_optional_redirect(
         },
     )
     .await;
+    // Stop listeners and refreshers through the same ops signal, then join
+    // every owned task before returning. In particular, a refresh blocked on
+    // Postgres is cancelled by OpsStop rather than detached or awaited forever.
     ops_stop.stop();
+    if let Some(attachment) = collector_attachment {
+        attachment.join().await;
+    }
     let _ = ops_task.await;
     result?;
     Ok(match state.drain.signal() {
@@ -1227,5 +1307,257 @@ mod audit_exporter_wiring_tests {
             !rendered.contains("wired-signing-secret"),
             "exporter Debug leaked the signing key"
         );
+    }
+}
+
+#[cfg(test)]
+mod metrics_collector_serve_tests {
+    //! Focused tests for the exact serve-boundary attachment helper. The
+    //! production call supplies `CollectorSources::new(state.db.clone())`;
+    //! these tests inject the existing source traits so no database or live
+    //! listener is needed.
+
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use libredev_config::MetricsConfig;
+    use crate::metrics::collectors::{
+        AGENT_CONNECTION_COUNT, COLLECTOR_AGENT_STATS, COLLECTOR_DB_QUERIES,
+        COLLECTOR_WORKSPACE_STATS, CollectorSources, DbQueryStatsSource, ProjectionSource,
+        QueryStatSample, WORKSPACE_COUNT,
+    };
+
+    struct FakeDbSource;
+
+    #[async_trait]
+    impl DbQueryStatsSource for FakeDbSource {
+        async fn sample(&self) -> Result<Vec<QueryStatSample>, String> {
+            Ok(vec![QueryStatSample {
+                query_id: Some(7),
+                calls: 1,
+                total_exec_micros: 1_000,
+            }])
+        }
+    }
+
+    struct FakeProjection;
+
+    #[async_trait]
+    impl ProjectionSource for FakeProjection {
+        async fn agent_projection(
+            &self,
+            _to: DateTime<Utc>,
+        ) -> Result<metrics::collectors::AgentProjection, String> {
+            Ok(metrics::collectors::AgentProjection {
+                connections: vec![("ssh".to_owned(), 1)],
+                latency_p50_ms: None,
+                latency_p95_ms: None,
+                app_sessions: Vec::new(),
+                app_data_invalid: false,
+            })
+        }
+
+        async fn workspace_projection(
+            &self,
+        ) -> Result<metrics::collectors::WorkspaceProjection, String> {
+            Ok(metrics::collectors::WorkspaceProjection {
+                status_counts: vec![("running".to_owned(), 1)],
+                usage_today: Vec::new(),
+            })
+        }
+    }
+
+    fn sources() -> CollectorSources {
+        CollectorSources::default()
+            .with_db_source(Arc::new(FakeDbSource))
+            .with_projection_source(Arc::new(FakeProjection))
+    }
+
+    fn state(metrics: MetricsConfig) -> AppState {
+        let mut config = libredev_config::Deployment::default();
+        config.metrics = metrics;
+        AppState::new(config)
+    }
+
+    async fn wait_for_family(state: &AppState, family: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let sample_prefix = format!("{family}{{");
+            loop {
+                let rendered = state.metrics.render();
+                if rendered.contains(&sample_prefix) {
+                    return rendered;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("serve attachment never refreshed {family}"))
+    }
+
+    #[tokio::test]
+    async fn serve_boundary_maps_each_flag_to_only_its_existing_collector() {
+        let cases = [
+            (
+                MetricsConfig {
+                    collect_db_queries: true,
+                    refresh_interval: Duration::from_secs(90),
+                    ..MetricsConfig::default()
+                },
+                vec![COLLECTOR_DB_QUERIES],
+                "libredev_db_query_executions",
+            ),
+            (
+                MetricsConfig {
+                    collect_agent_stats: true,
+                    refresh_interval: Duration::from_secs(90),
+                    ..MetricsConfig::default()
+                },
+                vec![COLLECTOR_AGENT_STATS],
+                AGENT_CONNECTION_COUNT,
+            ),
+            (
+                MetricsConfig {
+                    collect_workspace_stats: true,
+                    refresh_interval: Duration::from_secs(90),
+                    ..MetricsConfig::default()
+                },
+                vec![COLLECTOR_WORKSPACE_STATS],
+                WORKSPACE_COUNT,
+            ),
+        ];
+
+        for (config, expected_enabled, expected_family) in cases {
+            let state = state(config);
+            let stop = metrics::OpsStop::new();
+            let attachment = attach_ops_metrics_collectors(&state, &stop, sources())
+                .await
+                .expect("serve-boundary attachment")
+                .expect("one switch enabled");
+            assert_eq!(attachment.enabled(), expected_enabled);
+            assert_eq!(attachment.refresh_interval(), Duration::from_secs(90));
+            assert_eq!(attachment.refresher_count(), 1);
+
+            let rendered = wait_for_family(&state, expected_family).await;
+            for disabled_family in [
+                "libredev_db_query_executions",
+                AGENT_CONNECTION_COUNT,
+                WORKSPACE_COUNT,
+            ] {
+                if disabled_family != expected_family {
+                    assert!(
+                        !rendered.contains(disabled_family),
+                        "disabled switch exported {disabled_family}: {rendered}"
+                    );
+                }
+            }
+            stop.stop();
+            attachment.join().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_boundary_default_disabled_is_byte_for_byte_unchanged() {
+        // The listener switch alone must not opt into any database work or
+        // collector family; all three collection switches retain their shipped
+        // false defaults.
+        let state = state(MetricsConfig {
+            enable: true,
+            ..MetricsConfig::default()
+        });
+        let before = state.metrics.render();
+        let stop = metrics::OpsStop::new();
+        let attachment = attach_ops_metrics_collectors(
+            &state,
+            &stop,
+            CollectorSources::default(),
+        )
+        .await
+        .expect("default-disabled attachment is not an error");
+        assert!(attachment.is_none());
+        assert_eq!(state.metrics.render(), before);
+        stop.stop();
+    }
+
+    #[tokio::test]
+    async fn serve_entry_point_missing_database_is_an_honest_startup_error() {
+        let state = state(MetricsConfig {
+            collect_db_queries: true,
+            ..MetricsConfig::default()
+        });
+        let handle = state.metrics.clone();
+        let before = handle.render();
+        // Attachment fails before serve installs signal handlers or starts
+        // either ops listener, so this actual entry-point test returns at the
+        // refusal rather than entering a serving loop.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral main listener");
+        let error = serve(state, listener)
+            .await
+            .expect_err("enabled db collection without a pool must refuse serve");
+        assert!(matches!(
+            error,
+            ServeError::MetricsCollector(
+                metrics::collectors::CollectorError::MissingDatabase {
+                    collector: COLLECTOR_DB_QUERIES
+                }
+            )
+        ));
+        assert_eq!(handle.render(), before);
+    }
+
+    #[tokio::test]
+    async fn serve_boundary_probe_failure_is_loud_and_has_no_side_effects() {
+        let state = state(MetricsConfig {
+            collect_db_queries: true,
+            ..MetricsConfig::default()
+        });
+        let before = state.metrics.render();
+        let stop = metrics::OpsStop::new();
+        let error = attach_ops_metrics_collectors_with_probe(
+            &state,
+            &stop,
+            CollectorSources::default(),
+            || async {
+                Err(metrics::collectors::CollectorError::DbSourceUnavailable(
+                    "scripted pg_stat_statements probe failure".to_owned(),
+                ))
+            },
+        )
+        .await
+        .expect_err("an unavailable required source must refuse serve");
+        assert!(matches!(
+            error,
+            ServeError::MetricsCollector(
+                metrics::collectors::CollectorError::DbSourceUnavailable(message)
+            ) if message.contains("scripted pg_stat_statements probe failure")
+        ));
+        assert_eq!(state.metrics.render(), before);
+        stop.stop();
+    }
+
+    #[tokio::test]
+    async fn serve_boundary_disabled_switches_do_not_even_probe() {
+        let state = state(MetricsConfig::default());
+        let before = state.metrics.render();
+        let stop = metrics::OpsStop::new();
+        let probed = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&probed);
+        let attachment = attach_ops_metrics_collectors_with_probe(
+            &state,
+            &stop,
+            CollectorSources::default(),
+            move || async move {
+                probe_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("default-disabled attachment");
+        assert!(attachment.is_none());
+        assert!(!probed.load(Ordering::SeqCst));
+        assert_eq!(state.metrics.render(), before);
+        stop.stop();
     }
 }

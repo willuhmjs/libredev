@@ -2,21 +2,35 @@
 //!
 //! Initial start builds and activity bumps use different ordinary windows,
 //! but both must apply the same autostart refinement: when that ordinary
-//! window crosses the next allowed autostart, use `autostart + workspace TTL`
+//! window crosses the next allowed autostart, use `autostart + effective TTL`
 //! instead of the ordinary window. Keeping the calculation here prevents the
 //! enqueue and usage paths from developing different boundary behavior.
 //!
-//! The durable `next_start_at` cursor is used when it is still in the future
-//! and is not on a template-blocked day. Missing, stale, or blocked cursors
-//! are recomputed with the existing zoned cron and block-day policy. Invalid
-//! legacy cron data disables only the refinement; it does not make an
-//! otherwise valid build or activity write fail.
+//! The durable `next_start_at` cursor is used when it is still in the future,
+//! the template allows autostart, the workspace is not `lock_autostart`, the
+//! owner is active, and the cursor is not on a template-blocked day. Missing,
+//! stale, or blocked cursors are recomputed with the existing zoned cron and
+//! block-day policy. Invalid legacy cron data disables only the refinement; it
+//! does not make an otherwise valid build or activity write fail.
+//!
+//! Deadline-driving durations have a 100-year management ceiling. For
+//! non-prebuild workspaces, the policy load applies the same ceiling to
+//! legacy/out-of-band rows, so an arithmetic overflow is an explicit error rather
+//! than a `None` that silently disables autostop. Prebuilds remain excluded and
+//! zero remains the intentional disabled value.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::schedule_policy;
+
+/// Maximum accepted template lifecycle duration: 100 365-day years. This is
+/// deliberately far above ordinary TTL/activity windows while keeping every
+/// management write and legacy policy load inside chrono's practical deadline
+/// arithmetic range. Workspace scheduling updates retain their separate
+/// 30-day cap.
+pub(crate) const MAX_DEADLINE_DURATION_MS: i64 = 3_153_600_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadlineWindow {
@@ -35,7 +49,25 @@ pub(crate) struct DeadlinePolicy {
     autostart_cron: Option<String>,
     next_start_at: Option<DateTime<Utc>>,
     autostart_block_days_of_week: u8,
+    allow_user_autostart: bool,
+    lock_autostart: bool,
+    owner_active: bool,
     is_prebuild: bool,
+}
+
+fn validate_stored_duration(
+    field: &'static str,
+    milliseconds: i64,
+) -> Result<(), libredev_common::Error> {
+    if (0..=MAX_DEADLINE_DURATION_MS).contains(&milliseconds) {
+        return Ok(());
+    }
+    Err(libredev_common::Error::internal(
+        "The template contains an invalid deadline duration.",
+    )
+    .with_detail(format!(
+        "{field} must be between 0 and {MAX_DEADLINE_DURATION_MS} ms; found {milliseconds}"
+    )))
 }
 
 fn db_err(context: &'static str, error: sqlx::Error) -> libredev_common::Error {
@@ -65,10 +97,12 @@ pub(crate) async fn load_policy_tx(
 ) -> Result<Option<DeadlinePolicy>, libredev_common::Error> {
     let row = sqlx::query(
         "SELECT w.auto_stop_ttl_ms, w.autostart_cron, w.next_start_at, w.is_prebuild,
-                t.default_ttl_ms, t.activity_bump_ms, t.allow_user_autostop,
-                t.autostart_block_days_of_week
+                w.lock_autostart, t.default_ttl_ms, t.activity_bump_ms,
+                t.allow_user_autostop, t.allow_user_autostart,
+                t.autostart_block_days_of_week, (u.status = 'active') AS owner_active
          FROM workspaces w
          JOIN templates t ON t.id = w.template_id
+         JOIN users u ON u.id = w.owner_id
          WHERE w.id = $1",
     )
     .bind(workspace_id)
@@ -97,6 +131,15 @@ pub(crate) async fn load_policy_tx(
     let next_start_at = row
         .try_get("next_start_at")
         .map_err(|error| db_err("decode next autostart", error))?;
+    let allow_user_autostart = row
+        .try_get("allow_user_autostart")
+        .map_err(|error| db_err("decode autostart policy", error))?;
+    let lock_autostart = row
+        .try_get("lock_autostart")
+        .map_err(|error| db_err("decode autostart lock", error))?;
+    let owner_active = row
+        .try_get("owner_active")
+        .map_err(|error| db_err("decode owner eligibility", error))?;
     let is_prebuild = row
         .try_get("is_prebuild")
         .map_err(|error| db_err("decode prebuild flag", error))?;
@@ -112,16 +155,25 @@ pub(crate) async fn load_policy_tx(
         libredev_common::Error::internal("The template contains an invalid scheduling policy.")
     })?;
 
+    let ttl_ms = effective_ttl_ms(
+        workspace_ttl_ms,
+        template_default_ttl_ms,
+        allow_user_autostop,
+    );
+    if !is_prebuild {
+        validate_stored_duration("effective_ttl_ms", ttl_ms)?;
+        validate_stored_duration("activity_bump_ms", activity_bump_ms)?;
+    }
+
     Ok(Some(DeadlinePolicy {
-        ttl_ms: effective_ttl_ms(
-            workspace_ttl_ms,
-            template_default_ttl_ms,
-            allow_user_autostop,
-        ),
+        ttl_ms,
         activity_bump_ms,
         autostart_cron,
         next_start_at,
         autostart_block_days_of_week,
+        allow_user_autostart,
+        lock_autostart,
+        owner_active,
         is_prebuild,
     }))
 }
@@ -134,6 +186,13 @@ fn next_allowed_autostart(
     policy: &DeadlinePolicy,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
+    // Mirror scheduler/rules.rs: a cursor is a refinement input only when the
+    // live template, workspace lock, and owner all permit an automatic start.
+    // lock_autostop is intentionally irrelevant here; suspended-owner immediate
+    // autostop remains a separate security rule and is not weakened by this.
+    if !policy.allow_user_autostart || policy.lock_autostart || !policy.owner_active {
+        return None;
+    }
     let cron = policy.autostart_cron.as_deref()?;
     if let Some(next) = policy.next_start_at
         && next > now
@@ -258,6 +317,9 @@ mod tests {
             autostart_cron: autostart_cron.map(str::to_owned),
             next_start_at,
             autostart_block_days_of_week: 0,
+            allow_user_autostart: true,
+            lock_autostart: false,
+            owner_active: true,
             is_prebuild: false,
         }
     }
@@ -491,6 +553,67 @@ mod tests {
     }
 
     #[test]
+    fn autostart_refinement_requires_live_scheduler_eligibility() {
+        let now = at(0, 0);
+        let next = now + Duration::minutes(30);
+        let ttl_ms = Duration::hours(8).num_milliseconds();
+        let activity_bump_ms = Duration::hours(1).num_milliseconds();
+        let base = policy(
+            ttl_ms,
+            activity_bump_ms,
+            Some("0 9 * * *"),
+            Some(next),
+        );
+        assert_eq!(
+            initial_deadline_target(now, &base, None),
+            Some(next + Duration::hours(8))
+        );
+
+        let mutations: [(&str, fn(&mut DeadlinePolicy)); 3] = [
+            ("template disallows autostart", |policy| {
+                policy.allow_user_autostart = false;
+            }),
+            ("workspace autostart is locked", |policy| {
+                policy.lock_autostart = true;
+            }),
+            ("owner is not active", |policy| {
+                policy.owner_active = false;
+            }),
+        ];
+        for (name, mutate) in mutations {
+            let mut restricted = base.clone();
+            mutate(&mut restricted);
+            assert_eq!(next_allowed_autostart(&restricted, now), None, "{name}");
+            assert_eq!(
+                initial_deadline_target(now, &restricted, None),
+                Some(now + Duration::hours(8)),
+                "{name}: initial enqueue keeps the ordinary window"
+            );
+            assert_eq!(
+                activity_deadline_target(now, &restricted),
+                Some(now + Duration::hours(1)),
+                "{name}: activity keeps the ordinary window"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_duration_overflow_is_an_error_not_a_disabled_deadline() {
+        assert!(validate_stored_duration("default_ttl_ms", 0).is_ok());
+        assert!(validate_stored_duration("default_ttl_ms", MAX_DEADLINE_DURATION_MS).is_ok());
+        for value in [-1, MAX_DEADLINE_DURATION_MS + 1, i64::MAX] {
+            assert!(
+                validate_stored_duration("default_ttl_ms", value).is_err(),
+                "{value} must not collapse into None"
+            );
+            assert!(
+                validate_stored_duration("activity_bump_ms", value).is_err(),
+                "{value} must not collapse into no activity target"
+            );
+        }
+    }
+
+    #[test]
     fn prebuilds_do_not_get_deadline_targets() {
         let now = at(0, 0);
         let mut policy = policy(
@@ -500,6 +623,8 @@ mod tests {
             None,
         );
         policy.is_prebuild = true;
+        policy.ttl_ms = i64::MAX;
+        policy.activity_bump_ms = i64::MAX;
         assert_eq!(initial_deadline_target(now, &policy, None), None);
         assert_eq!(activity_deadline_target(now, &policy), None);
     }

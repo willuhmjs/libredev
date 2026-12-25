@@ -26,6 +26,7 @@ use crate::authorization::{Acl, Action, Authz, Resource, resources};
 use crate::builds::store as build_store;
 use crate::{ApiError, AppState};
 
+use super::deadline::MAX_DEADLINE_DURATION_MS;
 use super::schedule_policy::{
     self, DailySchedule, UpdateUserDefaultScheduleRequest, UserDefaultSchedule,
 };
@@ -754,11 +755,16 @@ pub struct TemplateScheduleView {
     /// Live-read, including for workspaces already dormant.
     pub auto_delete_when_dormant_ms: i64,
     /// Activity-bump window in milliseconds (0 = usage pings never extend the
-    /// autostop deadline; column `activity_bump_ms`). Live-read per ping.
+    /// autostop deadline; column `activity_bump_ms`). Ordinary `now + bump`
+    /// targets become `autostart + effective TTL` only on a strict crossing of
+    /// a future allowed autostart; existing deadlines move forward only and
+    /// remain max-capped. Live-read per ping.
     pub activity_bump_ms: i64,
     /// Whether workspace users may cancel running jobs of this template's
-    /// workspaces (column `allow_user_cancel_jobs`). Enforcement reads it
-    /// live at request time; owner and pending-job semantics are unaffected.
+    /// workspaces (column `allow_user_cancel_jobs`). Enforcement reads it live.
+    /// When false, ONLY the deployment owner role overrides a running-job denial
+    /// after the normal authorization ceiling; workspace ownership alone does
+    /// NOT override it. Pending-job cancellation remains exempt.
     pub allow_user_cancel_jobs: bool,
     pub can_update: bool,
 }
@@ -775,26 +781,77 @@ pub struct UpdateTemplateScheduleRequest {
     pub allow_user_autostart: Option<bool>,
     #[serde(default)]
     pub allow_user_autostop: Option<bool>,
-    /// Failed-build cleanup grace in milliseconds; zero explicitly disables
-    /// cleanup, absent keeps the stored value.
+    /// Failed-build cleanup grace in milliseconds (maximum 100 years); zero
+    /// explicitly disables cleanup, absent keeps the stored value.
     #[serde(default)]
     pub failure_ttl_ms: Option<i64>,
-    /// Dormancy inactivity window in milliseconds; zero explicitly disables
-    /// dormancy, absent keeps the stored value.
+    /// Dormancy inactivity window in milliseconds (maximum 100 years); zero
+    /// explicitly disables dormancy, absent keeps the stored value.
     #[serde(default)]
     pub dormant_after_ms: Option<i64>,
-    /// Dormant auto-delete delay in milliseconds; zero explicitly stops
-    /// auto-deletion, absent keeps the stored value.
+    /// Dormant auto-delete delay in milliseconds (maximum 100 years); zero
+    /// explicitly stops auto-deletion, absent keeps the stored value.
     #[serde(default)]
     pub auto_delete_when_dormant_ms: Option<i64>,
-    /// Activity-bump window in milliseconds; zero explicitly disables the
-    /// usage-ping bump, absent keeps the stored value.
+    /// Activity-bump window in milliseconds (maximum 100 years); zero explicitly
+    /// disables the bump. Ordinary `now + bump` targets become
+    /// `autostart + effective TTL` only on a strict crossing of a future allowed
+    /// autostart; existing deadlines move forward only and remain max-capped.
+    /// Absent keeps the stored value.
     #[serde(default)]
     pub activity_bump_ms: Option<i64>,
-    /// `false` restricts non-owner cancellation of running jobs; `true`
-    /// restores it. Absent keeps the stored value.
+    /// With `false`, ONLY the deployment owner role overrides the running-job
+    /// restriction after the normal authorization ceiling; workspace ownership
+    /// alone does NOT override it. Pending-job cancellation remains exempt.
+    /// `true` restores ordinary cancellation. Absent keeps the stored value.
     #[serde(default)]
     pub allow_user_cancel_jobs: Option<bool>,
+}
+
+fn validate_template_schedule(
+    request: &UpdateTemplateScheduleRequest,
+) -> Result<(), libredev_common::Error> {
+    if request
+        .autostop_requirement_days_of_week
+        .is_some_and(|days| days > 127)
+        || request
+            .autostart_block_days_of_week
+            .is_some_and(|days| days > 127)
+    {
+        return Err(validation(
+            "days_of_week",
+            "bitmap bits beyond Sunday are not allowed",
+        ));
+    }
+    if request
+        .autostop_requirement_weeks
+        .is_some_and(|weeks| !(0..=16).contains(&weeks))
+    {
+        return Err(validation(
+            "autostop_requirement_weeks",
+            "must be between 0 and 16",
+        ));
+    }
+    // Lifecycle-policy timing columns: a present key must be non-negative and
+    // within the shared deadline arithmetic ceiling (zero is the explicit
+    // disabled value), an absent key is "leave unchanged".
+    for (field, value) in [
+        ("failure_ttl_ms", request.failure_ttl_ms),
+        ("dormant_after_ms", request.dormant_after_ms),
+        ("auto_delete_when_dormant_ms", request.auto_delete_when_dormant_ms),
+        ("activity_bump_ms", request.activity_bump_ms),
+    ] {
+        if value.is_some_and(|ms| ms < 0) {
+            return Err(validation(field, "must not be negative"));
+        }
+        if value.is_some_and(|ms| ms > MAX_DEADLINE_DURATION_MS) {
+            return Err(validation(
+                field,
+                format!("must not exceed {MAX_DEADLINE_DURATION_MS} ms (100 years)"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn quiet_hours_view(
@@ -1326,11 +1383,15 @@ async fn put_user_default_schedule(
         .await
         .map_err(|error| store::db_err("begin default schedule update", error))?;
     let update = async {
-        // Sparse merge inside the same transaction as the write: fields the
-        // caller omitted keep their stored values, so an older or narrower
-        // client can never silently disable a saved bulk scope or erase the
-        // exclusion list, while supplied fields (explicit `false`, `[]`,
-        // `""`, and the null TTL) still replace as the user intended.
+        // Serialize the whole sparse read/merge/write protocol per user. The
+        // advisory lock also covers two first writes, where no user_configs row
+        // exists to lock. It remains held through the atomic bulk pass and is
+        // released by the commit or rollback below.
+        schedule_policy::lock_user_default_schedule_tx(&mut tx, user_id).await?;
+        // Fields the caller omitted keep their latest stored values, so an
+        // older or narrower client can never silently disable a saved bulk
+        // scope or erase the exclusion list, while supplied fields (explicit
+        // `false`, `[]`, `""`, and the null TTL) still replace as intended.
         let stored = schedule_policy::get_user_default_schedule_tx(&mut tx, user_id).await?;
         if let Some(excluded) = excluded.as_deref() {
             validate_excluded_workspaces_tx(&mut tx, user_id, excluded).await?;
@@ -1479,34 +1540,7 @@ async fn put_template_schedule(
         )
         .into());
     }
-    if request
-        .autostop_requirement_days_of_week
-        .is_some_and(|days| days > 127)
-        || request
-            .autostart_block_days_of_week
-            .is_some_and(|days| days > 127)
-    {
-        return Err(validation("days_of_week", "bitmap bits beyond Sunday are not allowed").into());
-    }
-    if request
-        .autostop_requirement_weeks
-        .is_some_and(|weeks| !(0..=16).contains(&weeks))
-    {
-        return Err(validation("autostop_requirement_weeks", "must be between 0 and 16").into());
-    }
-    // Lifecycle-policy timing columns: a present key must be non-negative
-    // (zero is the explicit disabled value), an absent key is "leave
-    // unchanged". i64 overflow never reaches here — serde refuses it first.
-    for (field, value) in [
-        ("failure_ttl_ms", request.failure_ttl_ms),
-        ("dormant_after_ms", request.dormant_after_ms),
-        ("auto_delete_when_dormant_ms", request.auto_delete_when_dormant_ms),
-        ("activity_bump_ms", request.activity_bump_ms),
-    ] {
-        if value.is_some_and(|ms| ms < 0) {
-            return Err(validation(field, "must not be negative").into());
-        }
-    }
+    validate_template_schedule(&request)?;
     let mut tx = service
         .pool
         .begin()
@@ -1638,6 +1672,45 @@ mod tests {
             };
             assert!(validate_scheduling(&request, now()).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn template_schedule_rejects_duration_overflow_without_changing_zero_semantics() {
+        for field in [
+            "failure_ttl_ms",
+            "dormant_after_ms",
+            "auto_delete_when_dormant_ms",
+            "activity_bump_ms",
+        ] {
+            let mut request = UpdateTemplateScheduleRequest::default();
+            match field {
+                "failure_ttl_ms" => request.failure_ttl_ms = Some(i64::MAX),
+                "dormant_after_ms" => request.dormant_after_ms = Some(i64::MAX),
+                "auto_delete_when_dormant_ms" => {
+                    request.auto_delete_when_dormant_ms = Some(i64::MAX);
+                }
+                "activity_bump_ms" => request.activity_bump_ms = Some(i64::MAX),
+                _ => unreachable!("listed field"),
+            }
+            assert!(
+                validate_template_schedule(&request).is_err(),
+                "{field} accepted i64::MAX"
+            );
+        }
+
+        let zero = UpdateTemplateScheduleRequest {
+            failure_ttl_ms: Some(0),
+            dormant_after_ms: Some(0),
+            auto_delete_when_dormant_ms: Some(0),
+            activity_bump_ms: Some(0),
+            ..Default::default()
+        };
+        assert!(validate_template_schedule(&zero).is_ok());
+        let maximum = UpdateTemplateScheduleRequest {
+            activity_bump_ms: Some(MAX_DEADLINE_DURATION_MS),
+            ..Default::default()
+        };
+        assert!(validate_template_schedule(&maximum).is_ok());
     }
 
     #[test]

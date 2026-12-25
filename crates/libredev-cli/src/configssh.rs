@@ -1437,19 +1437,24 @@ mod tests {
     async fn existing_ssh_root_ambiguity_is_preserved() {
         let cp = FakeControlPlane::new([
             (
-                "/api/v1/workspaces".to_owned(),
+                "/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
                 json!({ "items": [{
                     "id": "workspace-1",
                     "name": "dev",
-                    "owner_name": "alice"
+                    "owner_name": "alice",
+                    "owner": { "id": "user-1", "username": "alice" }
                 }] }),
+            ),
+            (
+                "/api/v1/users/me".to_owned(),
+                json!({ "id": "user-1", "username": "alice" }),
             ),
             (
                 "/api/v1/workspaces/workspace-1".to_owned(),
                 json!({
                     "id": "workspace-1",
                     "name": "dev",
-                    "owner": { "username": "alice" },
+                    "owner": { "id": "user-1", "username": "alice" },
                     "latest_build": { "id": "build-1" }
                 }),
             ),
@@ -1477,6 +1482,16 @@ mod tests {
         let error = crate::ssh::run(&args, &cp, &host_context())
             .await
             .expect_err("multiple roots must remain ambiguous for a bare target");
+        assert_eq!(
+            cp.requests(),
+            vec![
+                "GET /api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
+                "GET /api/v1/users/me".to_owned(),
+                "GET /api/v1/workspaces/workspace-1".to_owned(),
+                "GET /api/v1/builds/build-1/resources".to_owned(),
+            ],
+            "the bare target must reach agent selection after bounded self resolution"
+        );
         assert!(
             error.to_string().contains("multiple root agents"),
             "{error}"

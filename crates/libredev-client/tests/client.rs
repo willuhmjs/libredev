@@ -148,6 +148,7 @@ async fn pagination_params_are_sent() {
         owner: Some("dev".into()),
         name: None,
         favorites: None,
+        has_external_agent: None,
     };
     let page = client.workspaces(&query).await.expect("page");
     assert_eq!(page.items.len(), 0);

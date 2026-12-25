@@ -217,8 +217,8 @@ export const workspaceQueryOptions = (workspaceId: string | undefined) =>
  */
 export const allWorkspacesQueryOptions = () =>
 	queryOptions({
-		queryKey: [...workspaceKeys.list(), 'all'] as const,
-		queryFn: () => listAllWorkspaces(),
+		queryKey: [...workspaceKeys.list(), 'all', 'owner', 'me'] as const,
+		queryFn: () => listAllWorkspaces({ owner: 'me' }),
 		staleTime: 30_000,
 		retry: 0,
 	});

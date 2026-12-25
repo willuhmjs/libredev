@@ -1,13 +1,21 @@
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import {
+	loadOlderUserPage,
+	oldestUserCursor,
+	REPEATED_USER_CURSOR_ERROR,
+	type OlderUserPageResult,
+	type UserPage,
+} from './+page.svelte';
 
 /**
  * Route contract tests for `(app)/users/**`. The pages are Svelte sources and
  * the suite runs in the node environment, so these tests pin the executable
  * contract of each page: which mounted endpoints it drives, which dialogs and
  * protections it wires, and that the stale "endpoints are not served"
- * placeholders never come back. Behavioural coverage of the endpoints
- * themselves lives in `src/lib/api/users.test.ts` and
+ * placeholders never come back. The list page's exported pagination helpers
+ * are also exercised with mocked page fetches. Behavioural coverage of the
+ * endpoints themselves lives in `src/lib/api/users.test.ts` and
  * `src/lib/api/queries/users.test.ts`; the client rules live in
  * `src/lib/user-admin.test.ts`.
  */
@@ -19,6 +27,18 @@ function source(...segments: string[]): string {
 /** Strip comments so only executable code can pin the contract. */
 function executable(text: string): string {
 	return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+}
+
+function userPage(ids: string[], nextCursor: string | null): UserPage {
+	return {
+		items: ids.map((id) => ({ id }) as UserPage['items'][number]),
+		next_cursor: nextCursor,
+	};
+}
+
+function requirePage(result: OlderUserPageResult): UserPage {
+	if (result.status !== 'page') throw new Error(`Expected a page, received ${result.status}`);
+	return result.page;
 }
 
 /** The stale placeholder copy that claimed unmounted endpoints. */
@@ -54,6 +74,109 @@ describe('users list route', () => {
 		expect(page).toContain('accountLabel(user)');
 		expect(page).toContain('Service account');
 		expect(page).toContain('service_account=true');
+	});
+});
+
+describe('users list cursor pagination', () => {
+	const page = source('+page.svelte');
+
+	it('stops at page two null without a third request, Load more control, or duplicate rows', async () => {
+		const firstPage = userPage(['user-1'], 'cursor-a');
+		const olderPages: UserPage[] = [];
+		const fetchPage = vi.fn(async (after: string): Promise<UserPage> => {
+			expect(after).toBe('cursor-a');
+			return userPage(['user-2'], null);
+		});
+
+		const second = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+		olderPages.push(requirePage(second));
+
+		expect(oldestUserCursor(firstPage, olderPages)).toBeNull();
+		await expect(loadOlderUserPage(firstPage, olderPages, fetchPage)).resolves.toEqual({
+			status: 'terminal',
+		});
+		expect(fetchPage).toHaveBeenCalledTimes(1);
+
+		const ids = [...firstPage.items, ...olderPages.flatMap((entry) => entry.items)].map(
+			(user) => user.id
+		);
+		expect(ids).toEqual(['user-1', 'user-2']);
+		expect(new Set(ids).size).toBe(ids.length);
+		// The route gates both the request and the control on this same cursor/error state.
+		expect(executable(page)).toContain(
+			'if (!oldestCursor || loadingMore || paginationError) return;'
+		);
+		expect(page).toContain('{#if oldestCursor && !paginationError}');
+	});
+
+	it('uses the first-page cursor only while no older page exists', async () => {
+		const firstPage = userPage(['user-1'], 'cursor-a');
+		const olderPages: UserPage[] = [];
+		const fetchPage = vi.fn(async (_after: string): Promise<UserPage> =>
+			userPage(['user-2'], 'cursor-b')
+		);
+
+		expect(oldestUserCursor(firstPage, olderPages)).toBe('cursor-a');
+		const second = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+		olderPages.push(requirePage(second));
+
+		expect(fetchPage).toHaveBeenCalledWith('cursor-a');
+		expect(oldestUserCursor(firstPage, olderPages)).toBe('cursor-b');
+
+		const terminalFirstPage = userPage(['user-1'], null);
+		const unusedFetch = vi.fn(async (): Promise<UserPage> => userPage(['user-2'], null));
+		await expect(loadOlderUserPage(terminalFirstPage, [], unusedFetch)).resolves.toEqual({
+			status: 'terminal',
+		});
+		expect(unusedFetch).not.toHaveBeenCalled();
+	});
+
+	it('fails honestly on an A to B to A cursor cycle without appending the anomalous page', async () => {
+		const firstPage = userPage(['user-1'], 'cursor-a');
+		const olderPages: UserPage[] = [];
+		const fetchPage = vi.fn<(after: string) => Promise<UserPage>>();
+		fetchPage
+			.mockResolvedValueOnce(userPage(['user-2'], 'cursor-b'))
+			.mockResolvedValueOnce(userPage(['user-3'], 'cursor-a'));
+
+		const second = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+		olderPages.push(requirePage(second));
+		const repeated = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+
+		expect(repeated).toEqual({ status: 'repeated-cursor' });
+		expect(fetchPage.mock.calls.map(([after]) => after)).toEqual(['cursor-a', 'cursor-b']);
+		expect(olderPages).toHaveLength(1);
+		expect(olderPages.flatMap((entry) => entry.items).map((user) => user.id)).toEqual(['user-2']);
+		expect(page).toContain(REPEATED_USER_CURSOR_ERROR);
+		expect(executable(page)).toContain('paginationError = REPEATED_USER_CURSOR_ERROR');
+		expect(page).toContain('role="alert"');
+		expect(executable(page)).toContain(
+			'if (!oldestCursor || loadingMore || paginationError) return;'
+		);
+		expect(page).toContain('{#if oldestCursor && !paginationError}');
+	});
+
+	it('appends normal multi-page results in order and stops at the terminal page', async () => {
+		const firstPage = userPage(['user-1'], 'cursor-a');
+		const olderPages: UserPage[] = [];
+		const fetchPage = vi.fn(async (after: string): Promise<UserPage> => {
+			if (after === 'cursor-a') return userPage(['user-2'], 'cursor-b');
+			if (after === 'cursor-b') return userPage(['user-3'], null);
+			throw new Error(`Unexpected cursor ${after}`);
+		});
+
+		const second = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+		olderPages.push(requirePage(second));
+		const third = await loadOlderUserPage(firstPage, olderPages, fetchPage);
+		olderPages.push(requirePage(third));
+
+		expect(fetchPage.mock.calls.map(([after]) => after)).toEqual(['cursor-a', 'cursor-b']);
+		expect(oldestUserCursor(firstPage, olderPages)).toBeNull();
+		const ids = [...firstPage.items, ...olderPages.flatMap((entry) => entry.items)].map(
+			(user) => user.id
+		);
+		expect(ids).toEqual(['user-1', 'user-2', 'user-3']);
+		expect(new Set(ids).size).toBe(ids.length);
 	});
 });
 

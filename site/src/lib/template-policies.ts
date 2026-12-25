@@ -16,12 +16,17 @@
  * keys are sent; `0` is the explicit DISABLED value (never "unset"); an
  * empty input box means "leave the stored value alone" (these columns are
  * NOT NULL — the server has no "clear to null"); negatives are refused
- * client-side with the same rule the server enforces.
+ * client-side with the same rule the server enforces. Template lifecycle
+ * durations are capped at 100 years so deadline arithmetic cannot overflow and
+ * silently disable autostop.
  */
 
 import type { TemplateRecord, UpdateTemplateInput } from './api/templates';
 import type { TemplateScheduleView } from './api/workspaces';
 import { formatDurationMs } from './status';
+
+/** Shared server ceiling for template lifecycle durations (100 365-day years). */
+export const MAX_POLICY_MS = 3_153_600_000_000;
 
 /** Millisecond policy fields, in display order. */
 export const POLICY_MS_FIELDS = [
@@ -55,7 +60,7 @@ export const POLICY_FIELD_META: Record<
 	},
 	activity_bump_ms: {
 		label: 'Activity extends autostop by',
-		help: 'A usage ping slides the running workspace’s autostop deadline forward by this window (capped at the build maximum). 0 disables the activity bump.',
+		help: 'The ordinary target is now + this window. If it strictly crosses a future autostart allowed by the template, workspace lock, and active owner, the target becomes autostart + effective TTL. Existing deadlines move forward only and stay capped at the build maximum. 0 disables the activity bump.',
 		disabledLabel: 'Disabled — activity never extends the autostop deadline',
 	},
 };
@@ -88,8 +93,8 @@ function msInput(value: number | null | undefined): string {
 
 /**
  * Validate one millisecond input. Empty means "leave unchanged" and is
- * always valid; anything else must be a whole number of milliseconds that is
- * zero or greater (0 = disabled). Returns a human message or null.
+ * always valid; anything else must be a whole number of milliseconds between
+ * zero (disabled) and the shared 100-year ceiling. Returns a human message or null.
  */
 export function validatePolicyMs(raw: string): string | null {
 	const trimmed = raw.trim();
@@ -98,8 +103,8 @@ export function validatePolicyMs(raw: string): string | null {
 		return 'Must be a whole number of milliseconds, or empty to leave unchanged.';
 	}
 	const value = Number(trimmed);
-	if (!Number.isSafeInteger(value)) {
-		return 'Must stay within the range the server accepts (at most 9007199254740991 ms).';
+	if (!Number.isSafeInteger(value) || value > MAX_POLICY_MS) {
+		return `Must stay within the range the server accepts (at most ${MAX_POLICY_MS} ms, or 100 years).`;
 	}
 	return null;
 }
@@ -183,7 +188,7 @@ export function cancelJobsLabel(allow: boolean | undefined): string {
 	if (allow === undefined) return 'Unknown — older deployments allow running-job cancellation';
 	return allow
 		? 'Workspace users may cancel running jobs'
-		: 'Running-job cancellation is restricted to privileged users';
+		: 'Running-job cancellation is restricted: ONLY the deployment owner role overrides after the normal authorization ceiling; workspace ownership alone does not; pending jobs remain exempt';
 }
 
 /**

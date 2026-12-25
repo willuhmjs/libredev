@@ -44,11 +44,40 @@ pub struct OAuth2Client {
     pub has_secret: bool,
 }
 
+/// Validity computed only after the parent-row and credential-rotation locks
+/// have both been acquired. The same instants are written to the authoritative
+/// `api_keys` access row and its OAuth grant mirror, then checked again before
+/// commit and before any plaintext response is constructed.
+#[derive(Debug, Clone, Copy)]
+pub struct IssuedValidity {
+    pub access_expires_at: DateTime<Utc>,
+    pub refresh_expires_at: Option<DateTime<Utc>>,
+}
+
+impl IssuedValidity {
+    /// Expiry is exclusive: a credential whose expiry equals the check instant
+    /// is already dead and must never be returned as a successful issuance.
+    pub(crate) fn is_fresh_at(&self, now: DateTime<Utc>) -> bool {
+        self.access_expires_at > now
+            && !self
+                .refresh_expires_at
+                .is_some_and(|expires_at| expires_at <= now)
+    }
+}
+
+/// Outcome of one atomic code exchange. Plaintext remains exclusively in the
+/// service's attempt-local mint and is never part of a store error or outcome.
+pub struct ExchangeOutcome {
+    pub scopes: Vec<String>,
+    pub validity: IssuedValidity,
+}
+
 /// Outcome of one atomic refresh rotation: the identity and scopes of the
 /// consumed grant, so the successor issuance can inherit them.
 pub struct RotationOutcome {
     pub user_id: Uuid,
     pub scopes: Vec<String>,
+    pub validity: IssuedValidity,
 }
 
 /// One application a subject has authorized, aggregated across the
@@ -119,12 +148,16 @@ pub struct CodeExchangeParams<'a> {
     pub code_verifier: Option<&'a str>,
     pub api_key_id: &'a str,
     pub access_token: &'a str,
+    /// Lifetime, not an absolute expiry: the store applies it after all
+    /// parent-row and rotation-lock waits.
     pub access_secs: i64,
     pub family_id: Uuid,
     /// Present only when the client is registered for the
     /// `refresh_token` grant; `None` issues an access-only pair.
     pub refresh_token: Option<&'a str>,
-    pub refresh_expires_at: Option<DateTime<Utc>>,
+    /// Refresh lifetime applied to the same post-lock issuance instant as the
+    /// access token. No pre-lock absolute expiry crosses the store boundary.
+    pub refresh_ttl: Option<TimeDelta>,
     /// Row id of the `oauth2_client_secrets` credential that
     /// authenticated this exchange (`None` for public clients). Grant
     /// rows stamped with a secret id are revoked together with that
@@ -144,13 +177,17 @@ pub struct RefreshRotationParams<'a> {
     pub client_public_id: &'a str,
     pub api_key_id: &'a str,
     pub access_token: &'a str,
+    /// Lifetime, not an absolute expiry: the store applies it after all
+    /// parent-row and rotation-lock waits.
     pub access_secs: i64,
     /// The rotated successor refresh token. The refresh FLOW already
     /// requires `refresh_token` registration at the service, so this is
     /// normally `Some`; `None` only keeps pre-0009 grants without refresh
     /// material rotating as access-only successors.
     pub successor_refresh_token: Option<&'a str>,
-    pub refresh_expires_at: Option<DateTime<Utc>>,
+    /// Refresh lifetime applied after the rotation-lock wait, never an
+    /// absolute timestamp constructed by the service before that wait.
+    pub refresh_ttl: Option<TimeDelta>,
     /// Row id of the `oauth2_client_secrets` credential that
     /// authenticated this rotation (`None` for public clients). Grant
     /// rows stamped with a secret id are revoked together with that
@@ -158,11 +195,93 @@ pub struct RefreshRotationParams<'a> {
     pub app_secret_id: Option<Uuid>,
 }
 
+fn rotation_protocol_error(error: crate::authn::store::StoreError) -> StoreError {
+    StoreError::Database(sqlx::Error::Protocol(error.to_string()))
+}
+
+/// PostgreSQL's `now()` is pinned to transaction start and therefore includes
+/// neither parent-row nor advisory-lock waits. `clock_timestamp()` is the
+/// actual post-wait instant required for credential validity.
+async fn database_now(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<DateTime<Utc>, StoreError> {
+    Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+/// Join the rotation protocol in parent/credential-row -> rotation order and
+/// validate EVERY precomputed successor digest independently. The common
+/// initialization wrapper intentionally preserves the legacy uninitialized
+/// store policy; once any token_hash lifecycle row exists, both artifact types
+/// must name the durable signing sequence. No write or plaintext return is
+/// allowed after a stale result.
+async fn prepare_successor(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hashed_at: &[u8],
+    refresh_hash: Option<&[u8]>,
+    access_secs: i64,
+    refresh_ttl: Option<TimeDelta>,
+) -> Result<IssuedValidity, StoreError> {
+    crate::authn::rotation::lock_credential_writer(&mut **tx)
+        .await
+        .map_err(rotation_protocol_error)?;
+    if !crate::authn::rotation::api_token_hash_is_signing(&mut **tx, hashed_at)
+        .await
+        .map_err(rotation_protocol_error)?
+    {
+        return Err(StoreError::StaleAccessSequence);
+    }
+    if let Some(refresh_hash) = refresh_hash
+        && !crate::authn::rotation::api_token_hash_is_signing(&mut **tx, refresh_hash)
+            .await
+            .map_err(rotation_protocol_error)?
+    {
+        return Err(StoreError::StaleRefreshSequence);
+    }
+
+    // Both validity windows start only after every protocol lock wait. The
+    // caller rechecks these absolute instants after the final writes too.
+    let issued_at = database_now(tx).await?;
+    let access_expires_at = issued_at
+        .checked_add_signed(TimeDelta::seconds(access_secs))
+        .ok_or(StoreError::SuccessorExpired)?;
+    let refresh_expires_at = refresh_ttl
+        .map(|ttl| {
+            issued_at
+                .checked_add_signed(ttl)
+                .ok_or(StoreError::SuccessorExpired)
+        })
+        .transpose()?;
+    let validity = IssuedValidity {
+        access_expires_at,
+        refresh_expires_at,
+    };
+    if !validity.is_fresh_at(issued_at) {
+        return Err(StoreError::SuccessorExpired);
+    }
+    Ok(validity)
+}
+
+/// Recheck against the database clock after the last insert and before commit.
+/// This closes the remaining write-wait window instead of assuming the first
+/// post-lock timestamp is still fresh at commit.
+async fn ensure_successor_fresh(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    validity: &IssuedValidity,
+) -> Result<(), StoreError> {
+    if validity.is_fresh_at(database_now(tx).await?) {
+        Ok(())
+    } else {
+        Err(StoreError::SuccessorExpired)
+    }
+}
+
 /// Inserts the `api_keys` row backing one issued access token (kind
-/// `oauth_app`, the auth surface of truth). Shared by the two atomic
-/// issuance transactions; `api_key_id` is the minted token's id segment
-/// (the same value spec 35 `PgAuthStore` resolves `ldv_at_<id>_<secret>`
-/// against).
+/// `oauth_app`, the auth surface of truth). The caller must already hold the
+/// rotation lock and have validated both successor digests through
+/// [`prepare_successor`]. `api_key_id` is the minted token's id segment (the
+/// same value spec 35 `PgAuthStore` resolves `ldv_at_<id>_<secret>` against).
 async fn insert_access_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     api_key_id: &str,
@@ -170,21 +289,19 @@ async fn insert_access_key(
     hashed_at: &[u8],
     client_public_id: &str,
     scopes: &[String],
-    access_secs: i64,
+    access_expires_at: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO api_keys (token_id, kind, user_id, hashed_secret, name, scopes,
                  expires_at, auth_method, absolute_expires_at)
-         VALUES ($1, 'oauth_app', $2, $3, $4, $5,
-                 now() + ($6 || ' seconds')::interval, 'token',
-                 now() + ($6 || ' seconds')::interval)",
+         VALUES ($1, 'oauth_app', $2, $3, $4, $5, $6, 'token', $6)",
     )
     .bind(api_key_id)
     .bind(user_id)
     .bind(hashed_at)
     .bind(client_public_id)
     .bind(scopes)
-    .bind(access_secs.to_string())
+    .bind(access_expires_at)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -205,6 +322,19 @@ pub enum StoreError {
     InvalidCode,
     #[error("refresh token invalid or expired")]
     InvalidRefresh,
+    /// The precomputed access successor no longer names the durable signing
+    /// sequence. The transaction is rolled back; only a fresh bounded attempt
+    /// may mint replacement material.
+    #[error("successor access-token digest is stale")]
+    StaleAccessSequence,
+    /// Independent refresh-artifact failure; a current access digest never
+    /// masks a stale refresh digest (or vice versa).
+    #[error("successor refresh-token digest is stale")]
+    StaleRefreshSequence,
+    /// The post-lock validity window reached exact expiry before commit (or
+    /// before the service constructed its plaintext response).
+    #[error("successor credential expired before issuance completed")]
+    SuccessorExpired,
     /// A rotated refresh token was re-presented: the family is revoked.
     #[error("refresh token reuse detected")]
     RefreshReuse,
@@ -721,7 +851,7 @@ impl ProviderStore {
         &self,
         params: &CodeExchangeParams<'_>,
         hasher: &TokenHasher,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<ExchangeOutcome, StoreError> {
         let (prefix, secret) = split_wire_secret(params.code).ok_or(StoreError::InvalidCode)?;
         let (at_prefix, at_secret) =
             split_wire_secret(params.access_token).ok_or(StoreError::InvalidCode)?;
@@ -792,6 +922,24 @@ impl ProviderStore {
             // Lost the race for a concurrent redemption of the same row.
             return Err(StoreError::InvalidCode);
         }
+        // Consumption remains inside the same transaction as artifact
+        // validation. A stale digest or expired validity explicitly rolls it
+        // back before the service can start a fresh bounded attempt.
+        let validity = match prepare_successor(
+            &mut tx,
+            &hashed_at,
+            refresh_pair.1.as_deref(),
+            params.access_secs,
+            params.refresh_ttl,
+        )
+        .await
+        {
+            Ok(validity) => validity,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
         insert_access_key(
             &mut tx,
             params.api_key_id,
@@ -799,7 +947,7 @@ impl ProviderStore {
             &hashed_at,
             params.client_public_id,
             &scopes,
-            params.access_secs,
+            validity.access_expires_at,
         )
         .await?;
         let (refresh_prefix, refresh_hash) = refresh_pair;
@@ -807,8 +955,7 @@ impl ProviderStore {
             "INSERT INTO oauth2_tokens (client_id, user_id, api_key_id,
                      secret_prefix, hashed_secret, refresh_prefix, refresh_hash, scope,
                      expires_at, family_id, refresh_expires_at, app_secret_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-                     now() + ($9 || ' seconds')::interval, $10, $11, $12)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(params.client_pk)
         .bind(user_id)
@@ -818,14 +965,18 @@ impl ProviderStore {
         .bind(&refresh_prefix)
         .bind(&refresh_hash)
         .bind(stored_scope)
-        .bind(params.access_secs.to_string())
+        .bind(validity.access_expires_at)
         .bind(params.family_id)
-        .bind(params.refresh_expires_at)
+        .bind(validity.refresh_expires_at)
         .bind(params.app_secret_id)
         .execute(&mut *tx)
         .await?;
+        if let Err(error) = ensure_successor_fresh(&mut tx, &validity).await {
+            tx.rollback().await?;
+            return Err(error);
+        }
         tx.commit().await?;
-        Ok(scopes)
+        Ok(ExchangeOutcome { scopes, validity })
     }
 
     // ------------------------------------------------------------------
@@ -914,6 +1065,23 @@ impl ProviderStore {
         let user_id: Uuid = row.get("user_id");
         let scopes = split_scopes(&row.get::<String, _>("scope"));
         let stored_scope: String = row.get("scope");
+        // As in code exchange, stale artifacts and expiry explicitly undo the
+        // predecessor's guarded consumption before any retry can begin.
+        let validity = match prepare_successor(
+            &mut tx,
+            &hashed_at,
+            successor_pair.1.as_deref(),
+            params.access_secs,
+            params.refresh_ttl,
+        )
+        .await
+        {
+            Ok(validity) => validity,
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
+        };
         insert_access_key(
             &mut tx,
             params.api_key_id,
@@ -921,7 +1089,7 @@ impl ProviderStore {
             &hashed_at,
             params.client_public_id,
             &scopes,
-            params.access_secs,
+            validity.access_expires_at,
         )
         .await?;
         // Successors stay in the consumed row's family (pre-0009 rows
@@ -938,8 +1106,7 @@ impl ProviderStore {
             "INSERT INTO oauth2_tokens (client_id, user_id, api_key_id,
                      secret_prefix, hashed_secret, refresh_prefix, refresh_hash, scope,
                      expires_at, family_id, refresh_expires_at, app_secret_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
-                     now() + ($9 || ' seconds')::interval, $10, $11, $12)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(params.client_pk)
         .bind(user_id)
@@ -949,14 +1116,22 @@ impl ProviderStore {
         .bind(&successor_prefix)
         .bind(&successor_hash)
         .bind(stored_scope)
-        .bind(params.access_secs.to_string())
+        .bind(validity.access_expires_at)
         .bind(family_id.unwrap_or_else(Uuid::now_v7))
-        .bind(params.refresh_expires_at)
+        .bind(validity.refresh_expires_at)
         .bind(app_secret_id)
         .execute(&mut *tx)
         .await?;
+        if let Err(error) = ensure_successor_fresh(&mut tx, &validity).await {
+            tx.rollback().await?;
+            return Err(error);
+        }
         tx.commit().await?;
-        Ok(RotationOutcome { user_id, scopes })
+        Ok(RotationOutcome {
+            user_id,
+            scopes,
+            validity,
+        })
     }
 
     /// Revokes every live grant in a rotation family and revokes the
@@ -1283,5 +1458,172 @@ mod wire_secret_tests {
         assert!(split_wire_secret(&"A".repeat(43)).is_none());
         assert!(split_wire_secret(&format!("lcs-{}", "A".repeat(43))).is_none());
         assert!(split_wire_secret(&format!("_{}", "A".repeat(43))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod artifact_freshness_tests {
+    use std::time::Duration;
+
+    use chrono::{TimeDelta, Utc};
+    use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
+    use sqlx::PgPool;
+
+    use super::{IssuedValidity, StoreError, prepare_successor};
+
+    async fn migrated_pool(pg: &TestPg, tag: &str) -> (FreshDb, PgPool) {
+        let db = pg.fresh_db(tag).await.expect("fresh database");
+        let pool = db.pool().await.expect("pool");
+        let migrations = bundled_migrations().expect("migrations");
+        migrate(&pool, &migrations, MigrateDirection::Up)
+            .await
+            .expect("apply migrations");
+        (db, pool)
+    }
+
+    async fn seed_signing_sequence(pool: &PgPool, sequence: u32) {
+        sqlx::query(
+            "INSERT INTO encryption_keys (feature, sequence, secret, starts_at)
+             VALUES ('token_hash', $1, 'c2VjcmV0', now() - interval '1 minute')",
+        )
+        .bind(i32::try_from(sequence).expect("small test sequence"))
+        .execute(pool)
+        .await
+        .expect("seed durable signing sequence");
+    }
+
+    fn digest(sequence: u32) -> Vec<u8> {
+        let mut bytes = vec![0x41; 36];
+        bytes[..4].copy_from_slice(&sequence.to_be_bytes());
+        bytes
+    }
+
+    #[tokio::test]
+    async fn stale_access_and_refresh_digests_are_validated_independently() {
+        let pg = TestPg::start().await.expect("PostgreSQL");
+        let (_db, pool) = migrated_pool(&pg, "oauth_digest_independent").await;
+        seed_signing_sequence(&pool, 2).await;
+        let stale = digest(1);
+        let current = digest(2);
+
+        let mut access_stale = pool.begin().await.expect("begin access-stale");
+        let error = prepare_successor(
+            &mut access_stale,
+            &stale,
+            Some(&current),
+            3_600,
+            Some(TimeDelta::hours(1)),
+        )
+        .await
+        .expect_err("stale access must fail even with a current refresh digest");
+        assert!(matches!(error, StoreError::StaleAccessSequence));
+        access_stale.rollback().await.expect("rollback access-stale");
+
+        let mut refresh_stale = pool.begin().await.expect("begin refresh-stale");
+        let error = prepare_successor(
+            &mut refresh_stale,
+            &current,
+            Some(&stale),
+            3_600,
+            Some(TimeDelta::hours(1)),
+        )
+        .await
+        .expect_err("stale refresh must fail even with a current access digest");
+        assert!(matches!(error, StoreError::StaleRefreshSequence));
+        refresh_stale.rollback().await.expect("rollback refresh-stale");
+
+        let mut current_pair = pool.begin().await.expect("begin current pair");
+        prepare_successor(
+            &mut current_pair,
+            &current,
+            Some(&current),
+            3_600,
+            Some(TimeDelta::hours(1)),
+        )
+        .await
+        .expect("two current digests remain valid");
+        current_pair.rollback().await.expect("rollback current pair");
+    }
+
+    #[test]
+    fn exact_expiry_is_not_fresh_for_either_artifact() {
+        let now = Utc::now();
+        let later = now + TimeDelta::hours(1);
+        let access_exact = IssuedValidity {
+            access_expires_at: now,
+            refresh_expires_at: Some(later),
+        };
+        let refresh_exact = IssuedValidity {
+            access_expires_at: later,
+            refresh_expires_at: Some(now),
+        };
+        let fresh = IssuedValidity {
+            access_expires_at: later,
+            refresh_expires_at: Some(later),
+        };
+        assert!(!access_exact.is_fresh_at(now));
+        assert!(!refresh_exact.is_fresh_at(now));
+        assert!(fresh.is_fresh_at(now));
+    }
+
+    #[tokio::test]
+    async fn lock_wait_longer_than_ttl_uses_the_post_wait_clock() {
+        let pg = TestPg::start().await.expect("PostgreSQL");
+        let (_db, pool) = migrated_pool(&pg, "oauth_lock_wait_ttl").await;
+        seed_signing_sequence(&pool, 1).await;
+
+        let mut holder = pool.begin().await.expect("begin lock holder");
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('lock token-hash-keyring-rotate')::bigint)",
+        )
+        .execute(&mut *holder)
+        .await
+        .expect("hold rotation lock");
+        let mut waiting = pool.begin().await.expect("begin waiting writer");
+        let pending = tokio::spawn(async move {
+            let access = digest(1);
+            let refresh = digest(1);
+            let result = prepare_successor(
+                &mut waiting,
+                &access,
+                Some(&refresh),
+                1,
+                Some(TimeDelta::milliseconds(1_100)),
+            )
+            .await;
+            (waiting, result)
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let waiting_count = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*)::bigint FROM pg_stat_activity
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read lock wait");
+            if waiting_count > 0 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "writer never waited");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Longer than both requested lifetimes. Pre-lock or transaction-start
+        // timestamps would already be dead; post-lock timestamps must not be.
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let released_at = Utc::now();
+        holder.commit().await.expect("release rotation lock");
+        let (mut waiting, result) = pending.await.expect("join waiting writer");
+        let validity = result.expect("fresh post-wait validity");
+        assert!(validity.access_expires_at > released_at);
+        assert!(
+            validity
+                .refresh_expires_at
+                .is_some_and(|expires_at| expires_at > released_at)
+        );
+        waiting.rollback().await.expect("rollback waiting writer");
     }
 }

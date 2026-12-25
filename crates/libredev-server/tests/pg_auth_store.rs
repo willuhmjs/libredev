@@ -1,17 +1,18 @@
 //! Spec 35 section 5.2 conformance gate: one behavioral test set run against
 //! BOTH `InMemoryAuthStore` and the new `PgAuthStore` over real Postgres.
 //!
-//! Wiring note (P3, new-files-only): `pg_store` is not yet declared in
-//! `authn/mod.rs`, so this harness path-includes the source file. The small
-//! `authn` shim below re-exports the live crate modules so the included
-//! file's `crate::authn::...` paths resolve to the same types the server
-//! uses; the shim disappears when P4 declares the module. `TestPg` and the
-//! fresh database stay alive for the whole test (spec 35 section 5.2).
+//! The harness drives the published `libredev_server::authn::pg_store`
+//! module directly, so rotation-coordination changes cannot diverge between
+//! a path-included copy and production. `TestPg` and the fresh database stay
+//! alive for the whole test (spec 35 section 5.2).
 //!
 //! Runtime-composed test SQL is wrapped in `sqlx::AssertSqlSafe` per repo
 //! rules; all store SQL itself lives in `authn/pg_store.rs`.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use chrono::{DateTime, Duration as ChronoDuration, SubsecRound, Utc};
 use libredev_crypto::ring::{FEATURE_TOKEN_HASH, KeyEntry, KeyRing};
@@ -19,8 +20,8 @@ use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
-// Include shim: `pg_store.rs` resolves `crate::authn::{store,tokens,passwords}`;
-// re-exporting the real modules keeps both views on identical types.
+// Type imports mirror the server's authn modules; the store itself comes from
+// the published crate below rather than a path-included source copy.
 // ---------------------------------------------------------------------------
 #[allow(unused_imports)]
 mod authn {
@@ -35,21 +36,6 @@ mod authn {
     }
 }
 
-// Owner-role seeding and the role cache live outside authn; the shim gives
-// the path-included `pg_store.rs` the same crate-root paths it sees in lib.
-mod users {
-    pub mod bootstrap {
-        pub use libredev_server::users::bootstrap::seed_first_owner_tx;
-    }
-}
-
-mod authorization {
-    pub use libredev_server::authorization::invalidate_role_cache;
-}
-
-#[path = "../src/authn/pg_store.rs"]
-mod pg_store;
-
 use authn::{
     passwords::{Argon2Params, PasswordHasher},
     store::{
@@ -59,7 +45,7 @@ use authn::{
     tokens,
     tokens::TokenHasher,
 };
-use pg_store::{OneTimeKeyReason, PgAuthStore};
+use libredev_server::authn::pg_store::{OneTimeKeyReason, PgAuthStore};
 
 // ---------------------------------------------------------------------------
 // Allowed divergence list (spec 35 section 5.2 requires divergences to fail
@@ -717,6 +703,29 @@ async fn migrated_pool(pg: &TestPg, tag: &str) -> (FreshDb, sqlx::PgPool) {
     (db, pool)
 }
 
+/// Rendezvous with the production writer only after PostgreSQL reports that
+/// it is actually queued on the rotation advisory lock.
+async fn wait_for_rotation_lock_wait(pool: &sqlx::PgPool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(
+                "SELECT count(*)::bigint FROM pg_stat_activity
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+            ))
+            .fetch_one(pool)
+            .await
+            .expect("read rotation-lock wait");
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("credential writer never waited for the rotation lock");
+}
+
 /// One fixed ring shape for the shared pass: store and hasher carry the same
 /// sequence-1 material so verification mirrors the service pairing.
 fn fixed_ring() -> KeyRing {
@@ -1066,5 +1075,199 @@ async fn durable_token_side_channels_round_trip() {
         listed
             .iter()
             .any(|row| row.id == id && row.pending_mfa && row.csrf_token.is_some())
+    );
+}
+
+#[tokio::test]
+async fn pg_mint_stamps_the_full_ttl_after_a_rotation_lock_wait() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (_db, pool) = migrated_pool(&pg, "pgauthlockwaitttl").await;
+    let root = [13_u8; 32];
+    let store = PgAuthStore::connect_durable(pool.clone(), &root)
+        .await
+        .expect("durable store");
+    let user = create_user(&store, "lock-wait-ttl").await;
+    let hasher = TokenHasher::from_root_key(&root);
+    let (id, secret, _full) = tokens::mint("pat").expect("mint");
+    let input = new_token(
+        user.id,
+        TokenKind::Pat,
+        hasher.hash_secret(&secret).expect("hash"),
+        1,
+        Some(2),
+    );
+
+    let started_at = Utc::now();
+    let mut blocker = pool.begin().await.expect("begin lock holder");
+    sqlx::query(sqlx::AssertSqlSafe(
+        "SELECT pg_advisory_xact_lock(hashtext('lock token-hash-keyring-rotate')::bigint)",
+    ))
+    .execute(&mut *blocker)
+    .await
+    .expect("hold rotation lock");
+    let pending = {
+        let store = store.clone();
+        tokio::spawn(async move { store.create_token(&id, input).await })
+    };
+    wait_for_rotation_lock_wait(&pool).await;
+
+    // The old pre-lock timestamp would already have a dead relative expiry.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let released_at = Utc::now();
+    blocker.commit().await.expect("release rotation lock");
+    let record = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("mint completion")
+        .expect("mint task")
+        .expect("live mint after lock wait");
+
+    assert!(
+        record.created_at > started_at + ChronoDuration::seconds(1),
+        "created_at must be stamped after the wait, not at request arrival"
+    );
+    assert!(
+        record.created_at >= released_at - ChronoDuration::microseconds(2),
+        "microsecond rounding may only move the echo back two microseconds"
+    );
+    assert_eq!(
+        record.expires_at - record.created_at,
+        ChronoDuration::seconds(1),
+        "the complete relative TTL survives the lock wait"
+    );
+    assert_eq!(
+        record.absolute_expires_at,
+        Some(record.created_at + ChronoDuration::seconds(2)),
+        "relative and absolute expiries retain their exact shared base"
+    );
+    assert!(session_valid(&record, Utc::now()));
+
+    let stored = store
+        .find_token_by_id(&id)
+        .await
+        .expect("read mint")
+        .expect("stored row");
+    assert_eq!(stored.created_at, record.created_at);
+    assert_eq!(stored.expires_at, record.expires_at);
+    assert_eq!(stored.absolute_expires_at, record.absolute_expires_at);
+    assert!(
+        store.verify_token_secret(&stored, &secret).await,
+        "normal issuance still returns a record matching its plaintext"
+    );
+}
+
+#[tokio::test]
+async fn pg_mint_rejects_the_exact_expiry_boundary_without_inserting() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (_db, pool) = migrated_pool(&pg, "pgauthexpiryboundary").await;
+    let store = PgAuthStore::new(pool.clone(), Arc::new(fixed_ring()));
+    let hasher = TokenHasher::with_ring(fixed_ring());
+    let user = create_user(&store, "expiry-boundary").await;
+
+    for (tag, lifetime, absolute) in [
+        ("relative", 0, None),
+        ("absolute", 60, Some(0)),
+    ] {
+        let (id, secret, _full) = tokens::mint("pat").expect("mint boundary credential");
+        let mut input = new_token(
+            user.id,
+            TokenKind::Pat,
+            hasher.hash_secret(&secret).expect("hash"),
+            lifetime,
+            absolute,
+        );
+        input.name = format!("boundary-{tag}");
+        let rejected = store.create_token(&id, input).await;
+        assert!(
+            matches!(rejected, Err(StoreError::Conflict(_))),
+            "{tag} expiry equal to the validity check is already dead: {rejected:?}"
+        );
+        assert!(
+            store
+                .find_token_by_id(&id)
+                .await
+                .expect("read rejected mint")
+                .is_none(),
+            "{tag} boundary rejection rolls back without a success record"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pg_stale_hash_rolls_back_and_one_fresh_retry_succeeds() {
+    let pg = TestPg::start().await.expect("real Postgres");
+    let (_db, pool) = migrated_pool(&pg, "pgauthfreshretry").await;
+    let root = [17_u8; 32];
+    let store = PgAuthStore::connect_durable(pool.clone(), &root)
+        .await
+        .expect("durable store");
+    let user = create_user(&store, "fresh-retry").await;
+    let stale_hasher = TokenHasher::from_root_key(&root);
+    let (id, secret, _full) = tokens::mint("pat").expect("mint delayed credential");
+    let stale_hash = stale_hasher.hash_secret(&secret).expect("stale hash");
+
+    // Add a higher durable signing row while retaining sequence 1 and its
+    // legacy-readable material. The already-computed sequence-1 hash is now
+    // stale; loading both rows supplies the sequence-2 hasher for exactly one
+    // caller-driven retry without deleting the old reference population.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO encryption_keys (feature, sequence, secret, starts_at, deletes_at) \
+         SELECT feature, 2, secret, starts_at, deletes_at FROM encryption_keys \
+          WHERE feature = 'token_hash' AND sequence = 1",
+    ))
+    .execute(&pool)
+    .await
+    .expect("advance signing sequence");
+    let rejected = store
+        .create_token(
+            &id,
+            new_token(
+                user.id,
+                TokenKind::Pat,
+                stale_hash,
+                60,
+                None,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(rejected, Err(StoreError::Conflict(_))),
+        "stale material cannot produce a successful plaintext response: {rejected:?}"
+    );
+    assert!(
+        store
+            .find_token_by_id(&id)
+            .await
+            .expect("read stale rejection")
+            .is_none(),
+        "stale hash rejection leaves no inserted row"
+    );
+
+    let current_ring = PgAuthStore::load_token_hash_ring(&pool)
+        .await
+        .expect("load fresh signing ring");
+    assert_eq!(current_ring.sequences(FEATURE_TOKEN_HASH), vec![1, 2]);
+    let fresh_hasher = TokenHasher::with_ring(current_ring);
+    let record = store
+        .create_token(
+            &id,
+            new_token(
+                user.id,
+                TokenKind::Pat,
+                fresh_hasher.hash_secret(&secret).expect("fresh hash"),
+                60,
+                None,
+            ),
+        )
+        .await
+        .expect("one fresh retry succeeds");
+    assert!(session_valid(&record, Utc::now()));
+    let stored = store
+        .find_token_by_id(&id)
+        .await
+        .expect("read fresh retry")
+        .expect("fresh row");
+    assert!(
+        fresh_hasher.verify(&secret, &stored.hashed_secret),
+        "only the freshly hashed retry matches the plaintext"
     );
 }

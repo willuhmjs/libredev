@@ -8,20 +8,28 @@
 //! `reports/agent-local-debug-log-bridge.md` for the validation commands.
 #![cfg(unix)]
 
+mod agent_lifecycle_common;
+
 use std::{
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
+use agent_lifecycle_common::{
+    FIREWALL_PROCESS_NAME, FIREWALL_SESSION_ID, TestApi, assert_fail_open_policy,
+    fail_open_firewall,
+};
 use libredev_agent::{
     config::AgentConfig,
+    firewall::FirewallReporter,
     mesh::{self, DialVerifier, MeshAcceptor, MeshAcceptorConfig, StaticJwks},
     mesh_attach::MeshAttachment,
     ptyhost::PtyError,
 };
-use libredev_agent_api::TerminalInit;
+use libredev_agent_api::{FirewallAction, FirewallDirection, FirewallProtocol, TerminalInit};
 use libredev_mesh::{
     DialError, DialRejectCode, InMemoryStore, Node, TcpStreamConnector,
     coordinator::{AllowAllPolicy, ConnectionHandle, Coordinator},
@@ -31,7 +39,7 @@ use libredev_mesh::{
 use libredev_mesh_proto::dial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UnixListener},
+    net::{TcpListener, TcpStream, UnixListener},
     sync::{mpsc, watch},
 };
 use uuid::Uuid;
@@ -185,8 +193,11 @@ struct Harness {
     agent_id: Uuid,
     nonce: String,
     dialer: Dialer,
+    local_addr: SocketAddr,
     stop_tx: watch::Sender<bool>,
     running: tokio::task::JoinHandle<()>,
+    firewall_api: Arc<TestApi>,
+    firewall: Arc<FirewallReporter>,
 }
 
 /// A live attachment (real coordinator bridge, real dial host, agent-local
@@ -201,6 +212,8 @@ async fn harness(tag: &str) -> Harness {
     cfg.url = format!("http://{authority}");
     let agent_id = Uuid::new_v4();
     let recorder = AttachRecorder::default();
+    let (firewall_api, firewall) = fail_open_firewall();
+    assert_fail_open_policy(&firewall);
     let attachment = MeshAttachment::prepare(
         &cfg,
         &agent_id.to_string(),
@@ -208,8 +221,10 @@ async fn harness(tag: &str) -> Harness {
         false,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect("prepare scoped attachment");
+    let local_addr = attachment.local_addr();
     let (stop_tx, stop_rx) = watch::channel(false);
     let running = tokio::spawn(attachment.run(stop_rx));
 
@@ -249,9 +264,46 @@ async fn harness(tag: &str) -> Harness {
         agent_id,
         nonce,
         dialer,
+        local_addr,
         stop_tx,
         running,
+        firewall_api,
+        firewall,
     }
+}
+
+/// Stop the whole attachment, not merely its coordinate loop. The run handle
+/// is now a teardown barrier for the accept task and accepted sessions too.
+async fn stop(h: &mut Harness) {
+    h.stop_tx.send(true).expect("stop delivered");
+    tokio::time::timeout(WAIT, &mut h.running)
+        .await
+        .expect("attach and dial teardown finish in time")
+        .expect("attach loop task ends");
+}
+
+/// Prove both sides of post-epoch refusal: the bound dial listener is gone,
+/// and a fresh end-to-end dial cannot establish a replacement session. The
+/// direct connect check keeps this from passing only because DeleteSelf removed
+/// the coordinator route.
+async fn assert_new_dials_fail(h: &Harness) {
+    let _ = tokio::time::timeout(WAIT, TcpStream::connect(h.local_addr))
+        .await
+        .expect("post-stop connect attempt finishes")
+        .expect_err("the epoch dial listener refuses new TCP connections");
+
+    let _ = tokio::time::timeout(
+        WAIT,
+        h.dialer.dial_with_grant(
+            h.agent_id,
+            "agent-local.v1",
+            subject(),
+            local_grant(h.agent_id, &h.nonce),
+        ),
+    )
+    .await
+    .expect("post-stop dial attempt finishes")
+    .expect_err("a fresh grant cannot open a dial after epoch teardown");
 }
 
 /// The stand-in local API: binds `<state_dir>/agent.sock` before returning
@@ -566,7 +618,7 @@ async fn foreign_shapes_never_reach_the_socket() {
 #[tokio::test]
 async fn malformed_or_oversized_heads_are_honest_failures() {
     let h = harness("heads").await;
-    let (_requests, _fake) = serve_fake_local(&h.state_dir, |_| canned_ok("x\n"), None);
+    let (requests, _fake) = serve_fake_local(&h.state_dir, |_| canned_ok("x\n"), None);
 
     // A header line without a colon is a malformed head.
     let reply = {
@@ -595,7 +647,7 @@ async fn malformed_or_oversized_heads_are_honest_failures() {
     let mut huge = format!("GET /api/v0/debug/logs?after=").into_bytes();
     huge.extend_from_slice(&vec![b'a'; 40 * 1024]);
     huge.extend_from_slice(b" HTTP/1.1\r\n\r\n");
-    let mut stream = tokio::time::timeout(
+    let stream = tokio::time::timeout(
         WAIT,
         h.dialer.dial_with_grant(
             h.agent_id,
@@ -607,10 +659,47 @@ async fn malformed_or_oversized_heads_are_honest_failures() {
     .await
     .expect("dial in time")
     .expect("authorized dial accepted");
-    stream.write_all(&huge).await.expect("huge head written");
-    stream.flush().await.expect("huge head flushed");
-    let reply = String::from_utf8_lossy(&read_reply(&mut stream).await).into_owned();
-    assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (read_result, reply) = tokio::time::timeout(WAIT, async {
+        let flood = async move {
+            // The bounded reader may answer 413 and close while this write is
+            // still backpressured. A write/flush reset is therefore a valid
+            // racing outcome; the response assertion below remains mandatory.
+            if writer.write_all(&huge).await.is_ok() {
+                let _ = writer.flush().await;
+            }
+        };
+        let response = async {
+            let mut reply = Vec::new();
+            let result = reader.read_to_end(&mut reply).await;
+            (result, reply)
+        };
+        let (_, response) = tokio::join!(flood, response);
+        response
+    })
+    .await
+    .expect("oversized-head flood and response exchange finishes in time");
+    let reply_text = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with(b"HTTP/1.1 413 "), "{reply_text}");
+    if let Err(error) = read_result {
+        // Unread flood bytes can make close surface as a reset instead of
+        // EOF. Accept that transport race only after the 413 bytes arrived.
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::NotConnected
+            ),
+            "unexpected response read error after 413: {error}"
+        );
+    }
+    assert!(
+        requests.lock().expect("recorder lock").is_empty(),
+        "malformed and oversized heads never reach the upstream socket"
+    );
 }
 
 #[tokio::test]
@@ -758,8 +847,8 @@ async fn grants_are_enforced_and_single_use_for_agent_local() {
 
 #[tokio::test]
 async fn peer_cancellation_closes_the_local_socket_and_epoch_stop_ends_the_loop() {
-    let h = harness("cancel").await;
-    let (stall_tx, stall_rx) = mpsc::channel::<()>(1);
+    let mut h = harness("cancel").await;
+    let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
     // The local API answers head + a first chunk and then stalls forever.
     let (_requests, _fake) = serve_fake_local(
         &h.state_dir,
@@ -804,12 +893,92 @@ async fn peer_cancellation_closes_the_local_socket_and_epoch_stop_ends_the_loop(
         .expect("local socket closes on peer cancellation")
         .expect("closure reported");
 
-    // Epoch stop: the attach loop ends cleanly.
-    h.stop_tx.send(true).expect("stop delivered");
-    tokio::time::timeout(WAIT, h.running)
+    // Epoch stop is a dial-host teardown barrier too, not just completion of
+    // the outer attach handle. New TCP and fully authorized dials both fail.
+    stop(&mut h).await;
+    assert_new_dials_fail(&h).await;
+}
+
+async fn assert_accepted_local_session_teardown(h: &mut Harness, abort: bool) {
+    let (stall_tx, mut stall_rx) = mpsc::channel::<()>(1);
+    // Keep both sides busy: the fake local API has sent a partial response and
+    // then stalls, while the mesh caller remains connected and sends nothing
+    // else. Only epoch teardown can end this accepted session.
+    let (_requests, _fake) = serve_fake_local(
+        &h.state_dir,
+        |_| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-LibreDev-Logs-Truncated: false\r\n\r\npartial\n".to_vec()
+        },
+        Some(stall_tx),
+    );
+
+    let mut stream = tokio::time::timeout(
+        WAIT,
+        h.dialer.dial_with_grant(
+            h.agent_id,
+            "agent-local.v1",
+            subject(),
+            local_grant(h.agent_id, &h.nonce),
+        ),
+    )
+    .await
+    .expect("dial in time")
+    .expect("authorized dial accepted");
+    stream
+        .write_all(&proxy_request(None))
         .await
-        .expect("attach loop stops on epoch shutdown")
-        .expect("attach loop task ends");
+        .expect("request written");
+    stream.flush().await.expect("flushed");
+    let mut seen = [0_u8; 16];
+    let read = tokio::time::timeout(WAIT, stream.read(&mut seen))
+        .await
+        .expect("first bytes in time")
+        .expect("first bytes read");
+    assert!(read > 0, "the stalled reply started");
+
+    if abort {
+        // Mirror the redial supervisor: it aborts the outer attachment task.
+        // The managed dial handle's drop path must finish the real teardown.
+        h.running.abort();
+        let error = tokio::time::timeout(WAIT, &mut h.running)
+            .await
+            .expect("outer attachment abort finishes")
+            .expect_err("the outer attachment task was aborted");
+        assert!(error.is_cancelled(), "unexpected attach error: {error}");
+    } else {
+        stop(h).await;
+    }
+
+    // The accepted mesh stream is closed by joining its per-connection task;
+    // this assertion is independent of the outer attach handle completing.
+    let mut byte = [0_u8; 1];
+    let closed = tokio::time::timeout(WAIT, stream.read(&mut byte))
+        .await
+        .expect("accepted mesh session closes in time");
+    assert!(
+        matches!(closed, Ok(0) | Err(_)),
+        "epoch stop must close the accepted mesh stream, got {closed:?}"
+    );
+    // Dropping the bridge task also drops its local Unix socket. The fake
+    // local API reports that close separately from mesh EOF.
+    tokio::time::timeout(WAIT, stall_rx.recv())
+        .await
+        .expect("local socket closes on epoch teardown")
+        .expect("closure reported");
+
+    assert_new_dials_fail(h).await;
+}
+
+#[tokio::test]
+async fn epoch_stop_closes_an_accepted_local_session_before_refusing_new_dials() {
+    let mut h = harness("epoch-teardown").await;
+    assert_accepted_local_session_teardown(&mut h, false).await;
+}
+
+#[tokio::test]
+async fn supervisor_abort_also_closes_accepted_sessions_and_the_dial_listener() {
+    let mut h = harness("epoch-abort-teardown").await;
+    assert_accepted_local_session_teardown(&mut h, true).await;
 }
 
 #[tokio::test]
@@ -869,6 +1038,34 @@ async fn terminal_and_app_lanes_keep_routing() {
     .expect("app dial in time")
     .expect("app lane still routes");
     drop(stream);
+
+    // The prepare argument is the same fail-open reporter retained by this
+    // harness; the terminal lane above must not invent a decision.
+    tokio::time::timeout(WAIT, async {
+        while h.firewall.pending_len() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the app lane reaches the shared reporter");
+    h.firewall
+        .flush()
+        .await
+        .expect("report the fail-open app decision");
+    let requests = h.firewall_api.firewall_reports();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.session_id, FIREWALL_SESSION_ID);
+    assert_eq!(request.confined_process_name, FIREWALL_PROCESS_NAME);
+    assert_eq!(request.logs.len(), 1);
+    let log = &request.logs[0];
+    assert_eq!(log.sequence_number, 0);
+    assert_eq!(log.action, FirewallAction::Allow);
+    assert_eq!(log.protocol, FirewallProtocol::Tcp);
+    assert_eq!(log.direction, FirewallDirection::Outbound);
+    assert_eq!(log.destination, "127.0.0.1:9099");
+    assert_eq!(log.port, Some(9099));
+    assert_eq!(log.matched_rule.as_deref(), None);
 
     // A service outside every handled family remains honestly unknown:
     // refused before the authorizer, so the attached (valid but never

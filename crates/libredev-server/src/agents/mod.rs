@@ -2,13 +2,14 @@
 //! workspace agent calls with its build-scoped `ldv_ag_` token (spec 07
 //! "Agent-facing API surface"; decision F1, plain JSON, no parallel RPC).
 //!
-//! Fifteen client operations over sixteen routes (spec 02 "Agents
+//! Sixteen client operations over seventeen routes (spec 02 "Agents
 //! (control)"): `hello`, `manifest`, `startup`, `heartbeat`, `lifecycle`,
 //! `GET`/`POST /log-sources`, `POST /logs/{source_id}`, `script-timings`,
-//! `metadata`, `app-health`, `stats`, `connections`, `secrets/ack`, `close`.
-//! `GET /stream` (spec 07's SSE row) is not served here: the committed agent
-//! client drives server-initiated work through the heartbeat `control`
-//! field, which [`AgentService::push_control`] feeds.
+//! `metadata`, `app-health`, `stats`, `connections`, `secrets/ack`, `close`,
+//! and durable prebuild-claim `GET /reinit` SSE. `GET /stream` (spec 07's SSE
+//! row) is not served here: the committed agent client drives ordinary
+//! server-initiated work through the heartbeat `control` field, which
+//! [`AgentService::push_control`] feeds.
 //!
 //! Route-shape authorization: the token selects the acting agent, so every
 //! statement is scoped by [`AuthenticatedAgent::agent_id`] and cross-agent
@@ -37,6 +38,7 @@ pub mod log_retention;
 mod logs;
 mod manifest;
 mod reports;
+mod reinit;
 mod resource_stats;
 mod startup_logs;
 mod store;
@@ -363,6 +365,7 @@ pub fn agent_routes_with_verifiers(
         "/agent",
         agent_api_routes()
             .merge(instance_identity::instance_identity_routes(identity))
+            .merge(reinit::reinit_routes())
             .layer(tower_http::add_extension::AddExtensionLayer::new(service)),
     )
 }

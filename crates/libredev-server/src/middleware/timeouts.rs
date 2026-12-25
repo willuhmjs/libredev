@@ -26,14 +26,14 @@ use std::{
 
 use axum::{
     Router,
-    body::{Body, HttpBody as _},
+    body::Body,
     extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::Response,
 };
 use bytes::Bytes;
-use futures_util::Stream;
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{Instant, Sleep},
@@ -93,6 +93,8 @@ struct ControlState {
     // False initially means the first request header is still being read.
     // True means the connection is between requests.
     idle: bool,
+    #[cfg(test)]
+    finish_calls: BTreeMap<u64, usize>,
 }
 
 /// Shared per-connection state used by the socket wrapper and request middleware.
@@ -111,6 +113,8 @@ impl ConnectionControl {
                 next_id: 0,
                 requests: BTreeMap::new(),
                 idle: false,
+                #[cfg(test)]
+                finish_calls: BTreeMap::new(),
             })),
         }
     }
@@ -142,10 +146,23 @@ impl ConnectionControl {
 
     fn finish_request(&self, id: u64) {
         let mut state = self.lock();
+        #[cfg(test)]
+        {
+            *state.finish_calls.entry(id).or_default() += 1;
+        }
         state.requests.remove(&id);
         if state.requests.is_empty() {
             state.idle = true;
         }
+    }
+
+    #[cfg(test)]
+    fn finish_count(&self, id: u64) -> usize {
+        self.lock()
+            .finish_calls
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn note_read(&self) {
@@ -237,18 +254,33 @@ enum DeadlineKind {
     Write,
 }
 
-/// A data-stream wrapper with an absolute deadline and, for responses, the
-/// connection guard that returns the socket to idle when the body is finished.
-/// Axum's data stream is used deliberately so this lane needs no new body or
-/// Hyper dependency (the workspace builds with a locked dependency graph).
-struct DeadlineStream {
-    inner: Pin<Box<axum::body::BodyDataStream>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineBodyState {
+    Open,
+    Ended,
+    Failed,
+}
+
+/// A frame-preserving body wrapper with an absolute deadline and, for
+/// responses, the connection guard that returns the socket to idle when the
+/// body is finished. Polling frames rather than a data stream keeps trailers
+/// and their ordering intact.
+///
+/// While open, the deadline has priority over the inner body. Observing inner
+/// end moves to `Ended`; returning a timeout or inner body error moves to
+/// `Failed` after that first error. Both states are terminal: every later poll
+/// returns `None`, the deadline is cleared, and the guard has finished. In
+/// particular, errors are neither cloned nor emitted repeatedly. Dropping an
+/// open body still finishes its guard through `RequestGuard::drop`.
+struct DeadlineBody {
+    inner: Pin<Box<Body>>,
     deadline: Option<Pin<Box<Sleep>>>,
     kind: DeadlineKind,
     guard: Option<RequestGuard>,
+    state: DeadlineBodyState,
 }
 
-impl DeadlineStream {
+impl DeadlineBody {
     fn new(
         body: Body,
         deadline: Option<Instant>,
@@ -256,53 +288,89 @@ impl DeadlineStream {
         guard: Option<RequestGuard>,
     ) -> Self {
         Self {
-            inner: Box::pin(body.into_data_stream()),
+            inner: Box::pin(body),
             deadline: deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline))),
             kind,
             guard,
+            state: DeadlineBodyState::Open,
         }
     }
 
-    fn finish(&mut self) {
+    fn terminate(&mut self, state: DeadlineBodyState) {
+        debug_assert_eq!(self.state, DeadlineBodyState::Open);
+        debug_assert!(state != DeadlineBodyState::Open);
+        self.state = state;
+        self.deadline = None;
         if let Some(mut guard) = self.guard.take() {
             guard.finish();
         }
     }
+
+    fn deadline_expired(&self) -> bool {
+        // `Sleep::is_elapsed` is false until the sleep is first polled, so
+        // compare its absolute deadline to keep hints correct before polling.
+        self.deadline
+            .as_ref()
+            .is_some_and(|deadline| deadline.deadline() <= Instant::now())
+    }
 }
 
-impl Stream for DeadlineStream {
-    type Item = Result<Bytes, axum::Error>;
+impl HttpBody for DeadlineBody {
+    type Data = Bytes;
+    type Error = axum::Error;
 
-    fn poll_next(
-        mut self: Pin<&mut Self>,
+    fn poll_frame(
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
+        if this.state != DeadlineBodyState::Open {
+            return Poll::Ready(None);
+        }
+
         if let Some(deadline) = this.deadline.as_mut()
             && deadline.as_mut().poll(cx).is_ready()
         {
-            this.finish();
             let message = match this.kind {
                 DeadlineKind::Read => "HTTP request body read timeout",
                 DeadlineKind::Write => "HTTP response body write timeout",
             };
-            return Poll::Ready(Some(Err(axum::Error::new(io::Error::new(
-                io::ErrorKind::TimedOut,
-                message,
-            )))));
+            let error = axum::Error::new(io::Error::new(io::ErrorKind::TimedOut, message));
+            this.terminate(DeadlineBodyState::Failed);
+            return Poll::Ready(Some(Err(error)));
         }
 
-        match this.inner.as_mut().poll_next(cx) {
+        match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(None) => {
-                this.finish();
+                this.terminate(DeadlineBodyState::Ended);
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(error))) => {
-                this.finish();
+                this.terminate(DeadlineBodyState::Failed);
                 Poll::Ready(Some(Err(error)))
             }
             other => other,
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        if self.state != DeadlineBodyState::Open {
+            return true;
+        }
+        // An expired open wrapper will return one timeout, even when its inner
+        // body is empty, so it must not advertise end before that error.
+        !self.deadline_expired() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.state != DeadlineBodyState::Open {
+            return SizeHint::with_exact(0);
+        }
+        if self.deadline_expired() {
+            // The next item is an error, not a known number of data bytes.
+            return SizeHint::default();
+        }
+        self.inner.size_hint()
     }
 }
 
@@ -312,7 +380,7 @@ fn deadline_body(
     kind: DeadlineKind,
     guard: Option<RequestGuard>,
 ) -> Body {
-    Body::from_stream(DeadlineStream::new(body, deadline, kind, guard))
+    Body::new(DeadlineBody::new(body, deadline, kind, guard))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -883,7 +951,11 @@ fn timeout_error(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Router, routing::get};
+    use axum::{
+        Router,
+        routing::{get, post},
+    };
+    use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
@@ -893,6 +965,139 @@ mod tests {
             write: (write > 0).then(|| Duration::from_millis(write)),
             idle: (idle > 0).then(|| Duration::from_millis(idle)),
         }
+    }
+
+    struct TestBody {
+        frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+        size_hint: SizeHint,
+    }
+
+    impl TestBody {
+        fn new(frames: Vec<Result<Frame<Bytes>, io::Error>>) -> Self {
+            Self {
+                frames: frames.into_iter().collect(),
+                size_hint: SizeHint::default(),
+            }
+        }
+    }
+
+    impl HttpBody for TestBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.get_mut().frames.pop_front())
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.frames.is_empty()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            self.size_hint
+        }
+    }
+
+    fn data_frame(value: &'static [u8]) -> Result<Frame<Bytes>, io::Error> {
+        Ok(Frame::data(Bytes::from_static(value)))
+    }
+
+    fn trailer_frame() -> Result<Frame<Bytes>, io::Error> {
+        let mut trailers = header::HeaderMap::new();
+        trailers.insert(
+            header::HeaderName::from_static("x-trailer"),
+            header::HeaderValue::from_static("preserved"),
+        );
+        Ok(Frame::trailers(trailers))
+    }
+
+    fn data_and_trailers() -> Body {
+        Body::new(TestBody::new(vec![
+            data_frame(b"one"),
+            data_frame(b"two"),
+            trailer_frame(),
+        ]))
+    }
+
+    async fn next_frame<B>(body: &mut B) -> Option<Result<Frame<Bytes>, B::Error>>
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+    {
+        std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+    }
+
+    async fn assert_next_data<B>(body: &mut B, expected: &'static [u8])
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Debug,
+    {
+        let frame = next_frame(body)
+            .await
+            .expect("data frame")
+            .expect("successful data frame");
+        assert_eq!(frame.data_ref().map(|data| &data[..]), Some(expected));
+    }
+
+    async fn assert_next_trailers<B>(body: &mut B)
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Debug,
+    {
+        let trailers = next_frame(body)
+            .await
+            .expect("trailer frame")
+            .expect("successful trailer frame")
+            .into_trailers()
+            .expect("trailers after data");
+        assert_eq!(
+            trailers
+                .get("x-trailer")
+                .and_then(|value| value.to_str().ok()),
+            Some("preserved")
+        );
+    }
+
+    async fn assert_data_then_trailers<B>(body: &mut B)
+    where
+        B: HttpBody<Data = Bytes> + Unpin,
+        B::Error: std::fmt::Debug,
+    {
+        assert_next_data(body, b"one").await;
+        assert_next_data(body, b"two").await;
+        assert_next_trailers(body).await;
+        assert!(next_frame(body).await.is_none(), "body must end");
+    }
+
+    fn guarded_body(control: &ConnectionControl, body: Body) -> Body {
+        deadline_body(
+            body,
+            None,
+            DeadlineKind::Write,
+            Some(RequestGuard::new(control.clone(), false)),
+        )
+    }
+
+    fn guarded_deadline_body(
+        control: &ConnectionControl,
+        body: Body,
+        deadline: Option<Instant>,
+    ) -> (DeadlineBody, u64) {
+        let guard = RequestGuard::new(control.clone(), false);
+        let id = guard.id.expect("new guard must have a request ID");
+        (
+            DeadlineBody::new(body, deadline, DeadlineKind::Write, Some(guard)),
+            id,
+        )
+    }
+
+    fn expect_io_error(error: axum::Error) -> io::Error {
+        *error
+            .into_inner()
+            .downcast::<io::Error>()
+            .expect("body error must retain its io error")
     }
 
     #[test]
@@ -994,22 +1199,354 @@ mod tests {
         control.finish_request(id);
     }
 
-    #[tokio::test]
-    async fn finite_response_body_deadline_is_enforced() {
+    async fn assert_body_deadline(kind: DeadlineKind, expected_message: &'static str) {
         let body = Body::from_stream(futures_util::stream::pending::<Result<Bytes, io::Error>>());
-        let mut body = DeadlineStream::new(
+        let mut body = DeadlineBody::new(
             body,
             Some(Instant::now() + Duration::from_millis(10)),
-            DeadlineKind::Write,
+            kind,
             None,
         );
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            std::future::poll_fn(|cx| Pin::new(&mut body).poll_next(cx)),
-        )
-        .await
-        .expect("deadline wakes the body");
-        assert!(result.expect("frame result").is_err());
+        let task = tokio::spawn(async move { next_frame(&mut body).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let error = task
+            .await
+            .expect("body task")
+            .expect("timeout frame")
+            .expect_err("body must time out");
+        let error = error
+            .into_inner()
+            .downcast::<io::Error>()
+            .expect("timeout must retain its io error");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), expected_message);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_and_write_body_deadlines_are_enforced() {
+        assert_body_deadline(DeadlineKind::Read, "HTTP request body read timeout").await;
+        assert_body_deadline(DeadlineKind::Write, "HTTP response body write timeout").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_after_inner_end_is_none_before_and_after_deadline() {
+        let control = ConnectionControl::new();
+        let (mut body, id) = guarded_deadline_body(
+            &control,
+            Body::empty(),
+            Some(Instant::now() + Duration::from_millis(10)),
+        );
+
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(body.state, DeadlineBodyState::Ended);
+        assert!(body.deadline.is_none());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(control.finish_count(id), 1);
+
+        assert!(next_frame(&mut body).await.is_none());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(control.finish_count(id), 1);
+        drop(body);
+        assert_eq!(control.finish_count(id), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_poll_after_timeout_is_none_and_guard_finishes_once() {
+        let control = ConnectionControl::new();
+        let inner = Body::from_stream(futures_util::stream::pending::<Result<Bytes, io::Error>>());
+        let (mut body, id) = guarded_deadline_body(
+            &control,
+            inner,
+            Some(Instant::now() + Duration::from_millis(10)),
+        );
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(!body.is_end_stream());
+
+        let error = next_frame(&mut body)
+            .await
+            .expect("timeout frame")
+            .expect_err("body must time out");
+        let error = expect_io_error(error);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "HTTP response body write timeout");
+        assert_eq!(body.state, DeadlineBodyState::Failed);
+        assert!(body.deadline.is_none());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(control.finish_count(id), 1);
+
+        assert!(next_frame(&mut body).await.is_none());
+        assert!(next_frame(&mut body).await.is_none());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(control.finish_count(id), 1);
+        drop(body);
+        assert_eq!(control.finish_count(id), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_poll_after_body_error_is_none_and_guard_finishes_once() {
+        let control = ConnectionControl::new();
+        let inner = Body::new(TestBody::new(vec![
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "body failed",
+            )),
+            data_frame(b"must not follow an error"),
+        ]));
+        let (mut body, id) = guarded_deadline_body(
+            &control,
+            inner,
+            Some(Instant::now() + Duration::from_millis(10)),
+        );
+
+        let error = next_frame(&mut body)
+            .await
+            .expect("error frame")
+            .expect_err("inner body must fail");
+        let error = expect_io_error(error);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "body failed");
+        assert_eq!(body.state, DeadlineBodyState::Failed);
+        assert!(body.deadline.is_none());
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert_eq!(control.finish_count(id), 1);
+
+        assert!(next_frame(&mut body).await.is_none());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(control.finish_count(id), 1);
+        drop(body);
+        assert_eq!(control.finish_count(id), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_empty_body_hint_agrees_with_timeout_then_terminal_none() {
+        let mut body = DeadlineBody::new(
+            Body::empty(),
+            Some(Instant::now() + Duration::from_millis(10)),
+            DeadlineKind::Read,
+            None,
+        );
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(!body.is_end_stream());
+        let hint = body.size_hint();
+        assert_eq!(hint.lower(), 0);
+        assert_eq!(hint.upper(), None);
+        assert_eq!(hint.exact(), None);
+
+        let error = next_frame(&mut body)
+            .await
+            .expect("timeout frame")
+            .expect_err("expired open wrapper must time out");
+        let error = expect_io_error(error);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "HTTP request body read timeout");
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(next_frame(&mut body).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hints_transition_from_inner_to_terminal_wrapper_state() {
+        let inner = TestBody {
+            frames: vec![data_frame(b"one")].into_iter().collect(),
+            size_hint: SizeHint::with_exact(3),
+        };
+        let mut body = DeadlineBody::new(
+            Body::new(inner),
+            None,
+            DeadlineKind::Read,
+            None,
+        );
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(3));
+
+        assert_next_data(&mut body, b"one").await;
+        assert!(body.is_end_stream(), "inner hint is delegated while open");
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(body.state, DeadlineBodyState::Ended);
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(next_frame(&mut body).await.is_none());
+        assert_eq!(body.size_hint().exact(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn guard_finishes_exactly_once_when_open_body_is_dropped() {
+        let control = ConnectionControl::new();
+        let (mut body, id) = guarded_deadline_body(&control, data_and_trailers(), None);
+        assert_next_data(&mut body, b"one").await;
+        assert_eq!(control.finish_count(id), 0);
+        drop(body);
+        assert_eq!(control.finish_count(id), 1);
+        assert_eq!(control.phase(), Phase::Idle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_wrapper_preserves_data_then_trailers() {
+        let mut body = DeadlineBody::new(
+            data_and_trailers(),
+            Some(Instant::now() + Duration::from_secs(60)),
+            DeadlineKind::Read,
+            None,
+        );
+        assert_data_then_trailers(&mut body).await;
+        assert_eq!(body.state, DeadlineBodyState::Ended);
+        assert!(next_frame(&mut body).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn request_read_wrapper_preserves_data_then_trailers() {
+        let app = Router::new()
+            .route("/upload", post(|request: Request| async move {
+                let mut body = request.into_body();
+                assert_data_then_trailers(&mut body).await;
+                StatusCode::NO_CONTENT
+            }))
+            .layer(axum::middleware::from_fn_with_state(
+                config(1_000, 0, 0),
+                http_timeouts,
+            ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/upload")
+                    .header(header::TRANSFER_ENCODING, "chunked")
+                    .body(data_and_trailers())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn response_write_wrapper_preserves_data_then_trailers() {
+        let app = Router::new()
+            .route("/download", get(|| async { Response::new(data_and_trailers()) }))
+            .layer(axum::middleware::from_fn_with_state(
+                config(0, 1_000, 0),
+                http_timeouts,
+            ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/download")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let mut body = response.into_body();
+        assert_data_then_trailers(&mut body).await;
+    }
+
+    #[tokio::test]
+    async fn guard_only_wrapper_preserves_frames_and_finishes_at_end() {
+        let control = ConnectionControl::new();
+        let app = Router::new()
+            .route("/download", get(|| async { Response::new(data_and_trailers()) }))
+            .layer(axum::middleware::from_fn_with_state(
+                config(0, 0, 1_000),
+                http_timeouts,
+            ));
+        let mut request = Request::builder()
+            .uri("/download")
+            .body(Body::empty())
+            .expect("request");
+        request.extensions_mut().insert(control.clone());
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(control.phase(), Phase::Active);
+
+        let mut body = response.into_body();
+        assert_next_data(&mut body, b"one").await;
+        assert_eq!(control.phase(), Phase::Active);
+        assert_next_data(&mut body, b"two").await;
+        assert_eq!(control.phase(), Phase::Active);
+        assert_next_trailers(&mut body).await;
+        assert_eq!(control.phase(), Phase::Active);
+        assert!(next_frame(&mut body).await.is_none(), "body must end");
+        assert_eq!(control.phase(), Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn guard_finishes_on_error_and_drop() {
+        let error_control = ConnectionControl::new();
+        let error_body = Body::new(TestBody::new(vec![
+            data_frame(b"one"),
+            Err(io::Error::other("body failed")),
+            trailer_frame(),
+        ]));
+        let mut body = guarded_body(&error_control, error_body);
+        assert_eq!(error_control.phase(), Phase::Active);
+        assert_next_data(&mut body, b"one").await;
+        assert_eq!(error_control.phase(), Phase::Active);
+        assert!(
+            next_frame(&mut body)
+                .await
+                .expect("error frame")
+                .is_err()
+        );
+        assert_eq!(error_control.phase(), Phase::Idle);
+
+        let drop_control = ConnectionControl::new();
+        let mut body = guarded_body(&drop_control, data_and_trailers());
+        assert_next_data(&mut body, b"one").await;
+        assert_next_data(&mut body, b"two").await;
+        assert_next_trailers(&mut body).await;
+        assert_eq!(drop_control.phase(), Phase::Active);
+        drop(body);
+        assert_eq!(drop_control.phase(), Phase::Idle);
+    }
+
+    #[tokio::test]
+    async fn disabled_timeouts_pass_request_and_response_frames_through() {
+        let control = ConnectionControl::new();
+        let app = Router::new()
+            .route("/echo", post(|request: Request| async move {
+                let mut body = request.into_body();
+                assert_data_then_trailers(&mut body).await;
+                Response::new(data_and_trailers())
+            }))
+            .layer(axum::middleware::from_fn_with_state(
+                config(0, 0, 0),
+                http_timeouts,
+            ));
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/echo")
+            .header(header::TRANSFER_ENCODING, "chunked")
+            .body(data_and_trailers())
+            .expect("request");
+        request.extensions_mut().insert(control.clone());
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(control.phase(), Phase::Header);
+        let mut body = response.into_body();
+        assert_data_then_trailers(&mut body).await;
+        assert_eq!(control.phase(), Phase::Header);
+    }
+
+    #[test]
+    fn deadline_body_delegates_size_hint_and_end_stream() {
+        let inner = TestBody {
+            frames: vec![data_frame(b"one")].into_iter().collect(),
+            size_hint: SizeHint::with_exact(3),
+        };
+        let body = DeadlineBody::new(Body::new(inner), None, DeadlineKind::Read, None);
+        assert_eq!(body.size_hint().exact(), Some(3));
+        assert!(!body.is_end_stream());
+
+        let empty = DeadlineBody::new(Body::empty(), None, DeadlineKind::Read, None);
+        assert!(empty.is_end_stream());
     }
 
     #[tokio::test]

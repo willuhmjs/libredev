@@ -157,16 +157,13 @@ fn ensure_provider(
     state: &MemoryState,
     organization_id: Uuid,
     provider_id: Uuid,
-) -> Result<(), StoreError> {
-    if state
+) -> Result<ProviderRow, StoreError> {
+    state
         .providers
         .get(&provider_id)
-        .is_some_and(|row| row.organization_id == organization_id && live(&row.deleted_at))
-    {
-        Ok(())
-    } else {
-        Err(StoreError::Isolation)
-    }
+        .filter(|row| row.organization_id == organization_id && live(&row.deleted_at))
+        .cloned()
+        .ok_or(StoreError::Isolation)
 }
 
 fn ensure_workspace(
@@ -404,14 +401,11 @@ fn ensure_organization_skill_name(
 #[async_trait]
 impl CoderAgentStore for InMemoryCoderAgentStore {
     async fn create_chat(&self, owner_id: Uuid, input: &CreateChat) -> Result<Chat, StoreError> {
+        validate_chat_create(input)?;
         let mut state = self.lock();
-        if input.organization_id == Uuid::nil() {
-            return Err(StoreError::Invalid(
-                "organization_id is required".to_owned(),
-            ));
-        }
         ensure_org_owner(&state, input.organization_id, owner_id)?;
-        ensure_provider(&state, input.organization_id, input.provider_id)?;
+        let provider = ensure_provider(&state, input.organization_id, input.provider_id)?;
+        validate_model_selection(provider.enabled, &provider.model_allowlist, &input.model_id)?;
         if let Some(workspace_id) = input.workspace_id {
             ensure_workspace(&state, input.organization_id, workspace_id)?;
         }
@@ -449,15 +443,67 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
             .map(ChatRow::to_dto))
     }
 
+    async fn list_chats_batch(
+        &self,
+        organization_id: Uuid,
+        workspace_id: Option<Uuid>,
+        after: Option<ChatCursor>,
+        limit: usize,
+    ) -> Result<Vec<Chat>, StoreError> {
+        validate_chat_batch_limit(limit)?;
+        let state = self.lock();
+        let mut rows: Vec<ChatRow> = state
+            .chats
+            .values()
+            .filter(|row| {
+                row.organization_id == organization_id
+                    && workspace_id.is_none_or(|id| row.workspace_id == Some(id))
+                    && live(&row.deleted_at)
+                    && after.is_none_or(|after| {
+                        (row.created_at, row.id) > (after.created_at, after.id)
+                    })
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        rows.truncate(limit);
+        Ok(rows.iter().map(ChatRow::to_dto).collect())
+    }
+
+    async fn get_chat_acl(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+    ) -> Result<Option<ChatAclView>, StoreError> {
+        Ok(self
+            .lock()
+            .chats
+            .get(&chat_id)
+            .filter(|row| row.organization_id == organization_id && live(&row.deleted_at))
+            .map(ChatRow::to_acl_dto))
+    }
+
     async fn update_chat(
         &self,
         organization_id: Uuid,
         chat_id: Uuid,
         patch: &UpdateChat,
     ) -> Result<Chat, StoreError> {
+        validate_chat_update(patch)?;
+        db_revision(patch.expected_revision)?;
         let mut state = self.lock();
         let mut row = lock_chat(&state, organization_id, chat_id)?;
         check_revision(patch.expected_revision, row.revision)?;
+        if patch.provider_id.is_some() || patch.model_id.is_some() {
+            let provider_id = patch.provider_id.unwrap_or(row.provider_id);
+            let model_id = patch.model_id.as_deref().unwrap_or(&row.model_id);
+            let provider = ensure_provider(&state, organization_id, provider_id)?;
+            validate_model_selection(provider.enabled, &provider.model_allowlist, model_id)?;
+        }
         if let Some(title) = &patch.title {
             row.title = title.clone();
         }
@@ -471,7 +517,6 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
             };
         }
         if let Some(provider_id) = patch.provider_id {
-            ensure_provider(&state, organization_id, provider_id)?;
             row.provider_id = provider_id;
         }
         if let Some(model_id) = &patch.model_id {
@@ -489,6 +534,7 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
         chat_id: Uuid,
         expected_revision: u64,
     ) -> Result<Chat, StoreError> {
+        db_revision(expected_revision)?;
         let mut state = self.lock();
         let mut row = lock_chat(&state, organization_id, chat_id)?;
         check_revision(expected_revision, row.revision)?;
@@ -505,6 +551,8 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
         chat_id: Uuid,
         input: &libredev_types::coder_agents::ChatAclMutation,
     ) -> Result<ChatAclView, StoreError> {
+        validate_chat_acl(input)?;
+        db_revision(input.expected_revision)?;
         let mut state = self.lock();
         let mut row = lock_chat(&state, organization_id, chat_id)?;
         check_revision(input.expected_revision, row.revision)?;
@@ -522,6 +570,7 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
         chat_id: Uuid,
         input: &CreateChatMessage,
     ) -> Result<(ChatMessage, ChatEventFrame), StoreError> {
+        validate_chat_message_create(input)?;
         let mut state = self.lock();
         let _chat = lock_chat(&state, organization_id, chat_id)?;
         ensure_membership(&state, actor_id, organization_id)?;
@@ -561,6 +610,7 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
         message_id: Uuid,
         patch: &UpdateChatMessage,
     ) -> Result<(ChatMessage, ChatEventFrame), StoreError> {
+        validate_chat_message_update(patch)?;
         db_revision(patch.expected_revision)?;
         let mut state = self.lock();
         let _chat = lock_chat(&state, organization_id, chat_id)?;
@@ -571,7 +621,19 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
             .filter(|row| row.chat_id == chat_id && live(&row.deleted_at))
             .cloned()
             .ok_or(StoreError::NotFound)?;
+        if message.role != "user" {
+            return Err(StoreError::Conflict(
+                "only user messages can be edited".to_owned(),
+            ));
+        }
         check_revision(patch.expected_revision, message.revision)?;
+        if state.runs.values().any(|row| {
+            row.chat_id == chat_id
+                && live(&row.deleted_at)
+                && matches!(row.status.as_str(), "queued" | "running")
+        }) {
+            return Err(StoreError::ActiveRun);
+        }
         let references = CreateChatMessage {
             schema_version: 1,
             content: patch
@@ -587,6 +649,7 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
                 .clone()
                 .unwrap_or_else(|| message.skill_ids.clone()),
         };
+        validate_chat_message_create(&references)?;
         ensure_message_references(&state, actor_id, organization_id, chat_id, &references)?;
         message.content = references.content;
         message.attachment_ids = references.attachment_ids;
@@ -622,6 +685,32 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
             .cloned()
             .collect();
         rows.sort_by_key(|row| row.message_number);
+        Ok(rows.iter().map(MessageRow::to_dto).collect())
+    }
+
+    async fn list_messages_batch(
+        &self,
+        organization_id: Uuid,
+        chat_id: Uuid,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, StoreError> {
+        validate_chat_batch_limit(limit)?;
+        let after = after.map(db_revision).transpose()?;
+        let state = self.lock();
+        lock_chat(&state, organization_id, chat_id)?;
+        let mut rows: Vec<MessageRow> = state
+            .messages
+            .values()
+            .filter(|row| {
+                row.chat_id == chat_id
+                    && live(&row.deleted_at)
+                    && after.is_none_or(|after| row.message_number > after)
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|row| row.message_number);
+        rows.truncate(limit);
         Ok(rows.iter().map(MessageRow::to_dto).collect())
     }
 
@@ -1082,6 +1171,35 @@ impl CoderAgentStore for InMemoryCoderAgentStore {
                 .cmp(&right.created_at)
                 .then_with(|| left.id.cmp(&right.id))
         });
+        Ok(rows.iter().map(|row| provider_dto(&state, row)).collect())
+    }
+
+    async fn list_providers_batch(
+        &self,
+        organization_id: Uuid,
+        after: Option<ProviderCursor>,
+        limit: usize,
+    ) -> Result<Vec<AiProvider>, StoreError> {
+        validate_provider_batch_limit(limit)?;
+        let state = self.lock();
+        let mut rows: Vec<ProviderRow> = state
+            .providers
+            .values()
+            .filter(|row| {
+                row.organization_id == organization_id
+                    && live(&row.deleted_at)
+                    && after.is_none_or(|after| {
+                        (row.created_at, row.id) > (after.created_at, after.id)
+                    })
+            })
+            .cloned()
+            .collect();
+        rows.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        rows.truncate(limit);
         Ok(rows.iter().map(|row| provider_dto(&state, row)).collect())
     }
 

@@ -487,12 +487,14 @@ async fn registered_prebuilds_forbidden_is_nonzero_with_no_success_output() {
 
 const WORKSPACE_ID: &str = "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a55";
 const BUILD_ID: &str = "018f6d7f-9b4d-7a10-9c25-3f6a1d0e2b77";
+const USER_ID: &str = "018f6d7f-6a3c-7f2e-8a71-8f4d0e7b1a56";
 const INSTALL_TOKEN: &str = "ldv_ag_install-token-marker";
 
 fn external_row(id: &str, name: &str) -> Value {
     json!({
         "id": id,
         "name": name,
+        "owner": {"id": USER_ID, "username": "alice"},
         "latest_build": {
             "id": BUILD_ID,
             "has_external_agent": true,
@@ -512,6 +514,7 @@ fn workspace_view() -> Value {
     json!({
         "id": WORKSPACE_ID,
         "name": "metal-1",
+        "owner": {"id": USER_ID, "username": "alice"},
         "latest_build": {
             "id": BUILD_ID,
             "has_external_agent": true,
@@ -523,9 +526,9 @@ fn workspace_view() -> Value {
     })
 }
 
-/// The two lookup requests `agent-instructions dev[.metal]` always makes
-/// before any credentials call: the bounded gate-75 resolver page and the
-/// canonical workspace re-read.
+/// The three lookup requests `agent-instructions dev[.metal]` always makes
+/// before any credentials call: the bounded resolver page, its single
+/// current-user verification read, and the canonical workspace re-read.
 async fn mount_agent_instructions_lookups(server: &MockServer, row: Value, view: Value) {
     Mock::given(method("GET"))
         .and(path("/api/v1/workspaces"))
@@ -533,6 +536,15 @@ async fn mount_agent_instructions_lookups(server: &MockServer, row: Value, view:
         .and(query_param("name", "dev"))
         .and(query_param("limit", "2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "items": [row] })))
+        .expect(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": USER_ID,
+            "username": "alice",
+        })))
         .expect(1)
         .mount(server)
         .await;
@@ -574,6 +586,21 @@ async fn registered_agent_instructions_token_answer_carries_command_and_secret_n
         "text token answers must carry the secret-bearing stderr note: {err}"
     );
     server.verify().await;
+    let received = server.received_requests().await.expect("requests");
+    let paths: Vec<String> = received
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/api/v1/workspaces".to_owned(),
+            "/api/v1/users/me".to_owned(),
+            format!("/api/v1/workspaces/{WORKSPACE_ID}"),
+            credentials_path(),
+        ],
+        "one bounded list, one consistent identity answer, one detail read, and one credential read"
+    );
 }
 
 #[tokio::test]
@@ -675,6 +702,7 @@ async fn registered_agent_instructions_refuses_children_and_collisions_without_a
     );
     assert!(out.is_empty());
     assert!(err.contains("ambiguous"), "{err}");
+    server.verify().await;
     let received = server.received_requests().await.expect("requests");
     assert!(
         !received

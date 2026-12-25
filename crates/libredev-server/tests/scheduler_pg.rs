@@ -11,14 +11,19 @@
 //! build in one transaction); that path itself is pinned by
 //! `workspaces_pg.rs`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, DurationRound, Utc};
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
-use libredev_server::scheduler::{DbWorkspaceActions, ScheduledAction, Scheduler, SweepOutcome};
+use libredev_server::scheduler::rules::{StopReason, WorkspaceScheduleRow};
+use libredev_server::scheduler::runner::StartOutcome;
+use libredev_server::scheduler::{
+    DbWorkspaceActions, ScheduledAction, Scheduler, SweepOutcome, WorkspaceActions,
+};
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 /// Every fixture timeline hangs off this instant, already truncated the way
@@ -29,6 +34,137 @@ fn base() -> DateTime<Utc> {
     Utc::now()
         .duration_trunc(Duration::minutes(1))
         .expect("in-range clock")
+}
+
+fn action_count(actions: &[&'static str], label: &str) -> usize {
+    actions.iter().filter(|action| **action == label).count()
+}
+
+/// Ordered IDs with distinct advisory-lock prefixes (the runner keys locks by
+/// the first eight UUID bytes), unlike small integer UUIDs that all share zero.
+fn ordered_workspace_id(index: u128) -> Uuid {
+    Uuid::from_u128(index << 64)
+}
+
+/// Stop-only action hook used to measure execution concurrency and to commit
+/// a row update from inside a later keyset page. All fixtures expect autostop;
+/// any other planned action is a test-setup error.
+struct HookActions {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+    calls: AtomicUsize,
+    first_ten: Option<tokio::sync::Barrier>,
+    unlock_on_stop: Option<(Uuid, Uuid)>,
+}
+
+impl HookActions {
+    fn concurrency() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            first_ten: Some(tokio::sync::Barrier::new(10)),
+            unlock_on_stop: None,
+        }
+    }
+
+    fn unlock_during_stop(trigger_id: Uuid, unlock_id: Uuid) -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            first_ten: None,
+            unlock_on_stop: Some((trigger_id, unlock_id)),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkspaceActions for HookActions {
+    async fn stop(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        row: &WorkspaceScheduleRow,
+        _reason: StopReason,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        if let Some(barrier) = &self.first_ten
+            && call <= 10
+        {
+            // The first page must actually execute ten actions concurrently;
+            // the timeout around the sweep turns a serial regression into a
+            // failed test rather than a hung suite.
+            barrier.wait().await;
+        }
+
+        let mut acted = false;
+        if let Some((trigger_id, unlock_id)) = self.unlock_on_stop
+            && row.id == trigger_id
+        {
+            sqlx::query("UPDATE workspaces SET lock_autostop = false WHERE id = $1")
+                .bind(unlock_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|error| {
+                    libredev_common::Error::from_source(
+                        "unlock keyset fixture",
+                        Box::new(error),
+                    )
+                })?;
+            acted = true;
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(acted)
+    }
+
+    async fn start(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _row: &WorkspaceScheduleRow,
+        _now: DateTime<Utc>,
+    ) -> Result<StartOutcome, libredev_common::Error> {
+        panic!("hook fixture only expects stop actions")
+    }
+
+    async fn mark_dormant(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _row: &WorkspaceScheduleRow,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        panic!("hook fixture only expects stop actions")
+    }
+
+    async fn warn_dormant(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _row: &WorkspaceScheduleRow,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        panic!("hook fixture only expects stop actions")
+    }
+
+    async fn warn_autostop(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _row: &WorkspaceScheduleRow,
+        _deadline: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        panic!("hook fixture only expects stop actions")
+    }
+
+    async fn delete(
+        &self,
+        _tx: &mut Transaction<'_, Postgres>,
+        _row: &WorkspaceScheduleRow,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, libredev_common::Error> {
+        panic!("hook fixture only expects stop actions")
+    }
 }
 
 struct Fix {
@@ -330,7 +466,50 @@ impl Fix {
         next_start_at: Option<DateTime<Utc>>,
         last_used_at: DateTime<Utc>,
     ) -> Uuid {
-        let workspace_id = Uuid::now_v7();
+        self.add_workspace_with_id(
+            Uuid::now_v7(),
+            name,
+            template_id,
+            autostart_cron,
+            next_start_at,
+            last_used_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_workspace_with_id(
+        &self,
+        workspace_id: Uuid,
+        name: &str,
+        template_id: Uuid,
+        autostart_cron: Option<&str>,
+        next_start_at: Option<DateTime<Utc>>,
+        last_used_at: DateTime<Utc>,
+    ) -> Uuid {
+        self.add_workspace_owned_by(
+            workspace_id,
+            self.user_id,
+            name,
+            template_id,
+            autostart_cron,
+            next_start_at,
+            last_used_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_workspace_owned_by(
+        &self,
+        workspace_id: Uuid,
+        owner_id: Uuid,
+        name: &str,
+        template_id: Uuid,
+        autostart_cron: Option<&str>,
+        next_start_at: Option<DateTime<Utc>>,
+        last_used_at: DateTime<Utc>,
+    ) -> Uuid {
         sqlx::query(
             "INSERT INTO workspaces
                  (id, organization_id, owner_id, template_id, name,
@@ -339,7 +518,7 @@ impl Fix {
         )
         .bind(workspace_id)
         .bind(self.organization_id)
-        .bind(self.user_id)
+        .bind(owner_id)
         .bind(template_id)
         .bind(name)
         .bind(autostart_cron)
@@ -348,6 +527,72 @@ impl Fix {
         .execute(&self.pool)
         .await
         .expect("seed workspace");
+        workspace_id
+    }
+
+    async fn set_autostop_lock(&self, workspace_id: Uuid, locked: bool) {
+        sqlx::query("UPDATE workspaces SET lock_autostop = $2 WHERE id = $1")
+            .bind(workspace_id)
+            .bind(locked)
+            .execute(&self.pool)
+            .await
+            .expect("set autostop lock");
+    }
+
+    async fn add_due_autostop_with_id(
+        &self,
+        workspace_id: Uuid,
+        name: &str,
+        template_id: Uuid,
+        version_id: Uuid,
+        now: DateTime<Utc>,
+        locked: bool,
+    ) -> Uuid {
+        self.add_workspace_with_id(workspace_id, name, template_id, None, None, now)
+            .await;
+        self.add_build(
+            workspace_id,
+            version_id,
+            1,
+            "start",
+            "initiator",
+            Some(now - Duration::minutes(30)),
+            false,
+            Some(now - Duration::minutes(1)),
+        )
+        .await;
+        self.set_autostop_lock(workspace_id, locked).await;
+        workspace_id
+    }
+
+    async fn add_due_autostart_with_id(
+        &self,
+        workspace_id: Uuid,
+        name: &str,
+        template_id: Uuid,
+        version_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Uuid {
+        self.add_workspace_with_id(
+            workspace_id,
+            name,
+            template_id,
+            Some("0 9 * * *"),
+            Some(now),
+            now,
+        )
+        .await;
+        self.add_build(
+            workspace_id,
+            version_id,
+            1,
+            "stop",
+            "initiator",
+            Some(now - Duration::minutes(1)),
+            false,
+            None,
+        )
+        .await;
         workspace_id
     }
 
@@ -1583,5 +1828,425 @@ async fn initial_start_deadline_crossing_uses_effective_ttl() {
         .expect("deadline")
         .expect("initial deadline");
     assert_eq!(deadline, next + Duration::hours(48));
+    fix.finish().await;
+}
+
+/// More persistent no-op rows than one page must not hide later due work.
+/// Locked ordinary autostops intentionally remain candidates for locked
+/// re-planning, making them stable lower-UUID blockers across both sweeps.
+#[tokio::test]
+async fn keyset_drain_prevents_persistent_noops_from_starving_due_work() {
+    let Some(fix) = Fix::start("sched-keyset-starvation").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("keyset-starvation", 0, 0, 0).await;
+    let now = base();
+    let mut locked = Vec::new();
+    for index in 1_u128..=12 {
+        let workspace_id = ordered_workspace_id(index);
+        fix.add_due_autostop_with_id(
+            workspace_id,
+            &format!("locked-{index}"),
+            template_id,
+            version_id,
+            now,
+            true,
+        )
+        .await;
+        locked.push(workspace_id);
+    }
+    let first_stop = ordered_workspace_id(100);
+    let first_start = ordered_workspace_id(101);
+    fix.add_due_autostop_with_id(
+        first_stop,
+        "first-due-stop",
+        template_id,
+        version_id,
+        now,
+        false,
+    )
+    .await;
+    fix.add_due_autostart_with_id(
+        first_start,
+        "first-due-start",
+        template_id,
+        version_id,
+        now,
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let report = scheduler.sweep_once(now, 10).await.expect("first drain");
+    assert_eq!(report.considered, 14, "every keyset page is drained");
+    assert_eq!(report.no_action, 12, "the locked rows remain benign no-ops");
+    assert_eq!(report.acted, 2);
+    assert_eq!(action_count(&report.actions, "stop-autostop"), 1);
+    assert_eq!(action_count(&report.actions, "autostart"), 1);
+    assert_eq!(report.failed, 0);
+    assert_eq!(fix.build_rows(first_stop).await.len(), 2);
+    assert_eq!(fix.build_rows(first_start).await.len(), 2);
+
+    // New work above the persistent blockers must also be found by a later
+    // sweep; draining is not a one-tick or one-page exemption.
+    let later = now + Duration::minutes(1);
+    let second_stop = ordered_workspace_id(102);
+    let second_start = ordered_workspace_id(103);
+    fix.add_due_autostop_with_id(
+        second_stop,
+        "second-due-stop",
+        template_id,
+        version_id,
+        later,
+        false,
+    )
+    .await;
+    fix.add_due_autostart_with_id(
+        second_start,
+        "second-due-start",
+        template_id,
+        version_id,
+        later,
+    )
+    .await;
+    let report = scheduler.sweep_once(later, 10).await.expect("second drain");
+    assert_eq!(report.considered, 14);
+    assert_eq!(report.no_action, 12);
+    assert_eq!(report.acted, 2);
+    assert_eq!(action_count(&report.actions, "stop-autostop"), 1);
+    assert_eq!(action_count(&report.actions, "autostart"), 1);
+    assert_eq!(report.failed, 0);
+
+    for workspace_id in locked {
+        assert_eq!(
+            fix.build_rows(workspace_id).await.len(),
+            1,
+            "lock_autostop still suppresses an ordinary deadline stop"
+        );
+    }
+    for workspace_id in [first_stop, first_start, second_stop, second_start] {
+        assert_eq!(
+            fix.build_rows(workspace_id).await.len(),
+            2,
+            "each due workspace acts exactly once"
+        );
+    }
+    fix.finish().await;
+}
+
+/// A suspended owner is a security override even behind a full page of
+/// ordinary locked no-ops owned by somebody else.
+#[tokio::test]
+async fn keyset_drain_preserves_locked_replanning_and_suspension_override() {
+    let Some(fix) = Fix::start("sched-keyset-suspended").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("keyset-suspended", 0, 0, 0).await;
+    let now = base();
+    let mut locked = Vec::new();
+    for index in 1_u128..=12 {
+        let workspace_id = ordered_workspace_id(index);
+        fix.add_due_autostop_with_id(
+            workspace_id,
+            &format!("active-owner-locked-{index}"),
+            template_id,
+            version_id,
+            now,
+            true,
+        )
+        .await;
+        locked.push(workspace_id);
+    }
+
+    let suspended_owner = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, status)
+         VALUES ($1, 'suspended', 'suspended@example.com', 'suspended')",
+    )
+    .bind(suspended_owner)
+    .execute(&fix.pool)
+    .await
+    .expect("seed suspended owner");
+    let suspended = ordered_workspace_id(100);
+    fix.add_workspace_owned_by(
+        suspended,
+        suspended_owner,
+        "suspended-locked",
+        template_id,
+        None,
+        None,
+        now,
+    )
+    .await;
+    fix.add_build(
+        suspended,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        Some(now - Duration::minutes(30)),
+        false,
+        None,
+    )
+    .await;
+    fix.set_autostop_lock(suspended, true).await;
+
+    let report = fix
+        .scheduler(None)
+        .sweep_once(now, 10)
+        .await
+        .expect("drain suspended candidate");
+    assert_eq!(report.considered, 13);
+    assert_eq!(report.no_action, 12);
+    assert_eq!(report.acted, 1);
+    assert_eq!(report.actions, vec!["stop-autostop"]);
+    for workspace_id in locked {
+        assert_eq!(fix.build_rows(workspace_id).await.len(), 1);
+    }
+    let builds = fix.build_rows(suspended).await;
+    assert_eq!(builds.len(), 2);
+    assert_eq!(builds[1].2, "autostop");
+    fix.finish().await;
+}
+
+/// Dormancy's coarse candidate arm must not select an active latest job only
+/// to have plan() no-op. The same row becomes eligible once the job succeeds.
+#[tokio::test]
+async fn active_job_is_not_a_dormancy_candidate() {
+    let Some(fix) = Fix::start("sched-active-dormancy").await else {
+        return;
+    };
+    let hour = 3_600_000_i64;
+    let (template_id, version_id) = fix.add_template("active-dormancy", hour, 0, 0).await;
+    let now = base();
+    let workspace_id = ordered_workspace_id(1);
+    fix.add_workspace_with_id(
+        workspace_id,
+        "active-idle",
+        template_id,
+        None,
+        None,
+        now - Duration::hours(2),
+    )
+    .await;
+    fix.add_build(
+        workspace_id,
+        version_id,
+        1,
+        "start",
+        "initiator",
+        None,
+        false,
+        None,
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let report = scheduler.sweep_once(now, 10).await.expect("active sweep");
+    assert_eq!(report.considered, 0);
+    assert_eq!(report.acted, 0);
+    assert_eq!(fix.build_rows(workspace_id).await.len(), 1);
+    let row = fix.workspace_row(workspace_id).await;
+    assert_eq!(
+        row.try_get::<Option<DateTime<Utc>>, _>("dormant_at")
+            .expect("dormant_at"),
+        None
+    );
+
+    sqlx::query(
+        "UPDATE provisioner_jobs SET started_at = $2, completed_at = $3
+         WHERE id = (SELECT job_id FROM workspace_builds
+                     WHERE workspace_id = $1 AND build_number = 1)",
+    )
+    .bind(workspace_id)
+    .bind(now - Duration::hours(2))
+    .bind(now - Duration::minutes(1))
+    .execute(&fix.pool)
+    .await
+    .expect("terminalize active start");
+    let report = scheduler.sweep_once(now, 10).await.expect("terminal sweep");
+    assert_eq!(report.considered, 1);
+    assert_eq!(report.actions, vec!["dormant"]);
+    assert_eq!(fix.build_rows(workspace_id).await.len(), 2);
+    fix.finish().await;
+}
+
+/// The candidate scan and plan() share the 24-hour failed-delete backoff.
+/// Exactly 24 hours is retry-eligible; the resulting active delete is not a
+/// persistent candidate while plan() would no-op.
+#[tokio::test]
+async fn autodelete_candidate_honors_failed_delete_backoff() {
+    let Some(fix) = Fix::start("sched-delete-backoff").await else {
+        return;
+    };
+    let hour = 3_600_000_i64;
+    let (template_id, version_id) = fix.add_template("delete-backoff", hour, hour, 0).await;
+    let now = base();
+    let workspace_id = ordered_workspace_id(1);
+    fix.add_workspace_with_id(
+        workspace_id,
+        "delete-backoff",
+        template_id,
+        None,
+        None,
+        now - Duration::hours(3),
+    )
+    .await;
+    sqlx::query("UPDATE workspaces SET dormant_at = $2, deleting_at = $3 WHERE id = $1")
+        .bind(workspace_id)
+        .bind(now - Duration::hours(3))
+        .bind(now - Duration::minutes(1))
+        .execute(&fix.pool)
+        .await
+        .expect("mark dormant");
+    fix.add_build(
+        workspace_id,
+        version_id,
+        1,
+        "delete",
+        "autodelete",
+        Some(now - Duration::hours(23)),
+        true,
+        None,
+    )
+    .await;
+
+    let scheduler = fix.scheduler(None);
+    let report = scheduler.sweep_once(now, 10).await.expect("backoff sweep");
+    assert_eq!(report.considered, 0, "23-hour-old failure is not a candidate");
+    assert_eq!(report.acted, 0);
+    assert_eq!(fix.build_rows(workspace_id).await.len(), 1);
+
+    sqlx::query(
+        "UPDATE provisioner_jobs SET started_at = $2, completed_at = $3
+         WHERE id = (SELECT job_id FROM workspace_builds
+                     WHERE workspace_id = $1 AND build_number = 1)",
+    )
+    .bind(workspace_id)
+    .bind(now - Duration::hours(24) - Duration::minutes(1))
+    .bind(now - Duration::hours(24))
+    .execute(&fix.pool)
+    .await
+    .expect("age failed delete to retry boundary");
+    let report = scheduler.sweep_once(now, 10).await.expect("retry sweep");
+    assert_eq!(report.considered, 1);
+    assert_eq!(report.actions, vec!["autodelete"]);
+    assert_eq!(fix.build_rows(workspace_id).await.len(), 2);
+
+    let report = scheduler
+        .sweep_once(now + Duration::minutes(1), 10)
+        .await
+        .expect("active delete sweep");
+    assert_eq!(report.considered, 0, "active delete is not re-planned as a no-op");
+    assert_eq!(fix.build_rows(workspace_id).await.len(), 2);
+    fix.finish().await;
+}
+
+/// Advancing past the greatest selected ID prevents duplicates even when a
+/// later page changes an earlier row. New eligibility behind the cursor is
+/// deliberately deferred to, and found by, the next sweep.
+#[tokio::test]
+async fn keyset_cursor_is_stable_when_a_later_page_updates_an_earlier_row() {
+    let Some(fix) = Fix::start("sched-keyset-updates").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("keyset-updates", 0, 0, 0).await;
+    let now = base();
+    let earlier = ordered_workspace_id(1);
+    let trigger = ordered_workspace_id(2);
+    fix.add_due_autostop_with_id(
+        earlier,
+        "initially-locked",
+        template_id,
+        version_id,
+        now,
+        true,
+    )
+    .await;
+    fix.add_due_autostop_with_id(
+        trigger,
+        "unlock-trigger",
+        template_id,
+        version_id,
+        now,
+        false,
+    )
+    .await;
+
+    let actions = Arc::new(HookActions::unlock_during_stop(trigger, earlier));
+    let scheduler = Scheduler::new(fix.pool.clone(), actions);
+    let report = tokio::time::timeout(
+        StdDuration::from_secs(30),
+        scheduler.sweep_once(now, 1),
+    )
+    .await
+    .expect("keyset sweep must terminate")
+    .expect("keyset sweep");
+    assert_eq!(report.considered, 2, "neither ID is selected twice");
+    assert_eq!(report.no_action, 1);
+    assert_eq!(report.acted, 1, "only the trigger hook acts in this sweep");
+    let unlocked: bool = sqlx::query_scalar("SELECT lock_autostop FROM workspaces WHERE id = $1")
+        .bind(earlier)
+        .fetch_one(&fix.pool)
+        .await
+        .expect("read updated lock");
+    assert!(!unlocked);
+    assert_eq!(
+        fix.build_rows(earlier).await.len(),
+        1,
+        "new eligibility behind the cursor waits for the next sweep"
+    );
+    assert_eq!(fix.build_rows(trigger).await.len(), 1);
+
+    let report = fix
+        .scheduler(None)
+        .sweep_once(now + Duration::minutes(1), 1)
+        .await
+        .expect("next sweep");
+    assert_eq!(report.considered, 2);
+    assert_eq!(report.acted, 2);
+    assert_eq!(action_count(&report.actions, "stop-autostop"), 2);
+    assert_eq!(fix.build_rows(earlier).await.len(), 2);
+    assert_eq!(fix.build_rows(trigger).await.len(), 2);
+    fix.finish().await;
+}
+
+/// Page draining increases the number of considered rows, not the execution
+/// concurrency. The barrier proves ten actions overlap and the high-water
+/// mark proves no eleventh action joins them.
+#[tokio::test]
+async fn keyset_drain_retains_ten_way_execution_concurrency_bound() {
+    let Some(fix) = Fix::start("sched-keyset-concurrency").await else {
+        return;
+    };
+    let (template_id, version_id) = fix.add_template("keyset-concurrency", 0, 0, 0).await;
+    let now = base();
+    for index in 1_u128..=25 {
+        fix.add_due_autostop_with_id(
+            ordered_workspace_id(index),
+            &format!("concurrent-{index}"),
+            template_id,
+            version_id,
+            now,
+            false,
+        )
+        .await;
+    }
+
+    let actions = Arc::new(HookActions::concurrency());
+    let scheduler = Scheduler::new(fix.pool.clone(), actions.clone());
+    let report = tokio::time::timeout(
+        StdDuration::from_secs(30),
+        scheduler.sweep_once(now, 10),
+    )
+    .await
+    .expect("ten executions must overlap")
+    .expect("concurrent drain");
+    assert_eq!(report.considered, 25);
+    assert_eq!(report.superseded, 25, "the hook rolls every action back");
+    assert_eq!(report.acted, 0);
+    assert_eq!(report.failed, 0);
+    assert_eq!(actions.calls.load(Ordering::SeqCst), 25);
+    assert_eq!(actions.max_active.load(Ordering::SeqCst), 10);
+    assert_eq!(actions.active.load(Ordering::SeqCst), 0);
     fix.finish().await;
 }

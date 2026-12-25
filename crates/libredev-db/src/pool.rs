@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -45,6 +46,343 @@ pub enum PoolError {
          of open connections"
     )]
     InvalidIdleBound { max_idle: u32, max_connections: u32 },
+}
+
+/// Runtime task handle retained by a managed pool.
+///
+/// This is SQLx's runtime-neutral handle. The shutdown implementation polls
+/// the Tokio inner handle directly so task panic/cancellation is reported as a
+/// value instead of being turned into a panic by SQLx's convenience `Future`
+/// implementation. This crate selects SQLx's `runtime-tokio` feature.
+pub(crate) type TaskHandle = sqlx::__rt::JoinHandle<()>;
+
+/// The result of explicitly closing the SQLx pool itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolCloseStatus {
+    /// The `Pool::close` future completed within the shutdown budget.
+    ///
+    /// This covers SQLx's idle connections and checked-out *pool* connections;
+    /// it does not include direct connections, LISTEN supervisors, or other
+    /// independently owned background work.
+    Completed,
+    /// The close future had not completed when the shutdown budget expired.
+    /// The pool was nevertheless marked closed synchronously, so new pool
+    /// acquisitions are refused; graceful drainage is not confirmed.
+    TimedOut,
+}
+
+/// Terminal state observed while joining one owned background task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedTaskStatus {
+    /// The task returned normally.
+    Joined,
+    /// The task panicked. The join error is classified without re-panicking in
+    /// the shutdown caller.
+    Panicked,
+    /// The task was cancelled. `abort_requested` records whether this shutdown
+    /// requested the abort; cancellation can also originate elsewhere.
+    Cancelled,
+    /// No terminal join result was observed before the shutdown budget expired.
+    JoinTimedOut,
+    /// SQLx returned a handle for a runtime other than the Tokio runtime selected
+    /// by this crate. The generic SQLx await is deliberately not used because it
+    /// can panic on join failure.
+    UnsupportedRuntime,
+}
+
+/// Shutdown evidence for one task owned by a [`ManagedPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedTaskShutdown {
+    pub status: ManagedTaskStatus,
+    /// Whether this shutdown called `abort` while the task had no observed
+    /// terminal result. Abort is a forced fallback, not the normal stop path.
+    pub abort_requested: bool,
+}
+
+/// Complete, scoped outcome of [`ManagedPool::shutdown`].
+///
+/// This report describes only the SQLx pool close and the idle-reaper/AWS
+/// rotation tasks retained by the owner. It is not evidence that arbitrary
+/// queries, direct connections, LISTEN consumers, or application supervisors
+/// were cancelled or drained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "inspect the scoped close/join outcome before claiming shutdown"]
+pub struct ManagedPoolShutdown {
+    pub pool_close: PoolCloseStatus,
+    pub idle_reaper: Option<ManagedTaskShutdown>,
+    pub token_rotation: Option<ManagedTaskShutdown>,
+    /// Whether the single caller-supplied budget expired during the normal
+    /// close/join wait, even if a final non-blocking poll subsequently observed
+    /// a terminal task result.
+    pub deadline_exceeded: bool,
+}
+
+impl ManagedPoolShutdown {
+    /// Whether close completed and every spawned owned task joined normally,
+    /// without a deadline, abort, panic, cancellation, or unsupported runtime.
+    ///
+    /// This is deliberately named `is_clean`, not `is_drained`: application
+    /// owners outside this primitive remain the composition root's responsibility.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        fn task_clean(task: &Option<ManagedTaskShutdown>) -> bool {
+            task.as_ref().is_none_or(|task| {
+                task.status == ManagedTaskStatus::Joined && !task.abort_requested
+            })
+        }
+
+        !self.deadline_exceeded
+            && self.pool_close == PoolCloseStatus::Completed
+            && task_clean(&self.idle_reaper)
+            && task_clean(&self.token_rotation)
+    }
+
+    /// Whether the forced fallback requested abort for either owned task.
+    #[must_use]
+    pub fn forced_abort_requested(&self) -> bool {
+        self.idle_reaper
+            .iter()
+            .chain(self.token_rotation.iter())
+            .any(|task| task.abort_requested)
+    }
+
+    /// Whether any part of the bounded shutdown timed out.
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.deadline_exceeded
+            || self.pool_close == PoolCloseStatus::TimedOut
+            || self
+                .idle_reaper
+                .iter()
+                .chain(self.token_rotation.iter())
+                .any(|task| task.status == ManagedTaskStatus::JoinTimedOut)
+    }
+}
+
+/// A pool plus every background task spawned by its managed constructor.
+///
+/// The owner is intentionally not cloned and has no closing `Drop`
+/// implementation. Use [`Self::pool`] to clone the SQLx handle for application
+/// state while retaining this owner at the composition root, then consume the
+/// owner with [`Self::shutdown`] during explicit shutdown.
+#[must_use = "retain this owner and call shutdown explicitly; dropping it detaches tasks without closing"]
+pub struct ManagedPool {
+    pool: PgPool,
+    idle_reaper: Option<TaskHandle>,
+    token_rotation: Option<TaskHandle>,
+}
+
+impl ManagedPool {
+    /// Access the SQLx pool without giving up ownership of the task handles.
+    #[must_use]
+    pub const fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Explicitly close the pool and stop/join its owned background tasks within
+    /// one caller-supplied remaining budget.
+    ///
+    /// Calling `Pool::close` marks the pool closed and wakes `close_event`
+    /// listeners synchronously, before the first await. The close future, idle
+    /// reaper join, and AWS token-rotation join are then polled concurrently
+    /// under `remaining`. Thus the normal reaper/rotation stop is the pool close
+    /// event, not abort. A completing close waits for SQLx's idle and
+    /// checked-out pool connections; it does not cancel queries running on them.
+    ///
+    /// If the budget expires, unfinished owned tasks are aborted as a forced
+    /// fallback and receive one non-blocking final join poll. The returned
+    /// report distinguishes a confirmed terminal result from `JoinTimedOut`;
+    /// no unbounded post-deadline await is hidden here. Task panic and
+    /// cancellation are data in the report rather than panics in the caller.
+    ///
+    /// This does **not** drain or cancel direct connections, arbitrary queries,
+    /// LISTEN consumers, or other server/CLI background owners. Those must be
+    /// stopped by their own composition root before relying on pool close.
+    pub async fn shutdown(self, remaining: Duration) -> ManagedPoolShutdown {
+        let Self {
+            pool,
+            idle_reaper,
+            token_rotation,
+        } = self;
+        let mut idle_reaper = OwnedTask::new(idle_reaper);
+        let mut token_rotation = OwnedTask::new(token_rotation);
+
+        // SQLx marks the pool closed when close() is called, before its returned
+        // future is polled. Keeping that future here lets us poll graceful drain
+        // concurrently with both task joins under the same budget.
+        let mut close = Box::pin(pool.close());
+        let mut pool_close = None;
+        let deadline_exceeded = sqlx::__rt::timeout(
+            remaining,
+            std::future::poll_fn(|context| {
+                let mut pending = false;
+                if pool_close.is_none() {
+                    match Future::poll(close.as_mut(), context) {
+                        Poll::Ready(()) => {
+                            pool_close = Some(PoolCloseStatus::Completed);
+                        }
+                        Poll::Pending => pending = true,
+                    }
+                }
+                pending |= idle_reaper.poll(context);
+                pending |= token_rotation.poll(context);
+                if pending {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .is_err();
+
+        if deadline_exceeded {
+            idle_reaper.abort();
+            token_rotation.abort();
+
+            // The normal wait consumed the budget. Do not start another timed
+            // wait: one synchronous poll records results that are already ready
+            // (including abort completion), while anything still pending is
+            // reported honestly as timed out below.
+            let waker = std::task::Waker::from(std::sync::Arc::new(NoopWake));
+            let mut context = Context::from_waker(&waker);
+            if pool_close.is_none()
+                && let Poll::Ready(()) = Future::poll(close.as_mut(), &mut context)
+            {
+                pool_close = Some(PoolCloseStatus::Completed);
+            }
+            let _ = idle_reaper.poll(&mut context);
+            let _ = token_rotation.poll(&mut context);
+        }
+
+        ManagedPoolShutdown {
+            pool_close: pool_close.unwrap_or(PoolCloseStatus::TimedOut),
+            idle_reaper: idle_reaper.finish(),
+            token_rotation: token_rotation.finish(),
+            deadline_exceeded,
+        }
+    }
+
+    /// Return the bare pool for an unmanaged constructor. Dropping SQLx task
+    /// handles detaches rather than aborts them, and this never closes the pool;
+    /// this preserves the existing unmanaged API's behavior.
+    fn into_unmanaged(self) -> PgPool {
+        let Self {
+            pool,
+            idle_reaper,
+            token_rotation,
+        } = self;
+        drop(idle_reaper);
+        drop(token_rotation);
+        pool
+    }
+}
+
+impl fmt::Debug for ManagedPool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ManagedPool")
+            .field("is_closed", &self.pool.is_closed())
+            .field("idle_reaper_retained", &self.idle_reaper.is_some())
+            .field("token_rotation_retained", &self.token_rotation.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Mutable join state kept outside the timeout future so partial results survive
+/// deadline expiry and forced abort.
+struct OwnedTask {
+    handle: Option<TaskHandle>,
+    outcome: Option<ManagedTaskShutdown>,
+    spawned: bool,
+    abort_requested: bool,
+}
+
+impl OwnedTask {
+    fn new(handle: Option<TaskHandle>) -> Self {
+        Self {
+            spawned: handle.is_some(),
+            handle,
+            outcome: None,
+            abort_requested: false,
+        }
+    }
+
+    /// Poll once, returning `true` only while this spawned task is still pending.
+    fn poll(&mut self, context: &mut Context<'_>) -> bool {
+        if !self.spawned || self.outcome.is_some() {
+            return false;
+        }
+        let result = {
+            let handle = self
+                .handle
+                .as_mut()
+                .expect("a spawned task retains its handle until a terminal join result");
+            poll_task_handle(handle, context)
+        };
+        match result {
+            Poll::Pending => true,
+            Poll::Ready(status) => {
+                self.handle = None;
+                self.outcome = Some(ManagedTaskShutdown {
+                    status,
+                    abort_requested: self.abort_requested,
+                });
+                false
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        if self.spawned && self.outcome.is_none()
+            && let Some(handle) = self.handle.as_ref()
+        {
+            self.abort_requested |= abort_task_handle(handle);
+        }
+    }
+
+    fn finish(self) -> Option<ManagedTaskShutdown> {
+        if !self.spawned {
+            return None;
+        }
+        Some(self.outcome.unwrap_or(ManagedTaskShutdown {
+            status: ManagedTaskStatus::JoinTimedOut,
+            abort_requested: self.abort_requested,
+        }))
+    }
+}
+
+fn poll_task_handle(
+    handle: &mut TaskHandle,
+    context: &mut Context<'_>,
+) -> Poll<ManagedTaskStatus> {
+    match handle {
+        sqlx::__rt::JoinHandle::Tokio(handle) => match Future::poll(Pin::new(handle), context) {
+            Poll::Ready(Ok(())) => Poll::Ready(ManagedTaskStatus::Joined),
+            Poll::Ready(Err(error)) if error.is_cancelled() => {
+                Poll::Ready(ManagedTaskStatus::Cancelled)
+            }
+            Poll::Ready(Err(_)) => Poll::Ready(ManagedTaskStatus::Panicked),
+            Poll::Pending => Poll::Pending,
+        },
+        _ => Poll::Ready(ManagedTaskStatus::UnsupportedRuntime),
+    }
+}
+
+fn abort_task_handle(handle: &TaskHandle) -> bool {
+    match handle {
+        sqlx::__rt::JoinHandle::Tokio(handle) => {
+            handle.abort();
+            true
+        }
+        _ => false,
+    }
+}
+
+struct NoopWake;
+
+impl std::task::Wake for NoopWake {
+    fn wake(self: std::sync::Arc<Self>) {}
 }
 
 /// Retry limits for the initial connection and connectivity probe.
@@ -418,6 +756,10 @@ const ROTATION_MIN_TICK: Duration = Duration::from_secs(1);
 /// stock `validate`, which intentionally refuses AWS mode — and the
 /// idle-bound reaper is spawned exactly as in [`connect`].
 ///
+/// This unmanaged form returns only the bare pool and detaches the background
+/// handles. Use [`connect_refreshing_managed`] when the composition root needs
+/// to retain and explicitly join them.
+///
 /// # Errors
 ///
 /// [`PoolError::RefreshingAdapterAwsOnly`] for a password-mode connector
@@ -428,6 +770,21 @@ pub async fn connect_refreshing(
     config: PoolConfig,
     connector: CredentialConnector,
 ) -> Result<PgPool, PoolError> {
+    connect_refreshing_managed(config, connector)
+        .await
+        .map(ManagedPool::into_unmanaged)
+}
+
+/// Managed form of [`connect_refreshing`]. In addition to the pool, the returned
+/// owner retains the idle-reaper and AWS token-rotation join handles for an
+/// explicit bounded [`ManagedPool::shutdown`].
+///
+/// Validation, probing, retry, credential handling, and pool options are exactly
+/// the same as the unmanaged constructor.
+pub async fn connect_refreshing_managed(
+    config: PoolConfig,
+    connector: CredentialConnector,
+) -> Result<ManagedPool, PoolError> {
     if connector.mode() != PostgresAuthMode::AwsIamRds {
         return Err(PoolError::RefreshingAdapterAwsOnly);
     }
@@ -443,7 +800,7 @@ pub async fn connect_refreshing(
 async fn connect_refreshing_with_retry(
     config: &PoolConfig,
     refreshing: &RefreshingConnectionConnector<SqlxPgConnectionFactory>,
-) -> Result<PgPool, PoolError> {
+) -> Result<ManagedPool, PoolError> {
     let max_attempts = config.retry.max_attempts.max(1);
     let max_backoff = config.retry.max_backoff;
     let max_duration = config.retry.max_duration;
@@ -481,18 +838,26 @@ async fn connect_refreshing_with_retry(
                     .max_lifetime(max_lifetime)
                     .test_before_acquire(true)
                     .connect_lazy_with(options);
-                if let Some(max_idle) = config.max_idle_connections {
-                    crate::idle_reaper::spawn(pool.clone(), max_idle, config.idle_reap_interval);
-                }
-                if let Some(token) = credentials.aws_iam_token() {
+                let idle_reaper = config.max_idle_connections.map(|max_idle| {
+                    crate::idle_reaper::spawn(
+                        pool.clone(),
+                        max_idle,
+                        config.idle_reap_interval,
+                    )
+                });
+                let token_rotation = credentials.aws_iam_token().map(|token| {
                     spawn_token_rotation(
                         pool.clone(),
                         refreshing.credential_connector().clone(),
                         refreshing.factory().clone(),
                         token.clone(),
-                    );
-                }
-                return Ok(pool);
+                    )
+                });
+                return Ok(ManagedPool {
+                    pool,
+                    idle_reaper,
+                    token_rotation,
+                });
             }
             Ok(Err(ConnectorError::Sqlx(err))) if is_retryable(&err) && attempt != max_attempts => {
                 let remaining = max_duration.saturating_sub(started.elapsed());
@@ -572,15 +937,17 @@ fn rotation_wait(token: &RdsToken, refresh_before: Duration, now: SystemTime) ->
 /// its refresh window (see [`connect_refreshing`]).
 ///
 /// The task exits when the pool closes, driven by the same `close_event` seam
-/// the idle reaper uses. Signer failures keep the previous options (they are
-/// still inside the window if the wake was early) and retry on the rotation
-/// tick; `ConnectorError`'s `Display` carries no credentials.
+/// the idle reaper uses. Its handle is retained by [`ManagedPool`] and joined
+/// during managed shutdown; the unmanaged constructor detaches it as before.
+/// Signer failures keep the previous options (they are still inside the window
+/// if the wake was early) and retry on the rotation tick; `ConnectorError`'s
+/// `Display` carries no credentials.
 fn spawn_token_rotation(
     pool: PgPool,
     credentials: CredentialConnector,
     factory: SqlxPgConnectionFactory,
     current: RdsToken,
-) {
+) -> TaskHandle {
     sqlx::__rt::spawn(async move {
         let refresh_before = connector_refresh_before(&credentials);
         let mut current = current;
@@ -615,7 +982,7 @@ fn spawn_token_rotation(
                 }
             }
         }
-    });
+    })
 }
 
 /// Connects using `LIBREDEV_PG_CONNECTION_URL` and the default pool settings.
@@ -637,7 +1004,22 @@ pub async fn bootstrap_pool() -> Result<PgPool, PoolError> {
 /// [`PoolConfig::validate`] before any socket is opened. SQLx has no
 /// maximum-idle option, so a configured bound is carried into the bounded
 /// idle reaper spawned on the finished pool.
+///
+/// This unmanaged form returns only the bare pool and detaches the reaper
+/// handle. Use [`connect_managed`] for explicit bounded close and task join.
 pub async fn connect(config: PoolConfig) -> Result<PgPool, PoolError> {
+    connect_managed(config)
+        .await
+        .map(ManagedPool::into_unmanaged)
+}
+
+/// Managed form of [`connect`]. The returned owner retains the SQLx pool and
+/// the optional idle-reaper join handle so the composition root can explicitly
+/// close and join them with [`ManagedPool::shutdown`].
+///
+/// The unmanaged [`connect`] signature and detach-on-drop behavior remain
+/// unchanged for existing callers.
+pub async fn connect_managed(config: PoolConfig) -> Result<ManagedPool, PoolError> {
     config.validate()?;
     if let Some(max_idle) = config.max_idle_connections {
         if config.min_connections > max_idle {
@@ -655,7 +1037,7 @@ pub async fn connect(config: PoolConfig) -> Result<PgPool, PoolError> {
 async fn connect_with_retry_policy(
     config: &PoolConfig,
     options: PgConnectOptions,
-) -> Result<PgPool, PoolError> {
+) -> Result<ManagedPool, PoolError> {
     let max_attempts = config.retry.max_attempts.max(1);
     let max_backoff = config.retry.max_backoff;
     let max_duration = config.retry.max_duration;
@@ -678,10 +1060,18 @@ async fn connect_with_retry_policy(
                     .max_lifetime(config.max_lifetime)
                     .test_before_acquire(true)
                     .connect_lazy_with(options);
-                if let Some(max_idle) = config.max_idle_connections {
-                    crate::idle_reaper::spawn(pool.clone(), max_idle, config.idle_reap_interval);
-                }
-                return Ok(pool);
+                let idle_reaper = config.max_idle_connections.map(|max_idle| {
+                    crate::idle_reaper::spawn(
+                        pool.clone(),
+                        max_idle,
+                        config.idle_reap_interval,
+                    )
+                });
+                return Ok(ManagedPool {
+                    pool,
+                    idle_reaper,
+                    token_rotation: None,
+                });
             }
             Ok(Err(err)) if !is_retryable(&err) || attempt == max_attempts => {
                 return Err(PoolError::Sqlx(err));
@@ -1036,6 +1426,156 @@ mod tests {
         }
     }
 
+    fn lazy_lifecycle_pool() -> PgPool {
+        // No connection is opened by these lifecycle fixtures. In particular,
+        // post-close acquisition fails locally rather than contacting localhost.
+        PgPool::connect_lazy("postgres://postgres@localhost/postgres")
+            .expect("lazy lifecycle pool URL should parse")
+    }
+
+    fn assert_unmanaged_connect_signature<F, Fut>(_: F)
+    where
+        F: FnOnce(PoolConfig) -> Fut,
+        Fut: Future<Output = Result<PgPool, PoolError>>,
+    {
+    }
+
+    fn assert_unmanaged_refreshing_signature<F, Fut>(_: F)
+    where
+        F: FnOnce(PoolConfig, CredentialConnector) -> Fut,
+        Fut: Future<Output = Result<PgPool, PoolError>>,
+    {
+    }
+
+    #[test]
+    fn unmanaged_connect_signatures_and_detached_conversion_remain_compatible() {
+        // Compile-time contract checks: existing callers still see the original
+        // arguments and PgPool output, not ManagedPool.
+        assert_unmanaged_connect_signature(connect);
+        assert_unmanaged_refreshing_signature(connect_refreshing);
+
+        let pool = lazy_lifecycle_pool();
+        let managed = ManagedPool {
+            pool: pool.clone(),
+            idle_reaper: None,
+            token_rotation: None,
+        };
+        let unmanaged = managed.into_unmanaged();
+        assert!(
+            !unmanaged.is_closed(),
+            "choosing the unmanaged surface must not implicitly close the pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_owner_retains_reaper_and_explicit_close_joins_it() {
+        let pool = lazy_lifecycle_pool();
+        let reaper = crate::idle_reaper::spawn(
+            pool.clone(),
+            0,
+            Duration::from_secs(60),
+        );
+        let owner = ManagedPool {
+            pool: pool.clone(),
+            idle_reaper: Some(reaper),
+            token_rotation: None,
+        };
+        assert!(owner.idle_reaper.is_some());
+
+        // Keep a separate strong PgPool clone: completion must come from the
+        // explicit close, not from dropping the last pool handle.
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .expect("managed shutdown must retain its own bounded outcome");
+
+        assert!(report.is_clean(), "unexpected shutdown report: {report:?}");
+        assert_eq!(report.pool_close, PoolCloseStatus::Completed);
+        assert_eq!(
+            report.idle_reaper,
+            Some(ManagedTaskShutdown {
+                status: ManagedTaskStatus::Joined,
+                abort_requested: false,
+            })
+        );
+        assert_eq!(report.token_rotation, None);
+        assert!(pool.is_closed());
+        match tokio::time::timeout(Duration::from_secs(1), pool.acquire()).await {
+            Ok(Err(sqlx::Error::PoolClosed)) => {}
+            Ok(Err(error)) => panic!("unexpected post-close acquire error: {error}"),
+            Ok(Ok(_)) => panic!("a closed managed pool allowed a new acquisition"),
+            Err(_) => panic!("post-close acquisition was not refused promptly"),
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_shutdown_timeout_uses_forced_abort_and_reports_join_outcome() {
+        let pool = lazy_lifecycle_pool();
+        let pending = sqlx::__rt::spawn(std::future::pending::<()>());
+        let owner = ManagedPool {
+            pool,
+            idle_reaper: Some(pending),
+            token_rotation: None,
+        };
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.shutdown(Duration::from_millis(10)),
+        )
+        .await
+        .expect("forced shutdown must not exceed its outer test guard");
+
+        assert!(report.deadline_exceeded);
+        assert!(report.timed_out());
+        assert!(report.forced_abort_requested());
+        assert!(!report.is_clean());
+        assert_eq!(report.pool_close, PoolCloseStatus::Completed);
+        let task = report
+            .idle_reaper
+            .expect("the pending task should have a shutdown report");
+        assert!(task.abort_requested);
+        assert!(
+            matches!(
+                task.status,
+                ManagedTaskStatus::Cancelled | ManagedTaskStatus::JoinTimedOut
+            ),
+            "abort must be reported as confirmed cancellation or an honest join timeout: {task:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_shutdown_reports_owned_task_panic_without_repanicking() {
+        let pool = lazy_lifecycle_pool();
+        let panicked = sqlx::__rt::spawn(async {
+            panic!("intentional managed-lifecycle test panic");
+        });
+        let owner = ManagedPool {
+            pool,
+            idle_reaper: Some(panicked),
+            token_rotation: None,
+        };
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .expect("panic reporting must not hang shutdown");
+        assert_eq!(report.pool_close, PoolCloseStatus::Completed);
+        assert_eq!(
+            report.idle_reaper,
+            Some(ManagedTaskShutdown {
+                status: ManagedTaskStatus::Panicked,
+                abort_requested: false,
+            })
+        );
+        assert!(!report.deadline_exceeded);
+        assert!(!report.forced_abort_requested());
+        assert!(!report.is_clean());
+    }
+
     #[test]
     fn default_config_has_no_idle_bound() {
         // Pre-lane surface: an unconfigured bound stays unenforced so the
@@ -1109,6 +1649,28 @@ mod tests {
         let result = connect(config).await;
         assert!(matches!(
             result,
+            Err(PoolError::InvalidIdleBound {
+                max_idle: 4,
+                max_connections: 3
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn managed_connect_rejects_invalid_idle_bound_before_any_io() {
+        let mut config = pool_config(
+            "not a postgres URL".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 1,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        config.max_connections = 3;
+        config.max_idle_connections = Some(4);
+
+        assert!(matches!(
+            connect_managed(config).await,
             Err(PoolError::InvalidIdleBound {
                 max_idle: 4,
                 max_connections: 3
@@ -1279,9 +1841,10 @@ mod tests {
 
     use crate::aws_iam::{RdsTokenError, RdsTokenRequest, RdsTokenSigner, TokenFuture};
 
-    /// Signer test double: hands out one uniquely valued token per call so
-    /// tests can count credential generations, or fails without any payload
-    /// (the honest `SignerFailed` shape).
+    /// Signer test double: counts every invocation, hands out one uniquely
+    /// valued token per successful call, or fails without any payload (the
+    /// honest `SignerFailed` shape). Failed invocations count too so retry
+    /// tests can distinguish one attempt from no attempt.
     struct RecordingSigner {
         calls: AtomicUsize,
         fail: bool,
@@ -1310,10 +1873,10 @@ mod tests {
     impl RdsTokenSigner for RecordingSigner {
         fn sign<'a>(&'a self, _request: &'a RdsTokenRequest) -> TokenFuture<'a> {
             Box::pin(async move {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
                 if self.fail {
                     return Err(RdsTokenError::SignerFailed);
                 }
-                let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(RdsToken::new(
                     format!("token-{attempt}"),
                     SystemTime::now() + Duration::from_secs(900),
@@ -1399,6 +1962,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_connect_refreshing_rejects_invalid_bounds_before_signing_or_io() {
+        let signer = std::sync::Arc::new(RecordingSigner::new());
+        let mut config = aws_pool_config(
+            "not a postgres URL".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 1,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        config.max_connections = 3;
+        config.max_idle_connections = Some(4);
+
+        assert!(matches!(
+            connect_refreshing_managed(
+                config,
+                aws_connector_from(std::sync::Arc::clone(&signer)),
+            )
+            .await,
+            Err(PoolError::InvalidIdleBound {
+                max_idle: 4,
+                max_connections: 3
+            })
+        ));
+        assert_eq!(signer.calls(), 0, "validation must precede signing and I/O");
+    }
+
+    #[tokio::test]
     async fn aws_probe_generates_a_fresh_token_for_every_attempt() {
         // Each connection attempt must receive its own generated token:
         // signer calls track connection attempts one-for-one.
@@ -1430,6 +2021,48 @@ mod tests {
             RdsTokenRequest::new("us-east-1", "db.internal", 5432, "iam_user"),
             signer,
         )
+    }
+
+    #[tokio::test]
+    async fn managed_owner_retains_and_joins_aws_rotation_without_network() {
+        let pool = lazy_lifecycle_pool();
+        let signer = std::sync::Arc::new(RecordingSigner::new());
+        let connector = aws_connector_from(std::sync::Arc::clone(&signer));
+        let factory = SqlxPgConnectionFactory::from_url(
+            "postgres://iam_user@db.internal/app?sslmode=disable",
+        )
+        .expect("credential-free AWS factory URL should parse");
+        let token = RdsToken::new(
+            "lifecycle-test-token",
+            SystemTime::now() + Duration::from_secs(900),
+        );
+        let rotation = spawn_token_rotation(pool.clone(), connector, factory, token);
+        let owner = ManagedPool {
+            pool,
+            idle_reaper: None,
+            token_rotation: Some(rotation),
+        };
+        assert!(owner.token_rotation.is_some());
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(5),
+            owner.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .expect("AWS rotation close/join must be bounded");
+        assert!(report.is_clean(), "unexpected shutdown report: {report:?}");
+        assert_eq!(
+            report.token_rotation,
+            Some(ManagedTaskShutdown {
+                status: ManagedTaskStatus::Joined,
+                abort_requested: false,
+            })
+        );
+        assert_eq!(
+            signer.calls(),
+            0,
+            "a far-from-expiry token should only wait for close_event; no signer or network call is needed"
+        );
     }
 
     #[tokio::test]
@@ -1503,14 +2136,14 @@ mod tests {
                 .parse::<PgConnectOptions>()
                 .expect("credential-free base URL"),
         );
-        let base_debug = format!("{factory:?}");
+        let base_debug = format!("{:?}", factory.base);
         assert!(!base_debug.contains("token"), "base is credential-free");
 
         let token = RdsToken::new("super-secret-token", SystemTime::now() + Duration::from_secs(900));
         let _attempt = factory.options_for(&ConnectionCredentials::AwsIamRds(token));
         // The base options are never mutated by an attempt, and password
         // credentials keep the base behavior byte-for-byte.
-        assert_eq!(format!("{factory:?}"), base_debug);
+        assert_eq!(format!("{:?}", factory.base), base_debug);
         let password_options = factory.options_for(&ConnectionCredentials::Password);
         assert_eq!(format!("{password_options:?}"), base_debug);
     }

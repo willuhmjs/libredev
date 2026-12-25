@@ -150,7 +150,8 @@ impl OptionalFromRequestParts<AppState> for AuthContext {
 }
 
 /// Authenticates one request and applies revocation, expiry, CSRF, scope, and
-/// session-slide checks. The verification cache never bypasses store lookups.
+/// session-slide checks. The verification cache never bypasses store lookups
+/// or record predicates; durable-store secret verification is never cached.
 ///
 /// # Errors
 ///
@@ -192,24 +193,35 @@ pub async fn require_session(
         return Err(unauthorized());
     }
 
-    if !service.cached_verification(&raw, &record.id) {
-        // The durable store verifies through its own ring so a hit against a
-        // retired-but-not-retired-out sequence is rewritten (spec 35
-        // section 3.3); every other store uses the service hasher.
-        let verified = match service
-            .store()
-            .as_any()
-            .downcast_ref::<crate::authn::pg_store::PgAuthStore>()
-        {
-            Some(store) => store.verify_token_secret(&record, parsed.secret).await,
-            None => service
-                .tokens()
-                .verify(parsed.secret, &record.hashed_secret),
-        };
-        if !verified {
-            return Err(unauthorized());
+    match service
+        .store()
+        .as_any()
+        .downcast_ref::<crate::authn::pg_store::PgAuthStore>()
+    {
+        Some(store) => {
+            // The durable store owns its verification ring and performs the
+            // sliding re-hash as part of verification. Bypass the secret cache
+            // rather than risking a hit across that store's ring/deadline or
+            // caching a pre-rehash credential shape (spec 35 section 3.3).
+            if !store.verify_token_secret(&record, parsed.secret).await {
+                return Err(unauthorized());
+            }
         }
-        service.cache_verification(&raw, record.id.clone());
+        None => {
+            if !service.cached_verification(&raw, &record) {
+                // Verification and its generation/deadline context come from
+                // one atomic service-ring snapshot. If a swap races this
+                // request, the entry keeps the old generation and misses on
+                // the next request instead of being relabelled as current.
+                let Some(verification) = service
+                    .tokens()
+                    .verify_for_cache(parsed.secret, &record.hashed_secret)
+                else {
+                    return Err(unauthorized());
+                };
+                service.cache_verification(&raw, &record, verification);
+            }
+        }
     }
 
     if transport == CredentialTransport::Cookie && crate::router::is_state_changing(&parts.method) {
@@ -390,7 +402,156 @@ fn unauthorized() -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use axum::http::{Method, StatusCode};
+    use libredev_crypto::ring::{FEATURE_TOKEN_HASH, KeyEntry, KeyRing};
+
     use super::*;
+    use crate::authn::{
+        passwords::{Argon2Params, PasswordHasher},
+        store::{AuthStore as _, NewToken, Role},
+        tokens::{SharedTokenRing, TokenHasher},
+    };
+
+    struct CacheFixture {
+        service: AuthService,
+        store: Arc<crate::authn::store::InMemoryAuthStore>,
+        shared: Arc<SharedTokenRing>,
+        token_id: String,
+        raw: String,
+    }
+
+    async fn cache_fixture(ring: KeyRing) -> CacheFixture {
+        let shared = SharedTokenRing::new(ring);
+        let hasher = TokenHasher::with_shared_ring(Arc::clone(&shared));
+        let store = Arc::new(crate::authn::store::InMemoryAuthStore::new());
+        let user = store
+            .create_user("cache@example.com", "cache", "phc:stored", Role::Member)
+            .await
+            .expect("create user");
+        let (token_id, secret, raw) = tokens::mint("pat").expect("mint PAT");
+        store
+            .create_token(
+                &token_id,
+                NewToken {
+                    user_id: user.id,
+                    kind: TokenKind::Pat,
+                    hashed_secret: hasher.hash_secret(&secret).expect("hash PAT"),
+                    scopes: vec!["libredev:all".to_owned()],
+                    name: "cache-test".to_owned(),
+                    lifetime_secs: 3_600,
+                    absolute_lifetime_secs: None,
+                    auth_method: AuthMethod::Token,
+                    amr: crate::authn::store::Amr::PWD,
+                    pending_mfa: false,
+                    csrf_token: None,
+                },
+            )
+            .await
+            .expect("create PAT");
+        let config = libredev_config::Deployment::default();
+        let service = AuthService::with_hashers(
+            store.clone(),
+            &config,
+            PasswordHasher::new(Argon2Params::test_default()),
+            hasher,
+        );
+        CacheFixture {
+            service,
+            store,
+            shared,
+            token_id,
+            raw,
+        }
+    }
+
+    async fn authenticate(fixture: &CacheFixture) -> StatusCode {
+        let request = axum::http::Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", fixture.raw),
+            )
+            .body(())
+            .expect("request");
+        let parts = request.into_parts().0;
+        match require_session(&fixture.service, &parts).await {
+            Ok(_) => StatusCode::OK,
+            Err(error) => error.status(),
+        }
+    }
+
+    fn ring_with_key(key: [u8; 32]) -> KeyRing {
+        KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, key)]).expect("one-entry ring")
+    }
+
+    #[tokio::test]
+    async fn cached_secret_is_rechecked_after_swap_adopt_and_schedule_pull_forward() {
+        let swapped = cache_fixture(ring_with_key([0xA1; 32])).await;
+        assert_eq!(authenticate(&swapped).await, StatusCode::OK);
+        swapped.shared.swap(ring_with_key([0xB2; 32]));
+        assert_eq!(
+            authenticate(&swapped).await,
+            StatusCode::UNAUTHORIZED,
+            "a swap must not reuse the old ring's cached verification"
+        );
+
+        let adopted = cache_fixture(ring_with_key([0xA1; 32])).await;
+        assert_eq!(authenticate(&adopted).await, StatusCode::OK);
+        adopted.shared.adopt(Arc::new(KeyRing::default()));
+        assert_eq!(
+            authenticate(&adopted).await,
+            StatusCode::UNAUTHORIZED,
+            "material-clearing adoption must invalidate the cached secret"
+        );
+
+        let deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        let scheduled = cache_fixture(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, [0xA1; 32])
+                .with_deletes_at(deadline)])
+            .expect("scheduled ring"),
+        )
+        .await;
+        assert_eq!(authenticate(&scheduled).await, StatusCode::OK);
+        scheduled.shared.swap(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, [0xA1; 32])
+                .with_deletes_at(std::time::UNIX_EPOCH)])
+            .expect("pulled-forward retirement"),
+        );
+        assert_eq!(
+            authenticate(&scheduled).await,
+            StatusCode::UNAUTHORIZED,
+            "pulling the real sequence deadline forward must cause immediate 401"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_secret_never_bypasses_revoked_or_expired_records() {
+        let revoked = cache_fixture(ring_with_key([0xA1; 32])).await;
+        assert_eq!(authenticate(&revoked).await, StatusCode::OK);
+        revoked
+            .store
+            .revoke_token(&revoked.token_id)
+            .await
+            .expect("revoke cached token");
+        assert_eq!(authenticate(&revoked).await, StatusCode::UNAUTHORIZED);
+
+        let expired = cache_fixture(ring_with_key([0xB2; 32])).await;
+        assert_eq!(authenticate(&expired).await, StatusCode::OK);
+        expired
+            .store
+            .touch_token(
+                &expired.token_id,
+                None,
+                None,
+                Some(Utc::now() - ChronoDuration::seconds(1)),
+            )
+            .await
+            .expect("expire cached token");
+        assert_eq!(authenticate(&expired).await, StatusCode::UNAUTHORIZED);
+    }
 
     #[test]
     fn query_allowlist_is_anchored() {

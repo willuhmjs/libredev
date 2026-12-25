@@ -1657,13 +1657,30 @@ fn error_response(message: &str) -> pb::CoordResponse {
 const REDACTED_ENDPOINT: &str = "[redacted]";
 const MAX_ENDPOINT_BYTES: usize = 2_048;
 const MAX_ENDPOINT_AUTHORITY_BYTES: usize = 512;
+// Keep in sync with SENSITIVE_ENDPOINT_MARKERS in site/src/lib/api/coordinator.ts.
+// Scheme validation uses this same list as authority/hostname validation.
+const SENSITIVE_ENDPOINT_MARKERS: &[&str] = &[
+    "token",
+    "secret",
+    "nonce",
+    "credential",
+    "password",
+    "passwd",
+    "private_key",
+    "api_key",
+    "key",
+    "authorization",
+    "cookie",
+    "ldv_",
+];
 
 /// Reduce an advertised endpoint to a safe debug presentation without
 /// touching the stored value used by the dial state machine.
 ///
 /// Direct endpoints must be a literal hostname/IP plus numeric port (IPv6 in
 /// brackets). URLs are reduced to `scheme://authority`: all userinfo, path,
-/// query, and fragment data is discarded. Anything ambiguous is redacted as a
+/// query, and fragment data is discarded. Schemes and authorities must both be
+/// free of credential-looking markers. Anything ambiguous is redacted as a
 /// whole rather than risking a credential-bearing fragment.
 fn sanitize_endpoint(raw: &str) -> String {
     let endpoint = raw.trim();
@@ -1708,7 +1725,12 @@ fn sanitize_endpoint(raw: &str) -> String {
     }
 }
 
+/// Keep this grammar and marker policy in sync with `validEndpointScheme` and
+/// `VALID_ENDPOINT_SCHEME` in site/src/lib/api/coordinator.ts.
 fn valid_endpoint_scheme(scheme: &str) -> bool {
+    if has_sensitive_endpoint_marker(scheme) {
+        return false;
+    }
     let mut chars = scheme.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
         && chars.all(|character| {
@@ -1777,22 +1799,9 @@ fn valid_endpoint_ipv6(host: &str) -> bool {
 /// operational data and which is a secret.
 fn has_sensitive_endpoint_marker(value: &str) -> bool {
     let lowercase = value.to_ascii_lowercase();
-    [
-        "token",
-        "secret",
-        "nonce",
-        "credential",
-        "password",
-        "passwd",
-        "private_key",
-        "api_key",
-        "key",
-        "authorization",
-        "cookie",
-        "ldv_",
-    ]
-    .iter()
-    .any(|marker| lowercase.contains(*marker))
+    SENSITIVE_ENDPOINT_MARKERS
+        .iter()
+        .any(|marker| lowercase.contains(*marker))
 }
 
 fn valid_endpoint_port(port: &str) -> bool {
@@ -2098,6 +2107,65 @@ mod tests {
         }
     }
 
+    // Keep identical to ENDPOINT_REDACTION_FIXTURES in
+    // site/src/lib/api/coordinator.test.ts. These common ASCII cases avoid the
+    // browser's intentional case/default-port normalization differences.
+    const ENDPOINT_REDACTION_FIXTURES: &[(&str, &str)] = &[
+        ("  host.example:51820  ", "host.example:51820"),
+        (
+            "host.example:51820?token=CANARY_QUERY",
+            "host.example:51820",
+        ),
+        (
+            "user:CANARY_PASSWORD@host.example:51820#CANARY_FRAGMENT",
+            "host.example:51820",
+        ),
+        (
+            "https://user:CANARY_USERINFO@mesh.example:8443/CANARY_PATH?token=CANARY_QUERY#CANARY_FRAGMENT",
+            "https://mesh.example:8443",
+        ),
+        (
+            "wss://relay.example/CANARY_PATH?token=CANARY_QUERY#CANARY_FRAGMENT",
+            "wss://relay.example",
+        ),
+        (
+            "mesh+v1.2-test://relay.example:8443/CANARY_PATH?token=CANARY_QUERY",
+            "mesh+v1.2-test://relay.example:8443",
+        ),
+        (
+            "canary-token://mesh.example/private?token=CANARY_QUERY",
+            "[redacted]",
+        ),
+        (
+            "CaNaRy-ToKeN://mesh.example/CANARY_PATH",
+            "[redacted]",
+        ),
+        ("canary-SeCrEt://mesh.example", "[redacted]"),
+        ("CANARY-NONCE+v1://mesh.example", "[redacted]"),
+        ("canary-credential://mesh.example", "[redacted]"),
+        ("canary-password://mesh.example", "[redacted]"),
+        ("canary-passwd://mesh.example", "[redacted]"),
+        ("canary-private-key://mesh.example", "[redacted]"),
+        ("canary-api-key://mesh.example", "[redacted]"),
+        ("canary-key://mesh.example", "[redacted]"),
+        ("canary-authorization://mesh.example", "[redacted]"),
+        ("canary-cookie://mesh.example", "[redacted]"),
+        (
+            "https://mesh.token.example:8443/CANARY_PATH",
+            "[redacted]",
+        ),
+        ("https://MESH.SECRET.EXAMPLE:8443", "[redacted]"),
+        ("CANARY_SESSION_NONCE", "[redacted]"),
+        ("CANARY_CREDENTIAL:123", "[redacted]"),
+        ("CANARY_KEY:123", "[redacted]"),
+        ("[CANARY:TOKEN]:123", "[redacted]"),
+        ("[fd7a::1%eth0]:123", "[redacted]"),
+        ("host.example:not-a-port", "[redacted]"),
+        ("host.example:70000", "[redacted]"),
+        ("https://user:pass@/CANARY_PATH", "[redacted]"),
+        ("", "[redacted]"),
+    ];
+
     #[test]
     fn sanitized_snapshot_projects_live_lost_nodes_and_authorized_pairs() {
         let coordinator = Coordinator::default();
@@ -2186,7 +2254,7 @@ mod tests {
         let rendered = format!("{snapshot:?}");
         assert!(
             !rendered.contains("CANARY"),
-            "key material, nonces, credentials, paths, queries, and fragments must not survive: {rendered}"
+            "key material, nonces, credentials, paths, queries, and fragments must not survive"
         );
         assert!(!rendered.contains("node_pub"));
         assert!(!rendered.contains("mesh_addr"));
@@ -2194,25 +2262,29 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_sanitizer_fails_closed_for_ambiguous_values() {
-        for (raw, expected) in [
-            ("  host.example:51820  ", "host.example:51820"),
-            ("host.example:51820?token=CANARY", "host.example:51820"),
-            ("user:pass@host.example:51820#CANARY", "host.example:51820"),
-            ("https://user:pass@host.example:443/a?token=CANARY", "https://host.example:443"),
-            ("wss://host.example/a#CANARY", "wss://host.example"),
-            ("CANARY_SESSION_NONCE", "[redacted]"),
-            ("CANARY_CREDENTIAL:123", "[redacted]"),
-            ("CANARY_KEY:123", "[redacted]"),
-            ("[CANARY:TOKEN]:123", "[redacted]"),
-            ("[fd7a::1%eth0]:123", "[redacted]"),
-            ("host.example:not-a-port", "[redacted]"),
-            ("host.example:70000", "[redacted]"),
-            ("https://user:pass@/CANARY", "[redacted]"),
-            ("", "[redacted]"),
-        ] {
-            assert_eq!(sanitize_endpoint(raw), expected, "raw endpoint: {raw}");
+    fn endpoint_sanitizer_matches_shared_browser_redaction_fixtures() {
+        for (index, (raw, expected)) in ENDPOINT_REDACTION_FIXTURES.iter().enumerate() {
+            let label = sanitize_endpoint(raw);
+            let canary_free = !label.to_ascii_lowercase().contains("canary");
+            // Do not include the raw value or label in failure output: either
+            // could contain canary material if the sanitizer regresses.
+            assert!(
+                label == *expected && canary_free,
+                "endpoint redaction fixture {index} failed"
+            );
         }
+    }
+
+    #[test]
+    fn endpoint_sanitizer_preserves_spelling_that_browser_url_normalizes() {
+        let label = sanitize_endpoint(
+            "HTTPS://MESH.EXAMPLE:443/CANARY_PATH?token=CANARY_QUERY#CANARY_FRAGMENT",
+        );
+        let canary_free = !label.to_ascii_lowercase().contains("canary");
+        assert!(
+            label == "HTTPS://MESH.EXAMPLE:443" && canary_free,
+            "server URL spelling preservation fixture failed"
+        );
     }
 
     #[test]

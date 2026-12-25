@@ -347,11 +347,17 @@ pub struct TemplateScheduleView {
     /// (0 = never auto-delete; column `auto_delete_when_dormant_ms`). Live.
     pub auto_delete_when_dormant_ms: i64,
     /// Activity-bump window in milliseconds (0 = usage pings never extend the
-    /// autostop deadline; column `activity_bump_ms`). Live on each ping.
+    /// autostop deadline; column `activity_bump_ms`). The ordinary `now + bump`
+    /// target becomes `autostart + effective TTL` only when it strictly crosses
+    /// a future autostart allowed by the live template, workspace lock, and
+    /// active-owner rules. Existing deadlines move forward only and remain
+    /// max-deadline capped. Live on each ping.
     pub activity_bump_ms: i64,
     /// Whether workspace users may cancel running jobs of this template's
-    /// workspaces (column `allow_user_cancel_jobs`). The cancellation
-    /// enforcement reads it live at request time.
+    /// workspaces (column `allow_user_cancel_jobs`). Enforcement reads it live.
+    /// When false, ONLY the deployment owner role overrides a running-job denial
+    /// after the normal authorization ceiling; workspace ownership alone does
+    /// NOT override it. Pending-job cancellation remains exempt.
     pub allow_user_cancel_jobs: bool,
     pub can_update: bool,
 }
@@ -370,24 +376,29 @@ pub struct UpdateTemplateScheduleRequest {
     pub allow_user_autostart: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_user_autostop: Option<bool>,
-    /// Failed-build cleanup grace in milliseconds; zero explicitly disables
-    /// cleanup, absent keeps the stored value.
+    /// Failed-build cleanup grace in milliseconds (maximum 100 years); zero
+    /// explicitly disables cleanup, absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_ttl_ms: Option<i64>,
-    /// Dormancy inactivity window in milliseconds; zero explicitly disables
-    /// dormancy, absent keeps the stored value.
+    /// Dormancy inactivity window in milliseconds (maximum 100 years); zero
+    /// explicitly disables dormancy, absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dormant_after_ms: Option<i64>,
-    /// Dormant auto-delete delay in milliseconds; zero explicitly stops
-    /// auto-deletion, absent keeps the stored value.
+    /// Dormant auto-delete delay in milliseconds (maximum 100 years); zero
+    /// explicitly stops auto-deletion, absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_delete_when_dormant_ms: Option<i64>,
-    /// Activity-bump window in milliseconds; zero explicitly disables the
-    /// usage-ping bump, absent keeps the stored value.
+    /// Activity-bump window in milliseconds (maximum 100 years); zero explicitly
+    /// disables the bump. Ordinary `now + bump` targets become
+    /// `autostart + effective TTL` only on a strict crossing of a future allowed
+    /// autostart; existing deadlines move forward only and remain max-capped.
+    /// Absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_bump_ms: Option<i64>,
-    /// `false` restricts non-owner cancellation of running jobs; `true`
-    /// restores it. Absent keeps the stored value.
+    /// With `false`, ONLY the deployment owner role overrides the running-job
+    /// restriction after the normal authorization ceiling; workspace ownership
+    /// alone does NOT override it. Pending-job cancellation remains exempt.
+    /// `true` restores ordinary cancellation. Absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_user_cancel_jobs: Option<bool>,
 }

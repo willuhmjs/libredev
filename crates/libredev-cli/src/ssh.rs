@@ -556,7 +556,35 @@ mod tests {
         }
     }
 
-    struct FakeControlPlane;
+    const USER_ID: &str = "user-1";
+
+    fn current_user() -> Value {
+        json!({"id": USER_ID, "username": "alice"})
+    }
+
+    fn workspace_row() -> Value {
+        json!({
+            "id": "workspace-1",
+            "name": "dev",
+            "owner_name": "alice",
+            "owner": {"id": USER_ID, "username": "alice"}
+        })
+    }
+
+    #[derive(Default)]
+    struct FakeControlPlane {
+        requests: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeControlPlane {
+        fn paths(&self) -> Vec<String> {
+            self.requests.lock().expect("lock").clone()
+        }
+
+        fn clear(&self) {
+            self.requests.lock().expect("lock").clear();
+        }
+    }
 
     #[async_trait::async_trait]
     impl ControlPlane for FakeControlPlane {
@@ -568,20 +596,21 @@ mod tests {
             _body: Option<Value>,
         ) -> Result<Value, ClientError> {
             assert_eq!(method, "GET");
+            self.requests
+                .lock()
+                .expect("lock")
+                .push(path.to_owned());
             match path {
                 // The shared resolver always sends a bounded `?owner=...&name=...`
                 // query; the fake answers any filtered listing identically.
-                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
-                    "items": [{
-                        "id": "workspace-1",
-                        "name": "dev",
-                        "owner_name": "alice"
-                    }]
-                })),
+                p if p.starts_with("/api/v1/workspaces?") => {
+                    Ok(json!({"items": [workspace_row()]}))
+                }
+                "/api/v1/users/me" => Ok(current_user()),
                 "/api/v1/workspaces/workspace-1" => Ok(json!({
                     "id": "workspace-1",
                     "name": "dev",
-                    "owner": {"username": "alice", "name": ""},
+                    "owner": {"id": USER_ID, "username": "alice", "name": ""},
                     "latest_build": {"id": "build-1"}
                 })),
                 "/api/v1/builds/build-1/resources" => Ok(json!([{
@@ -615,13 +644,14 @@ mod tests {
             match path {
                 // The shared resolver always sends a bounded `?owner=...&name=...`
                 // query; the fake answers any filtered listing identically.
-                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
-                    "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
-                })),
+                p if p.starts_with("/api/v1/workspaces?") => {
+                    Ok(json!({"items": [workspace_row()]}))
+                }
+                "/api/v1/users/me" => Ok(current_user()),
                 "/api/v1/workspaces/workspace-1" => Ok(json!({
                     "id": "workspace-1",
                     "name": "dev",
-                    "owner": {"username": "alice", "name": ""},
+                    "owner": {"id": USER_ID, "username": "alice", "name": ""},
                     "latest_build": {"id": "build-1"}
                 })),
                 "/api/v1/builds/build-1/resources" => Ok(json!([{
@@ -658,10 +688,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bare_name_fetches_one_consistent_identity_while_explicit_owner_fetches_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cp = FakeControlPlane::default();
+        let detail = "/api/v1/workspaces/workspace-1".to_owned();
+        let resources = "/api/v1/builds/build-1/resources".to_owned();
+
+        resolve_target(
+            &cp,
+            &ctx,
+            "libredev-main.dev.alice",
+            &args("unused"),
+        )
+        .await
+        .expect("explicit-owner target resolves");
+        assert_eq!(
+            cp.paths(),
+            vec![
+                "/api/v1/workspaces?owner=alice&name=dev&limit=2".to_owned(),
+                detail.clone(),
+                resources.clone(),
+            ],
+            "explicit owner keeps three requests and never reads identity"
+        );
+
+        cp.clear();
+        resolve_target(&cp, &ctx, "libredev-dev.main", &args("unused"))
+            .await
+            .expect("bare-name target resolves against the current user");
+        assert_eq!(
+            cp.paths(),
+            vec![
+                "/api/v1/workspaces?owner=me&name=dev&limit=2".to_owned(),
+                "/api/v1/users/me".to_owned(),
+                detail,
+                resources,
+            ],
+            "bare name adds exactly one identity request"
+        );
+        let me = current_user();
+        let row = workspace_row();
+        let owner = &row["owner"];
+        assert_eq!(owner["id"], me["id"]);
+        assert_eq!(owner["username"], me["username"]);
+    }
+
+    #[tokio::test]
     async fn resolves_agents_from_latest_build_resources() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let cp = FakeControlPlane;
+        let cp = FakeControlPlane::default();
         let selected = resolve_target(&cp, &ctx, "libredev-main.dev.alice", &args("unused"))
             .await
             .unwrap();
@@ -687,7 +764,7 @@ mod tests {
     async fn explicit_child_agent_resolves_by_name_and_qualifies_the_host() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let cp = FakeControlPlane;
+        let cp = FakeControlPlane::default();
         let selected = resolve_target(&cp, &ctx, "libredev-child.dev.alice", &args("unused"))
             .await
             .expect("the child is an ordinary named SSH target");
@@ -803,7 +880,7 @@ mod tests {
         // still answer with ITS syntax (host forms, not a flag it lacks).
         let dir = tempfile::tempdir().unwrap();
         let ctx = context(dir.path());
-        let cp = FakeControlPlane;
+        let cp = FakeControlPlane::default();
         let error = resolve_target(&cp, &ctx, "libredev-dev", &args("unused"))
             .await
             .expect_err("two roots must never guess");

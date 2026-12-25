@@ -20,7 +20,10 @@ use crate::{ApiError, ApiResult, AppState};
 use super::lifecycle;
 
 use super::auth::AuthenticatedAgent;
-use super::store::{internal, now, pool, token_ttl_interval, touch_liveness};
+use super::store::{
+    CREDENTIAL_MINT_ATTEMPTS, agent_hash_is_signing, credential_retry_exhausted, internal,
+    lock_agent_credential_write, now, pool, token_ttl_interval, touch_liveness,
+};
 use super::{AgentService, manifest};
 use crate::realtime::Topic;
 use crate::realtime::wake;
@@ -133,7 +136,7 @@ async fn hello(
             let token = AgentToken::generate().map_err(|error| {
                 ApiError::from(libredev_common::Error::internal(error.to_string()))
             })?;
-            let stored_hash = service.keyring.hash(&token).map_err(|error| {
+            let mut stored_hash = service.keyring.hash(&token).map_err(|error| {
                 ApiError::from(libredev_common::Error::internal(error.to_string()))
             })?;
             let consumed = crate::devcontainers::store::consume_bootstrap_for_agent(
@@ -149,17 +152,49 @@ async fn hello(
                      expired; the controller will re-inject a fresh one",
                 )));
             }
-            sqlx::query(
-                "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now(), \
-                        auth_token_expires_at = now() + $3::interval \
-                 WHERE id = $1",
-            )
-            .bind(agent.agent_id())
-            .bind(&stored_hash)
-            .bind(token_ttl_interval(service.as_ref()))
-            .execute(db)
-            .await
-            .map_err(internal)?;
+            let mut committed = false;
+            for attempt in 1..=CREDENTIAL_MINT_ATTEMPTS {
+                let mut tx = db.begin().await.map_err(internal)?;
+                if !lock_agent_credential_write(
+                    &mut tx,
+                    agent.agent_id(),
+                    service.keyring.as_ref(),
+                )
+                .await?
+                {
+                    return Err(internal("agent row disappeared during bootstrap upgrade"));
+                }
+                if !agent_hash_is_signing(&mut tx, &stored_hash, service.keyring.as_ref()).await? {
+                    tx.rollback().await.map_err(internal)?;
+                    if attempt == CREDENTIAL_MINT_ATTEMPTS {
+                        return Err(credential_retry_exhausted());
+                    }
+                    stored_hash = service.keyring.hash(&token).map_err(|error| {
+                        ApiError::from(libredev_common::Error::internal(error.to_string()))
+                    })?;
+                    continue;
+                }
+                let updated = sqlx::query(
+                    "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now(), \
+                            auth_token_expires_at = now() + $3::interval \
+                     WHERE id = $1 AND deleted_at IS NULL",
+                )
+                .bind(agent.agent_id())
+                .bind(&stored_hash)
+                .bind(token_ttl_interval(service.as_ref()))
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+                if updated.rows_affected() != 1 {
+                    return Err(internal("agent credential row changed during bootstrap upgrade"));
+                }
+                tx.commit().await.map_err(internal)?;
+                committed = true;
+                break;
+            }
+            if !committed {
+                return Err(credential_retry_exhausted());
+            }
             tracing::info!(agent_id = %agent.agent_id(), "devcontainer bootstrap upgraded");
             Some(token.as_str())
         }

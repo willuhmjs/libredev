@@ -1014,6 +1014,301 @@ async fn watch_backend_failure_closes_with_listener_reset() {
     fixture.finish().await;
 }
 
+async fn durable_bootstrap_keyring(
+    pool: &sqlx::PgPool,
+    root: &[u8; 32],
+) -> libredev_server::agents::DurableAgentKeyRing {
+    assert!(
+        libredev_server::authn::pg_store::PgAuthStore::seed_token_hash_ring(pool, root)
+            .await
+            .expect("seed durable bootstrap ring")
+    );
+    let ring = libredev_server::authn::pg_store::PgAuthStore::load_token_hash_ring(pool)
+        .await
+        .expect("load durable bootstrap ring");
+    libredev_server::agents::DurableAgentKeyRing::new(
+        libredev_server::authn::tokens::SharedTokenRing::new(ring),
+    )
+}
+
+#[tokio::test]
+async fn bootstrap_lock_wait_longer_than_ttl_rolls_back_and_preserves_predecessor() {
+    let Some(fixture) = Fixture::start("dc-bootstrap-lock-wait-ttl").await else {
+        return;
+    };
+    let pool = fixture.pool.clone();
+    let devcontainer = fixture.devcontainer_one;
+    let keyring = libredev_server::agents::EphemeralKeyRing::dev();
+    let original_hash = b"bootstrap-hash-original".to_vec();
+    let original_expiry = chrono::Utc::now() + chrono::Duration::seconds(60);
+    assert!(
+        store::mint_bootstrap(
+            &pool,
+            devcontainer,
+            &original_hash,
+            original_expiry,
+            &keyring,
+        )
+        .await
+        .expect("seed predecessor")
+    );
+    let pair_sql = "SELECT bootstrap_token_hash, bootstrap_expires_at \
+                     FROM workspace_devcontainers WHERE id = $1";
+    let before = sqlx::query_as::<
+        _,
+        (
+            Option<Vec<u8>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+    >(pair_sql)
+    .bind(devcontainer)
+    .fetch_one(&pool)
+    .await
+    .expect("read predecessor pair");
+
+    let mut blocker = pool.begin().await.expect("begin row-lock holder");
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM workspace_devcontainers WHERE id = $1 FOR UPDATE",
+    )
+    .bind(devcontainer)
+    .fetch_one(&mut *blocker)
+    .await
+    .expect("hold devcontainer row lock");
+    let rejected_hash = b"bootstrap-hash-expired-after-wait".to_vec();
+    let pending_hash = rejected_hash.clone();
+    // Deliberately shorter than the controlled wait below.
+    let expired_expiry = chrono::Utc::now() + chrono::Duration::milliseconds(100);
+    let pending = tokio::spawn(async move {
+        store::mint_bootstrap(
+            &pool,
+            devcontainer,
+            &pending_hash,
+            expired_expiry,
+            &keyring,
+        )
+        .await
+    });
+
+    // Do not release based on a sleep alone: first rendezvous with the actual
+    // PostgreSQL row-lock wait, then keep it blocked beyond the supplied TTL.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*)::bigint FROM pg_stat_activity
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND wait_event_type = 'Lock'
+                    AND query LIKE '%workspace_devcontainers%'
+                    AND query LIKE '%FOR UPDATE%'",
+            )
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("read devcontainer row-lock wait");
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bootstrap writer never waited for the row lock");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    blocker.commit().await.expect("release devcontainer row lock");
+    let minted = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("bootstrap mint completion")
+        .expect("bootstrap mint task")
+        .expect("post-wait freshness result");
+    assert!(
+        !minted,
+        "a wait longer than the TTL must reject rather than commit dead material"
+    );
+
+    let after = sqlx::query_as::<
+        _,
+        (
+            Option<Vec<u8>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+    >(pair_sql)
+    .bind(devcontainer)
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("read pair after rejected mint");
+    assert_eq!(after, before, "expiry rejection rolls back the whole pair");
+    assert!(
+        store::find_live_bootstrap(&fixture.pool, &[original_hash])
+            .await
+            .expect("read original bootstrap")
+            .is_some(),
+        "the predecessor remains live and consumable"
+    );
+    assert!(
+        store::find_live_bootstrap(&fixture.pool, &[rejected_hash])
+            .await
+            .expect("read rejected bootstrap")
+            .is_none(),
+        "no live row or plaintext success exists for the expired attempt"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn bootstrap_rotation_lock_wait_longer_than_ttl_preserves_predecessor() {
+    let Some(fixture) = Fixture::start("dc-bootstrap-rotation-wait-ttl").await else {
+        return;
+    };
+    let keyring = durable_bootstrap_keyring(&fixture.pool, &[23_u8; 32]).await;
+    let original_token =
+        libredev_agent_token::AgentToken::generate().expect("mint original bootstrap");
+    let original_hash = libredev_server::agents::KeyRing::hash(&keyring, &original_token)
+        .expect("hash original bootstrap");
+    assert!(
+        store::mint_bootstrap(
+            &fixture.pool,
+            fixture.devcontainer_one,
+            &original_hash,
+            chrono::Utc::now() + chrono::Duration::seconds(60),
+            &keyring,
+        )
+        .await
+        .expect("seed predecessor")
+    );
+    let token = libredev_agent_token::AgentToken::generate().expect("mint delayed bootstrap");
+    let rejected_hash = libredev_server::agents::KeyRing::hash(&keyring, &token)
+        .expect("hash under the current durable sequence");
+
+    let mut blocker = fixture.pool.begin().await.expect("begin rotation lock holder");
+    sqlx::query(sqlx::AssertSqlSafe(
+        "SELECT pg_advisory_xact_lock(hashtext('lock token-hash-keyring-rotate')::bigint)",
+    ))
+    .execute(&mut *blocker)
+    .await
+    .expect("hold rotation lock");
+    let pool = fixture.pool.clone();
+    let devcontainer = fixture.devcontainer_one;
+    let expired_expiry = chrono::Utc::now() + chrono::Duration::milliseconds(100);
+    let pending_hash = rejected_hash.clone();
+    let pending = tokio::spawn(async move {
+        store::mint_bootstrap(
+            &pool,
+            devcontainer,
+            &pending_hash,
+            expired_expiry,
+            &keyring,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting = sqlx::query_scalar::<_, i64>(
+                "SELECT count(*)::bigint FROM pg_stat_activity
+                  WHERE datname = current_database() AND pid <> pg_backend_pid()
+                    AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'",
+            )
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("read bootstrap rotation-lock wait");
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bootstrap writer never waited for the rotation lock");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    blocker.commit().await.expect("release rotation lock");
+    let minted = tokio::time::timeout(Duration::from_secs(30), pending)
+        .await
+        .expect("bootstrap mint completion")
+        .expect("bootstrap mint task")
+        .expect("post-rotation-wait freshness result");
+    assert!(
+        !minted,
+        "rotation-lock time must not be hidden by the transaction-start clock"
+    );
+
+    assert!(
+        store::find_live_bootstrap(&fixture.pool, &[original_hash])
+            .await
+            .expect("read preserved predecessor")
+            .is_some(),
+        "predecessor remains available after the post-rotation-wait rejection"
+    );
+    assert!(
+        store::find_live_bootstrap(&fixture.pool, &[rejected_hash])
+            .await
+            .expect("read expired bootstrap")
+            .is_none(),
+        "the expired attempt leaves neither a live row nor a plaintext success"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn bootstrap_stale_hash_rolls_back_without_replacing_predecessor() {
+    let Some(fixture) = Fixture::start("dc-bootstrap-stale-hash").await else {
+        return;
+    };
+    let keyring = durable_bootstrap_keyring(&fixture.pool, &[29_u8; 32]).await;
+    let original_token =
+        libredev_agent_token::AgentToken::generate().expect("mint original bootstrap");
+    let original_hash = libredev_server::agents::KeyRing::hash(&keyring, &original_token)
+        .expect("hash original bootstrap");
+    let token = libredev_agent_token::AgentToken::generate().expect("mint delayed bootstrap");
+    let stale_hash = libredev_server::agents::KeyRing::hash(&keyring, &token)
+        .expect("hash before signing sequence advances");
+    assert!(
+        store::mint_bootstrap(
+            &fixture.pool,
+            fixture.devcontainer_one,
+            &original_hash,
+            chrono::Utc::now() + chrono::Duration::seconds(60),
+            &keyring,
+        )
+        .await
+        .expect("seed predecessor")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(
+        "INSERT INTO encryption_keys (feature, sequence, secret, starts_at, deletes_at) \
+         SELECT feature, 2, secret, starts_at, deletes_at FROM encryption_keys \
+          WHERE feature = 'token_hash' AND sequence = 1",
+    ))
+    .execute(&fixture.pool)
+    .await
+    .expect("advance durable signing sequence");
+
+    assert!(
+        !store::mint_bootstrap(
+            &fixture.pool,
+            fixture.devcontainer_one,
+            &stale_hash,
+            chrono::Utc::now() + chrono::Duration::seconds(60),
+            &keyring,
+        )
+        .await
+        .expect("reject stale bootstrap hash"),
+        "stale signing material cannot produce a successful plaintext injection"
+    );
+    assert!(
+        store::find_live_bootstrap(&fixture.pool, &[stale_hash])
+            .await
+            .expect("read stale bootstrap")
+            .is_none(),
+        "stale hash rollback leaves no live credential"
+    );
+    let consumed = store::consume_bootstrap_for_agent(
+        &fixture.pool,
+        &original_hash,
+        fixture.child_one,
+    )
+    .await
+    .expect("consume preserved predecessor")
+    .expect("predecessor remains consumable");
+    assert_eq!(consumed.id, fixture.devcontainer_one);
+    fixture.finish().await;
+}
+
 #[tokio::test]
 async fn bootstrap_mint_consume_is_single_use_and_agent_bound() {
     let Some(fixture) = Fixture::start("dc-api-bootstrap").await else {
@@ -1027,30 +1322,49 @@ async fn bootstrap_mint_consume_is_single_use_and_agent_bound() {
     let hash_b = b"bootstrap-hash-b";
     let live = chrono::Utc::now() + chrono::Duration::seconds(60);
     let expired = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let keyring = libredev_server::agents::EphemeralKeyRing::dev();
 
     // Mint then consume with the wrong hash or wrong agent: the row is
     // untouched and the pair survives for the right caller.
-    store::mint_bootstrap(&pool, devcontainer, hash_a, live)
-        .await
-        .expect("mint");
+    assert!(
+        store::mint_bootstrap(&pool, devcontainer, hash_a, live, &keyring)
+            .await
+            .expect("mint"),
+        "normal live bootstrap issuance succeeds"
+    );
     let wrong_hash = store::consume_bootstrap_for_agent(&pool, hash_b, child)
         .await
         .expect("consume wrong hash");
     assert!(wrong_hash.is_none(), "wrong hash never consumes");
 
-    // Expiry is checked against the database clock.
-    store::mint_bootstrap(&pool, devcontainer, hash_a, expired)
+    // An already-dead replacement is rejected before commit. The previous
+    // live pair survives rollback and remains available for its rightful consumer.
+    assert!(
+        !store::mint_bootstrap(&pool, devcontainer, hash_b, expired, &keyring)
+            .await
+            .expect("reject expired re-mint"),
+        "an expired bootstrap never commits"
+    );
+    let preserved = store::find_live_bootstrap(&pool, &[hash_a.to_vec()])
         .await
-        .expect("re-mint expired");
-    let stale = store::consume_bootstrap_for_agent(&pool, hash_a, child)
-        .await
-        .expect("consume expired");
-    assert!(stale.is_none(), "expired bootstrap never consumes");
+        .expect("read preserved bootstrap")
+        .expect("previous live pair survives rejected replacement");
+    assert_eq!(preserved.0.id, devcontainer);
+    assert!(
+        store::find_live_bootstrap(&pool, &[hash_b.to_vec()])
+            .await
+            .expect("read rejected bootstrap")
+            .is_none(),
+        "rejected plaintext has no live stored hash"
+    );
 
     // A live bootstrap consumes exactly once, bound to its agent id.
-    store::mint_bootstrap(&pool, devcontainer, hash_a, live)
-        .await
-        .expect("re-mint live");
+    assert!(
+        store::mint_bootstrap(&pool, devcontainer, hash_a, live, &keyring)
+            .await
+            .expect("re-mint live"),
+        "normal re-mint still succeeds"
+    );
     let wrong_agent = store::consume_bootstrap_for_agent(&pool, hash_a, fixture.child_two)
         .await
         .expect("consume for other agent");

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { TemplateRecord } from './api/templates';
 import type { TemplateScheduleView } from './api/workspaces';
 import {
+	MAX_POLICY_MS,
+	POLICY_FIELD_META,
 	buildTemplatePoliciesUpdate,
 	cancelJobsLabel,
 	policiesSavedNotice,
@@ -89,7 +91,10 @@ describe('validatePolicyMs', () => {
 		expect(validatePolicyMs('1e9')).toMatch(/whole number/);
 	});
 
-	it('rejects values beyond the safe-integer window', () => {
+	it('enforces the shared 100-year ceiling, including i64::MAX-shaped input', () => {
+		expect(validatePolicyMs(String(MAX_POLICY_MS))).toBeNull();
+		expect(validatePolicyMs(String(MAX_POLICY_MS + 1))).toMatch(/range.*100 years/);
+		expect(validatePolicyMs('9223372036854775807')).toMatch(/range/);
 		expect(validatePolicyMs('9007199254740992')).toMatch(/range/);
 	});
 });
@@ -190,8 +195,21 @@ describe('status projections', () => {
 
 	it('labels the cancellation flag for both states and for old rows', () => {
 		expect(cancelJobsLabel(true)).toMatch(/may cancel/);
-		expect(cancelJobsLabel(false)).toMatch(/restricted/);
+		const restricted = cancelJobsLabel(false);
+		expect(restricted).toMatch(/restricted/);
+		expect(restricted).toMatch(/ONLY the deployment owner role/);
+		expect(restricted).toMatch(/workspace ownership alone does not/);
+		expect(restricted).toMatch(/pending jobs remain exempt/);
 		expect(cancelJobsLabel(undefined)).toMatch(/Unknown/);
+	});
+
+	it('documents ordinary activity windows and strict-crossing effective-TTL refinement', () => {
+		const help = POLICY_FIELD_META.activity_bump_ms.help;
+		expect(help).toMatch(/ordinary target is now \+ this window/);
+		expect(help).toMatch(/strictly crosses a future autostart/);
+		expect(help).toMatch(/autostart \+ effective TTL/);
+		expect(help).toMatch(/move forward only/);
+		expect(help).toMatch(/capped at the build maximum/);
 	});
 });
 

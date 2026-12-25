@@ -149,8 +149,10 @@ pub struct TemplateListQuery<'a> {
 }
 
 /// `GET /workspaces` filters: cursor plus exact-match `owner` username
-/// (`me` selects the caller), workspace `name`, and the `favorites`
-/// restriction (the caller's starred workspaces only).
+/// (`me` selects the caller), workspace `name`, the `favorites` restriction
+/// (the caller's starred workspaces only), and an optional latest-build
+/// `has_external_agent` predicate. Omitting the latter preserves the
+/// unfiltered list; both `Some(true)` and `Some(false)` are sent explicitly.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ListWorkspacesQuery {
     #[serde(flatten)]
@@ -161,6 +163,8 @@ pub struct ListWorkspacesQuery {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub favorites: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_external_agent: Option<bool>,
 }
 
 /// Filters accepted by both `/users/me/tokens` and the fleet
@@ -2732,7 +2736,7 @@ impl Client {
 mod tests {
     use super::*;
     use crate::ErrorCode;
-    use wiremock::matchers::{header, method, path};
+    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// A live replica and a stale-but-not-yet-reaped replica, shaped like
@@ -2770,6 +2774,48 @@ mod tests {
             }
         ]
     }"#;
+
+    #[tokio::test]
+    async fn workspace_list_external_agent_query_is_tri_state_on_the_wire() {
+        let server = MockServer::start().await;
+        for value in [true, false] {
+            Mock::given(method("GET"))
+                .and(path("/api/v1/workspaces"))
+                .and(query_param("has_external_agent", value.to_string()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"items": [], "next_cursor": null})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v1/workspaces"))
+            .and(query_param_is_missing("has_external_agent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"items": [], "next_cursor": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Client::new(server.uri(), "t");
+        for value in [true, false] {
+            client
+                .workspaces(&ListWorkspacesQuery {
+                    has_external_agent: Some(value),
+                    ..ListWorkspacesQuery::default()
+                })
+                .await
+                .expect("explicit external-agent filter");
+        }
+        client
+            .workspaces(&ListWorkspacesQuery::default())
+            .await
+            .expect("absent filter stays absent");
+    }
 
     #[tokio::test]
     async fn replicas_hits_api_prefix_and_decodes_the_registry_view() {

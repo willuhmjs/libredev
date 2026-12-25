@@ -17,23 +17,59 @@
 //! `workspace_secrets.key_version`, and the read path refuses rows where the
 //! mirror and the blob disagree.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use libredev_crypto::envelope::Keyring;
+use libredev_crypto::{
+    envelope::Keyring,
+    ring::{self, FEATURE_TOKEN_HASH},
+};
 use libredev_db::{FreshDb, MigrateDirection, TestPg, bundled_migrations, migrate};
-use libredev_server::secrets::{
-    CreateVaultSecret, DeliveryPolicy, PutWorkspaceSecret, SecretAccess, SecretText,
-    SecretsBudgets, SecretsError, SecretsService, UpdateVaultSecret, VaultScope,
-    WorkspaceSecretSource,
+use libredev_server::{
+    audit::{
+        AuditAction, AuditEvent, AuditRecorder, AuditResource, AuditResourceType, SqlAuditStore,
+    },
+    authn::{
+        pg_store::PgAuthStore,
+        rotation::{RotationService, load_into_shared},
+    },
+    secrets::{
+        CreateVaultSecret, DeliveryPolicy, PutWorkspaceSecret, SecretAccess, SecretText,
+        SecretsBudgets, SecretsError, SecretsService, UpdateVaultSecret, VaultScope,
+        WorkspaceSecretSource,
+    },
 };
 
 const KEY_V1: [u8; 32] = [0x33; 32];
 
 fn keyring_v1() -> Keyring {
     Keyring::new(1, KEY_V1)
+}
+
+fn inventory_keyring_event(action: AuditAction, sequence: u32) -> AuditEvent {
+    AuditEvent::background(
+        action,
+        AuditResource::new(
+            AuditResourceType::from("encryption_key"),
+            format!("token_hash/{sequence}"),
+        ),
+    )
+}
+
+/// Read the exact persisted secret text; `None` is the retired/cleared state,
+/// while a missing row remains a harness error through `fetch_one`.
+async fn encryption_key_secret(pool: &PgPool, sequence: i32) -> Option<String> {
+    sqlx::query(
+        "SELECT secret FROM encryption_keys WHERE feature = 'token_hash' AND sequence = $1",
+    )
+    .bind(sequence)
+    .fetch_one(pool)
+    .await
+    .expect("read encryption_keys.secret")
+    .try_get("secret")
+    .expect("secret column")
 }
 
 /// How at-rest storage protects a secret-semantic column.
@@ -100,13 +136,13 @@ const ALLOWLIST: &[InventoryEntry] = &[
         table: "user_identities",
         column: "oauth_access_token",
         classification: Classification::EnvelopeEncrypted,
-        rationale: "envelope-encrypted via the encryption_keys keyring (0001 comment); oidc/store.rs seals with purpose oauth_token, AAD bound to the row id, ldv1 self-describing text (user_identities has no 0013 mirror column)",
+        rationale: "envelope-encrypted via the deployment keyring; oidc/store.rs seals with purpose oauth_token and row-id AAD in ldv1 self-describing text, while SecretRewrapper CAS-rewraps retired versions (user_identities has no 0013 mirror column)",
     },
     InventoryEntry {
         table: "user_identities",
         column: "oauth_refresh_token",
         classification: Classification::EnvelopeEncrypted,
-        rationale: "same envelope contract and write path as oauth_access_token (0001 comment; oidc/store.rs PgOidcStore::seal_token); legacy plaintext rows are re-sealed on read",
+        rationale: "same envelope contract, active-version writes, and retired-version CAS rewrap as oauth_access_token; legacy plaintext rows retain their distinct re-seal-on-read path (oidc/store.rs)",
     },
     InventoryEntry {
         table: "user_security",
@@ -143,7 +179,7 @@ const ALLOWLIST: &[InventoryEntry] = &[
         table: "encryption_keys",
         column: "secret",
         classification: Classification::EnvelopeEncrypted,
-        rationale: "'secret is itself wrapped by the deployment root key and NULL after rotation retires it' (0001 comment); the root key lives outside the DB",
+        rationale: "RotationService persists env1.<envelope-version>.<base64url> bytes, re-wraps legacy rows on rotation, and clears secret on retirement; the runtime-byte inventory test authenticates those bytes through load_into_shared (the root key lives outside the DB)",
     },
     // -- provisioning ---------------------------------------------------------
     InventoryEntry {
@@ -633,6 +669,95 @@ async fn every_secret_named_column_is_classified_in_the_inventory() {
         envelope > 0 && hashed > 0 && public > 0,
         "the classified inventory must exercise all three classes, found {envelope}/{hashed}/{public}"
     );
+}
+
+/// Bind the `encryption_keys.secret` classification to observed runtime bytes,
+/// not its DDL comment. Rotation must change the legacy row's persisted text,
+/// the authenticated loader must decrypt both rows, and retirement must clear
+/// the old row while the active row remains readable.
+#[tokio::test]
+async fn encryption_key_inventory_matches_rotation_runtime_bytes() {
+    let entry = ALLOWLIST
+        .iter()
+        .find(|entry| entry.table == "encryption_keys" && entry.column == "secret")
+        .expect("encryption_keys.secret inventory entry");
+    assert_eq!(entry.classification, Classification::EnvelopeEncrypted);
+
+    let Some((_pg, _db, pool)) = test_pg("secinv_rotation_runtime_bytes").await else {
+        return;
+    };
+    PgAuthStore::seed_token_hash_ring(&pool, &KEY_V1)
+        .await
+        .expect("seed token-hash ring");
+    let legacy = encryption_key_secret(&pool, 1)
+        .await
+        .expect("legacy seed material");
+    assert!(!legacy.starts_with("env1."));
+
+    let keyring = Arc::new(keyring_v1());
+    let recorder = Arc::new(
+        AuditRecorder::new(Arc::new(SqlAuditStore::new(pool.clone()))).without_exporters(),
+    );
+    let service = RotationService::new(pool.clone(), None)
+        .with_envelope_keyring(Arc::clone(&keyring))
+        .with_audit(recorder);
+    let outcome = service
+        .rotate(Duration::from_secs(3600), |context| {
+            inventory_keyring_event(AuditAction::Create, context.signing_sequence)
+        })
+        .await
+        .expect("rotate through the published service");
+    assert_eq!(outcome.signing_sequence, 2);
+    assert_eq!(outcome.rewrapped, vec![1]);
+
+    let wrapped_old = encryption_key_secret(&pool, 1)
+        .await
+        .expect("re-wrapped old row");
+    let wrapped_active = encryption_key_secret(&pool, 2)
+        .await
+        .expect("new active row");
+    assert_ne!(wrapped_old, legacy, "re-wrap changes persisted bytes");
+    assert!(wrapped_old.starts_with("env1.1."));
+    assert!(wrapped_active.starts_with("env1.1."));
+
+    // This is an authenticated decryption check, not a prefix/string-only
+    // assertion: sequence 1 must still open to the exact boot-seed key and the
+    // newly generated sequence 2 must also be present.
+    let seed_key = *ring::first_boot_secret(&KEY_V1);
+    let reloaded = load_into_shared(&pool, Some(keyring.as_ref()))
+        .await
+        .expect("decrypt rotated runtime bytes");
+    let snapshot = reloaded.snapshot();
+    assert_eq!(
+        snapshot
+            .entry(FEATURE_TOKEN_HASH, 1)
+            .expect("retained sequence 1")
+            .secret(),
+        &seed_key
+    );
+    assert!(snapshot.entry(FEATURE_TOKEN_HASH, 2).is_some());
+
+    service
+        .retire(1, |_| inventory_keyring_event(AuditAction::Delete, 1))
+        .await
+        .expect("retire the re-wrapped old sequence");
+    assert_eq!(
+        encryption_key_secret(&pool, 1).await,
+        None,
+        "retirement clears the actual persisted column"
+    );
+    assert!(
+        encryption_key_secret(&pool, 2)
+            .await
+            .is_some(),
+        "retiring the old sequence leaves active key material intact"
+    );
+    let after_retire = load_into_shared(&pool, Some(keyring.as_ref()))
+        .await
+        .expect("decrypt post-retirement runtime bytes");
+    let snapshot = after_retire.snapshot();
+    assert!(snapshot.entry(FEATURE_TOKEN_HASH, 1).is_none());
+    assert!(snapshot.entry(FEATURE_TOKEN_HASH, 2).is_some());
 }
 
 #[tokio::test]

@@ -15,11 +15,11 @@
 //! (`allow_user_cancel_jobs`). Wire semantics are uniform: a timing `0` is
 //! the explicit DISABLED value (never "unset"), an absent or null key on a
 //! write means "leave the stored value unchanged", and the server refuses
-//! negative values with `400 VALIDATION_FAILED`. Both the scheduler sweeps
-//! and the usage-ping bump read these columns live, so a write here applies
-//! to EXISTING workspaces on the next evaluation — nothing is copied onto
-//! workspace rows (dormancy itself is one-way: an already-dormant workspace
-//! does not wake when the window is later widened or disabled).
+//! negative or over-100-year values with `400 VALIDATION_FAILED`. Both the
+//! scheduler sweeps and the usage-ping bump read these columns live, so a write
+//! here applies to EXISTING workspaces on the next evaluation — nothing is
+//! copied onto workspace rows (dormancy itself is one-way: an already-dormant
+//! workspace does not wake when the window is later widened or disabled).
 
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +44,15 @@ pub struct TemplatePolicyPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_delete_when_dormant_ms: Option<i64>,
     /// Activity-bump window in milliseconds (0 = pings never extend the
-    /// autostop deadline).
+    /// autostop deadline; maximum 100 years). The ordinary `now + bump` target
+    /// becomes `autostart + effective TTL` only on a strict crossing of a future
+    /// allowed autostart; existing deadlines move forward only and stay capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_bump_ms: Option<i64>,
-    /// `false` restricts non-owner cancellation of running jobs; `true`
-    /// restores it. Owner and pending-job semantics are unaffected either
-    /// way.
+    /// With `false`, ONLY the deployment owner role overrides the running-job
+    /// restriction after the normal authorization ceiling; workspace ownership
+    /// alone does NOT override it. Pending-job cancellation remains exempt.
+    /// `true` restores ordinary cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_user_cancel_jobs: Option<bool>,
 }

@@ -59,6 +59,14 @@ pub mod resources {
     /// (`/workspaceproxies/me/*`) authenticates through the proxy
     /// credential itself, not through this resource.
     pub const WORKSPACE_PROXY: &str = "workspace_proxy";
+    /// Runtime IdP synchronization settings (`idpsync_settings` rows). A
+    /// bare resource addresses deployment defaults and organization sync and
+    /// requires site authority; `Resource::in_org` addresses one
+    /// organization's group/role settings. `read` opens settings and
+    /// administrative claim discovery, while `update` changes settings.
+    /// Role-mapping writes additionally require `update` on
+    /// [`ASSIGN_ORG_ROLE`] in the same organization for every changed row.
+    pub const IDPSYNC_SETTINGS: &str = "idpsync_settings";
     /// Raw provisioner (Terraform) state of `workspace_builds` rows. The
     /// state blob embeds provider credentials and minted agent tokens, so
     /// workspace read alone never opens it: no built-in role grants this
@@ -818,6 +826,21 @@ mod tests {
         assert_eq!(resources::AI_PROVIDER, "ai_provider");
         assert_eq!(resources::MCP_SERVER, "mcp_server");
         assert_eq!(resources::CODER_SKILL, "coder_skill");
+    }
+
+    #[test]
+    fn idpsync_settings_resource_uses_site_and_organization_addresses() {
+        assert_eq!(resources::IDPSYNC_SETTINGS, "idpsync_settings");
+
+        let deployment = Resource::new(resources::IDPSYNC_SETTINGS);
+        assert_eq!(deployment.scope_address(), None);
+        assert_eq!(deployment.owner, None);
+        assert_eq!(deployment.organization, None);
+
+        let organization = Uuid::new_v4();
+        let org = Resource::new(resources::IDPSYNC_SETTINGS).in_org(organization);
+        assert_eq!(org.scope_address(), Some(organization));
+        assert_eq!(org.owner, None);
     }
 
     #[test]

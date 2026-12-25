@@ -1095,7 +1095,7 @@ async fn general_user_routes_enforce_personal_authorization_ceilings() {
 }
 
 #[tokio::test]
-async fn pg_template_status_enforces_pat_resource_and_organization_scope() {
+async fn pg_template_status_enforces_scope_and_zero_provider_fallback() {
     use libredev_db::{MigrateDirection, TestPg, bundled_migrations, migrate};
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
@@ -1258,13 +1258,14 @@ async fn pg_template_status_enforces_pat_resource_and_organization_scope() {
     let restricted_root = pat(&auth, root, &["read", resource_a.as_str()]).await;
     let unrestricted_outsider = pat(&auth, outsider, &["libredev:all"]).await;
     let unrestricted_reader = pat(&auth, owner, &["read"]).await;
+    let personal_owner = pat(&auth, owner, &["libredev:all"]).await;
     let wrong_scope = pat(&auth, owner, &["workspace:update", resource_a.as_str()]).await;
     let empty_service = pat(&auth, service_user, &[]).await;
     let scoped_service = pat(&auth, service_user, &["read", resource_a.as_str()]).await;
 
-    let mut state = AppState::new(deployment).with_external_auth(Arc::new(service.clone()));
+    let mut state = AppState::new(deployment.clone()).with_external_auth(Arc::new(service.clone()));
     state.db = Some(pool.clone());
-    let app = api(auth, state);
+    let app = api(auth.clone(), state);
     let path_a = format!("/versions/{version_a}/external-auth");
     let path_b = format!("/versions/{version_b}/external-auth");
     for token in [
@@ -1302,6 +1303,108 @@ async fn pg_template_status_enforces_pat_resource_and_organization_scope() {
         .expect("credential delivery");
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].access_token, ALICE);
+
+    // Boot represents a zero-provider deployment as `external_auth = None`.
+    // Template status alone still reads the authorized version's requirements:
+    // no rows means [], while every declared ID keeps the configured:false
+    // projection instead of becoming a deployment-wide 503.
+    sqlx::query("UPDATE template_versions SET external_auth_providers = $2 WHERE id = $1")
+        .bind(version_a)
+        .bind(serde_json::json!([]))
+        .execute(&pool)
+        .await
+        .expect("empty requirements");
+    sqlx::query("UPDATE template_versions SET external_auth_providers = $2 WHERE id = $1")
+        .bind(version_b)
+        .bind(serde_json::json!([
+            {"id": "missing-required", "optional": false},
+            {"id": "missing-optional", "optional": true}
+        ]))
+        .execute(&pool)
+        .await
+        .expect("missing provider requirements");
+    let mut zero_state = AppState::new(deployment.clone());
+    zero_state.db = Some(pool.clone());
+    let zero_app = api(auth.clone(), zero_state);
+
+    let (status, _, cache, body) = call(
+        &zero_app,
+        &unrestricted_reader,
+        &path_a,
+        Method::GET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!([]));
+    assert_eq!(cache, "no-store");
+
+    let (status, _, _, body) = call(
+        &zero_app,
+        &unrestricted_reader,
+        &path_b,
+        Method::GET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().expect("requirements").len(), 2);
+    assert_eq!(body[0]["id"], "missing-required");
+    assert_eq!(body[0]["type"], "unknown");
+    assert_eq!(body[0]["configured"], false);
+    assert_eq!(body[0]["authenticated"], false);
+    assert_eq!(body[0]["optional"], false);
+    assert_eq!(body[0]["authenticate_url"], "");
+    assert!(body[0]["validate_error"]
+        .as_str()
+        .expect("validation message")
+        .contains("not configured"));
+    assert_eq!(body[1]["id"], "missing-optional");
+    assert_eq!(body[1]["configured"], false);
+    assert_eq!(body[1]["optional"], true);
+
+    // Also cover an explicitly constructed empty provider map, independently
+    // of boot's None representation.
+    let empty_provider_service = ExternalAuthService::new(
+        &[],
+        pool.clone(),
+        keyring(),
+        Some(access_url()),
+    )
+    .expect("empty provider service");
+    let mut empty_provider_state =
+        AppState::new(deployment).with_external_auth(Arc::new(empty_provider_service));
+    empty_provider_state.db = Some(pool.clone());
+    let empty_provider_app = api(auth, empty_provider_state);
+    let (status, _, _, body) = call(
+        &empty_provider_app,
+        &unrestricted_reader,
+        &path_a,
+        Method::GET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, serde_json::json!([]));
+    let (status, _, _, body) = call(
+        &empty_provider_app,
+        &unrestricted_reader,
+        &path_b,
+        Method::GET,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["configured"], false);
+    assert_eq!(body[0]["authenticated"], false);
+
+    // The fallback is deliberately template-status-specific. Personal list,
+    // provider status, and authorization still fail with the intentional 503
+    // when no service exists; none of these requests reaches a mutation.
+    for uri in [
+        "/external-auth",
+        "/external-auth/github",
+        "/external-auth/github/authorize?redirect=%2Ftemplates%2Fteam%2Fnew-workspace",
+    ] {
+        let (status, _, _, body) = call(&zero_app, &personal_owner, uri, Method::GET).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+    }
 
     pool.close().await;
     fresh.destroy().await.expect("drop db");

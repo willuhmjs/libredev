@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { copyPublicKey, getGitSshKey, regenerateGitSshKey, type GitSshKey } from './ssh-keys';
+import {
+	copyPublicKey,
+	getGitSshKey,
+	publicGitSshKey,
+	regenerateGitSshKey,
+	type GitSshKey,
+} from './ssh-keys';
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -10,6 +16,15 @@ const key: GitSshKey = {
 	updated_at: '2026-01-02T00:00:00Z',
 };
 
+const malformedPublicValues: Array<[string, unknown]> = [
+	['a null payload', null],
+	['an array payload', []],
+	['an empty user id', { ...key, user_id: ' ' }],
+	['a non-string public key', { ...key, public_key: 42 }],
+	['a missing creation timestamp', { ...key, created_at: undefined }],
+	['an invalid update timestamp', { ...key, updated_at: 'not-a-timestamp' }],
+];
+
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -17,23 +32,55 @@ function jsonResponse(body: unknown, status = 200): Response {
 	});
 }
 
+function hostileKey(): Record<string, unknown> {
+	return {
+		...key,
+		private_key: 'CANARY_PRIVATE_KEY',
+		unknown_secret: 'CANARY_UNKNOWN_SECRET',
+		nested_unknown: { token: 'CANARY_NESTED_SECRET' },
+	};
+}
+
 afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
 describe('Git SSH key API', () => {
-	it('reads and regenerates the current user public key without private material', async () => {
-		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(key));
+	it('projects hostile GET and PUT responses before returning public metadata', async () => {
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(hostileKey()));
 		vi.stubGlobal('fetch', fetchMock);
 		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
 
-		await expect(getGitSshKey()).resolves.toEqual(key);
+		const read = await getGitSshKey();
+		expect(read).toEqual(key);
 		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users/me/gitsshkey');
-		await expect(regenerateGitSshKey()).resolves.toEqual(key);
+
+		const regenerated = await regenerateGitSshKey();
+		expect(regenerated).toEqual(key);
 		expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/users/me/gitsshkey');
 		expect(fetchMock.mock.calls[1][1]?.method).toBe('PUT');
 		expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get('X-CSRF-Token')).toBe('proof');
-		expect(key).not.toHaveProperty('private_key');
+		expect(JSON.stringify([read, regenerated])).not.toContain('CANARY_');
+	});
+
+	it.each(malformedPublicValues)(
+		'rejects %s instead of returning it as public data',
+		(_label, value) => {
+			expect(() => publicGitSshKey(value)).toThrow('Invalid Git SSH key response');
+		}
+	);
+
+	it('rejects a malformed PUT response without echoing hostile field values', async () => {
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse({ ...hostileKey(), updated_at: null })
+		);
+		vi.stubGlobal('fetch', fetchMock);
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+
+		const error = await regenerateGitSshKey().catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toContain('updated_at');
+		expect((error as Error).message).not.toContain('CANARY_');
 	});
 
 	it('encodes an explicit user path segment', async () => {

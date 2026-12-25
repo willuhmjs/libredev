@@ -1011,8 +1011,9 @@ pub(crate) struct AppStatusBody {
 }
 
 /// `POST /api/v1/agent/app-status`: record one app status transition for
-/// an app of the reporting agent. Advisory by design (spec 16): the newest
-/// row per app surfaces in `App.statuses`; nothing else reads history.
+/// an app of the reporting agent. The newest row per app surfaces in
+/// `App.statuses`; the previous row also identifies working→idle/complete/
+/// failure transitions that feed best-effort workspace activity.
 pub(crate) async fn report_app_status(
     State(state): State<AppState>,
     agent: crate::agents::AuthenticatedAgent,
@@ -1040,6 +1041,8 @@ pub(crate) async fn report_app_status(
     // the state transition or its sanitized message.
     let (state_name, message, uri) =
         store::sanitize_app_status_transition(state_name, &body.message, body.uri.as_deref());
+    let previous_state =
+        store::previous_app_status_state(&db, agent.agent_id(), app_id).await?;
     store::insert_app_status(
         &db,
         facts.workspace_id,
@@ -1050,6 +1053,25 @@ pub(crate) async fn report_app_status(
         uri.as_deref(),
     )
     .await?;
+
+    // Coder's behavioral reference treats both entering and leaving working
+    // as activity. Reuse the stable `workspace_app` attribution rather than
+    // adding a client-driven usage-ping route. The status insert is already
+    // committed: bump_best_effort logs any activity error (including an
+    // unexpected storage/wake failure), rolls back only its own transaction,
+    // and leaves this valid transition and its 204 response intact.
+    if state_name == "working" || previous_state.as_deref() == Some("working") {
+        crate::workspaces::usage::bump_best_effort(
+            Some(&db),
+            crate::workspaces::usage::ActivityFacts {
+                workspace_id: facts.workspace_id,
+                agent_id: Some(agent.agent_id()),
+                user_id: Some(facts.owner_id),
+            },
+            crate::workspaces::usage::ActivitySource::AppSession,
+        )
+        .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
 		isPending: false,
 		isError: false
 	},
-	setQueryData: () => undefined,
+	setCurrentGitSshKeyQueryData: () => undefined,
 	regenerate: async () => {
 		throw new Error('The render test must not regenerate a key');
 	},
@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@tanstack/svelte-query', () => ({
 	createQuery: () => mocks.query,
-	useQueryClient: () => ({ setQueryData: mocks.setQueryData }),
+	useQueryClient: () => ({}),
 	queryOptions: (options: unknown) => options
 }));
 
@@ -31,7 +31,7 @@ vi.mock('$lib/api/ssh-keys', () => ({
 
 vi.mock('$lib/api/queries/ssh-keys', () => ({
 	currentGitSshKeyQueryOptions: () => ({}),
-	gitSshKeys: { current: () => ['git-ssh-keys', 'me'] }
+	setCurrentGitSshKeyQueryData: mocks.setCurrentGitSshKeyQueryData
 }));
 
 vi.mock('$lib/toast', () => ({
@@ -73,7 +73,8 @@ describe('SSH keys route confirmation wiring', () => {
 
 	it('passes only the public key to the dialog and caches public metadata', () => {
 		expect(pageSource).toContain('publicKey={keyQuery.data?.public_key}');
-		expect(pageSource).toContain('const publicKey = publicGitSshKey(key);');
+		expect(pageSource).toContain('setCurrentGitSshKeyQueryData(queryClient, key);');
+		expect(pageSource).not.toContain('queryClient.setQueryData');
 		expect(pageSource).not.toContain('private_key');
 	});
 
@@ -81,6 +82,8 @@ describe('SSH keys route confirmation wiring', () => {
 		const body = render(SSHKeysPage).body;
 
 		expect(body).toContain('ssh-ed25519 PUBLIC_CANARY');
+		expect(body).toContain('Updated');
+		expect(body).toContain('Copy public key');
 		expect(body).not.toContain('CANARY_PRIVATE_KEY');
 		expect(body).toContain('Regenerate Git SSH key?');
 	});

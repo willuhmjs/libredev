@@ -561,13 +561,8 @@ fn verbose_diagnostics(
     } else {
         "none"
     };
-    writeln!(
-        err,
-        "debug: libredev {} ({} {})",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    )?;
+    let version = VersionJson::current();
+    writeln!(err, "debug: {}", verbose_identity_line(&version))?;
     match &ctx.url {
         Some(url) => writeln!(err, "debug: deployment: {}", redact_secrets(url.as_str()))?,
         None => writeln!(err, "debug: deployment: unresolved")?,
@@ -805,6 +800,12 @@ fn local_version_line(version: &VersionJson) -> String {
     line
 }
 
+/// Verbose diagnostics retain their target labels while embedding the exact
+/// version/commit identity rendered by `libredev version`.
+fn verbose_identity_line(version: &VersionJson) -> String {
+    format!("{} ({} {})", local_version_line(version), version.os, version.arch)
+}
+
 fn invalid_cli_install_metadata() -> anyhow::Error {
     anyhow!(
         "deployment returned invalid CLI installation metadata; no installation instructions are shown"
@@ -835,6 +836,7 @@ fn public_install_origin(raw: &str) -> Option<String> {
 
 fn safe_release_component(value: &str) -> bool {
     !value.is_empty()
+        && value != "."
         && !value.contains("..")
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
@@ -1198,7 +1200,116 @@ async fn dispatch(
                 writeln!(err, "error: {error}")?;
                 return Ok(EXIT_USAGE);
             }
-            libredev_loadtest::cli::run_cli(*args)
+
+            // Clap intentionally has no `env` attributes on LoadtestArgs:
+            // those would read the process environment before this injected
+            // Env could participate. Map only the loadtest-specific values;
+            // standard URL/session-token and their CODER_* aliases were
+            // resolved once by Context::resolve above (and their notices were
+            // already emitted by the common dispatch path).
+            let mut loadtest_env = libredev_loadtest::cli::LoadtestEnv::default();
+            for key in [
+                "LIBREDEV_TOKEN",
+                "CODER_TOKEN",
+                "LIBREDEV_LOADTEST_METRICS_URL",
+                "CODER_LOADTEST_METRICS_URL",
+                "LIBREDEV_LOADTEST_BUILD_DIGEST",
+                "CODER_LOADTEST_BUILD_DIGEST",
+            ] {
+                if let Some(value) = env.get(key) {
+                    loadtest_env = loadtest_env.with(key, value);
+                }
+            }
+            let token_env = loadtest_env.resolve("LIBREDEV_TOKEN");
+            let metrics_env = loadtest_env.resolve("LIBREDEV_LOADTEST_METRICS_URL");
+            let digest_env = loadtest_env.resolve("LIBREDEV_LOADTEST_BUILD_DIGEST");
+            let canonical_token = env
+                .get("LIBREDEV_TOKEN")
+                .or_else(|| env.get("LIBREDEV_SESSION_TOKEN"))
+                .map(str::to_owned);
+            // Prefer the standard session alias when both legacy names are
+            // present: its notice is already emitted by the common path.
+            let alias_token = env
+                .get("CODER_SESSION_TOKEN")
+                .or_else(|| env.get("CODER_TOKEN"))
+                .map(str::to_owned);
+            let mut deprecation_notices = Vec::new();
+            if args.token.is_none()
+                && cli.global.token.is_none()
+                && canonical_token.is_none()
+                && env.get("CODER_SESSION_TOKEN").is_none()
+            {
+                deprecation_notices.extend(token_env.deprecation_notice.clone());
+            }
+            if args.metrics_url.is_none() {
+                deprecation_notices.extend(metrics_env.deprecation_notice.clone());
+            }
+            if args.digest.is_none() {
+                deprecation_notices.extend(digest_env.deprecation_notice.clone());
+            }
+
+            // Construct the typed client only after the loadtest runner has
+            // resolved file config and flags. Client::with_tls retains the
+            // exact Context policy Arc for the typed/WebSocket seam;
+            // RestDriver::with_client clones only the ClientConfig value that
+            // reqwest requires for its independent raw HTTP/SSE transport.
+            let driver_factory = |
+                base_url: &str,
+                token: Option<&str>,
+                target: libredev_loadtest::config::TargetConfig,
+                chaos: libredev_loadtest::config::ChaosConfig,
+            | {
+                let client = match token {
+                    Some(token) => libredev_client::Client::with_tls(
+                        base_url,
+                        token,
+                        ctx.client_tls.clone(),
+                    ),
+                    None => libredev_client::Client::anonymous_with_tls(
+                        base_url,
+                        ctx.client_tls.clone(),
+                    ),
+                };
+                std::sync::Arc::new(libredev_loadtest::driver::RestDriver::with_client(
+                    client, token, target, chaos,
+                )) as std::sync::Arc<dyn libredev_loadtest::driver::LoadDriver>
+            };
+            let context = libredev_loadtest::cli::LoadtestCliContext {
+                url: ctx.url.as_ref().map(|url| {
+                    url.as_str().trim_end_matches('/').to_owned()
+                }),
+                token: if cli.global.token.is_some() {
+                    ctx.token.clone()
+                } else {
+                    canonical_token.or(alias_token).or_else(|| {
+                        // Explicit environment credentials may intentionally
+                        // scope themselves to the final target. Stored
+                        // credentials travel in the separate scope-checked
+                        // field below instead.
+                        ctx.token.clone().filter(|_| !ctx.token_from_store)
+                    })
+                },
+                stored_token: if ctx.token_from_store {
+                    ctx.token.clone().map(|token| {
+                        libredev_loadtest::cli::StoredLoadtestToken {
+                            token,
+                            url: ctx
+                                .stored_token_url
+                                .as_ref()
+                                .map(|url| url.as_str().to_owned()),
+                        }
+                    })
+                } else {
+                    None
+                },
+                metrics_url: metrics_env.value,
+                build_digest: digest_env.value,
+                deprecation_notices,
+                driver_factory: Some(&driver_factory),
+                out,
+                err,
+            };
+            libredev_loadtest::cli::run_cli_with_context(*args, context)
                 .await
                 .map_err(anyhow::Error::new)
         }
@@ -6980,14 +7091,90 @@ mod tests {
     }
 
     #[test]
+    fn install_metadata_validation_rejects_inconsistent_and_hostile_shapes() {
+        let fixture = || {
+            serde_json::from_value::<CliInstallMetadata>(install_metadata(true))
+                .expect("public fixture")
+        };
+
+        let mut available_with_reason = fixture();
+        available_with_reason.reason = Some("artifacts-unavailable".to_owned());
+        assert!(validate_cli_install_metadata(available_with_reason).is_err());
+
+        let mut available_without_artifacts = fixture();
+        available_without_artifacts.artifacts.clear();
+        assert!(validate_cli_install_metadata(available_without_artifacts).is_err());
+
+        let mut unavailable_with_artifacts = fixture();
+        unavailable_with_artifacts.available = false;
+        unavailable_with_artifacts.reason = Some("artifacts-unavailable".to_owned());
+        assert!(validate_cli_install_metadata(unavailable_with_artifacts).is_err());
+
+        let mut unavailable_without_reason: CliInstallMetadata =
+            serde_json::from_value(install_metadata(false)).expect("public fixture");
+        unavailable_without_reason.reason = None;
+        assert!(validate_cli_install_metadata(unavailable_without_reason).is_err());
+
+        let mut dot_version = fixture();
+        dot_version.version = ".".to_owned();
+        assert!(validate_cli_install_metadata(dot_version).is_err());
+
+        let mut wrong_commit = fixture();
+        wrong_commit.artifacts[0].url = "/cli/1.2.3/wrong/linux-x86_64/libredev".to_owned();
+        assert!(validate_cli_install_metadata(wrong_commit).is_err());
+
+        let mut wrong_platform = fixture();
+        wrong_platform.artifacts[0].platform = "linux-aarch64".to_owned();
+        assert!(validate_cli_install_metadata(wrong_platform).is_err());
+
+        let mut hostile_url = fixture();
+        hostile_url.artifacts[0].url = "https://evil.example/libredev".to_owned();
+        assert!(validate_cli_install_metadata(hostile_url).is_err());
+
+        let unavailable: CliInstallMetadata =
+            serde_json::from_value(install_metadata(false)).expect("public fixture");
+        assert!(validate_cli_install_metadata(unavailable).is_ok());
+    }
+
+    #[test]
     fn local_version_uses_build_identity_without_install_metadata() {
-        let version = VersionJson::current();
-        let line = local_version_line(&version);
-        assert!(line.starts_with("libredev v"), "{line}");
+        let mut version = VersionJson::current();
+        version.version = "1.2.3".to_owned();
+        version.commit = Some("abc123".to_owned());
+        assert_eq!(local_version_line(&version), "libredev v1.2.3 (abc123)");
+        version.commit = None;
+        assert_eq!(local_version_line(&version), "libredev v1.2.3");
         assert!(version.installation.is_none());
-        if let Some(commit) = version.commit.as_deref() {
-            assert!(line.contains(commit), "commit missing from {line}");
-        }
+    }
+
+    #[test]
+    fn verbose_identity_embeds_the_exact_version_line_and_platform() {
+        let stamped = VersionJson {
+            version: "1.2.3".to_owned(),
+            commit: Some("abc123".to_owned()),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            installation: None,
+        };
+        let version_line = local_version_line(&stamped);
+        assert_eq!(version_line, "libredev v1.2.3 (abc123)");
+        assert_eq!(
+            verbose_identity_line(&stamped),
+            "libredev v1.2.3 (abc123) (linux x86_64)"
+        );
+        assert!(verbose_identity_line(&stamped).starts_with(version_line.as_str()));
+
+        let development = VersionJson {
+            version: "0.0.0-dev".to_owned(),
+            commit: None,
+            os: "darwin".to_owned(),
+            arch: "arm64".to_owned(),
+            installation: None,
+        };
+        assert_eq!(
+            verbose_identity_line(&development),
+            "libredev v0.0.0-dev (darwin arm64)"
+        );
     }
 
     #[tokio::test]

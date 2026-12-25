@@ -53,6 +53,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use libredev_agent_api::{ConnectionAttempt, FirewallAction, FirewallDirection, FirewallProtocol};
 use libredev_mesh::protocol as pb;
 use libredev_mesh::ws::{CoordinationClient, coordinate_url, generate_session_nonce};
 use libredev_mesh::{
@@ -72,6 +73,7 @@ use crate::{
     agent_local_bridge::AgentLocalBridge,
     backoff::ReconnectBackoff,
     config::AgentConfig,
+    firewall::FirewallReporter,
     mesh::{DialVerifier, MeshAcceptor, MeshError},
     stats::StatsCounters,
 };
@@ -171,7 +173,9 @@ impl MeshAttachment {
     /// Prepare (does not yet connect): validate ids, load or create the
     /// node key bound to `agent_id`, bind the dial listener, and register
     /// the terminal, loopback app/SSH/forward, and `agent-local.v1` debug-log
-    /// services on the dial host.
+    /// services on the dial host. `firewall` is the supervisor-owned reporter
+    /// shared with the local API and epoch worker; mesh creates no reporter,
+    /// policy refresher, or reporting worker of its own.
     ///
     /// # Errors
     ///
@@ -184,6 +188,7 @@ impl MeshAttachment {
         disable_direct_connections: bool,
         acceptor: MeshAcceptor,
         stats_counters: Arc<StatsCounters>,
+        firewall: Arc<FirewallReporter>,
     ) -> Result<Self, AttachError> {
         let agent_uuid = Uuid::parse_str(agent_id.trim())
             .map_err(|_| AttachError::InvalidAgentId(agent_id.to_owned()))?;
@@ -223,6 +228,7 @@ impl MeshAttachment {
                     },
                     app: AppDialHandler {
                         counters: stats_counters,
+                        firewall,
                     },
                     // Fixed path: the agent's own local API socket for this
                     // epoch's state dir. No dial or request byte selects it.
@@ -268,11 +274,17 @@ impl MeshAttachment {
     }
 
     /// Serve inbound dials and drive the coordinate loop until `stop` flips.
-    /// Reconnects with the supervisor's golden-ratio backoff.
+    /// Reconnects with the supervisor's golden-ratio backoff. Final exit
+    /// aborts and joins the dial accept loop and every connection task; task
+    /// cancellation or panic unwinding runs the same teardown through the
+    /// managed handle's drop path.
     pub async fn run(mut self, mut stop: watch::Receiver<bool>) {
         let host = Arc::clone(&self.dial_host);
         let listener = Arc::clone(&self.dial_listener);
-        let dialing = tokio::spawn(async move { DialHost::spawn(host, listener).await });
+        // Keep this owner in the attachment future for its entire lifetime.
+        // In particular, do not nest DialHost::spawn inside another spawn:
+        // aborting only the outer handle would detach the actual accept loop.
+        let mut dialing = host.spawn_managed(listener);
         let mut backoff = ReconnectBackoff::new();
         let mut refresh = self.acceptor.subscribe_mesh_refresh();
         let mut refresh_baseline = *refresh.borrow_and_update();
@@ -299,8 +311,11 @@ impl MeshAttachment {
                 () = tokio::time::sleep(delay) => {}
                 () = Self::wait_stop(&mut stop) => break,
             }
-            let _ = &dialing;
         }
+        // Coordinate reconnects above deliberately leave the dial host up.
+        // Only this final epoch exit tears it down, and this await is the
+        // barrier that proves accepted mesh/local sessions have been dropped.
+        dialing.shutdown().await;
     }
 
     /// True when stop flipped or the supervisor dropped the sender.
@@ -652,18 +667,29 @@ const PUMP_BUF_BYTES: usize = 8 * 1024;
 /// and the target is always 127.0.0.1 inside this workspace. The pump feeds
 /// the shared stats counters — connect latency, per-direction bytes and
 /// packets, and the live-session gauge for apps — so the stats report can
-/// retain what the data plane actually observed instead of dropping it.
+/// retain what the data plane actually observed instead of dropping it. Every
+/// authorized attempt is decided and reported through the shared firewall
+/// before the loopback connector is invoked.
 struct AppDialHandler {
     counters: Arc<StatsCounters>,
+    firewall: Arc<FirewallReporter>,
 }
 
-#[async_trait]
-impl DialHandler for AppDialHandler {
-    fn handles(&self, service: &str) -> bool {
-        loopback_dial_port(service).is_some()
-    }
-
-    async fn handle(&self, dial: IncomingDial) -> Result<(), DialError> {
+impl AppDialHandler {
+    /// Authorize and run one loopback dial with the supplied connector. The
+    /// production path supplies `TcpStream::connect`; focused tests supply an
+    /// in-memory duplex so policy refusals can be proven to happen before any
+    /// dial without opening a socket.
+    async fn handle_with_connector<C, F, S>(
+        &self,
+        dial: IncomingDial,
+        connect: C,
+    ) -> Result<(), DialError>
+    where
+        C: FnOnce(SocketAddr) -> F + Send,
+        F: std::future::Future<Output = std::io::Result<S>> + Send,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
+    {
         let Some(port) = loopback_dial_port(&dial.service) else {
             return Err(DialError::refused(
                 DialRejectCode::UnknownService,
@@ -671,13 +697,35 @@ impl DialHandler for AppDialHandler {
             ));
         };
         let app_label = app_session_label(&dial.service);
-        let target = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let target = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let flow = ConnectionAttempt {
+            direction: FirewallDirection::Outbound,
+            protocol: FirewallProtocol::Tcp,
+            address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            port: Some(port),
+        };
+        match self.firewall.decide(&flow, target.to_string()) {
+            Ok(log) => match log.action {
+                FirewallAction::Allow => {}
+                FirewallAction::Deny => {
+                    return Err(DialError::refused(
+                        DialRejectCode::NotPermitted,
+                        "firewall policy denied",
+                    ));
+                }
+            },
+            Err(_) => {
+                // Decision and queue failures fail closed. Keep transport and
+                // reporter details out of both the dial error and its logs.
+                tracing::warn!("firewall decision failed; refusing mesh loopback dial");
+                return Err(DialError::unavailable("firewall decision unavailable"));
+            }
+        }
+
         let started = Instant::now();
-        let mut app = tokio::net::TcpStream::connect(target)
-            .await
-            .map_err(|error| {
-                DialError::unavailable(format!("workspace loopback port {port} refused: {error}"))
-            })?;
+        let mut app = connect(target).await.map_err(|error| {
+            DialError::unavailable(format!("workspace loopback port {port} refused: {error}"))
+        })?;
         self.counters.record_connection_latency_ms(f64::from(
             started.elapsed().as_millis().try_into().unwrap_or(u32::MAX),
         ));
@@ -690,6 +738,18 @@ impl DialHandler for AppDialHandler {
             self.counters.app_session_closed(label);
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl DialHandler for AppDialHandler {
+    fn handles(&self, service: &str) -> bool {
+        loopback_dial_port(service).is_some()
+    }
+
+    async fn handle(&self, dial: IncomingDial) -> Result<(), DialError> {
+        self.handle_with_connector(dial, |target| tokio::net::TcpStream::connect(target))
+            .await
     }
 }
 
@@ -822,5 +882,341 @@ mod app_dial_tests {
         assert_eq!(app_session_label("terminal.v1"), None);
         assert_eq!(app_session_label("nonsense"), None);
         assert_eq!(app_session_label("app.v1::80"), None);
+    }
+}
+
+#[cfg(test)]
+mod firewall_mesh_tests {
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    #[cfg(unix)]
+    use std::path::Path;
+    use chrono::Utc;
+    #[cfg(unix)]
+    use libredev_agent_api::Ack;
+    use libredev_agent_api::{
+        FirewallAction, FirewallDecisionLog, FirewallDirection, FirewallProtocol, FirewallRule,
+        FirewallRulesResponse,
+    };
+    use libredev_mesh::{ByteStream, DialError, DialRejectCode, IncomingDial, MeshStream};
+    use uuid::Uuid;
+
+    use super::{AppDialHandler, SSH_LOOPBACK_SERVICE};
+    #[cfg(unix)]
+    use crate::api::ApiError;
+    use crate::{
+        firewall::{DecisionEngine, FirewallReporter},
+        stats::StatsCounters,
+        testutil::MockApi,
+    };
+
+    const SESSION_ID: &str = "018f2f6d-7d60-7d6f-8d6f-2f6d7d60d6f2";
+    const PROCESS_NAME: &str = "libredev-agent";
+
+    fn rule(id: &str, action: FirewallAction, port: u16) -> FirewallRule {
+        FirewallRule {
+            id: id.to_owned(),
+            priority: 1,
+            action,
+            direction: FirewallDirection::Outbound,
+            protocol: FirewallProtocol::Tcp,
+            network: None,
+            port_min: Some(port),
+            port_max: Some(port),
+        }
+    }
+
+    fn policy(
+        version: i64,
+        default_action: FirewallAction,
+        rules: Vec<FirewallRule>,
+    ) -> FirewallRulesResponse {
+        FirewallRulesResponse {
+            enabled: true,
+            default_action,
+            version,
+            rules,
+        }
+    }
+
+    fn decision(sequence_number: i64) -> FirewallDecisionLog {
+        FirewallDecisionLog {
+            sequence_number,
+            captured_at: Utc::now(),
+            action: FirewallAction::Allow,
+            protocol: FirewallProtocol::Tcp,
+            direction: FirewallDirection::Outbound,
+            destination: "127.0.0.1:25".to_owned(),
+            port: Some(25),
+            matched_rule: None,
+        }
+    }
+
+    fn handler(
+        api: &Arc<MockApi>,
+        engine: DecisionEngine,
+    ) -> (Arc<FirewallReporter>, AppDialHandler) {
+        let reporter = Arc::new(FirewallReporter::with_engine(
+            api.clone(),
+            SESSION_ID,
+            PROCESS_NAME,
+            engine,
+        ));
+        let handler = AppDialHandler {
+            counters: Arc::new(StatsCounters::new()),
+            firewall: Arc::clone(&reporter),
+        };
+        (reporter, handler)
+    }
+
+    fn incoming_dial(service: &str) -> (IncomingDial, tokio::io::DuplexStream) {
+        let (host, peer) = tokio::io::duplex(64);
+        let stream = MeshStream::new(
+            ByteStream::new(host),
+            Uuid::nil(),
+            Uuid::nil(),
+            service,
+            7,
+        );
+        (
+            IncomingDial {
+                dial_id: 7,
+                source_node_id: Uuid::nil(),
+                service: service.to_owned(),
+                stream,
+            },
+            peer,
+        )
+    }
+
+    /// Drive the real handler through an in-memory connector. Both peer ends
+    /// are closed so the existing counted pump settles without any socket.
+    async fn drive_in_memory(
+        handler: &AppDialHandler,
+        service: &str,
+    ) -> (Result<(), DialError>, usize, Vec<SocketAddr>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let (dial, peer) = incoming_dial(service);
+        drop(peer);
+        let result = handler
+            .handle_with_connector(dial, {
+                let calls = Arc::clone(&calls);
+                let targets = Arc::clone(&targets);
+                move |target| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    targets.lock().expect("target lock").push(target);
+                    let (app, app_peer) = tokio::io::duplex(64);
+                    drop(app_peer);
+                    Ok::<_, std::io::Error>(app)
+                }
+            })
+            .await;
+        let call_count = calls.load(Ordering::SeqCst);
+        let targets = targets.lock().expect("target lock").clone();
+        (result, call_count, targets)
+    }
+
+    async fn yield_until(what: &str, mut condition: impl FnMut() -> bool) {
+        for _ in 0..1_000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition not reached: {what}");
+    }
+
+    #[tokio::test]
+    async fn mesh_firewall_allow_uses_loopback_tcp_attempt_and_continues_in_memory_dial() {
+        let api = Arc::new(MockApi::default());
+        let (reporter, handler) = handler(
+            &api,
+            DecisionEngine::from_policy(policy(
+                4,
+                FirewallAction::Deny,
+                vec![rule("allow-mesh", FirewallAction::Allow, 8080)],
+            )),
+        );
+
+        let (result, calls, targets) =
+            drive_in_memory(&handler, "app.v1:localhost:8080").await;
+        result.expect("allowed mesh dial");
+        assert_eq!(calls, 1);
+        assert_eq!(
+            targets,
+            vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8080))]
+        );
+
+        reporter.flush().await.expect("report mesh allow");
+        let requests = api.firewall_reports();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].session_id, SESSION_ID);
+        assert_eq!(requests[0].logs.len(), 1);
+        let log = &requests[0].logs[0];
+        assert_eq!(log.action, FirewallAction::Allow);
+        assert_eq!(log.protocol, FirewallProtocol::Tcp);
+        assert_eq!(log.direction, FirewallDirection::Outbound);
+        assert_eq!(log.destination, "127.0.0.1:8080");
+        assert_eq!(log.port, Some(8080));
+        assert_eq!(log.matched_rule.as_deref(), Some("allow-mesh"));
+    }
+
+    #[tokio::test]
+    async fn mesh_firewall_deny_returns_not_permitted_before_connector() {
+        let api = Arc::new(MockApi::default());
+        let (reporter, handler) = handler(
+            &api,
+            DecisionEngine::from_policy(policy(4, FirewallAction::Deny, Vec::new())),
+        );
+
+        let (result, calls, targets) =
+            drive_in_memory(&handler, "tcp.v1:localhost:25").await;
+        assert_eq!(
+            result,
+            Err(DialError::refused(
+                DialRejectCode::NotPermitted,
+                "firewall policy denied"
+            ))
+        );
+        assert_eq!(calls, 0, "deny must happen before TcpStream::connect");
+        assert!(targets.is_empty());
+
+        reporter.flush().await.expect("report mesh deny");
+        let requests = api.firewall_reports();
+        assert_eq!(requests[0].logs[0].action, FirewallAction::Deny);
+        assert_eq!(requests[0].logs[0].destination, "127.0.0.1:25");
+        assert_eq!(requests[0].logs[0].matched_rule, None);
+    }
+
+    #[tokio::test]
+    async fn mesh_firewall_decision_error_fails_closed_before_connector() {
+        let api = Arc::new(MockApi::default());
+        let (reporter, handler) = handler(&api, DecisionEngine::new());
+        // Advance the public queue to the last usable sequence. The next
+        // reporter-generated decision then exercises SequenceExhausted.
+        reporter
+            .queue_decision(decision(i64::MAX - 1))
+            .expect("advance sequence high-water mark");
+
+        let (result, calls, targets) =
+            drive_in_memory(&handler, "app.v1:localhost:25").await;
+        let error = result.expect_err("decision queue exhaustion fails closed");
+        assert_eq!(
+            error,
+            DialError::unavailable("firewall decision unavailable")
+        );
+        assert!(!error.to_string().contains("sequence"));
+        assert!(!format!("{error:?}").contains("SequenceExhausted"));
+        assert_eq!(calls, 0);
+        assert!(targets.is_empty());
+        assert_eq!(reporter.pending_len(), 1, "failed decision is not queued");
+    }
+
+    #[tokio::test]
+    async fn mesh_firewall_disabled_and_unpublished_policies_fail_open() {
+        let mut disabled = policy(
+            9,
+            FirewallAction::Deny,
+            vec![rule("disabled-deny", FirewallAction::Deny, 2222)],
+        );
+        disabled.enabled = false;
+        let unpublished = policy(
+            0,
+            FirewallAction::Deny,
+            vec![rule("unpublished-deny", FirewallAction::Deny, 2222)],
+        );
+
+        for engine in [
+            DecisionEngine::from_policy(disabled),
+            DecisionEngine::from_policy(unpublished),
+            DecisionEngine::new(),
+        ] {
+            let api = Arc::new(MockApi::default());
+            let (reporter, handler) = handler(&api, engine);
+            let (result, calls, targets) = drive_in_memory(&handler, SSH_LOOPBACK_SERVICE).await;
+            result.expect("intentional fail-open reaches the connector");
+            assert_eq!(calls, 1);
+            assert_eq!(
+                targets,
+                vec![SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 2222))]
+            );
+
+            reporter.flush().await.expect("report fail-open decision");
+            let requests = api.firewall_reports();
+            assert_eq!(requests[0].logs[0].action, FirewallAction::Allow);
+            assert_eq!(requests[0].logs[0].matched_rule, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mesh_and_localapi_share_reporter_and_retry_identical_reports() {
+        let api = Arc::new(MockApi::default());
+        let (reporter, handler) = handler(&api, DecisionEngine::new());
+        let local = crate::localapi::LocalApi::new(Path::new("/unused"))
+            .with_firewall(Arc::clone(&reporter));
+        assert!(
+            local
+                .firewall_allows(443, "127.0.0.1:443")
+                .expect("local decision uses the same reporter")
+        );
+        let (result, calls, _) = drive_in_memory(&handler, "app.v1:localhost:8080").await;
+        result.expect("mesh decision uses the same reporter");
+        assert_eq!(calls, 1);
+        assert_eq!(reporter.pending_len(), 2);
+
+        api.push_firewall_report_result(Err(ApiError::Transport("offline".to_owned())));
+        assert!(reporter.flush().await.is_err());
+        assert_eq!(reporter.pending_len(), 2);
+        api.push_firewall_report_result(Ok(Ack::ok()));
+        reporter.flush().await.expect("retry shared report");
+        assert!(reporter.is_empty());
+
+        let requests = api.firewall_reports();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].logs, requests[1].logs);
+        assert!(requests.iter().all(|request| request.session_id == SESSION_ID));
+        assert_eq!(requests[0].logs.len(), 2);
+        assert_eq!(requests[0].logs[0].sequence_number, 0);
+        assert_eq!(requests[0].logs[1].sequence_number, 1);
+        assert_eq!(requests[0].logs[0].destination, "127.0.0.1:443");
+        assert_eq!(requests[0].logs[1].destination, "127.0.0.1:8080");
+    }
+
+    #[tokio::test]
+    async fn mesh_firewall_epoch_stop_reaps_worker_and_retains_mesh_report() {
+        let api = Arc::new(MockApi::default());
+        api.set_firewall_report_gate(Some(Arc::new(tokio::sync::Notify::new())));
+        let (reporter, handler) = handler(&api, DecisionEngine::new());
+        let (result, calls, _) = drive_in_memory(&handler, "app.v1:localhost:8080").await;
+        result.expect("queue mesh decision before epoch stop");
+        assert_eq!(calls, 1);
+        assert_eq!(reporter.pending_len(), 1);
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&reporter).run(stop_rx));
+        yield_until("in-flight mesh report", || api.firewall_reports().len() == 1).await;
+        stop_tx.send(true).expect("stop worker");
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("epoch stop cancels the in-flight report")
+            .expect("worker does not panic");
+        assert_eq!(reporter.pending_len(), 1);
+        let cancelled = api.firewall_reports();
+
+        api.set_firewall_report_gate(None);
+        reporter.flush().await.expect("next epoch replays mesh report");
+        let requests = api.firewall_reports();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(cancelled[0].logs, requests[1].logs);
+        assert!(reporter.is_empty());
     }
 }

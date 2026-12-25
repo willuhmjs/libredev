@@ -13,9 +13,9 @@
 //!
 //! Wiring point: the caller that resolves configuration hands its
 //! `ResolvedConfig` warnings to [`crate::AppState::with_config_warnings`]
-//! and calls [`init_tracing`] before [`crate::serve`] (today the CLI's
-//! `server start` installs logging itself; migrating it to this seam is a
-//! one-line boot-lane change, tracked in the lane report).
+//! and calls [`init_tracing`] before [`crate::serve`]. The CLI's `server start`
+//! already delegates logging/OTLP installation to this seam before connecting
+//! the pool, and retains the returned trace handle for the process lifetime.
 
 use libredev_config::{ConfigWarning, ServerConfig};
 

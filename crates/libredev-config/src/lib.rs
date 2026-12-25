@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-pub use crate::secret::{SecretKey, SecretKeyError};
+pub use crate::secret::{
+    EnvelopeKeyringConfig, EnvelopeKeyringError, SecretKey, SecretKeyError, VersionedSecretKey,
+};
 use crate::serde_str::parse_list;
 
 /// Anything that can go wrong while loading or validating a [`ServerConfig`].
@@ -642,6 +644,16 @@ pub struct ServerConfig {
     /// itself in `Debug`.
     #[serde(skip)]
     pub secret_key: Option<SecretKey>,
+    /// Explicit active/retained keys for the shared secrets and OIDC envelope
+    /// ring. Supplied as JSON through `--envelope-keyring`,
+    /// `LIBREDEV_ENVELOPE_KEYRING`, or their `_FILE` forms. The legacy root
+    /// above remains required for the other credential surfaces and is not
+    /// silently inserted into this ring. Empty selects honest single-version
+    /// v1 behavior from `secret_key`; explicit values never infer rotation.
+    /// Deliberately absent from TOML and rendered output; keys zeroize on drop
+    /// and redact in `Debug`.
+    #[serde(skip)]
+    pub envelope_keyring: EnvelopeKeyringConfig,
     /// Discard state when the server exits.
     pub ephemeral: bool,
     /// Disable API rate limiting.
@@ -776,7 +788,7 @@ pub struct MetricsConfig {
     pub address: SocketAddr,
     /// Collect per-query database metrics.
     pub collect_db_queries: bool,
-    /// Collect workspace resource statistics.
+    /// Collect agent connection, latency, and app-session statistics.
     pub collect_agent_stats: bool,
     /// Collect high-cardinality workspace statistics.
     pub collect_workspace_stats: bool,
@@ -1950,6 +1962,7 @@ impl Default for ServerConfig {
             external_agent_binary_dir: None,
             template_builder_enabled: false,
             secret_key: None,
+            envelope_keyring: EnvelopeKeyringConfig::default(),
             ephemeral: false,
             dangerous_disable_rate_limits: false,
             dangerous_ephemeral_auth: false,
@@ -2330,6 +2343,15 @@ fn set_provisioner_psk(config: &mut ServerConfig, value: &str) -> Result<(), Str
 /// and `apply_binding` additionally masks the value for secret bindings.
 fn set_secret_key(config: &mut ServerConfig, value: &str) -> Result<(), String> {
     config.secret_key = Some(SecretKey::parse(value).map_err(|error| error.to_string())?);
+    Ok(())
+}
+
+/// Parse the complete ring atomically so partially supplied active/retained
+/// sets cannot survive a failed override. The binding masks direct secret
+/// input; parser errors themselves contain versions and shapes only.
+fn set_envelope_keyring(config: &mut ServerConfig, value: &str) -> Result<(), String> {
+    config.envelope_keyring =
+        EnvelopeKeyringConfig::parse(value).map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -3882,6 +3904,16 @@ const OVERRIDES: &[Override] = &[
         &[],
         set_setup_token,
     ),
+    secret_binding(
+        "envelope-keyring",
+        "LIBREDEV_ENVELOPE_KEYRING",
+        set_envelope_keyring,
+    ),
+    flag_file_binding(
+        "envelope-keyring-file",
+        "LIBREDEV_ENVELOPE_KEYRING_FILE",
+        set_envelope_keyring,
+    ),
     secret_binding("secret-key", "LIBREDEV_SECRET_KEY", set_secret_key),
     flag_file_binding(
         "secret-key-file",
@@ -4790,6 +4822,17 @@ impl ServerConfig {
     )]
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut problems = Vec::new();
+        if let Err(error) = self.envelope_keyring.validate() {
+            problems.push(error.to_string());
+        }
+        if self.envelope_keyring.is_configured() && self.secret_key.is_none() {
+            problems.push(
+                "secret_key is required with an explicit envelope_keyring: keep the legacy \
+                 deployment root for the other credential surfaces and list every required \
+                 decryption key explicitly in envelope_keyring.retained"
+                    .to_owned(),
+            );
+        }
         validate_url(self.access_url.as_ref(), "access_url", &mut problems);
         validate_url(
             self.wildcard_access_url.as_ref(),

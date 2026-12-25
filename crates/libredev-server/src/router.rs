@@ -202,9 +202,10 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         // linking surface above): conditional browser handoff + device pair.
         .merge(crate::github_auth::github_routes_for(state, &auth).unwrap_or_default())
         .merge(users_routes())
-        // Coder Agents AI-provider metadata and encrypted credential surface.
-        // Later chat/attachment/MCP/skill families remain unmounted.
+        // Coder Agents provider/credential and chat/message/ACL surfaces.
+        // Run/replay, attachment, MCP, and skill families remain unmounted.
         .merge(crate::coder_agents::provider_routes())
+        .merge(crate::coder_agents::chat_routes())
         // SCIM 2.0 provisioning surface (RFC 7644): header-authenticated
         // user create/read/list/replace/patch/delete under `/scim/v2`,
         // gated inside its own nest so a disabled deployment answers a

@@ -37,7 +37,10 @@ use uuid::Uuid;
 use crate::{ApiError, ApiResult, AppState};
 
 use super::super::handlers::json_body;
-use super::super::store::{internal, pool};
+use super::super::store::{
+    CREDENTIAL_MINT_ATTEMPTS, agent_hash_is_signing, credential_retry_exhausted, internal,
+    lock_agent_credential_write, pool,
+};
 use super::InstanceIdentityService;
 use super::{AwsInstanceIdentityVerifier, AzureInstanceIdentityVerifier};
 use super::{GoogleInstanceIdentityVerifier, IdentityReject, IdentityVerifiers};
@@ -284,37 +287,59 @@ async fn exchange(
         )));
     }
 
-    // Mint/rotate: the plaintext leaves this function exactly once; storage
-    // keeps only the canonical `seq || HMAC` keyring hash plus the mint-time
-    // `agent.token_ttl` expiry (migration 0060) the auth path enforces.
+    // Mint/rotate: hashing stays outside the coordination lock, but every
+    // final write locks the agent row, takes the rotation lock, and proves the
+    // hash still carries the durable signing sequence. A rotation/retirement
+    // while this request waited therefore causes a re-hash/retry, never a
+    // successful response carrying a credential whose material was cleared.
     let token = AgentToken::generate()
         .map_err(|error| internal(format!("cannot mint agent token: {error}")))?;
-    let stored_hash = service
-        .keyring
-        .hash(&token)
-        .map_err(|error| internal(format!("cannot hash agent token: {error}")))?;
-    sqlx::query(
-        "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now(), \
-                auth_token_expires_at = now() + $3::interval \
-         WHERE id = $1",
-    )
-    .bind(selected.agent_id)
-    .bind(&stored_hash)
-    .bind(
-        chrono::TimeDelta::from_std(service.token_ttl)
-            .unwrap_or_else(|_| chrono::TimeDelta::seconds(1)),
-    )
-    .execute(db)
-    .await
-    .map_err(internal)?;
-    tracing::info!(
-        agent_id = %selected.agent_id,
-        build_id = %selected.build_id,
-        "agent token exchanged via cloud instance identity"
-    );
-    Ok(Json(InstanceIdentityExchangeResponse {
-        session_token: token.as_str(),
-    }))
+    for attempt in 1..=CREDENTIAL_MINT_ATTEMPTS {
+        let stored_hash = service
+            .keyring
+            .hash(&token)
+            .map_err(|error| internal(format!("cannot hash agent token: {error}")))?;
+        let mut tx = db.begin().await.map_err(internal)?;
+        if !lock_agent_credential_write(&mut tx, selected.agent_id, service.keyring.as_ref())
+            .await?
+        {
+            return Err(ApiError::from(libredev_common::Error::not_found()));
+        }
+        if !agent_hash_is_signing(&mut tx, &stored_hash, service.keyring.as_ref()).await? {
+            tx.rollback().await.map_err(internal)?;
+            if attempt == CREDENTIAL_MINT_ATTEMPTS {
+                return Err(credential_retry_exhausted());
+            }
+            continue;
+        }
+        let updated = sqlx::query(
+            "UPDATE workspace_agents SET auth_token_hash = $2, updated_at = now(), \
+                    auth_token_expires_at = now() + $3::interval \
+             WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(selected.agent_id)
+        .bind(&stored_hash)
+        .bind(
+            chrono::TimeDelta::from_std(service.token_ttl)
+                .unwrap_or_else(|_| chrono::TimeDelta::seconds(1)),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if updated.rows_affected() != 1 {
+            return Err(internal("agent credential row changed during exchange"));
+        }
+        tx.commit().await.map_err(internal)?;
+        tracing::info!(
+            agent_id = %selected.agent_id,
+            build_id = %selected.build_id,
+            "agent token exchanged via cloud instance identity"
+        );
+        return Ok(Json(InstanceIdentityExchangeResponse {
+            session_token: token.as_str(),
+        }));
+    }
+    Err(credential_retry_exhausted())
 }
 
 /// Compile-time seam documentation: the handlers only ever touch the

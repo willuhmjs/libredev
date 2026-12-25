@@ -59,6 +59,9 @@ use super::{DevcontainerExecutor, error_detail};
 /// Reconnect window for one bootstrap credential (spec 38 section 12: the
 /// credential is absolute-expiry 60s).
 pub const BOOTSTRAP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Maximum fresh token/hash/expiry attempts in one injection. Exhaustion
+/// withholds plaintext and leaves the later supervision backoff in control.
+const BOOTSTRAP_MINT_ATTEMPTS: usize = 3;
 /// Control-plane drain window before `docker stop` (spec 38 section 12:
 /// `control: shutdown` with a 15s total deadline).
 pub const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -176,6 +179,57 @@ struct Inner {
     children: std::sync::Mutex<BTreeMap<Uuid, CancellationToken>>,
     /// One transition lock per child (lifecycle verbs vs supervision).
     child_locks: std::sync::Mutex<BTreeMap<Uuid, Arc<AsyncMutex<()>>>>,
+}
+
+struct FreshBootstrap {
+    token: AgentToken,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Run a bounded series of independent mint attempts. `Ok(None)` from one
+/// attempt drops that attempt's plaintext and asks for completely fresh
+/// material; only `Ok(Some(value))` escapes the retry boundary.
+async fn retry_fresh_bootstrap<T, E, F, Fut>(
+    max_attempts: usize,
+    mut attempt: F,
+) -> Result<Option<T>, E>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>, E>>,
+{
+    for attempt_index in 0..max_attempts {
+        if let Some(fresh) = attempt(attempt_index).await? {
+            return Ok(Some(fresh));
+        }
+    }
+    Ok(None)
+}
+
+/// Generate and hash outside the database locks, but never return plaintext
+/// unless the guarded store write commits with a still-live absolute expiry.
+/// A lock wait that consumes one expiry therefore causes a fresh token, hash,
+/// and expiry on the next attempt instead of an immediately dead injection.
+async fn mint_bootstrap_with_retry(
+    db: &PgPool,
+    id: Uuid,
+    keyring: &dyn crate::agents::KeyRing,
+    ttl: std::time::Duration,
+    max_attempts: usize,
+) -> Result<Option<FreshBootstrap>, libredev_common::Error> {
+    let ttl = chrono::Duration::from_std(ttl)
+        .map_err(|error| libredev_common::Error::internal(error.to_string()))?;
+    retry_fresh_bootstrap(max_attempts, move |_| async move {
+        let token = AgentToken::generate()
+            .map_err(|error| libredev_common::Error::internal(error.to_string()))?;
+        let token_hash = keyring
+            .hash(&token)
+            .map_err(|error| libredev_common::Error::internal(error.to_string()))?;
+        let expires_at = chrono::Utc::now() + ttl;
+        let minted = store::mint_bootstrap(db, id, &token_hash, expires_at, keyring).await?;
+        let fresh = minted.then_some(FreshBootstrap { token, expires_at });
+        Ok::<Option<FreshBootstrap>, libredev_common::Error>(fresh)
+    })
+    .await
 }
 
 impl DockerController {
@@ -1422,31 +1476,6 @@ impl DockerController {
             |parsed| (parsed.container_env, parsed.remote_user),
         );
 
-        let token = match AgentToken::generate()
-            .map_err(|error| libredev_common::Error::internal(error.to_string()))
-        {
-            Ok(token) => token,
-            Err(error) => {
-                tracing::warn!(%error, "bootstrap token generation failed");
-                return;
-            }
-        };
-        let token_hash = match self.inner.agents.keyring.hash(&token) {
-            Ok(hash) => hash,
-            Err(error) => {
-                tracing::warn!(error = %error, "bootstrap token hashing failed");
-                return;
-            }
-        };
-        let expires_at =
-            chrono::Utc::now() + chrono::Duration::seconds(BOOTSTRAP_TTL.as_secs().cast_signed());
-        if let Err(error) =
-            store::mint_bootstrap(&self.inner.db, row.id, &token_hash, expires_at).await
-        {
-            tracing::warn!(%error, "bootstrap mint failed");
-            return;
-        }
-
         // The child agent's dial URL is the endpoint the PARENT agent
         // itself dials (spec 38 section 4's URL variable). Children join
         // the parent's network namespace, where the deployment's
@@ -1467,6 +1496,39 @@ impl DockerController {
         // its container terminal back (spec 37). Inspection failure is not
         // fatal; the child simply stays off the mesh.
         let child_inspect = self.inner.docker.inspect_container(container).await.ok();
+
+        // Mint after the dial-URL probe and inspection so their waits cannot
+        // consume the bootstrap TTL before plaintext reaches the exec env.
+        let bootstrap = match mint_bootstrap_with_retry(
+            &self.inner.db,
+            row.id,
+            self.inner.agents.keyring.as_ref(),
+            BOOTSTRAP_TTL,
+            BOOTSTRAP_MINT_ATTEMPTS,
+        )
+        .await
+        {
+            Ok(Some(bootstrap)) => bootstrap,
+            Ok(None) => {
+                // Every rejected attempt rolled back and dropped its plaintext.
+                // Supervision retries later with another independently minted token.
+                tracing::warn!(
+                    attempts = BOOTSTRAP_MINT_ATTEMPTS,
+                    "bootstrap mint rejected; no plaintext will be injected"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "bootstrap mint failed; no plaintext will be injected");
+                return;
+            }
+        };
+        let FreshBootstrap { token, expires_at } = bootstrap;
+        if !store::bootstrap_expiry_is_live(&expires_at, &chrono::Utc::now()) {
+            tracing::warn!("bootstrap expired before injection; no plaintext will be injected");
+            return;
+        }
+
         let request = ExecCreateRequest {
             container: container.to_owned(),
             attach_stdin: false,
@@ -1801,6 +1863,66 @@ impl DevcontainerExecutor for DockerController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_retry_bound_drops_every_rejected_plaintext() {
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = retry_fresh_bootstrap(BOOTSTRAP_MINT_ATTEMPTS, {
+            let attempts = Arc::clone(&attempts);
+            move |index| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.lock().expect("attempt log").push(index);
+                    Ok::<Option<String>, ()>(None)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(None));
+        assert_eq!(
+            attempts.lock().expect("attempt log").as_slice(),
+            &[0, 1, 2],
+            "exhaustion makes exactly three fresh attempts and returns no plaintext"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_retry_returns_only_the_fresh_successful_attempt() {
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = retry_fresh_bootstrap(BOOTSTRAP_MINT_ATTEMPTS, {
+            let attempts = Arc::clone(&attempts);
+            move |index| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.lock().expect("attempt log").push(index);
+                    Ok::<Option<String>, ()>(
+                        (index == 2).then(|| format!("fresh-plaintext-{index}")),
+                    )
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(Some("fresh-plaintext-2".to_owned())));
+        assert_eq!(attempts.lock().expect("attempt log").as_slice(), &[0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_retry_normal_first_attempt_does_not_regenerate() {
+        let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let result = retry_fresh_bootstrap(BOOTSTRAP_MINT_ATTEMPTS, {
+            let attempts = Arc::clone(&attempts);
+            move |index| {
+                let attempts = Arc::clone(&attempts);
+                async move {
+                    attempts.lock().expect("attempt log").push(index);
+                    Ok::<Option<String>, ()>(Some("first-plaintext".to_owned()))
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(Some("first-plaintext".to_owned())));
+        assert_eq!(attempts.lock().expect("attempt log").as_slice(), &[0]);
+    }
 
     #[test]
     fn dial_url_probe_parses_demuxed_stdout_only() {

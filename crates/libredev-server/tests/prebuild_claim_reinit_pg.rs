@@ -9,7 +9,7 @@
 //! * a committed claim leaves exactly one durable record, attributed to the
 //!   NEW owner (not the initiator, not the prebuilds system user) and to the
 //!   claim build's id and number, pending (`emitted_at`/`terminal_status`
-//!   NULL — emission is a later slice);
+//!   NULL until the claim build projects);
 //! * a claim that rolls back after the intent insert (forced audit-outbox
 //!   failure) leaves no phantom record, mirroring the audit-sink discipline
 //!   `prebuilds_pg.rs` proves for the audit rows;
@@ -20,16 +20,37 @@ use std::time::Duration as StdDuration;
 
 use libredev_common::code::Code;
 use libredev_db::{MigrateDirection, TestPg, bundled_migrations, migrate};
+use libredev_proto::provisioner::v1 as pb;
 use libredev_server::audit::{AuditOutbox, AuditRecorder, AuditStore, SqlAuditStore};
+use libredev_server::builds::{AgentTokenHasher, BuildProjector};
 use libredev_server::prebuilds::claim::{ClaimRequest, Claimed, try_claim};
 use libredev_server::prebuilds::reconciler::PrebuildReconciler;
 use libredev_server::prebuilds::reinit::{REASON_PREBUILD_CLAIMED, load_reinit_record};
+use prost::Message as _;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 const PREBUILDS_USERNAME: &str = "prebuilds";
 const ACCESS_URL: &str = "http://prebuild.test/";
+
+#[derive(Clone)]
+struct TestHasher;
+
+impl AgentTokenHasher for TestHasher {
+    fn hash_token(&self, plaintext: &str) -> Result<Vec<u8>, libredev_common::Error> {
+        Ok(plaintext.as_bytes().to_vec())
+    }
+
+    fn mint_hash(&self) -> Result<Vec<u8>, libredev_common::Error> {
+        Ok(Uuid::now_v7().as_bytes().to_vec())
+    }
+
+    fn mint_pair(&self) -> Result<(String, Vec<u8>), libredev_common::Error> {
+        let token = Uuid::now_v7().to_string();
+        Ok((token.clone(), token.into_bytes()))
+    }
+}
 
 struct Fix {
     pg: TestPg,
@@ -402,7 +423,7 @@ async fn committed_claim_writes_exactly_one_reinit_record_for_the_new_owner() {
         "prebuild_claimed",
         "the wire reason is the stored reason"
     );
-    assert_eq!(record.emitted_at, None, "emission is a later slice");
+    assert_eq!(record.emitted_at, None, "emission waits for projection");
     assert_eq!(record.terminal_status, None, "a fresh claim is pending");
 
     // Build attribution: the recorded number is the claim build's ledger
@@ -416,6 +437,79 @@ async fn committed_claim_writes_exactly_one_reinit_record_for_the_new_owner() {
     assert_eq!(record.build_number, number);
     assert_eq!(number, 2, "the claim build follows member build #1");
     assert_eq!(initiator, fix.ada_id, "build attribution is untouched");
+
+    fix.finish().await;
+}
+
+/// The real claim transaction supplies the intent; only projection of that
+/// exact claim build can advance it to emitted. Job terminalization alone is
+/// intentionally insufficient, and an ordinary projector replay is a no-op.
+#[tokio::test]
+async fn claim_intent_to_projector_emission_preserves_identity_and_idempotency() {
+    let Some(fix) = Fix::start("reinit-projector-emission").await else {
+        return;
+    };
+    let pool_id = fix.pool_sized(1).await;
+    fix.grow_ready_members(pool_id, 1).await;
+    fix.seed_owner_policy().await;
+    let Claimed::Yes(outcome) = fix.claim("warmie").await.expect("claim commits") else {
+        panic!("the ready member must be claimable");
+    };
+    let job_id: Uuid = sqlx::query_scalar("SELECT job_id FROM workspace_builds WHERE id = $1")
+        .bind(outcome.build_id)
+        .fetch_one(&fix.pool)
+        .await
+        .expect("claim job");
+    let terminal = pb::CompletedJob {
+        job_id: job_id.to_string(),
+        r#type: Some(pb::completed_job::Type::WorkspaceBuild(
+            pb::CompletedWorkspaceBuild::default(),
+        )),
+    }
+    .encode_to_vec();
+    sqlx::query(
+        "UPDATE provisioner_jobs
+         SET started_at = COALESCE(started_at, now()), completed_at = now(),
+             error = '', terminal_payload = $2
+         WHERE id = $1",
+    )
+    .bind(job_id)
+    .bind(terminal)
+    .execute(&fix.pool)
+    .await
+    .expect("terminalize claim build");
+    assert_eq!(
+        load_reinit_record(&fix.pool, outcome.workspace_id)
+            .await
+            .expect("read pending intent")
+            .expect("claim intent")
+            .emitted_at,
+        None,
+        "job completion without projection must not emit"
+    );
+
+    let projector = BuildProjector::new(fix.pool.clone(), Arc::new(TestHasher));
+    assert!(projector.project_job(job_id).await.expect("project claim"));
+    let emitted = load_reinit_record(&fix.pool, outcome.workspace_id)
+        .await
+        .expect("read emitted intent")
+        .expect("claim intent");
+    assert!(emitted.emitted_at.is_some());
+    assert_eq!(emitted.terminal_status, None);
+    assert_eq!(emitted.build_id, outcome.build_id);
+    assert_eq!(emitted.owner_id, fix.mate_id);
+    assert_eq!(emitted.reason, REASON_PREBUILD_CLAIMED);
+
+    assert!(!projector.project_job(job_id).await.expect("replay"));
+    assert_eq!(
+        load_reinit_record(&fix.pool, outcome.workspace_id)
+            .await
+            .expect("read replayed intent")
+            .expect("claim intent")
+            .emitted_at,
+        emitted.emitted_at,
+        "replay cannot stamp a second emission"
+    );
 
     fix.finish().await;
 }

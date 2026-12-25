@@ -28,6 +28,7 @@ tokio = { version = "1.54", features = ["full"] }
 # http server
 axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
 http = "1"
+http-body = "1.1.0"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["add-extension", "auth", "cors", "normalize-path", "redirect", "request-id", "set-header", "util"] }
 # http client (rustls only)

@@ -57,6 +57,13 @@ pub use service::{
     RotationError, RotationService,
 };
 
+/// Durable credential writers share the rotation transaction lock and validate
+/// their already-hashed sequence against the durable signing row before the
+/// final write. These are crate-internal protocol primitives, not admin API.
+pub(crate) use store::{
+    api_token_hash_is_signing, lock_credential_writer, token_hash_is_signing,
+};
+
 use axum::Router;
 
 use crate::AppState;

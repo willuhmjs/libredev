@@ -567,16 +567,25 @@ impl HttpClient {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let mut body = Vec::new();
+        let mut error_body_truncated = false;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| ClientError::Unreachable(error.to_string()))?;
             if body.len().saturating_add(chunk.len()) > max_bytes {
+                if matches!(status.as_u16(), 401 | 403) {
+                    // Authorization status takes precedence over the diagnostic
+                    // size failure so support bundles cannot mistake a fatal
+                    // denial for a best-effort collection issue. Keep only the
+                    // already-bounded prefix and stop reading the stream.
+                    error_body_truncated = true;
+                    break;
+                }
                 return Err(ClientError::ResponseTooLarge { max_bytes });
             }
             body.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            let message = serde_json::from_slice::<Value>(&body)
+            let mut message = serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|value| {
                     value
@@ -592,6 +601,11 @@ impl HttpClient {
                         String::from_utf8_lossy(&body).chars().take(4096).collect()
                     }
                 });
+            if error_body_truncated {
+                message = format!(
+                    "{message}; response body exceeded the {max_bytes}-byte diagnostic bound and was truncated"
+                );
+            }
             return Err(ClientError::Api {
                 status: status.as_u16(),
                 message,
@@ -951,6 +965,155 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ClientError::Unreachable(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn bounded_bytes_preserve_oversized_authorization_statuses() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for status in [401_u16, 403] {
+            let request_path = format!("/api/v1/oversized-denial-{status}");
+            Mock::given(method("GET"))
+                .and(path(request_path.clone()))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_string("denied".repeat(32)),
+                )
+                .mount(&server)
+                .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = diagnostic_context(Url::parse(&server.uri()).unwrap(), dir.path());
+            let error = HttpClient::new()
+                .get_bytes(&ctx, &request_path, 16, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            match error {
+                ClientError::Api {
+                    status: actual,
+                    message,
+                } => {
+                    assert_eq!(actual, status);
+                    assert!(message.contains("16-byte"), "{message}");
+                    assert!(message.contains("truncated"), "{message}");
+                }
+                other => panic!("oversized HTTP {status} lost its status: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_bytes_keep_ordinary_denials_and_error_body_limits() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for status in [401_u16, 403] {
+            let request_path = format!("/api/v1/ordinary-denial-{status}");
+            Mock::given(method("GET"))
+                .and(path(request_path.clone()))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_string(r#"{"message":"denied by policy"}"#),
+                )
+                .mount(&server)
+                .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = diagnostic_context(Url::parse(&server.uri()).unwrap(), dir.path());
+            let error = HttpClient::new()
+                .get_bytes(&ctx, &request_path, 1024, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            match error {
+                ClientError::Api {
+                    status: actual,
+                    message,
+                } => {
+                    assert_eq!(actual, status);
+                    assert_eq!(message, "denied by policy");
+                }
+                other => panic!("ordinary HTTP {status} changed mapping: {other:?}"),
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/long-denial"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("x".repeat(8192)))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = diagnostic_context(Url::parse(&server.uri()).unwrap(), dir.path());
+        let error = HttpClient::new()
+            .get_bytes(&ctx, "/api/v1/long-denial", 8192, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        match error {
+            ClientError::Api { status: 403, message } => {
+                assert_eq!(message.chars().count(), 4096);
+                assert!(message.bytes().all(|byte| byte == b'x'));
+            }
+            other => panic!("long ordinary denial changed mapping: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_bytes_keep_success_and_other_http_size_precedence() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (request_path, status) in [
+            ("/api/v1/oversized-success", 200_u16),
+            ("/api/v1/oversized-server-error", 500),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(request_path))
+                .respond_with(ResponseTemplate::new(status).set_body_string("x".repeat(128)))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/api/v1/ordinary-server-error"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string(r#"{"message":"temporarily unavailable"}"#),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = diagnostic_context(Url::parse(&server.uri()).unwrap(), dir.path());
+        let client = HttpClient::new();
+        for request_path in [
+            "/api/v1/oversized-success",
+            "/api/v1/oversized-server-error",
+        ] {
+            let error = client
+                .get_bytes(&ctx, request_path, 16, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ClientError::ResponseTooLarge { max_bytes: 16 }),
+                "{request_path} changed size precedence: {error:?}"
+            );
+        }
+        let error = client
+            .get_bytes(
+                &ctx,
+                "/api/v1/ordinary-server-error",
+                1024,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+        match error {
+            ClientError::Api { status: 500, message } => {
+                assert_eq!(message, "temporarily unavailable");
+            }
+            other => panic!("ordinary HTTP 500 changed mapping: {other:?}"),
+        }
     }
 
     /// A throwaway self-signed CA in the same rcgen shape the notify and

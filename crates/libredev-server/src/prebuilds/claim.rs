@@ -422,8 +422,8 @@ async fn claim_one_pool(
     // Durable reinit intent on the same transaction (migration 0052): the
     // row keys the claim build just created and the NEW owner just written,
     // so a rolled-back claim leaves no phantom intent and a committed claim
-    // has exactly one. Nothing reads it yet — emission rides the build
-    // projector slice, the stream slice serves it.
+    // has exactly one. The projector advances it only when this claim build
+    // terminalizes; the agent-facing stream slice serves the durable row.
     reinit::insert_reinit_intent_tx(
         &mut tx,
         member.workspace_id,

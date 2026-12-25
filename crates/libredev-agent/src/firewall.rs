@@ -14,6 +14,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::Utc;
 use libredev_agent_api::{
@@ -23,6 +24,16 @@ use libredev_agent_api::{
 };
 
 use crate::api::{AgentApi, ApiError};
+
+/// How often the epoch worker pulls a newly published policy. The supervisor
+/// also refreshes once before opening this epoch's enforcement sockets.
+pub(crate) const POLICY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the epoch worker makes one bounded reporting pass. A failed pass
+/// leaves the exact batch queued and retries on the next pass, rather than
+/// spinning or dropping decisions while the control plane is unavailable.
+pub(crate) const DECISION_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum number of wire batches one reporting pass may acknowledge.
+pub(crate) const MAX_DECISION_BATCHES_PER_CYCLE: usize = 4;
 
 /// Maximum stored/reported destination size, in bytes. This mirrors the
 /// ingestion boundary's bound; clipping happens after credential removal.
@@ -259,6 +270,70 @@ impl FirewallReporter {
         Ok(engine.version())
     }
 
+    /// Run the epoch-owned policy refresher and decision reporter.
+    ///
+    /// The supervisor performs the initial policy pull before opening the
+    /// epoch's sockets, so the first policy tick is deliberately delayed. The
+    /// first reporting tick is immediate to replay decisions retained from a
+    /// prior epoch. Every pass is bounded, and both API waits race the same
+    /// stop signal as the ticker loop: teardown cannot leave a detached
+    /// refresher or reporter behind. Failures are intentionally logged without
+    /// their error text because transport/HTTP errors can reflect request
+    /// material; the queued decision itself has already been redacted.
+    pub async fn run(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
+
+        enum Tick {
+            Policy,
+            Report,
+        }
+
+        if *stop.borrow() {
+            return;
+        }
+        let mut policy = interval_at(
+            Instant::now() + POLICY_REFRESH_INTERVAL,
+            POLICY_REFRESH_INTERVAL,
+        );
+        policy.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut report = interval(DECISION_REPORT_INTERVAL);
+        report.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            let tick = tokio::select! {
+                () = wait_for_stop(&mut stop) => return,
+                () = policy.tick() => Tick::Policy,
+                () = report.tick() => Tick::Report,
+            };
+            match tick {
+                Tick::Policy => {
+                    tokio::select! {
+                        () = wait_for_stop(&mut stop) => return,
+                        result = self.refresh_policy() => {
+                            if result.is_err() {
+                                tracing::warn!(
+                                    "firewall policy refresh failed; retaining the last published policy"
+                                );
+                            }
+                        }
+                    }
+                }
+                Tick::Report => {
+                    tokio::select! {
+                        () = wait_for_stop(&mut stop) => return,
+                        result = self.flush_bounded(MAX_DECISION_BATCHES_PER_CYCLE) => {
+                            if result.is_err() {
+                                tracing::warn!(
+                                    "firewall decision report failed; retaining the batch for a bounded later retry"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Evaluate and enqueue one concrete flow. The returned log is the exact
     /// redacted decision retained for delivery. Denies never carry rule
     /// attribution, even when a deny rule matched.
@@ -360,14 +435,28 @@ impl FirewallReporter {
     /// Returns the first API error or [`ReporterError::NotAcknowledged`]. No
     /// error is converted into a successful/empty report.
     pub async fn flush(&self) -> Result<(), ReporterError> {
+        self.flush_bounded(usize::MAX).await.map(|_| ())
+    }
+
+    /// Send at most `max_batches` wire batches, returning the number explicitly
+    /// acknowledged. This is the epoch worker's bounded retry primitive; the
+    /// unrestricted [`Self::flush`] remains available for callers draining a
+    /// finite queue. Every request still respects
+    /// [`MAX_FIREWALL_LOGS_PER_BATCH`], and the first failure leaves its exact
+    /// batch at the head of the queue for the next pass.
+    pub(crate) async fn flush_bounded(
+        &self,
+        max_batches: usize,
+    ) -> Result<usize, ReporterError> {
         // Only one flush may remove or acknowledge queue entries at a time.
         // Producers may still append while a request is in flight.
         let _send_guard = self.send_lock.lock().await;
-        loop {
+        let mut acknowledged = 0usize;
+        while acknowledged < max_batches {
             let batch = {
                 let state = self.state.lock().expect("firewall reporter lock poisoned");
                 if state.pending.is_empty() {
-                    return Ok(());
+                    return Ok(acknowledged);
                 }
                 state
                     .pending
@@ -391,11 +480,13 @@ impl FirewallReporter {
                         state.acknowledged_through =
                             state.acknowledged_through.max(last.sequence_number);
                     }
+                    acknowledged += 1;
                 }
                 Ok(_) => return Err(ReporterError::NotAcknowledged),
                 Err(error) => return Err(ReporterError::Api(error)),
             }
         }
+        Ok(acknowledged)
     }
 
     fn push_new(state: &mut ReporterState, log: FirewallDecisionLog) -> Result<(), ReporterError> {
@@ -408,6 +499,24 @@ impl FirewallReporter {
             .ok_or(ReporterError::SequenceExhausted)?;
         state.pending.push_back(log);
         Ok(())
+    }
+}
+
+/// Resolve only for a true stop value or a dropped sender. Spurious `false`
+/// watch changes do not tear down an otherwise live epoch.
+async fn wait_for_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    if *stop.borrow_and_update() {
+        return;
+    }
+    loop {
+        match stop.changed().await {
+            Ok(()) => {
+                if *stop.borrow_and_update() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
     }
 }
 

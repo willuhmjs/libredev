@@ -104,20 +104,43 @@ pub fn oidc_routes(service: Arc<OidcService>, auth: AuthService) -> Router<AppSt
         .layer(from_fn(no_store))
 }
 
+/// Select the boot service's exact shared ring before considering a
+/// state-only fallback assembly. The root-presence guard is intentional: an
+/// ephemeral boot has a process-random SecretsService ring for its existing
+/// local secrets, but OIDC and rewrap must retain their no-keyring behavior.
+fn identity_keyring(
+    state: &AppState,
+) -> Result<
+    Option<Arc<libredev_crypto::envelope::Keyring>>,
+    crate::secrets::EnvelopeKeyringError,
+> {
+    crate::secrets::keyring::validate_deployment_envelope_keyring(&state.config)?;
+    if state.config.secret_key.is_some()
+        && let Some(secrets) = state.secrets.as_ref()
+    {
+        return Ok(Some(secrets.keyring()));
+    }
+    super::store::envelope_keyring(&state.config)
+}
+
 /// Build the identity store shared by the owner and administrator reads.
 /// PostgreSQL is used whenever a pool is attached; memory-only deployments
 /// get one store linked to the same credential store as the OIDC service.
 #[must_use]
 pub(crate) fn identity_store(state: &AppState, auth: &AuthService) -> Arc<dyn OidcStore> {
     match &state.db {
-        Some(pool) => match super::store::envelope_keyring(&state.config) {
-            Some(keyring) => Arc::new(super::store::PgOidcStore::with_keyring(
+        Some(pool) => match identity_keyring(state) {
+            Ok(Some(keyring)) => Arc::new(super::store::PgOidcStore::with_keyring(
                 pool.clone(),
                 keyring,
             )),
             // No root key (ephemeral development mode): the store warns and
             // transports tokens as plaintext passthrough.
-            None => Arc::new(super::store::PgOidcStore::new(pool.clone())),
+            Ok(None) => Arc::new(super::store::PgOidcStore::new(pool.clone())),
+            Err(error) => Arc::new(super::store::PgOidcStore::invalid(
+                pool.clone(),
+                error.to_string(),
+            )),
         },
         None => Arc::new(InMemoryOidcStore::linked(auth.store().clone())),
     }
@@ -1178,4 +1201,108 @@ pub struct LinkedIdentityView {
     pub issuer: String,
     pub external_id: String,
     pub linked_at: chrono::DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod versioned_keyring_tests {
+    use libredev_config::{
+        Deployment, EnvelopeKeyringConfig, SecretKey, VersionedSecretKey,
+    };
+    use libredev_crypto::envelope::Keyring;
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::secrets::{
+        DeliveryPolicy, FilePathPolicy, SecretsBudgets, SecretsService,
+        deployment_envelope_keyring,
+    };
+
+    fn key(byte: u8) -> SecretKey {
+        SecretKey::parse(&format!("{byte:02x}").repeat(32)).expect("32-byte test key")
+    }
+
+    fn rotated_config() -> EnvelopeKeyringConfig {
+        EnvelopeKeyringConfig::new(
+            VersionedSecretKey::new(2, key(0x22)),
+            vec![VersionedSecretKey::new(1, key(0x11))],
+        )
+    }
+
+    fn service(pool: PgPool, keyring: Arc<Keyring>) -> Arc<SecretsService> {
+        Arc::new(SecretsService::new_shared(
+            pool,
+            keyring,
+            SecretsBudgets::default(),
+            DeliveryPolicy {
+                file_path: FilePathPolicy::Allowed,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn oidc_selects_the_exact_boot_secrets_ring() {
+        tokio::task::yield_now().await;
+        let config = Deployment {
+            secret_key: Some(key(0x11)),
+            envelope_keyring: rotated_config(),
+            ..Deployment::default()
+        };
+        let shared = deployment_envelope_keyring(&config)
+            .expect("shared assembly")
+            .expect("durable ring");
+        let pool = PgPool::connect_lazy("postgres://invalid.invalid/unused")
+            .expect("lazy shared-ring test pool");
+        let mut state = AppState::new(config);
+        state.secrets = Some(service(pool, Arc::clone(&shared)));
+
+        let selected = identity_keyring(&state)
+            .expect("valid shared selection")
+            .expect("durable OIDC ring");
+        assert!(
+            Arc::ptr_eq(&shared, &selected),
+            "OIDC must reuse the service Arc rather than reconstructing a ring"
+        );
+        assert_eq!(selected.active_version(), 2);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_service_ring_is_not_leaked_into_oidc() {
+        tokio::task::yield_now().await;
+        let pool = PgPool::connect_lazy("postgres://invalid.invalid/unused")
+            .expect("lazy ephemeral test pool");
+        let process_random = Arc::new(Keyring::new(1, [0x99; 32]));
+        let mut state = AppState::new(Deployment::default());
+        state.secrets = Some(service(pool, process_random));
+
+        assert!(
+            identity_keyring(&state)
+                .expect("ephemeral selection")
+                .is_none(),
+            "the random local secrets fallback must not enable OIDC/rewrap"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_explicit_versions_cannot_bypass_validation_via_service_state() {
+        tokio::task::yield_now().await;
+        let config = Deployment {
+            secret_key: Some(key(0x11)),
+            envelope_keyring: EnvelopeKeyringConfig::new(
+                VersionedSecretKey::new(2, key(0x22)),
+                vec![VersionedSecretKey::new(2, key(0x22))],
+            ),
+            ..Deployment::default()
+        };
+        let pool = PgPool::connect_lazy("postgres://invalid.invalid/unused")
+            .expect("lazy invalid-config test pool");
+        let mut state = AppState::new(config);
+        state.secrets = Some(service(pool, Arc::new(Keyring::new(1, [0x11; 32]))));
+
+        assert!(matches!(
+            identity_keyring(&state),
+            Err(crate::secrets::EnvelopeKeyringError::Config(
+                libredev_config::EnvelopeKeyringError::DuplicateVersion(2)
+            ))
+        ));
+    }
 }

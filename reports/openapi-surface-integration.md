@@ -8544,6 +8544,586 @@ imports/renders `GitSshKeyRegenerationDialog` (`:10/:141`) and
 >     final actual diff review required. Coder codersdk/
 >     deployment.go:1492-1497 and cli/clilog/clilog.go:76-125 are
 >     behavioral reference only; respect LICENSE.enterprise.**
+>
+> **UPDATE 2026-12-25 — LIVE STATUS INTEGRATION (gates 108/109/120/
+> 121; WRITE ONLY; all earlier entries preserved as dated history):**
+>
+> - **Gate 121 — REPORT FILED; IMPLEMENTATION COMPLETE BUT WRITE-ONLY /
+>   VALIDATION-PENDING, NOT CLEARED.** `reports/file-logging-sink.md`
+>   is filed and records `log.file` implementation through CLI/server
+>   plain and OTLP initialization, removal of the old guard, and a
+>   redacting `FileWriter` with Unix `0600`, read/write open validation,
+>   5 MiB rotation with one backup, per-event flush and explicit
+>   shutdown, mutex-protected writes, and exactly one destination (file
+>   or stderr, never both). Human/JSON formatting and existing redaction
+>   are preserved, including PEM and sensitive-query scrubbing. Tests
+>   are **WRITTEN BUT NOT COMPILED OR EXECUTED**. No new route,
+>   migration, OpenAPI schema, or generated surface is claimed.
+>   Compilation, focused tests, clippy, formatting, local smokes, final
+>   actual diff review, and joint 119/121 review remain **OPEN**. The
+>   report's accidental `rustc --version` probe is retained only as
+>   report history: it did not compile project code or produce build
+>   artifacts and is not evidence of project compilation.
+> - **Gate 120 — RESUMED / EXISTING CHECKPOINT CODE UNDER VERIFICATION,
+>   NOT COMPLETE OR VALIDATED.** The user explicitly resumed this gate
+>   on 2026-12-25 in **WRITE ONLY** mode. `reports/loadtest-live-agent-
+>   control.md` was absent at dispatch and remains absent at this
+>   integration. Current HEAD `d92981f` already contains substantial
+>   `RestDriver` `AgentControl` code in
+>   `crates/libredev-loadtest/src/driver.rs` (session/heartbeat
+>   lifecycle around `:1587-1613`, `as_agent_control()` returning
+>   `Some(self)` at `:1910-1912`, and `impl AgentControl for RestDriver`
+>   beginning at `:2064`). Therefore the old cancelled/default-`None`
+>   handoff and ledger wording remain history, not a description of
+>   current HEAD. This source presence is **not** completion,
+>   compilation, test, or live-scenario evidence; verification remains
+>   open. Payload-`seq` remains **separately BLOCKED** pending a product
+>   sequence/completeness decision; do not invent `seq` or claim that
+>   limitation is fixed.
+> - **Gate 109 — INSPECTION LAUNCHED / NOT COMPLETE.** A 2026-12-25
+>   inspection was launched. The existing
+>   `reports/idle-reaper-connection-close-fix.md` claims earlier
+>   `cargo check --offline -p libredev-db --lib` **PASS** and
+>   `cargo test --offline -p libredev-db --lib idle_reaper` **PASS**
+>   (6 passed), while separately recording two out-of-scope pool-test
+>   failures; the 2026-12-24 wrap-up calls the lane **PAUSED**. Both
+>   are preserved as dated claims. **No new validation was run in this
+>   wave**, and the report alone does not make gate 109 complete or
+>   cleared.
+> - **Gate 108 — QUEUED / NO BUILD AUTHORIZATION.** The 53-error client
+>   compile triage remains queued and must not be dispatched for builds
+>   under the current restrictions.
+> - **Surface and restrictions:** the consolidated OpenAPI/SDK **HOLD**
+>   and **WRITE ONLY** restrictions remain active. The generated
+>   baseline remains **246 paths / 330 operations / 169 schemas** and
+>   **200 TypeScript exports** unless actual mounted review proves
+>   otherwise. No mounted surface review, regeneration, or generated-
+>   artifact hand edit was performed for this update.
+>
+> This integration made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new
+> validation**.
+>
+> **UPDATE 2026-12-25 — COORDINATION STATUS INTEGRATION (gates 109/122–131;
+> WRITE ONLY; all earlier entries preserved as dated history):**
+>
+> - **Gate 109 — INSPECTION RESULT RECORDED / NOT CLEARED.** The production
+>   `close(conn)` repair is statically correct for SQLx's by-value
+>   `Connection::close`; that source inspection is not a new compile or test
+>   pass. The current close-wait test is nondeterministic because its single
+>   `yield_now()` does not prove that the reaper entered `wait_closed`: close
+>   can win the race and the join can pass without interrupting an existing
+>   wait. The two `pool.rs` failures are separate test-contract failures,
+>   handled under gate 123 rather than folded into gate 109. The broad
+>   server/drop shutdown claim is unsubstantiated; explicit `Pool::close`
+>   behavior does not establish actual server/database shutdown or drop/
+>   strong-`PgPool`/reaper ownership behavior. **No new validation ran for
+>   this inspection or coordination update.**
+> - **Gate 122 — ACTIVE / WRITE ONLY / NOT CLEARED.** Narrow `idle_reaper`
+>   test-only handshake and documentation hardening: the test signals only
+>   after the real wait future is polled `Pending`, and the docs are narrowed
+>   to proven explicit `Pool::close` behavior without claiming server
+>   shutdown integration. Expected report:
+>   `reports/idle-reaper-close-wait-hardening.md` (present and inspected);
+>   the rewritten test is written, not run.
+> - **Gate 123 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/pool-test-contract-repairs.md` is filed. `RecordingSigner` now
+>   counts failed invocations before returning `SignerFailed`; the factory
+>   test compares `factory.base` directly so both sides use the matching
+>   inner `PgConnectOptions` `Debug` shape. No production logic changed, and
+>   the focused tests and complete pool module were not run.
+> - **Gate 124 — ACTIVE READ-ONLY / NOT CLEARED.** Review actual
+>   server/database shutdown and strong-`PgPool`/reaper ownership. No source
+>   edit or live shutdown was performed; the broad shutdown claim remains
+>   unsubstantiated until this review returns.
+> - **Gate 125 — ACTIVE WRITE ONLY / NOT CLEARED.** Gate 65 trailer-preserving
+>   timeout body wrapper. Trailer loss remains a **blocker until the source
+>   fix and later validation**; expected report:
+>   `reports/http-trailer-preservation.md`. Any `Cargo.lock` refresh remains
+>   a handoff; this coordination update makes no generated edit.
+> - **Gate 126 — ACTIVE WRITE ONLY / NOT CLEARED.** Gates 64/73 coordinated
+>   credential mint/retire atomicity and reference-aware expired-material
+>   clearing. The semantics guardrail requires a **main-agent decision if a
+>   reference-blind sweep is intended**; it must not be silently treated as
+>   equivalent. Expected report:
+>   `reports/agent-credential-retirement-coordination.md`.
+> - **Gate 127 — ACTIVE WRITE ONLY / NOT CLEARED.** Gate 75 follow-up for
+>   defensive foreign-row verification of `owner=me` resolution in both CLI
+>   and SDK. Expected report: `reports/owner-me-resolution-verification.md`.
+> - **Gate 128 — ACTIVE WRITE ONLY / NOT CLEARED.** Gate 76 follow-up for the
+>   undefined `deleteOpen` and three variables-page identity-losing links.
+>   Expected report: `reports/template-identity-variable-links-repair.md`.
+> - **Gate 129 — ACTIVE WRITE ONLY / NOT CLEARED.** Gate 110 follow-up for
+>   sensitive URL-scheme redaction in server and browser. Expected report:
+>   `reports/coordinator-scheme-redaction.md`.
+> - **Gate 130 — ACTIVE WRITE ONLY / NOT CLEARED.** Gates 111/116 follow-up
+>   for per-user serialization of sparse schedule read-merge-write,
+>   including the absent-first-write case. Expected report:
+>   `reports/default-schedule-concurrent-merge.md`.
+> - **Gate 131 — ACTIVE WRITE ONLY / NOT CLEARED.** Svelte TTL tri-state/
+>   inheritance, `owner=me` workspace scope, and the all-seen cursor-cycle
+>   failure. Expected report: `reports/schedule-ui-ttl-owner-pagination.md`.
+> - **Previous-wording qualification — CURRENT STATUS IS NOT CLEARED.** The
+>   newly evidenced findings in gates 127–131 qualify earlier dated
+>   completion/clearance wording for gates **75, 76, 110, 111 and 116**.
+>   Those old entries are not rewritten; **none of those gates is cleared by
+>   the current ledger status**, and the follow-up lanes above remain active.
+> - **Surface rows — OWED / NOT EDITED; consolidated HOLD remains.** Gate 77's
+>   optional `organization` query on the existing available-owners operation;
+>   gate 110's **+1 path / +1 GET**, DTO registration/reference and inventory
+>   classification; and gates 111/116's nullable `ttl_ms` request content and
+>   careful `UpdateUserDefaultScheduleRequest` schema registration/nullability
+>   all remain **OWED**. No surface row, inventory classification, OpenAPI/SDK
+>   artifact, or generated file was edited; the consolidated **HOLD** remains
+>   active.
+> - **Audit, queue and restrictions:** a fresh cumulative gap audit remains
+>   **QUEUED** until the active implementation/review lanes return, avoiding
+>   an audit of transient edits. Gate 108 remains **QUEUED / NO BUILD
+>   AUTHORIZATION**. **WRITE ONLY** and **no commit/push/deploy** remain
+>   active.
+>
+> This coordination update made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new
+> validation**.
+>
+> **UPDATE 2026-12-25 — COORDINATION ADDENDUM (gates 122–143; WRITE ONLY;
+> all earlier entries preserved as dated history):** Report presence was
+> re-checked immediately before this insertion. Only the four named reports
+> now present are marked **REPORT FILED** below; expected reports still absent
+> remain **ACTIVE** or **QUEUED** as assigned, not cleared.
+>
+> - **Gate 122 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/idle-reaper-close-wait-hardening.md` exists. The test-only
+>   `SignaledSqlxPool` handshake signals after the real wait future returns
+>   `Pending`; production logic is unchanged and validation remains pending.
+> - **Gate 123 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/pool-test-contract-repairs.md` exists. The signer counter and
+>   `factory.base` repairs are test-only; no production logic changed and
+>   validation remains pending.
+> - **Gate 124 — ACTIVE READ-ONLY / NOT CLEARED.** The assigned shutdown review
+>   remains actual server/database shutdown and strong-`PgPool`/reaper
+>   ownership; no broad shutdown claim is cleared by gates 122/123.
+> - **Gate 125 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/http-trailer-preservation.md` now exists. The trailer-preserving
+>   timeout body wrapper scope is retained; its tests and wire validation
+>   remain pending, and its direct dependency remains subject to the lockfile
+>   blocker below.
+> - **Gate 126 — ACTIVE WRITE ONLY / NOT CLEARED.** Coordinated credential
+>   mint/retire atomicity and reference-aware expired-material clearing retain
+>   their assigned scope. Expected report:
+>   `reports/agent-credential-retirement-coordination.md` (absent at this
+>   check).
+> - **Gate 127 — ACTIVE WRITE ONLY / NOT CLEARED.** Defensive foreign-row
+>   verification of `owner=me` resolution in both CLI and SDK retains its
+>   assigned scope. Expected report:
+>   `reports/owner-me-resolution-verification.md` (absent at this check).
+> - **Gate 128 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/template-identity-variable-links-repair.md` now exists. The
+>   assigned `deleteOpen` and three variables-page identity-losing-link repairs
+>   retain their scope; validation remains pending.
+> - **Gate 129 — ACTIVE WRITE ONLY / NOT CLEARED.** Sensitive URL-scheme
+>   redaction in server and browser retains its assigned scope. Expected
+>   report: `reports/coordinator-scheme-redaction.md` (absent at this check).
+> - **Gate 130 — ACTIVE WRITE ONLY / NOT CLEARED.** Per-user serialization of
+>   sparse schedule read-merge-write, including the absent-first-write case,
+>   retains its assigned scope. Expected report:
+>   `reports/default-schedule-concurrent-merge.md` (absent at this check).
+> - **Gate 131 — ACTIVE WRITE ONLY / NOT CLEARED.** Svelte TTL tri-state/
+>   inheritance, `owner=me` workspace scope, and the all-seen cursor-cycle
+>   failure retain their assigned scope. Expected report:
+>   `reports/schedule-ui-ttl-owner-pagination.md` (absent at this check).
+> - **Gate 132 — ACTIVE WRITE ONLY / NOT CLEARED.** Coordinated installer
+>   manifest/platform parsing plus safe script, verification, and metadata
+>   contracts retain their assigned scope. Expected report:
+>   `reports/cli-installation-contract-repair.md` (absent at this check).
+> - **Gate 133 — ACTIVE WRITE ONLY / NOT CLEARED.** SSH GET/PUT public-only
+>   cache projection retains its assigned scope. Expected report:
+>   `reports/ssh-key-public-cache-projection.md` (absent at this check).
+> - **Gate 134 — ACTIVE WRITE ONLY / NOT CLEARED.** Deterministic JSON ordering
+>   and stale ops docs retain their assigned scope. Expected report:
+>   `reports/logging-contract-corrections.md` (absent at this check).
+> - **Gate 135 — ACTIVE WRITE ONLY / NOT CLEARED.** TLS Arc/cart claim
+>   addendum, account probe tests, and the stale-lock blocker retain their
+>   assigned scope. Expected report: `reports/client-tls-identity-claims.md`
+>   (absent at this check).
+> - **Gate 136 — QUEUED / NOT CLEARED.** Loadtest delegation must honor
+>   injected `Env`/out/err and the resolved TLS context. It waits for gates
+>   **120 and 132** because `cli/lib.rs` and loadtest files are shared.
+> - **Gate 137 — QUEUED / NOT CLEARED.** Verbose identity must use `BuildInfo`
+>   consistently; it waits for the `cli/lib.rs` release.
+> - **Gates 138–142 — ACTIVE WRITE ONLY from the support-debug review / NOT
+>   CLEARED.** Their assigned scopes and report presence are:
+>   - **138:** oversized 401/403 fatal denial status; expected report
+>     `reports/support-bundle-denial-status.md` (absent at this check).
+>   - **139:** debug-log no-follow confinement plus enumeration truncation
+>     marker; expected report `reports/debuglog-confinement-enumeration.md`
+>     (absent at this check).
+>   - **140:** bounded head allocation plus one whole-exchange deadline/
+>     cancellation; expected report
+>     `reports/agent-local-bridge-bounded-exchange.md` (absent at this check).
+>   - **141:** dial server/accepted-session epoch teardown; expected report
+>     `reports/mesh-dial-epoch-teardown.md` (absent at this check).
+>   - **142:** invalid `Content-Length`/chunk framing plus two proxy test
+>     fixtures; expected report `reports/debug-proxy-framing-contract.md`
+>     (absent at this check).
+> - **Support-debug reconciliation — ESTABLISHED INPUT, NOT A NEW FINDING.**
+>   Cancellation enforcement is reconciled as **owner-role-only**, and test
+>   counts are reconciled as **4+1 additions**; do not rediscover either.
+>   Real mesh/socket/Postgres validation remains **UNAUTHORIZED** and was not
+>   performed.
+> - **Gate 143 — QUEUED / NOT CLEARED.** Coordinated cancellation
+>   owner-role-only comments/UI plus gate 69 live `allow_user_autostart`
+>   deadline calculation, overflow-vs-disabled handling, and activity-bump
+>   docs. It waits for gates **128/130 file release** and shared
+>   types/scheduling ownership.
+> - **Cargo.lock — BLOCKED / NO HAND EDITS.** Refresh for gates **117/118**
+>   and any gate **125** direct dependency remains blocked pending explicit
+>   dependency-resolution authorization. No lockfile refresh or hand edit was
+>   made.
+> - **Surface, audit, and restrictions — OWED / HOLD / QUEUED.** Installer
+>   surface rows (four external paths, embedded inventory classification, and
+>   cli-install API row/schema) and the prior gate **77/110/111/116** rows
+>   remain **OWED under HOLD**. A fresh cumulative audit remains **QUEUED**
+>   until active lanes return. **WRITE ONLY** and **no commit/push/deploy**
+>   remain active; no OpenAPI/SDK generation is authorized by this addendum.
+>
+> This coordination addendum made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new validation**.
+>
+> **ADDENDUM 2026-12-25 — GATE 124 READ-ONLY REVIEW COMPLETE / SOURCE DEFECT
+> CONFIRMED / IMPLEMENTATION STAGED (gates 122–146; WRITE ONLY; all earlier
+> entries preserved as dated history):**
+>
+> - **Confirmed production defect — no explicit server-pool close.** Production
+>   does not explicitly close the server pool. The `idle_reaper` spawn detaches a
+>   task holding a strong `PgPool`, and AWS IAM token rotation is a second
+>   detached strong owner. Dropping CLI/`AppState` handles is therefore
+>   insufficient in a long-lived runtime. Standalone process exit eventually
+>   lets the OS reclaim resources, but that is **not graceful DB shutdown**.
+> - **OIDC migration and post-connect error paths — CLEANUP MISSING.** Direct
+>   OIDC migration connect/early-return paths also lack cleanup, and post-connect
+>   assembly/bind/serve errors bypass cleanup. The existing migration
+>   single-connection close is unrelated and does not close these pool owners.
+> - **Required close semantics — EXPLICIT, BOUNDED, AND OWNER-AWARE.** Explicit
+>   SQLx `Pool::close` synchronously refuses new acquisitions and wakes close
+>   listeners; awaiting it drains idle connections and waits for checked-out
+>   connections, but does not cancel queries. LISTEN/background owners can make
+>   an unbounded close wait hang. The reaper `JoinHandle` must be awaited after
+>   close/stop so the detached reap finishes and releases its strong clone;
+>   abort is a forced fallback, not the first-line stop.
+> - **Placement ruling — COMPOSITION ROOT, NOT DROP.** A bare `close` appended in
+>   the CLI is unsafe. Pool close belongs to the composition root that created
+>   the pool, not `AppState::drop` or unconditional `shutdown::drive`.
+> - **Gate 144 — QUEUED / NOT CLEARED.** Stage an additive managed DB lifecycle
+>   primitive in `libredev-db` `idle_reaper.rs`/`pool.rs`: spawn returns/owns its
+>   `JoinHandle`; a managed connect owner holds the reaper and AWS rotation
+>   handles; bounded explicit close and task join are provided; existing
+>   unmanaged callers remain unchanged. Wait for the current focused read-only
+>   review of gates **122/123** to release those files. Expected report:
+>   `reports/managed-pool-lifecycle.md`.
+> - **Gate 145 — QUEUED / NOT CLEARED.** Stage server background/LISTEN/prober/
+>   daemon task ownership and bounded stop/join integration. Make **no claim of
+>   full graceful drainage** until these owners are fixed.
+> - **Gate 146 — QUEUED / NOT CLEARED.** Stage CLI composition-root managed-pool
+>   retention and identical bounded cleanup on success and every post-connect
+>   error, including OIDC migration. It waits for gate **132** and queued
+>   **136/137** `cli/lib.rs` release, plus **144/145** interface review.
+> - **Reconciliation and restrictions.** Gate **122**'s narrowed doc is correct:
+>   explicit `Pool::close` is required, while server integration remains
+>   unresolved. Gates **123/125/128/131** reports remain filed and
+>   validation-pending. A fresh audit remains **QUEUED** until active lanes
+>   return. **WRITE ONLY** and the **lockfile authorization block** remain in
+>   force.
+>
+> This addendum is a read-only source-review record and implementation staging
+> note; it made no cargo/rustc/pnpm/test/build/generator/formatter/migration/
+> network/live-system runs and claims **no new validation**.
+>
+> **ADDENDUM 2026-12-25 — REMAINING-HANDOFFS COORDINATION (gates 129–151;
+> WRITE ONLY; all earlier entries preserved as dated history):** Report presence
+> was re-checked immediately before this insertion. The gate **129/130/131**
+> reports are present and are marked **REPORT FILED** below. The expected reports
+> for gate **143** and gates **147–151** remain absent; those lanes retain their
+> assigned ACTIVE status and are not cleared by this coordination record.
+>
+> - **Gate 129 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/coordinator-scheme-redaction.md` exists. It records the mirrored
+>   sensitive-scheme policy in Rust and the browser and the shared 29-case
+>   Rust/browser fixture tables. Focused validation and the coordinator route/
+>   DTO/inventory surface handoffs remain **OPEN**.
+> - **Gate 130 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/default-schedule-concurrent-merge.md` exists. It records a
+>   namespaced per-user `pg_advisory_xact_lock` acquired before the stored
+>   schedule read and held through sparse merge, upsert, bulk application, and
+>   commit/rollback; because the lock is independent of the document row, it also
+>   covers absent/first writes. Four focused PostgreSQL concurrency tests are
+>   **WRITTEN BUT NOT RUN**.
+> - **Gate 131 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/schedule-ui-ttl-owner-pagination.md` exists. It records the
+>   accessible TTL tri-state and sparse `null`/zero/positive-duration updates,
+>   `owner=me` workspace scope with an owner-specific cache key, and failure on
+>   any repeated cursor across the complete pagination cycle. Its tests are
+>   **WRITTEN BUT NOT RUN**; validation and the recorded surface/schema handoffs
+>   remain open.
+> - **Gate 143 — NOW ACTIVE / WRITE ONLY / NOT CLEARED.** The coordinated
+>   owner-role-only cancellation comments/UI, live `allow_user_autostart`
+>   deadline calculation, overflow-versus-disabled handling, and activity-bump
+>   documentation are now dispatched. Expected report:
+>   `reports/cancellation-deadline-contract-repair.md` (absent at this check).
+> - **Gates 144/145/146 — REMAIN QUEUED / NOT CLEARED, as recorded in the
+>   shutdown addendum.** Gate **144**'s managed DB lifecycle primitive still
+>   waits for the focused gate **122/123** review. Gate **145**'s server
+>   background ownership follows that interface release; gate **146**'s CLI
+>   composition-root cleanup then waits for the **144/145** interfaces and the
+>   `cli/lib.rs` release. Do not dispatch these queued lanes into released or
+>   active files early.
+> - **Gates 147–151 — ACTIVE WRITE ONLY from the remaining-handoffs review /
+>   NOT CLEARED.** Their expected reports were all absent at this presence check:
+>   - **147:** server/SDK/CLI `has_external_agent` filter; expected report
+>     `reports/workspace-external-agent-filter.md`; the query surface row remains
+>     **OWED**.
+>   - **148:** value-free build-secret GET plus typed client; expected report
+>     `reports/build-secret-read-path.md`; route/DTO surface work remains
+>     **OWED**, and the current generated docs mismatch remains recorded rather
+>     than hand-edited.
+>   - **149:** OIDC retired-envelope CAS rewrap/boot plus token-inventory
+>     runtime-byte assertion; expected report
+>     `reports/oidc-envelope-rewrap-inventory.md`.
+>   - **150:** real agent firewall enforcement/reporter/epoch attachment;
+>     expected report `reports/agent-firewall-runtime-attachment.md`; retention
+>     config/boot remains **QUEUED**, not part of this active write lane.
+>   - **151:** metrics collector serve attachment plus config documentation;
+>     expected report `reports/metrics-collector-serve-attachment.md`.
+> - **Remaining review classifications — PRESERVED.** Vault/workspace rewrap,
+>   token legacy rewrap/boot ring, OIDC legacy plaintext upgrade, HSTS meta
+>   allowlist, agent firewall server/API/surface, built-in daemon retention
+>   worker, IdP-sync slice 2/migration 0053, prebuild P0-1 substrate, Coder
+>   Agents slices 1–4, and account probe siting/call sites/verbose sink are
+>   **SOURCE-PRESENT / validation-only, not new gaps**. The dbcrypt shorthand has
+>   **no distinct code item**. Optional IdP HA cache, pre-0052 backfill,
+>   historical OAuth grant backfill, camelCase port-share rename, hosted
+>   gateway/spend, and the other listed non-goals remain **EXCLUDED**.
+> - **QUEUED backlog — DO NOT DISPATCH INTO ACTIVE FILES.** Firewall retention
+>   config/boot; real profiling backend plus route/DTO surface; daemon retention
+>   operator config/boot/metrics; IdP-sync slices **1/3/4/5/7/8**; prebuild
+>   **P0-2/P0-3/P1**; Coder Agents provider pagination/org resolution and slices
+>   **5–13**; scheduling/OAuth2/bulk-cleanup/initial-setup/external-Git/custom-
+>   tag/provisioner-job CLI slices; port-share DTO registration; OAuth2
+>   plural-secret routes; bulk-cleanup and setup-status surface rows; custom-tag
+>   closed-schema drift; and provisioner-job query rows all remain queued. Gate
+>   **30** operator docs and gate **115** smokes are **documentation/validation
+>   only**. Installation `/install` is a **Svelte page, not a fourth OpenAPI
+>   operation**; the SSH-help link remains optional/deferred.
+> - **Audit, lockfile, and restrictions.** A fresh cumulative audit remains
+>   **QUEUED** until the active implementation/review lanes return. Gate **108**
+>   and the `Cargo.lock` refresh remain **BLOCKED**; no lockfile hand edit is
+>   authorized. **WRITE ONLY**, **no commits/pushes/deploys**, and the
+>   consolidated **HOLD** remain active; no OpenAPI/SDK generation or generated
+>   edit is authorized by this addendum.
+>
+> This coordination addendum made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new validation**.
+>
+> **ADDENDUM 2026-12-25 — REPORT-PRESENCE / ACTIVE-LANE COORDINATION
+> (gates 132–153; WRITE ONLY; all earlier entries preserved as dated history):**
+> Report presence was re-checked immediately before this insertion. Every named
+> report now present is marked **REPORT FILED / WRITE-ONLY VALIDATION-PENDING /
+> NOT CLEARED**; an absent expected report leaves its lane ACTIVE or QUEUED as
+> assigned.
+>
+> - **Gate 132 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/cli-installation-contract-repair.md` exists. It records verified
+>   manual binary installation with no unverified script execution, the exact
+>   six-platform paths, sidecar + manifest + actual-hash verification and exact
+>   identity, and Svelte/CLI metadata alignment. The surface owner still must
+>   classify the `/install`, `/install.sh`, and `/cli/{*path}` exclusions and
+>   review/register `/api/v1/cli-install`; no regeneration is authorized.
+> - **Gate 133 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/ssh-key-public-cache-projection.md` exists. It records the shared
+>   public runtime projection on both GET and PUT; the real QueryClient cache
+>   tests are **WRITTEN BUT NOT RUN**.
+> - **Gate 134 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/logging-contract-corrections.md` exists. It records explicit
+>   `BTreeMap` JSON key ordering independent of `preserve_order` and the
+>   corrected ops docs.
+> - **Gate 135 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/client-tls-identity-claims.md` exists. The reqwest clone-versus-Arc
+>   claim is corrected; account probe tests are **WRITTEN BUT NOT RUN**, and
+>   `Cargo.lock` remains **STALE/BLOCKED**.
+> - **Gate 138 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/support-bundle-denial-status.md` exists. Oversized 401/403 responses
+>   preserve `Api` status, and fatal denial produces no ZIP/summary; tests were
+>   **NOT RUN**.
+> - **Gate 141 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/mesh-dial-epoch-teardown.md` exists. It records managed dial
+>   accept/handshake/session task teardown; the strengthened resource-closure
+>   tests were **NOT RUN**.
+> - **Gate 142 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/debug-proxy-framing-contract.md` exists. It records malformed/
+>   conflicting framing sanitized to 503 and the fixture repairs; tests were
+>   **NOT RUN**.
+> - **Gate 152 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/http-trailer-terminal-state.md` exists. It records explicit
+>   `Open`/`Ended`/`Failed` terminal states, continued `None` after end or the
+>   first error, and consistent hints; all seven focused tests were **NOT RUN**.
+> - **Gate 144 — ACTIVE WRITE ONLY / NOT CLEARED.** The managed DB lifecycle
+>   primitive and bounded gate-122 close test remain assigned. Expected report:
+>   `reports/managed-pool-lifecycle.md` (absent at this check).
+> - **Gate 153 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/template-identity-executable-tests.md` is present, so the active
+>   executable template identity/navigation/query/dialog test follow-up is
+>   report-filed rather than merely awaiting its expected report. Its tests are
+>   **WRITTEN BUT NOT RUN**; the recorded source-only/browser-validation limits
+>   and browser handoff remain open.
+> - **Gate 137 — NOW ACTIVE WRITE ONLY / NOT CLEARED.** Unified `BuildInfo`
+>   verbose/version identity is dispatched. Expected report:
+>   `reports/cli-buildinfo-identity.md` (absent at this check).
+> - **Gate 136 — REMAINS QUEUED / NOT CLEARED.** It remains behind gate **120**
+>   and its loadtest files. Gates **145/146** remain queued behind gate **144**/
+>   interface review and CLI composition-root review; do not dispatch them into
+>   active files early.
+> - **Gate 143 — REMAINS ACTIVE WRITE ONLY / NOT CLEARED.** Expected report:
+>   `reports/cancellation-deadline-contract-repair.md` (absent at this check).
+> - **Focused review assignments — RECORDED.** Gate **125**'s terminal defect is
+>   assigned to **152**; gate **122**'s unbounded test close is assigned to
+>   **144**; gate **128**'s source-only tests are assigned to **153**. Gate
+>   **125**'s direct `http-body` source edges exist, but the `Cargo.lock` direct-
+>   edge refresh remains unauthorized and stale/blocked.
+> - **Audit, lockfile, surface, and restrictions — UNCHANGED.** A fresh
+>   cumulative audit remains **QUEUED** until active lanes return. Gate **108**
+>   and the lock refresh remain **BLOCKED**. The consolidated **HOLD**, **WRITE
+>   ONLY**, and **no commit/push/deploy** restrictions remain active; no
+>   OpenAPI/SDK regeneration or generated edit is authorized.
+>
+> This coordination addendum made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new validation**.
+
+> **ADDENDUM 2026-12-25 — FRESH CUMULATIVE AUDIT / ACTIVE-LANE COORDINATION
+> (gates 120–165; WRITE ONLY; all earlier entries preserved as dated history):**
+> The fresh cumulative audit returned **3 NEW source-evidenced findings**, now
+> assigned as gates **163–165**. These are new findings, not rewrites of the
+> earlier history. Report presence was re-checked for the filed items named
+> below; the expected reports for gates **163–165** remain absent at this check.
+>
+> - **Gate 163 — ACTIVE WRITE ONLY / NOT CLEARED.** Scheduler fixed-`LIMIT`
+>   persistent no-op candidate starvation: the same fixed-limit candidate page
+>   can repeatedly produce no-ops and starve other eligible candidates. The
+>   assigned repair is a **keyset drain with execution concurrency 10** and
+>   **active-job/backoff predicate alignment**. Expected report:
+>   `reports/scheduler-candidate-keyset-drain.md`. **No surface delta expected.**
+> - **Gate 164 — ACTIVE WRITE ONLY / NOT CLEARED.** External-auth requirements
+>   are absent from the ordinary, automatic, and delegated creation workflows,
+>   and template status answers a zero-provider **503**. The assigned repair is
+>   a shared accessible panel with readiness/refetch behavior, plus a
+>   status-specific `[]` / `configured: false` fallback. Expected report:
+>   `reports/workspace-creation-external-auth.md`. **Existing status routes
+>   only; no new route expected**, and other external-auth **503** behavior
+>   remains unchanged.
+> - **Gate 165 — ACTIVE WRITE ONLY / NOT CLEARED.** The users directory's
+>   terminal older-page `null` cursor falls back to the first cursor, causing
+>   repeated page 2 and duplicates. The assigned repair is a **length-aware
+>   terminal check** plus **repeated-cursor honesty**. Expected report:
+>   `reports/users-directory-terminal-cursor.md`. **No surface delta expected.**
+>
+> - **Gate 120 — REPORT FILED / NOT CLEARED; BLOCKERS REMAIN.**
+>   `reports/loadtest-live-agent-control.md` exists. The payload-`seq` and
+>   telemetry blockers remain open; the filed report is not operational or
+>   validation proof.
+> - **Gate 126 — REPORT FILED / NOT CLEARED; SCOPE REVIEW ACTIVE.**
+>   `reports/agent-credential-retirement-coordination.md` exists. The shared-ring
+>   population scope review remains **ACTIVE**; no global shared-ring safety
+>   claim is cleared by the filed report.
+> - **Gate 139 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   `reports/debuglog-confinement-enumeration.md` exists for the debug-log
+>   confinement/enumeration lane.
+> - **Gate 143 — REPORT FILED / NOT CLEARED; FOLLOW-UP ACTIVE.**
+>   `reports/cancellation-deadline-contract-repair.md` exists. The cancellation/
+>   deadline report is filed, with the direct/delegated create-validation
+>   follow-up assigned to gate **161**.
+> - **Gate 151 — REPORT FILED / NOT CLEARED; CONFIG/SERVER LIB RELEASED FOR
+>   GATE 157.** `reports/metrics-collector-serve-attachment.md` exists. The
+>   metrics attachment report releases the config/server lib area for gate
+>   **157**; validation remains pending.
+> - **Gate 156 — REPORT FILED / NOT CLEARED; FIXTURE FOLLOW-UP OPEN.**
+>   `reports/agent-firewall-mesh-integration.md` exists. The mesh firewall
+>   report is filed with the gate **160** fixture follow-up still open.
+> - **Gate 158 — REPORT FILED / NOT CLEARED; RBAC HANDOFF PRESERVED.**
+>   `reports/idpsync-rbac-groundwork.md` exists. The built-in
+>   `organization-admin` grant/backfill decision remains an explicit handoff,
+>   and the separate **`assign_org_role.update` ceiling is preserved**; an
+>   IdP-sync grant does not implicitly include it.
+> - **Gates 157/159/161/162 — ACTIVE / WRITE ONLY / NOT CLEARED.** Their assigned
+>   work remains active; gate **161** includes the gate-143 create-validation
+>   follow-up above.
+> - **Gate 136 — NOW ACTIVE / WRITE ONLY / NOT CLEARED.** Its loadtest delegation
+>   work is no longer merely queued; no completion or validation is claimed.
+> - **Gates 145/146 and the other previously queued backlog — REMAIN QUEUED /
+>   NOT CLEARED.** Do not dispatch queued lanes into active or released files
+>   early.
+> - **Gates 154/155/137 — REPORTS FILED / JOINT REVIEW ACTIVE / NOT CLEARED.**
+>   `reports/owner-me-fixture-updates.md`,
+>   `reports/bridge-flood-test-compatibility.md`, and
+>   `reports/cli-buildinfo-identity.md` exist for the fixture/identity lanes;
+>   their joint review remains active.
+>
+> - **Next cumulative audit — BEING DISPATCHED WITH EXCLUSIONS.** The fresh next
+>   cumulative audit is being dispatched with gates **163–165** and **all
+>   active/queued areas excluded**, avoiding another audit of transient edits.
+> - **Gate 108 / `Cargo.lock` — REMAIN BLOCKED.** No build authorization or
+>   lockfile refresh/hand edit is granted. The consolidated **HOLD**, **WRITE
+>   ONLY**, and **no commit/push/deploy** restrictions remain unchanged; no
+>   OpenAPI/SDK generation or generated edit is authorized by this addendum.
+>
+> This coordination addendum made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new validation**.
+
+> **ADDENDUM 2026-12-25 — SECOND CUMULATIVE REAUDIT / ACTIVE-LANE COORDINATION
+> (gates 159–171; WRITE ONLY; all earlier entries preserved as dated history):**
+> The second cumulative reaudit returned **2 NEW findings**, now assigned as
+> gates **169–170**. These are new findings, not rewrites of the earlier history.
+>
+> - **Gate 169 — ACTIVE WRITE ONLY / NOT CLEARED.** The app-status handler never
+>   feeds the existing workspace-activity path. Previous/current `working`
+>   transitions must call that existing **best-effort activity** path with
+>   **verified agent identity**. Expected report:
+>   `reports/app-status-activity-pipeline.md`. **No realtime/gate-162 edits and
+>   no public usage-ping route** are authorized.
+> - **Gate 170 — READ-ONLY DESIGN ACTIVE / IMPLEMENTATION QUEUED / NOT CLEARED.**
+>   The built-in HTTPS Git askpass consumer is absent: `retrieve_external_auth`
+>   is uncalled, and there are no `GIT_ASKPASS`, dispatch, or manifest
+>   requirements. The design must define **immutable build provider resolution**,
+>   the **hidden askpass mode/environment/prompt/redaction** contract, and
+>   **exact ownership**. Server `external_auth` files are shared with **ACTIVE
+>   gate 164**, so **no concurrent implementation yet**; implementation remains
+>   queued pending that ownership release.
+>
+> - **Gate 165 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   The users-directory terminal-cursor report is filed.
+> - **Gate 159 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   The provider-pagination report is filed.
+> - **Gate 160 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   The mesh-firewall fixtures report is filed.
+> - **Gate 161 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   The create-TTL validation report is filed.
+> - **Gate 167 — REPORT FILED / WRITE-ONLY VALIDATION-PENDING / NOT CLEARED.**
+>   The CLI identity fixture-hardening report is filed.
+> - **Gate 168 — ACTIVE WRITE ONLY / NOT CLEARED.** The Coder Agents chat-routes
+>   lane remains active; no completion or validation is claimed.
+> - **Gate 171 — QUEUED / NOT CLEARED.** The comment-only `cli/lib.rs`
+>   clarification that the synthetic `BuildInfo` fixture is **NON-GOLDEN**
+>   remains queued behind gate **136**. Do not dispatch it into active files
+>   early.
+>
+> - **Next cumulative audit — BEING DISPATCHED WITH EXCLUSIONS.** The next
+>   cumulative audit is being dispatched with gates **169/170** and **all
+>   active/queued areas excluded**, avoiding another audit of transient edits.
+> - **Gate 108 / `Cargo.lock` — REMAIN BLOCKED.** No build authorization or
+>   lockfile refresh/hand edit is granted. The consolidated **HOLD**, **WRITE
+>   ONLY**, and **no commit/push/deploy** restrictions remain unchanged; no
+>   OpenAPI/SDK generation or generated edit is authorized by this addendum.
+>
+> This coordination addendum made no cargo/rustc/pnpm/test/build/generator/
+> formatter/migration/network/live-system runs and claims **no new validation**.
 
 >
 > Plus the pending `notify_pg` confirmation and the cross-lane full-matrix

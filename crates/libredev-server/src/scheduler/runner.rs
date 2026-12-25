@@ -3,9 +3,9 @@
 //! One tokio task per control-plane replica; safe to run many replicas
 //! concurrently. Every tick:
 //!
-//! 1. one candidate query selects workspaces whose durable columns
+//! 1. keyset candidate pages select workspaces whose durable columns
 //!    (`deadline_at`, `next_start_at`, idle age vs `dormant_after_ms`,
-//!    `deleting_at`) crossed the truncated clock;
+//!    `deleting_at`) crossed the truncated clock, draining until exhausted;
 //! 2. per workspace: `pg_try_advisory_xact_lock` (skip when a peer replica
 //!    holds it), then the workspace row `FOR UPDATE`, then a *re-plan* from
 //!    the locked snapshot. Actions run inside that transaction, so a
@@ -61,7 +61,8 @@ use crate::workspaces::store::{
 };
 
 use super::rules::{
-    LatestBuild, ScheduledAction, StopReason, TemplateSchedule, WorkspaceScheduleRow, plan,
+    LatestBuild, ScheduledAction, StopReason, TemplateSchedule, WorkspaceScheduleRow,
+    auto_delete_retry_after, plan,
 };
 
 /// Greppable subsystem name for every schedule-triggered mutation.
@@ -70,8 +71,9 @@ pub const SUBSYSTEM: &str = "schedules";
 /// Reference tick cadence (spec 05: `--autobuild-poll-interval` default).
 pub const DEFAULT_TICK: StdDuration = StdDuration::from_secs(60);
 
-/// Reference per-tick concurrency (spec 05: "processes up to 10 workspaces
-/// concurrently").
+/// Reference candidate page size and per-tick execution-concurrency bound
+/// (spec 05: "processes up to 10 workspaces concurrently"). The batch is a
+/// keyset page size, not a cap on the number of candidates drained per tick.
 pub const DEFAULT_BATCH: i64 = 10;
 
 /// The system identity this executor mutates under. The row writes are the
@@ -268,10 +270,12 @@ impl SchedulerTelemetry for NoopTelemetry {
     fn sweep_finished(&self, _report: &SweepReport) {}
 }
 
-/// Candidate scan. Deliberately coarse: every disjunct is a superset of the
-/// matching rule arm (locks, owner activity, warning-window sanity, and the
-/// autodelete backoff are re-decided by [`plan`] under the row lock), which
-/// keeps this index-friendly and free of duplicated logic.
+/// One keyset candidate page. The scan remains deliberately coarse where a
+/// locked re-plan can perform maintenance or enforce an intentional override:
+/// no blanket lock-column or owner-activity filter is introduced. Active jobs
+/// are excluded only from arms whose rules can never act on them;
+/// the autodelete backoff uses the same duration as [`auto_delete_retry_after`].
+/// Every selected row is still re-planned under its workspace lock.
 const CANDIDATES_SQL: &str = "
     SELECT w.id
     FROM workspaces w
@@ -289,6 +293,7 @@ const CANDIDATES_SQL: &str = "
     ) lb ON TRUE
     WHERE w.deleted_at IS NULL
       AND w.is_prebuild = false
+      AND ($5::uuid IS NULL OR w.id > $5)
       AND (
             (w.dormant_at IS NULL
              AND lb.transition = 'start' AND lb.job_status = 'succeeded'
@@ -311,11 +316,13 @@ const CANDIDATES_SQL: &str = "
              AND lb.transition = 'stop' AND lb.job_status = 'succeeded')
          OR (w.dormant_at IS NULL
              AND w.autostart_cron IS NOT NULL AND w.next_start_at IS NULL)
-         OR (t.failure_ttl_ms > 0
+         OR (w.dormant_at IS NULL
+             AND t.failure_ttl_ms > 0
              AND lb.job_status = 'failed' AND lb.transition <> 'delete'
              AND lb.job_completed_at + t.failure_ttl_ms * interval '1 millisecond' <= $1)
          OR (w.dormant_at IS NULL
              AND t.dormant_after_ms > 0
+             AND lb.job_status NOT IN ('pending', 'running', 'canceling')
              AND (w.last_used_at + t.dormant_after_ms * interval '1 millisecond' <= $1
                   OR ($3::bigint IS NOT NULL
                       AND w.last_used_at
@@ -324,7 +331,12 @@ const CANDIDATES_SQL: &str = "
          OR (w.dormant_at IS NOT NULL
              AND w.deleting_at IS NOT NULL
              AND t.auto_delete_when_dormant_ms > 0
-             AND w.deleting_at < $1)
+             AND w.deleting_at < $1
+             AND lb.job_status NOT IN ('pending', 'running', 'canceling')
+             AND (lb.transition <> 'delete'
+                  OR lb.job_status <> 'failed'
+                  OR lb.job_completed_at IS NULL
+                  OR lb.job_completed_at + $6::bigint * interval '1 millisecond' <= $1))
       )
     ORDER BY w.id
     LIMIT $2";
@@ -493,15 +505,25 @@ impl Scheduler {
         })
     }
 
-    /// One tick: scan, claim, re-plan, act. `now` should be truncated to
-    /// the minute (the reference executor truncates its clock so all
-    /// replicas decide identically).
+    /// One tick: drain keyset candidate pages, then claim, re-plan, and act.
+    /// `now` should be truncated to the minute (the reference executor
+    /// truncates its clock so all replicas decide identically). `batch` is the
+    /// page size; execution concurrency remains bounded by [`DEFAULT_BATCH`].
+    ///
+    /// The cursor is the greatest ID selected, not the greatest ID that acted.
+    /// Each ID is therefore considered at most once per sweep even when its
+    /// action leaves it eligible or another writer changes it. Eligibility is
+    /// re-checked under the row lock. A row that becomes eligible at or below
+    /// the cursor waits for the next sweep; one above the cursor can join a
+    /// later page. This avoids offset-style duplicates and skips without
+    /// repeatedly scanning persistent no-op rows.
     ///
     /// # Errors
     ///
-    /// Propagates only the candidate-scan failure; per-workspace failures
-    /// are counted in [`SweepReport::failed`] and logged, so one bad row
-    /// cannot stall the sweep.
+    /// Propagates candidate-scan failures; per-workspace failures are counted
+    /// in [`SweepReport::failed`] and logged, so one bad row cannot stall the
+    /// sweep. If a later page scan fails, earlier pages may already have
+    /// committed their independent actions.
     pub async fn sweep_once(
         &self,
         now: DateTime<Utc>,
@@ -510,41 +532,53 @@ impl Scheduler {
         let now = minute_clock(now);
         let warn_lead_ms = self.dormant_warn_lead.map(|lead| lead.num_milliseconds());
         let autostop_warn_ms = self.autostop_warn_lead.map(|lead| lead.num_milliseconds());
-        let ids = sqlx::query_scalar::<_, Uuid>(CANDIDATES_SQL)
-            .bind(now)
-            .bind(batch)
-            .bind(warn_lead_ms)
-            .bind(autostop_warn_ms)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| db_err("find due workspaces", error))?;
+        let retry_after_ms = auto_delete_retry_after().num_milliseconds();
+        let page_size = batch.max(1);
+        let concurrency = usize::try_from(DEFAULT_BATCH.max(1)).unwrap_or(1);
+        let mut cursor = None;
+        let mut report = SweepReport::default();
 
-        let mut report = SweepReport {
-            considered: ids.len(),
-            ..SweepReport::default()
-        };
-        // The reference executor processes candidates with bounded
-        // concurrency (buffer_unordered(10)); each claim transaction is
-        // independent, so results are order-insensitive except for the
-        // report's `actions` list.
-        let outcomes: Vec<Result<SweepOutcome, libredev_common::Error>> =
-            futures_util::stream::iter(ids.into_iter().map(|id| self.process_one(id, now)))
-                .buffer_unordered(usize::try_from(DEFAULT_BATCH.max(1)).unwrap_or(1))
-                .collect()
-                .await;
-        for outcome in outcomes {
-            match outcome {
-                Ok(SweepOutcome::Acted(action)) => {
-                    report.acted += 1;
-                    report.actions.push(action.label());
-                    self.telemetry.action_performed(action.label());
-                }
-                Ok(SweepOutcome::NoAction) => report.no_action += 1,
-                Ok(SweepOutcome::LockHeld) => report.lock_held += 1,
-                Ok(SweepOutcome::Superseded) => report.superseded += 1,
-                Err(error) => {
-                    report.failed += 1;
-                    tracing::warn!(%error, "schedule sweep workspace failed");
+        loop {
+            let ids = sqlx::query_scalar::<_, Uuid>(CANDIDATES_SQL)
+                .bind(now)
+                .bind(page_size)
+                .bind(warn_lead_ms)
+                .bind(autostop_warn_ms)
+                .bind(cursor)
+                .bind(retry_after_ms)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|error| db_err("find due workspaces", error))?;
+            if ids.is_empty() {
+                break;
+            }
+            // Advance before execution: no outcome, including an error or a
+            // persistent no-op, can make this sweep select the same ID again.
+            cursor = ids.last().copied();
+            report.considered += ids.len();
+
+            // Pages bound memory and query work; buffer_unordered bounds only
+            // execution concurrency. Independent claim transactions make the
+            // outcomes order-insensitive except for the report's actions list.
+            let outcomes: Vec<Result<SweepOutcome, libredev_common::Error>> =
+                futures_util::stream::iter(ids.into_iter().map(|id| self.process_one(id, now)))
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+            for outcome in outcomes {
+                match outcome {
+                    Ok(SweepOutcome::Acted(action)) => {
+                        report.acted += 1;
+                        report.actions.push(action.label());
+                        self.telemetry.action_performed(action.label());
+                    }
+                    Ok(SweepOutcome::NoAction) => report.no_action += 1,
+                    Ok(SweepOutcome::LockHeld) => report.lock_held += 1,
+                    Ok(SweepOutcome::Superseded) => report.superseded += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        tracing::warn!(%error, "schedule sweep workspace failed");
+                    }
                 }
             }
         }

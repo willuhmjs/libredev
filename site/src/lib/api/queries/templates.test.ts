@@ -2,12 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	deleteTemplateMutationOptions,
 	templateKeys,
+	templateByIdQueryOptions,
 	templateByNameQueryOptions,
 	templatePresetsQueryOptions,
 	updateTemplateMutationOptions,
 	templateVersionPresetsQueryOptions,
 	templateVersionSourceQueryOptions,
 } from './templates';
+import { publishTemplateVersion } from '../templates';
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -231,6 +233,120 @@ describe('templateByNameQueryOptions (organization-scoped identity)', () => {
 		await expect(templateByNameQueryOptions('coder', '').queryFn({} as never)).rejects.toMatchObject(
 			{ status: 400, code: 'ORGANIZATION_REQUIRED' }
 		);
+	});
+});
+
+describe('templateByIdQueryOptions (resolved template identity)', () => {
+	it('uses the exact resolved ID in both the runtime cache key and GET target', async () => {
+		const fetchMock = vi.fn<Fetch>(async () =>
+			jsonResponse(templateRow('tpl-a', 'org-a', 'coder'))
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const options = templateByIdQueryOptions('tpl-a');
+		expect(options.queryKey).toEqual(['templates', 'by-id', 'tpl-a']);
+		expect(options.queryKey).toEqual(templateKeys.byId('tpl-a'));
+		expect(options.queryKey).not.toEqual(templateKeys.byName('coder', 'org-a', 'tpl-a'));
+		expect(options.enabled).toBe(true);
+
+		await expect(options.queryFn({} as never)).resolves.toMatchObject({
+			id: 'tpl-a',
+			organization_id: 'org-a',
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/templates/tpl-a');
+		expect(fetchMock.mock.calls[0][1]?.method ?? 'GET').toBe('GET');
+	});
+
+	it('disables unresolved or explicitly disabled lookups and isolates different IDs', () => {
+		expect(templateByIdQueryOptions(undefined).enabled).toBe(false);
+		expect(templateByIdQueryOptions('').enabled).toBe(false);
+		expect(templateByIdQueryOptions('tpl-a', false).enabled).toBe(false);
+		expect(templateByIdQueryOptions('tpl-a').queryKey).not.toEqual(
+			templateByIdQueryOptions('tpl-b').queryKey
+		);
+	});
+});
+
+describe('resolved-ID template mutations', () => {
+	it('executes update and delete options against the resolved row ID, never its name', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async (_input, init) =>
+			init?.method === 'DELETE'
+				? new Response(null, { status: 204 })
+				: jsonResponse(templateRow('tpl-a', 'org-a', 'coder'))
+		);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const update = updateTemplateMutationOptions('tpl-a');
+		await update.mutationFn({ display_name: 'Resolved coder' });
+		const remove = deleteTemplateMutationOptions('tpl-a');
+		await remove.mutationFn({ force: true });
+
+		expect(update.mutationKey).toEqual(['templates', 'update', 'tpl-a']);
+		expect(remove.mutationKey).toEqual(['templates', 'delete', 'tpl-a']);
+		expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+			'/api/v1/templates/tpl-a',
+			'/api/v1/templates/tpl-a?force=true',
+		]);
+		expect(fetchMock.mock.calls.map((call) => call[1]?.method)).toEqual(['PATCH', 'DELETE']);
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+			display_name: 'Resolved coder',
+		});
+	});
+
+	it('refuses update and delete before any request when the resolved ID is missing', () => {
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse({}));
+		vi.stubGlobal('fetch', fetchMock);
+
+		expect(() => updateTemplateMutationOptions(undefined).mutationFn({})).toThrow(
+			'Missing template id'
+		);
+		expect(() => deleteTemplateMutationOptions(undefined).mutationFn({})).toThrow(
+			'Missing template id'
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it('creates, waits for, and activates a published version through the resolved ID', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(
+				jsonResponse({ id: 'ver-new', name: 'published-v2', job_status: 'pending' })
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({ id: 'ver-new', name: 'published-v2', job_status: 'succeeded' })
+			)
+			.mockResolvedValueOnce(
+				jsonResponse({
+					...templateRow('tpl-a', 'org-a', 'coder'),
+					active_version_id: 'ver-new',
+				})
+			);
+		vi.stubGlobal('fetch', fetchMock);
+
+		const result = await publishTemplateVersion(
+			'tpl-a',
+			{ file_id: 'file-active', variable_values: { image: 'debian' } },
+			{ sleep: async () => {} }
+		);
+
+		expect(result.version.id).toBe('ver-new');
+		expect(result.template.active_version_id).toBe('ver-new');
+		expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+			'/api/v1/templates/tpl-a/versions',
+			'/api/v1/versions/ver-new',
+			'/api/v1/templates/tpl-a/versions/active',
+		]);
+		expect(fetchMock.mock.calls.map((call) => call[1]?.method ?? 'GET')).toEqual([
+			'POST',
+			'GET',
+			'PUT',
+		]);
+		expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({
+			version_id: 'ver-new',
+		});
 	});
 });
 

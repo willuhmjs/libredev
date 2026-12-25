@@ -264,9 +264,15 @@ async fn bootstrap_hash_row(fix: &Fixture) -> (String, Vec<u8>) {
     let hash = fix.service.keyring.hash(&token).expect("hash bootstrap");
     let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
     assert!(
-        store::mint_bootstrap(&fix.pool, fix.devcontainer, &hash, expires)
-            .await
-            .expect("mint bootstrap")
+        store::mint_bootstrap(
+            &fix.pool,
+            fix.devcontainer,
+            &hash,
+            expires,
+            fix.service.keyring.as_ref(),
+        )
+        .await
+        .expect("mint bootstrap")
     );
     (token.as_str(), hash)
 }
@@ -346,7 +352,7 @@ async fn bootstrap_is_hello_scoped_and_expiry_is_enforced() {
         eprintln!("SKIP bootstrap_is_hello_scoped_and_expiry_is_enforced: Postgres is unavailable");
         return;
     };
-    let (bootstrap, _) = bootstrap_hash_row(&fix).await;
+    let (bootstrap, original_hash) = bootstrap_hash_row(&fix).await;
 
     // A non-hello route with the bootstrap token is a plain 401.
     let heartbeat = json!({"status":"ok","latency_ms":1,"epoch":1});
@@ -360,15 +366,23 @@ async fn bootstrap_is_hello_scoped_and_expiry_is_enforced() {
     let (stored, _) = bootstrap_columns(&fix).await;
     assert!(stored.is_some(), "the rejected request consumed nothing");
 
-    // Expiry (the 60s reconnect window, spec 38 section 12): re-mint with a
-    // deadline already past; the credential reads as no match.
+    // Expiry (the 60s reconnect window, spec 38 section 12): an already-dead
+    // replacement rolls back, returns no success/plaintext, and cannot replace
+    // the still-live predecessor.
     let token = AgentToken::generate().expect("mint expired token");
     let hash = fix.service.keyring.hash(&token).expect("hash");
     let past = chrono::Utc::now() - chrono::Duration::seconds(5);
     assert!(
-        store::mint_bootstrap(&fix.pool, fix.devcontainer, &hash, past)
-            .await
-            .expect("re-mint expired")
+        !store::mint_bootstrap(
+            &fix.pool,
+            fix.devcontainer,
+            &hash,
+            past,
+            fix.service.keyring.as_ref(),
+        )
+        .await
+        .expect("reject expired re-mint"),
+        "expired bootstrap mint is refused before commit"
     );
     let (status, _) = post_json(
         &fix.app,
@@ -378,6 +392,16 @@ async fn bootstrap_is_hello_scoped_and_expiry_is_enforced() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "expired bootstrap");
+    let (stored, expires) = bootstrap_columns(&fix).await;
+    assert_eq!(stored.as_deref(), Some(original_hash.as_slice()));
+    assert!(expires.is_some(), "rejected replacement preserves the old pair");
+    assert!(
+        store::find_live_bootstrap(&fix.pool, &[original_hash])
+            .await
+            .expect("read preserved bootstrap")
+            .is_some(),
+        "consume-first availability survives the rejected replacement"
+    );
 }
 
 /// Spec 38 section 9 (LDC05): the `devcontainer` log source is server-owned.

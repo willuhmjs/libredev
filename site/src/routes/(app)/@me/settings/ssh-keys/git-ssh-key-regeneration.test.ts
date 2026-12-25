@@ -1,6 +1,6 @@
 import { render } from 'svelte/server';
 import { describe, expect, it, vi } from 'vitest';
-import type { GitSshKey } from '$lib/api/ssh-keys';
+import { publicGitSshKey, type GitSshKey } from '$lib/api/ssh-keys';
 import GitSshKeyRegenerationDialog from './git-ssh-key-regeneration-dialog.svelte';
 import {
 	cancelGitSshKeyRegeneration,
@@ -8,7 +8,6 @@ import {
 	createGitSshKeyRegenerationState,
 	escapeGitSshKeyRegeneration,
 	openGitSshKeyRegeneration,
-	publicGitSshKey,
 	tabFocusDecision
 } from './git-ssh-key-regeneration';
 

@@ -37,13 +37,16 @@
 	import EmptyState from '$lib/components/empty-state.svelte';
 	import Input from '$lib/components/ui/input.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
+	import WorkspaceCreationExternalAuth from '$lib/components/workspace-creation-external-auth.svelte';
 	import WorkspaceCreationParameters from '$lib/components/workspace-creation-parameters.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
 	import { useTemplateIdentity } from '$lib/template-identity.svelte';
 	import {
 		canPickTemplateVersion,
+		isCredentialParameterName,
 		ownerForSubmit,
 		ownerPickerEntries,
+		workspaceExternalAuthContext,
 		workspaceVersionForSubmit,
 	} from '$lib/workspace-creation';
 
@@ -58,15 +61,6 @@
 	// Gate 93 emits `mode` and `param.<name>` on the existing destination.
 	// Keep parsing here rather than trusting the authoring route: portable
 	// links can be edited or copied from an untrusted source.
-	function isCredentialParameterName(name: string): boolean {
-		const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
-		return (
-			/(?:password|passwd|secret|token|apikey|accesskey|credential|authorization)/.test(
-				normalized
-			) || normalized === 'auth' || normalized.endsWith('auth')
-		);
-	}
-
 	function parseDestinationSearch(searchParams: URLSearchParams): {
 		mode: DestinationMode;
 		name: string;
@@ -233,6 +227,10 @@
 	let autoCancelled = $state(false);
 	let automaticCreationStarted = $state(false);
 	let evaluationError = $state('');
+	let externalAuthReadyKey = $state('');
+	let externalAuthResolvedKey = $state('');
+	const targetOwner = $derived(ownerForSubmit(ownerUsername, me.data?.username));
+	const delegating = $derived(Boolean(targetOwner));
 	const requestedDestination = $derived(parseDestinationSearch($page.url.searchParams));
 	const hasDestinationQuery = $derived(
 		$page.url.searchParams.has('mode') ||
@@ -259,6 +257,20 @@
 	// creates, the pinned version for pins — so every selectable succeeded
 	// version (older pins included) offers its own preset picker.
 	const buildVersionId = $derived(submittedVersionId || (template.data?.active_version_id ?? ''));
+	const externalAuthContextKey = $derived(
+		workspaceExternalAuthContext(buildVersionId, targetOwner ?? '', delegating)
+	);
+	const externalAuthResolved = $derived(
+		Boolean(externalAuthContextKey) && externalAuthResolvedKey === externalAuthContextKey
+	);
+	const externalAuthReady = $derived(
+		Boolean(externalAuthContextKey) && externalAuthReadyKey === externalAuthContextKey
+	);
+	// Only manual delegated submission may proceed without a target-owner
+	// status read. Automatic confirmation always requires resolved self status.
+	const externalAuthCreationReady = $derived(
+		delegating || (externalAuthResolved && externalAuthReady)
+	);
 
 	const presets = reactiveQuery(() =>
 		templateVersionPresetsQueryOptions(template.data?.id, buildVersionId)
@@ -361,6 +373,8 @@
 			automaticIdentityMatches &&
 			Boolean(template.data && submittedVersionId) &&
 			parameters.isSuccess &&
+			externalAuthResolved &&
+			externalAuthReady &&
 			!evaluationPending &&
 			!evaluationError &&
 			destinationDiagnostics.length === 0 &&
@@ -452,6 +466,8 @@
 		selectedPresetId = '';
 		autoCancelled = false;
 		automaticCreationStarted = false;
+		externalAuthReadyKey = '';
+		externalAuthResolvedKey = '';
 		submissionError = null;
 		evaluationError = '';
 		if (parsed.mode === 'auto') {
@@ -486,15 +502,17 @@
 
 	async function createWorkspace(): Promise<boolean> {
 		const tpl = template.data;
+		const automaticRequest = !autoCancelled && requestedDestination.mode === 'auto';
 		nameError = validateName(workspaceName);
 		if (
 			nameError ||
 			!tpl ||
 			creation.isPending ||
 			creationForUser.isPending ||
-			(!autoCancelled &&
-				requestedDestination.mode === 'auto' &&
-				!automaticIdentityMatches) ||
+			(automaticRequest && !automaticIdentityMatches) ||
+			(automaticRequest
+				? !externalAuthResolved || !externalAuthReady
+				: !externalAuthCreationReady) ||
 			destinationEvaluationBlocked ||
 			Object.keys(parameterErrors).length > 0
 		) {
@@ -520,7 +538,6 @@
 		// Owner never travels in the body: self-service posts
 		// `/workspaces`, delegation posts `/users/{user}/workspaces` with
 		// the identical document; the server proves both sides.
-		const targetOwner = ownerForSubmit(ownerUsername, me.data?.username);
 		try {
 			const workspace = targetOwner
 				? await creationForUser.mutateAsync({ user: targetOwner, input })
@@ -679,6 +696,15 @@
 							{#if !automaticIdentityMatches || !parameters.isSuccess || evaluationPending}
 								<p class="text-content-muted text-sm" role="status">Loading or validating parameters…</p>
 							{/if}
+							{#key externalAuthContextKey}
+								<WorkspaceCreationExternalAuth
+									versionId={buildVersionId}
+									ownerUsername={targetOwner ?? ''}
+									{delegating}
+									bind:readyKey={externalAuthReadyKey}
+									bind:resolvedKey={externalAuthResolvedKey}
+								/>
+							{/key}
 							{#if nameError}
 								<p class="text-sm text-[var(--ld-danger)]" role="alert">{nameError}</p>
 							{/if}
@@ -825,6 +851,16 @@
 							evaluating={evaluationPending}
 						/>
 
+						{#key externalAuthContextKey}
+							<WorkspaceCreationExternalAuth
+								versionId={buildVersionId}
+								ownerUsername={targetOwner ?? ''}
+								{delegating}
+								bind:readyKey={externalAuthReadyKey}
+								bind:resolvedKey={externalAuthResolvedKey}
+							/>
+						{/key}
+
 						{#if submissionError}
 							<p class="text-sm text-[var(--ld-danger)]" role="alert">{submissionError}</p>
 						{/if}
@@ -850,6 +886,7 @@
 								type="submit"
 								loading={creation.isPending || creationForUser.isPending}
 								disabled={!workspaceName.trim() ||
+									!externalAuthCreationReady ||
 									destinationEvaluationBlocked ||
 									Object.keys(parameterErrors).length > 0}
 							>

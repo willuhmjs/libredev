@@ -164,15 +164,28 @@ pub struct TokenHasher {
 /// to clone the inner `Arc<KeyRing>`, so hashing never holds a lock across
 /// work; writers (rotation apply, the `ring_sync` listener) swap in a fully
 /// formed ring, never mutate in place.
+///
+/// The generation travels under the same lock as the snapshot. A verification
+/// cache can therefore tie an entry to one exact view rather than to a ring
+/// pointer and a separately sampled counter.
 #[derive(Debug)]
 pub struct SharedTokenRing {
-    current: std::sync::RwLock<Arc<KeyRing>>,
+    current: std::sync::RwLock<VersionedRing>,
+}
+
+#[derive(Debug)]
+struct VersionedRing {
+    ring: Arc<KeyRing>,
+    generation: u64,
 }
 
 impl Default for SharedTokenRing {
     fn default() -> Self {
         Self {
-            current: std::sync::RwLock::new(Arc::new(KeyRing::default())),
+            current: std::sync::RwLock::new(VersionedRing {
+                ring: Arc::new(KeyRing::default()),
+                generation: 0,
+            }),
         }
     }
 }
@@ -182,42 +195,67 @@ impl SharedTokenRing {
     #[must_use]
     pub fn new(ring: KeyRing) -> Arc<Self> {
         Arc::new(Self {
-            current: std::sync::RwLock::new(Arc::new(ring)),
+            current: std::sync::RwLock::new(VersionedRing {
+                ring: Arc::new(ring),
+                generation: 0,
+            }),
         })
     }
 
     /// Current ring snapshot (cheap `Arc` clone).
     #[must_use]
     pub fn snapshot(&self) -> Arc<KeyRing> {
-        self.read()
+        self.read().0
     }
 
     /// Replace the live ring and return the previous snapshot. Every
-    /// `TokenHasher` clone sharing this handle adopts from this call on.
+    /// `TokenHasher` clone sharing this handle adopts from this call on, and
+    /// every verification-cache entry tied to an earlier generation misses.
     pub fn swap(&self, ring: KeyRing) -> Arc<KeyRing> {
-        let mut guard = match self.current.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        std::mem::replace(&mut *guard, Arc::new(ring))
+        self.replace(Arc::new(ring))
     }
 
-    /// Replace the live ring with an already-shared snapshot.
+    /// Replace the live ring with an already-shared snapshot. Adoption is a
+    /// generation boundary even when the caller reuses an equivalent `Arc`.
     pub fn adopt(&self, ring: Arc<KeyRing>) -> Arc<KeyRing> {
+        self.replace(ring)
+    }
+
+    fn replace(&self, ring: Arc<KeyRing>) -> Arc<KeyRing> {
         let mut guard = match self.current.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        std::mem::replace(&mut *guard, ring)
+        let generation = guard
+            .generation
+            .checked_add(1)
+            .expect("shared token-ring generation exhausted");
+        std::mem::replace(
+            &mut *guard,
+            VersionedRing {
+                ring,
+                generation,
+            },
+        )
+        .ring
     }
 
-    fn read(&self) -> Arc<KeyRing> {
+    fn read(&self) -> (Arc<KeyRing>, u64) {
         let guard = match self.current.read() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        Arc::clone(&guard)
+        (Arc::clone(&guard.ring), guard.generation)
     }
+}
+
+/// The exact ring view and sequence deadline behind one successful secret
+/// verification. Cache entries carry this context; it is never constructed
+/// for a failed verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingVerification {
+    pub generation: u64,
+    pub not_after: Option<SystemTime>,
 }
 
 impl Default for TokenHasher {
@@ -290,6 +328,42 @@ impl TokenHasher {
     #[must_use]
     pub fn ring_snapshot(&self) -> Arc<KeyRing> {
         self.ring.snapshot()
+    }
+
+    /// Generation of the current shared view, for cache lookup validation.
+    pub(crate) fn ring_generation(&self) -> u64 {
+        self.ring.read().1
+    }
+
+    /// Verify against one atomic ring snapshot and return the cache context
+    /// only when verification succeeds. `not_after` is the stored sequence's
+    /// own `deletes_at`, so a cache entry can never outlive real sequence
+    /// expiry even when no listener swap happens at that instant.
+    pub(crate) fn verify_for_cache(
+        &self,
+        secret: &str,
+        stored_hash: &str,
+    ) -> Option<RingVerification> {
+        let (snapshot, generation) = self.ring.read();
+        let secret = decode_secret(secret).ok()?;
+        let stored = ring::decode_text(stored_hash).ok()?;
+        let now = SystemTime::now();
+        if !snapshot
+            .verify(FEATURE_TOKEN_HASH, &secret, &stored, now)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let sequence = u32::from_be_bytes(stored.get(..4)?.try_into().ok()?);
+        let not_after = snapshot
+            .list_with_state(FEATURE_TOKEN_HASH, now)
+            .into_iter()
+            .find(|status| status.sequence == sequence)
+            .and_then(|status| status.deletes_at);
+        Some(RingVerification {
+            generation,
+            not_after,
+        })
     }
 
     /// Cheap deterministic hasher for tests. Test-only: never select this in
@@ -597,6 +671,78 @@ mod tests {
             "clone adopted the retirement"
         );
         assert!(!minter.verify(SECRET, &stored), "minter adopted too");
+    }
+
+    #[test]
+    fn cache_generation_tracks_schedule_material_and_retirement_mutations() {
+        let key_one = [0xA1; 32];
+        let key_two = [0xB2; 32];
+        let now = SystemTime::now();
+        let first_deadline = now + std::time::Duration::from_secs(3_600);
+        let maximum_deadline = now + std::time::Duration::from_secs(7_200);
+        let shared = SharedTokenRing::new(
+            KeyRing::new([
+                KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one)
+                    .with_deletes_at(first_deadline),
+                KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two)
+                    .with_deletes_at(maximum_deadline),
+            ])
+            .expect("initial ring"),
+        );
+        let hasher = TokenHasher::with_shared_ring(Arc::clone(&shared));
+        let stored_under_one = TokenHasher::with_ring(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one)]).expect("sequence one"),
+        )
+        .hash_secret(SECRET)
+        .expect("stored sequence-one hash");
+
+        let initial = hasher
+            .verify_for_cache(SECRET, &stored_under_one)
+            .expect("initial verification");
+        assert_eq!(initial.generation, 0);
+        assert_eq!(initial.not_after, Some(first_deadline));
+
+        // Pull the NON-MAXIMUM sequence forward without changing sequence
+        // count, maximum sequence, or the maximum deletes_at.
+        let pulled_forward = now + std::time::Duration::from_secs(60);
+        shared.swap(
+            KeyRing::new([
+                KeyEntry::new(FEATURE_TOKEN_HASH, 1, key_one)
+                    .with_deletes_at(pulled_forward),
+                KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two)
+                    .with_deletes_at(maximum_deadline),
+            ])
+            .expect("pulled-forward ring"),
+        );
+        let pulled = hasher
+            .verify_for_cache(SECRET, &stored_under_one)
+            .expect("still-live pulled-forward sequence");
+        assert_eq!(pulled.generation, 1);
+        assert_eq!(pulled.not_after, Some(pulled_forward));
+
+        // Adoption that clears sequence-one material is another generation
+        // boundary, and the old credential can no longer produce a context.
+        shared.adopt(Arc::new(
+            KeyRing::new([
+                KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two)
+                    .with_deletes_at(maximum_deadline),
+            ])
+            .expect("material-cleared ring"),
+        ));
+        assert_eq!(hasher.ring_generation(), 2);
+        assert!(hasher.verify_for_cache(SECRET, &stored_under_one).is_none());
+
+        // Retirement with material still present and a repeated adopt both
+        // advance the generation; neither can reuse an earlier cache entry.
+        shared.swap(
+            KeyRing::new([KeyEntry::new(FEATURE_TOKEN_HASH, 2, key_two)
+                .with_deletes_at(std::time::UNIX_EPOCH)])
+            .expect("retired ring"),
+        );
+        assert_eq!(hasher.ring_generation(), 3);
+        let retired_snapshot = shared.snapshot();
+        shared.adopt(retired_snapshot);
+        assert_eq!(hasher.ring_generation(), 4);
     }
 
     #[test]

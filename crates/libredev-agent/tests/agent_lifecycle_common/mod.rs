@@ -7,14 +7,16 @@ use async_trait::async_trait;
 use chrono::Utc;
 use libredev_agent::AgentConfig;
 use libredev_agent::api::{AgentApi, ApiError, Result};
+use libredev_agent::firewall::FirewallReporter;
 use libredev_agent::logs::LogSender;
 use libredev_agent::scripts::ScriptRunner;
 use libredev_agent_api::{
-    Ack, AppHealthRequest, CloseRequest, ConnectionEventsRequest, HeartbeatControl,
-    HeartbeatRequest, HeartbeatResponse, HelloRequest, HelloResponse, LifecycleRequest,
-    LifecycleResponse, LogBatchRequest, LogBatchResponse, LogLimits, LogSource, LogSourcesResponse,
-    Manifest, MetadataRequest, ScriptTimingsRequest, SecretsAckRequest, StartupRequest,
-    StatsRequest, StatsResponse,
+    Ack, AppHealthRequest, CloseRequest, ConnectionEventsRequest, FirewallAction,
+    FirewallLogsRequest, FirewallRulesResponse, HeartbeatControl, HeartbeatRequest,
+    HeartbeatResponse, HelloRequest, HelloResponse, LifecycleRequest, LifecycleResponse,
+    LogBatchRequest, LogBatchResponse, LogLimits, LogSource, LogSourcesResponse, Manifest,
+    MetadataRequest, ScriptTimingsRequest, SecretsAckRequest, StartupRequest, StatsRequest,
+    StatsResponse,
 };
 
 pub const VALID_TOKEN: &str = "ldv_ag_aaaaaaaaaaaa_q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s";
@@ -43,6 +45,7 @@ pub struct TestApi {
     metadata_failures: Mutex<usize>,
     app_health_requests: Mutex<Vec<AppHealthRequest>>,
     stats_requests: Mutex<Vec<StatsRequest>>,
+    firewall_reports: Mutex<Vec<FirewallLogsRequest>>,
 }
 
 impl TestApi {
@@ -80,6 +83,43 @@ impl TestApi {
             .expect("stats requests lock poisoned")
             .clone()
     }
+
+    pub fn firewall_reports(&self) -> Vec<FirewallLogsRequest> {
+        self.firewall_reports
+            .lock()
+            .expect("firewall reports lock poisoned")
+            .clone()
+    }
+}
+
+pub const FIREWALL_SESSION_ID: &str = "018f2f6d-7d60-7d6f-8d6f-2f6d7d60d6f2";
+pub const FIREWALL_PROCESS_NAME: &str = "libredev-agent";
+
+/// One test-API-backed reporter with the production fresh-engine state:
+/// enforcement is disabled, no policy has been published, and the default is
+/// nevertheless deny. Non-firewall dial fixtures therefore retain the real
+/// intentional fail-open path instead of installing an allow-all policy.
+pub fn fail_open_firewall() -> (Arc<TestApi>, Arc<FirewallReporter>) {
+    let api = Arc::new(TestApi::default());
+    let dyn_api: Arc<dyn AgentApi> = api.clone();
+    let reporter = Arc::new(FirewallReporter::new(
+        dyn_api,
+        FIREWALL_SESSION_ID,
+        FIREWALL_PROCESS_NAME,
+    ));
+    (api, reporter)
+}
+
+pub fn assert_fail_open_policy(reporter: &FirewallReporter) {
+    let engine = reporter.engine();
+    let policy = engine.read().expect("firewall engine lock poisoned").policy();
+    assert!(!policy.enabled, "the fixture must keep enforcement disabled");
+    assert_eq!(policy.version, 0, "the fixture must be unpublished");
+    assert_eq!(
+        policy.default_action,
+        FirewallAction::Deny,
+        "fail-open must not be an allow-all policy"
+    );
 }
 
 #[async_trait]
@@ -169,6 +209,18 @@ impl AgentApi for TestApi {
         self.app_health_requests
             .lock()
             .expect("app health requests lock poisoned")
+            .push(req);
+        Ok(Ack::ok())
+    }
+
+    async fn firewall_rules(&self) -> Result<FirewallRulesResponse> {
+        Ok(FirewallRulesResponse::default())
+    }
+
+    async fn report_firewall_logs(&self, req: FirewallLogsRequest) -> Result<Ack> {
+        self.firewall_reports
+            .lock()
+            .expect("firewall reports lock poisoned")
             .push(req);
         Ok(Ack::ok())
     }

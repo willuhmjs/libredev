@@ -4,6 +4,8 @@
 //! request, and answers a gateway terminal dial all the way into the
 //! [`libredev_agent::mesh`] acceptance path. No root, no host `tun` device.
 
+mod agent_lifecycle_common;
+
 use std::{
     fs,
     path::PathBuf,
@@ -11,13 +13,18 @@ use std::{
     time::Duration,
 };
 
+use agent_lifecycle_common::{
+    FIREWALL_PROCESS_NAME, FIREWALL_SESSION_ID, TestApi, assert_fail_open_policy,
+    fail_open_firewall,
+};
 use libredev_agent::{
     config::AgentConfig,
+    firewall::FirewallReporter,
     mesh::{self, DialVerifier, MeshAcceptor, MeshAcceptorConfig, StaticJwks},
     mesh_attach::{AttachError, MeshAttachment, ResumeRecord, resume_path},
     ptyhost::PtyError,
 };
-use libredev_agent_api::TerminalInit;
+use libredev_agent_api::{FirewallAction, FirewallDirection, FirewallProtocol, TerminalInit};
 use libredev_mesh::{
     InMemoryStore, MeshAddr, Node, TcpStreamConnector,
     coordinator::{AllowAllPolicy, ConnectionHandle, Coordinator},
@@ -208,15 +215,17 @@ async fn spawn_bridge(coordinator: Coordinator) -> String {
     address.to_string()
 }
 
-async fn spawn_scoped_attachment(
-    tag: &str,
-) -> (
-    Uuid,
-    String,
-    Dialer,
-    watch::Sender<bool>,
-    tokio::task::JoinHandle<()>,
-) {
+struct ScopedAttachment {
+    agent_id: Uuid,
+    session: String,
+    dialer: Dialer,
+    stop_tx: watch::Sender<bool>,
+    running: tokio::task::JoinHandle<()>,
+    firewall_api: Arc<TestApi>,
+    firewall: Arc<FirewallReporter>,
+}
+
+async fn spawn_scoped_attachment(tag: &str) -> ScopedAttachment {
     let coordinator = Coordinator::with_policy(InMemoryStore::new(), AllowAllPolicy);
     let authority = spawn_bridge(coordinator.clone()).await;
     let port = reserve_port().await;
@@ -225,6 +234,8 @@ async fn spawn_scoped_attachment(
     cfg.url = format!("http://{authority}");
     let agent_id = Uuid::new_v4();
     let recorder = AttachRecorder::default();
+    let (firewall_api, firewall) = fail_open_firewall();
+    assert_fail_open_policy(&firewall);
     let attachment = MeshAttachment::prepare(
         &cfg,
         &agent_id.to_string(),
@@ -232,6 +243,7 @@ async fn spawn_scoped_attachment(
         false,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect("prepare scoped attachment");
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -262,7 +274,15 @@ async fn spawn_scoped_attachment(
     tokio::spawn(async move { runner.run().await });
     let dialer = Dialer::new(gateway, Arc::new(TcpStreamConnector::new()))
         .with_timeout(Duration::from_secs(5));
-    (agent_id, session, dialer, stop_tx, running)
+    ScopedAttachment {
+        agent_id,
+        session,
+        dialer,
+        stop_tx,
+        running,
+        firewall_api,
+        firewall,
+    }
 }
 
 async fn exchange<S>(stream: &mut S, out_kind: u8, out_payload: &[u8]) -> (u8, Vec<u8>)
@@ -296,6 +316,8 @@ async fn agent_attaches_serves_terminal_dials_and_persists_resume() {
     let agent_id = Uuid::new_v4();
     let recorder = AttachRecorder::default();
     let acceptor = acceptor(&recorder);
+    let (_firewall_api, firewall) = fail_open_firewall();
+    assert_fail_open_policy(&firewall);
     let attachment = MeshAttachment::prepare(
         &cfg,
         &agent_id.to_string(),
@@ -303,6 +325,7 @@ async fn agent_attaches_serves_terminal_dials_and_persists_resume() {
         false,
         acceptor,
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        firewall,
     )
     .expect("prepare attaches");
     assert_eq!(
@@ -526,7 +549,15 @@ async fn agent_attaches_serves_terminal_dials_and_persists_resume() {
 
 #[tokio::test]
 async fn app_dials_enforce_scope_before_loopback_and_reject_replay() {
-    let (agent_id, session, dialer, stop_tx, running) = spawn_scoped_attachment("app").await;
+    let ScopedAttachment {
+        agent_id,
+        session,
+        dialer,
+        stop_tx,
+        running,
+        firewall_api,
+        firewall,
+    } = spawn_scoped_attachment("app").await;
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("app listener");
@@ -719,6 +750,38 @@ async fn app_dials_enforce_scope_before_loopback_and_reject_replay() {
         3,
         "only the authorized app, TCP, and in-range TCP dials may reach loopback"
     );
+
+    // Compile-contract and wire-request proof for gate 156: the seventh
+    // prepare argument is the reporter that observed these real app dials.
+    // The fresh engine is disabled/unpublished with a deny default, so these
+    // are intentional unattributed fail-open allows, not an allow-all policy.
+    tokio::time::timeout(WAIT, async {
+        while firewall.pending_len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all authorized app dials reach the shared reporter");
+    firewall.flush().await.expect("report fail-open app dials");
+    let requests = firewall_api.firewall_reports();
+    assert_eq!(requests.len(), 1, "three decisions fit in one request");
+    let request = &requests[0];
+    assert_eq!(request.session_id, FIREWALL_SESSION_ID);
+    assert_eq!(request.confined_process_name, FIREWALL_PROCESS_NAME);
+    assert_eq!(request.logs.len(), 3);
+    for (sequence, log) in request.logs.iter().enumerate() {
+        assert_eq!(
+            log.sequence_number,
+            i64::try_from(sequence).expect("test sequence fits")
+        );
+        assert_eq!(log.action, FirewallAction::Allow);
+        assert_eq!(log.protocol, FirewallProtocol::Tcp);
+        assert_eq!(log.direction, FirewallDirection::Outbound);
+        assert_eq!(log.destination, format!("127.0.0.1:{port}"));
+        assert_eq!(log.port, Some(port));
+        assert_eq!(log.matched_rule.as_deref(), None);
+    }
+
     stop_tx.send(true).expect("stop attachment");
     tokio::time::timeout(WAIT, running)
         .await
@@ -731,6 +794,8 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
     let recorder = AttachRecorder::default();
     let key_file = temp_dir("bind").join("node.key");
     let cfg = config("bind", 0, key_file.clone());
+    let (_firewall_api, firewall) = fail_open_firewall();
+    assert_fail_open_policy(&firewall);
 
     let first = Uuid::new_v4();
     let attachment = MeshAttachment::prepare(
@@ -740,6 +805,7 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
         true,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect("first prepare");
     assert_eq!(attachment.identity().node_id(), first);
@@ -752,6 +818,7 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
         true,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect_err("a foreign key file is never reused");
     assert!(
@@ -766,6 +833,7 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
         true,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect_err("agent ids are UUIDs");
     assert!(matches!(error, AttachError::InvalidAgentId(_)));
@@ -777,6 +845,7 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
         true,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect_err("workspace ids are UUIDs");
     assert!(matches!(error, AttachError::InvalidWorkspaceId(_)));
@@ -790,6 +859,7 @@ async fn key_file_bound_to_another_agent_refuses_and_input_validation_is_honest(
         true,
         acceptor(&recorder),
         std::sync::Arc::new(libredev_agent::stats::StatsCounters::new()),
+        Arc::clone(&firewall),
     )
     .expect_err("listen must parse");
     assert!(matches!(error, AttachError::InvalidListen(_)));
