@@ -478,6 +478,16 @@ pub(crate) async fn reconnect_churn(
     for agent in &agents {
         match control.connect_agent(agent).await {
             Ok(conn) => live.push((agent.clone(), Some(conn))),
+            // A deployment whose agents carry no harness-readable agent
+            // credential (non-external, instance-identity agents) is a
+            // missing dependency: the checks block honestly with the
+            // driver's reason instead of failing or measuring nothing.
+            Err(crate::driver::DriverError::Unsupported(reason)) => {
+                draft.checks.push(blocked_check(&detection_check, &reason));
+                draft.checks.push(blocked_check(&ghost_check, &reason));
+                draft.checks.push(blocked_check(&reconnect_check, &reason));
+                return draft;
+            }
             Err(_) => reconnect_failures += 1,
         }
     }
@@ -511,7 +521,14 @@ pub(crate) async fn reconnect_churn(
                         .wait_reconnect_rehome(agent, Duration::from_secs(60))
                         .await
                     {
-                        Ok(rehome) => draft.metrics.record("rehome_s", rehome),
+                        // The reconnect registered a NEW session; the
+                        // slot must carry its handle so the next cycle
+                        // can kill this agent again without tripping the
+                        // stale-generation guard.
+                        Ok((rehome, conn)) => {
+                            draft.metrics.record("rehome_s", rehome);
+                            live[index].1 = Some(conn);
+                        }
                         Err(_) => reconnect_failures += 1,
                     }
                 }

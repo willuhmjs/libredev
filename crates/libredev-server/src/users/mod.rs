@@ -40,6 +40,7 @@ pub(crate) use dotfiles::{validate_branch, validate_repository};
 
 use axum::{
     Router,
+    middleware::from_fn,
     routing::{delete, get, patch, post, put},
 };
 use serde_json::{Value, json};
@@ -76,6 +77,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/users/{user}",
             patch(users_handlers::update_user).delete(users_handlers::delete_user),
+        )
+        // Deployment-read target claims inspection lives at a debug URL but
+        // stays in this always-mounted router so anonymous/non-admin callers
+        // receive the handler's 401/403 even when OIDC login is disabled.
+        .route(
+            "/debug/users/{user}/oidc-claims",
+            get(crate::oidc::handlers::administrative_oidc_claims)
+                .layer(from_fn(crate::oidc::handlers::no_store)),
         )
         .route("/users/{user}/profile", put(users_handlers::update_profile))
         .route(

@@ -14,12 +14,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use libredev_common::redact;
+use libredev_db::SupportBundleMetadata;
 use serde_json::{Value, json};
 
 use crate::agentresolve::{self, AgentCandidate};
 use crate::cli::{self, OutputFormat};
 use crate::client::ControlPlane;
-use crate::{Context, EXIT_OK, operations, workspace_owner_name};
+use crate::{Context, EXIT_OK, operations};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -37,6 +38,38 @@ const MAX_SOURCE_FILES: usize = 64;
 const MAX_ISSUES: usize = 64;
 const AGENT_SPECIFY_HINT: &str =
     "pass --agent with an agent name or id (dev container children included)";
+const POSTGRES_AUTHENTICATION_UNAVAILABLE: &str =
+    "runtime PostgreSQL authentication metadata is unavailable to the CLI collector; no authentication mode or refresh window was inferred";
+
+fn postgres_authentication_mode_is_known(mode: &str) -> bool {
+    matches!(mode, "password" | "awsiamrds")
+}
+
+/// Project only the credential-free RDS support metadata. The CLI does not own
+/// the server's runtime connector, so its production caller passes `None` and
+/// records an honest unavailable state instead of inferring a mode or refresh
+/// default. The internal metadata parameter keeps the closed projection
+/// testable without introducing a new server route. Unknown mode strings are
+/// rejected without echoing them: the field is public and could otherwise be
+/// accidentally populated with credential-shaped text.
+#[must_use]
+pub(crate) fn postgres_authentication_projection(
+    metadata: Option<&SupportBundleMetadata>,
+) -> Value {
+    match metadata {
+        Some(metadata) if postgres_authentication_mode_is_known(metadata.authentication_mode) => {
+            json!({
+                "status": "available",
+                "authentication_mode": metadata.authentication_mode,
+                "refresh_before_seconds": metadata.refresh_before_seconds,
+            })
+        }
+        _ => json!({
+            "status": "unavailable",
+            "note": POSTGRES_AUTHENTICATION_UNAVAILABLE,
+        }),
+    }
+}
 
 /// Whether this invocation should produce an archive rather than the legacy
 /// basic document on stdout.
@@ -55,6 +88,25 @@ pub(crate) async fn run(
     output: OutputFormat,
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
+    // Gate 100 (`reports/rds-production-metadata-integration.md`): runtime
+    // metadata arrives credential-free over the server's authenticated
+    // deployment-config transport. A missing, denied, or malformed read
+    // resolves to `None` without echoing anything, so the projection below
+    // still records the honest unavailable state rather than an invented
+    // mode or refresh default. `run_with_metadata` remains the internal
+    // test seam, not a public API.
+    let metadata = operations::postgres_authentication_metadata(cp, ctx).await;
+    run_with_metadata(cp, ctx, args, output, out, metadata.as_ref()).await
+}
+
+async fn run_with_metadata(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    args: &cli::SupportArgs,
+    output: OutputFormat,
+    out: &mut dyn std::io::Write,
+    metadata: Option<&SupportBundleMetadata>,
+) -> Result<i32> {
     if args.agent.is_some() && args.workspace.is_none() {
         bail!("support --agent requires a workspace argument");
     }
@@ -71,7 +123,35 @@ pub(crate) async fn run(
     }
     sanitize_environment_fields(&mut basic);
 
+    let postgres_metadata_available = metadata.is_some_and(|metadata| {
+        postgres_authentication_mode_is_known(metadata.authentication_mode)
+    });
+    let postgres_authentication = postgres_authentication_projection(metadata);
+    let postgres_projection_attached = match basic
+        .get_mut("server")
+        .and_then(Value::as_object_mut)
+    {
+        Some(server) => {
+            server.insert(
+                "postgres_authentication".to_owned(),
+                postgres_authentication.clone(),
+            );
+            true
+        }
+        None => false,
+    };
+
     let mut bundle = BundleBuilder::new(ARCHIVE_MAX_BYTES, ARCHIVE_MAX_ENTRIES);
+    bundle.set_postgres_authentication(postgres_authentication);
+    if !postgres_metadata_available {
+        bundle.issue("postgres_authentication", POSTGRES_AUTHENTICATION_UNAVAILABLE);
+    }
+    if !postgres_projection_attached {
+        bundle.issue(
+            "postgres_authentication",
+            "server support document is unavailable; metadata projection could not be attached",
+        );
+    }
     for (entry, key) in [
         ("cli.json", "cli"),
         ("server.json", "server"),
@@ -275,59 +355,6 @@ fn workspace_list_truncated(value: &Value) -> bool {
             .is_some_and(|cursor| !cursor.is_empty())
 }
 
-async fn resolve_workspace_bounded(
-    cp: &dyn ControlPlane,
-    ctx: &Context,
-    reference: &str,
-) -> std::result::Result<String, String> {
-    if uuid::Uuid::parse_str(reference).is_ok() {
-        return Ok(reference.to_owned());
-    }
-    let mut after: Option<String> = None;
-    // At most 1,000 listed rows are inspected, with each page independently
-    // byte- and time-bounded. This avoids the legacy unbounded list resolver
-    // on the support path.
-    for _ in 0..40 {
-        let mut query = url::form_urlencoded::Serializer::new(String::from("limit=25"));
-        if let Some(cursor) = after.as_deref() {
-            query.append_pair("after", cursor);
-        }
-        let path = format!("/api/v1/workspaces?{}", query.finish());
-        let body = probe_json(cp, ctx, &path).await?;
-        let rows = body
-            .as_array()
-            .or_else(|| body.get("items").and_then(Value::as_array))
-            .or_else(|| body.get("workspaces").and_then(Value::as_array))
-            .ok_or_else(|| "workspace list response has no rows".to_owned())?;
-        for row in rows {
-            let name = row.get("name").and_then(Value::as_str);
-            let matches_name = name == Some(reference);
-            let matches_owner = workspace_owner_name(row).is_some_and(|owner| {
-                name.is_some_and(|name| reference == format!("{owner}/{name}"))
-            });
-            if matches_name || matches_owner {
-                return row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| "matching workspace has no id".to_owned());
-            }
-        }
-        let next = body
-            .get("next_cursor")
-            .and_then(Value::as_str)
-            .filter(|cursor| !cursor.is_empty())
-            .map(str::to_owned);
-        let Some(next) = next else {
-            break;
-        };
-        after = Some(next);
-    }
-    Err(format!(
-        "workspace {reference:?} was not found in the bounded list scan"
-    ))
-}
-
 async fn collect_workspace(
     cp: &dyn ControlPlane,
     ctx: &Context,
@@ -335,7 +362,21 @@ async fn collect_workspace(
     wanted_agent: Option<&str>,
     bundle: &mut BundleBuilder,
 ) {
-    let workspace_id = match resolve_workspace_bounded(cp, ctx, workspace).await {
+    // The same shared resolver normal commands use (owner/name parsing,
+    // bare names defaulting to the caller, `limit=2` server-side filters,
+    // and an id read before a UUID-shaped name retry), invoked under this
+    // bundle's byte/timeout budget. The old local scan returned the first
+    // bare-name match across all visible workspaces and could report "not
+    // found" for a legal target past its 40×25-row bound; both are gone.
+    let workspace_id = match crate::resolution::resolve_workspace_id_bounded(
+        cp,
+        ctx,
+        workspace,
+        MAX_RESPONSE_BYTES,
+        REQUEST_TIMEOUT,
+    )
+    .await
+    {
         Ok(id) => id,
         Err(error) => {
             bundle.note_read_error(&error);
@@ -916,6 +957,7 @@ async fn collect_agent_debug_logs(
 struct BundleBuilder {
     entries: Vec<ArchiveEntry>,
     issues: Vec<String>,
+    postgres_authentication: Option<Value>,
     /// First authentication/authorization failure. It is fatal to archive
     /// output even though other collection failures remain best-effort.
     denial: Option<String>,
@@ -935,6 +977,7 @@ impl BundleBuilder {
         Self {
             entries: Vec::new(),
             issues: Vec::new(),
+            postgres_authentication: None,
             denial: None,
             bytes: 0,
             max_bytes: max_bytes
@@ -948,6 +991,10 @@ impl BundleBuilder {
         if self.denial.is_none() && is_authorization_denial_message(error) {
             self.denial = Some(redact::scrub_text(error));
         }
+    }
+
+    fn set_postgres_authentication(&mut self, projection: Value) {
+        self.postgres_authentication = Some(projection);
     }
 
     fn issue(&mut self, entry: &str, message: &str) {
@@ -1006,7 +1053,7 @@ impl BundleBuilder {
         if let Some(error) = self.denial.as_deref() {
             bail!("support bundle read was denied: {}", redact::scrub_text(error));
         }
-        let manifest = json!({
+        let mut manifest = json!({
             "format": "libredev-support-bundle/1",
             "created_at_unix": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_secs()),
             "redaction": "libredev-common current redactor; review before distribution",
@@ -1020,6 +1067,9 @@ impl BundleBuilder {
             "entries": self.entries.iter().map(|entry| json!({"path": entry.name, "bytes": entry.data.len()})).collect::<Vec<_>>(),
             "issues": self.issues.clone(),
         });
+        if let Some(projection) = &self.postgres_authentication {
+            manifest["postgres_authentication"] = projection.clone();
+        }
         let manifest = redact::redacted_json(&manifest);
         let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         manifest_bytes.push(b'\n');
@@ -1184,10 +1234,115 @@ fn crc32(bytes: &[u8]) -> u32 {
 mod tests {
     use super::*;
 
+    fn mock_postgres_metadata() -> SupportBundleMetadata {
+        SupportBundleMetadata {
+            authentication_mode: "awsiamrds",
+            refresh_before_seconds: 30,
+        }
+    }
+
+    fn assert_closed_postgres_projection(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let key = key.to_ascii_lowercase();
+                    for forbidden in [
+                        "token",
+                        "request",
+                        "signer",
+                        "factory",
+                        "url",
+                        "credential",
+                        "password",
+                    ] {
+                        assert!(!key.contains(forbidden), "forbidden key {key}");
+                    }
+                    assert_closed_postgres_projection(child);
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    assert_closed_postgres_projection(row);
+                }
+            }
+            Value::String(text) => {
+                let text = text.to_ascii_lowercase();
+                for forbidden in [
+                    "ldv_at_",
+                    "rds_token",
+                    "connectioncredentials",
+                    "connectionfactory",
+                    "token",
+                    "request",
+                    "signer",
+                    "factory",
+                    "url",
+                    "credential",
+                    "postgresql://",
+                    "postgres://",
+                    "password",
+                ] {
+                    assert!(!text.contains(forbidden), "forbidden value {text}");
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn entry(name: &str, data: &[u8]) -> ArchiveEntry {
         ArchiveEntry {
             name: name.to_owned(),
             data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn postgres_metadata_projection_is_closed_and_honest_when_unknown() {
+        let metadata = mock_postgres_metadata();
+        let available = postgres_authentication_projection(Some(&metadata));
+        assert_eq!(
+            available,
+            json!({
+                "status": "available",
+                "authentication_mode": "awsiamrds",
+                "refresh_before_seconds": 30
+            })
+        );
+        assert_closed_postgres_projection(&available);
+        assert_closed_postgres_projection(
+            &serde_json::from_str(&serde_json::to_string(&available).expect("JSON"))
+                .expect("decoded JSON"),
+        );
+
+        let unknown = postgres_authentication_projection(None);
+        assert_eq!(unknown["status"], "unavailable");
+        assert!(unknown.get("authentication_mode").is_none());
+        assert!(unknown.get("refresh_before_seconds").is_none());
+        assert!(!unknown.to_string().contains("password"));
+        assert_closed_postgres_projection(&unknown);
+
+        let hostile = SupportBundleMetadata {
+            authentication_mode: "postgresql://user:rds-secret@db.internal",
+            refresh_before_seconds: 30,
+        };
+        let rejected = postgres_authentication_projection(Some(&hostile));
+        assert_eq!(rejected["status"], "unavailable");
+        assert!(!rejected.to_string().contains("rds-secret"));
+        assert!(!rejected.to_string().contains("postgresql://"));
+        assert_closed_postgres_projection(&rejected);
+
+        let debug = format!("{metadata:?}").to_ascii_lowercase();
+        for forbidden in [
+            "token",
+            "request",
+            "signer",
+            "factory",
+            "url",
+            "credential",
+            "password",
+            "://",
+        ] {
+            assert!(!debug.contains(forbidden), "Debug leaked {forbidden}");
         }
     }
 
@@ -1228,6 +1383,27 @@ mod tests {
                 .any(|issue| issue.contains("abcdefghijklmnopqrstuvwxyz0123"))
         );
         let finished = builder.finish().expect("bounded archive");
+        assert!(finished.bytes.len() <= total_bound);
+    }
+
+    #[test]
+    fn experiment_support_entries_keep_redaction_and_byte_bounds() {
+        let total_bound = ARCHIVE_MANIFEST_RESERVE + ARCHIVE_ZIP_OVERHEAD_RESERVE + 4096;
+        let mut builder = BundleBuilder::new(total_bound, 4);
+        assert!(builder.add_json(
+            "server.json",
+            &json!({
+                "experiments": {
+                    "fleet_build_updates": false,
+                    "fleet_notifications": true
+                },
+                "token": "ldv_at_secret_must_not_be_copied"
+            })
+        ));
+        let rendered = String::from_utf8(builder.entries[0].data.clone()).expect("utf8");
+        assert!(rendered.contains("fleet_build_updates"));
+        assert!(!rendered.contains("must_not_be_copied"));
+        let finished = builder.finish().expect("bounded experiment archive");
         assert!(finished.bytes.len() <= total_bound);
     }
 
@@ -1451,8 +1627,25 @@ mod tests {
         ) -> std::result::Result<Value, crate::client::ClientError> {
             const WORKSPACE: &str = "01890a5c-45d7-7e89-8f3a-bcf4c924f303";
             let value = match path {
-                "/api/v1/buildinfo" | "/api/v1/health" => json!({"version": "0.1.0"}),
+                "/api/v1/buildinfo" => json!({
+                    "version": "0.1.0",
+                    "experiments": {
+                        "fleet_build_updates": false,
+                        "fleet_notifications": true
+                    }
+                }),
+                "/api/v1/health" => json!({"version": "0.1.0"}),
                 "/api/v1/workspaces?limit=10" => json!({"items": []}),
+                // The shared resolver's one bounded, filtered lookup for a
+                // bare-name bundle target. Every other list shape falls to
+                // the `Unsupported` arm below, so name-based tests prove
+                // the old 40×25 page scan is gone.
+                "/api/v1/workspaces?owner=me&name=dev&limit=2" => json!({
+                    "items": [{
+                        "id": WORKSPACE, "name": "dev", "owner_name": "alice"
+                    }],
+                    "total": 1
+                }),
                 p if p == format!("/api/v1/workspaces/{WORKSPACE}") => json!({
                     "id": WORKSPACE, "name": "dev", "owner_name": "alice",
                     "latest_build": {"id": "build-1"}, "template_id": "template-1",
@@ -1587,6 +1780,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         };
         let args = cli::SupportArgs {
             workspace: Some("01890a5c-45d7-7e89-8f3a-bcf4c924f303".to_owned()),
@@ -1660,6 +1854,407 @@ mod tests {
             .expect("agent runtime logs");
         let logs = String::from_utf8_lossy(&logs.1).into_owned();
         assert!(logs.contains("agent boot"), "{logs}");
+        drop(harness);
+    }
+
+    #[tokio::test]
+    async fn postgres_metadata_reaches_server_json_zip_and_manifest() {
+        let harness = bundle_harness();
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        let metadata = mock_postgres_metadata();
+        let expected = postgres_authentication_projection(Some(&metadata));
+        let mut out = Vec::new();
+        run_with_metadata(
+            &FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+            Some(&metadata),
+        )
+        .await
+        .expect("bundle with closed PostgreSQL metadata");
+
+        let bytes = std::fs::read(&output).expect("ZIP output");
+        assert!(bytes.len() <= ARCHIVE_MAX_BYTES);
+        let entries = stored_entries(&bytes);
+        assert!(entries.len() <= ARCHIVE_MAX_ENTRIES);
+        let server = entries
+            .iter()
+            .find(|(name, _)| name == "server.json")
+            .expect("server JSON ZIP entry");
+        let server: Value = serde_json::from_slice(&server.1).expect("server JSON");
+        assert_eq!(server["postgres_authentication"], expected);
+        assert_closed_postgres_projection(&server["postgres_authentication"]);
+        assert_eq!(
+            server["experiments"],
+            json!({
+                "fleet_build_updates": false,
+                "fleet_notifications": true
+            })
+        );
+
+        let manifest = entries
+            .iter()
+            .find(|(name, _)| name == "manifest.json")
+            .expect("bundle manifest");
+        let manifest: Value = serde_json::from_slice(&manifest.1).expect("manifest JSON");
+        assert_eq!(manifest["postgres_authentication"], expected);
+        assert_closed_postgres_projection(&manifest["postgres_authentication"]);
+        let summary: Value = serde_json::from_slice(&out).expect("summary JSON");
+        assert_eq!(summary["entries"], json!(entries.len()));
+        drop(harness);
+    }
+
+    #[tokio::test]
+    async fn unavailable_postgres_metadata_is_honest_and_best_effort() {
+        let harness = bundle_harness();
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        let mut out = Vec::new();
+        // Use the production entry point: this CLI context has no runtime
+        // connector metadata and must not invent a password mode or window.
+        run(
+            &FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect("unavailable metadata remains a non-denial best-effort issue");
+
+        assert!(output.exists());
+        assert!(!out.is_empty(), "best-effort bundle wrote a summary");
+        let bytes = std::fs::read(output).expect("ZIP output");
+        let entries = stored_entries(&bytes);
+        let server = entries
+            .iter()
+            .find(|(name, _)| name == "server.json")
+            .expect("server JSON ZIP entry");
+        let server: Value = serde_json::from_slice(&server.1).expect("server JSON");
+        let projection = &server["postgres_authentication"];
+        assert_eq!(projection["status"], "unavailable");
+        assert!(projection.get("authentication_mode").is_none());
+        assert!(projection.get("refresh_before_seconds").is_none());
+        assert!(!projection.to_string().contains("password"));
+        assert_closed_postgres_projection(projection);
+        assert_eq!(
+            server["experiments"],
+            json!({
+                "fleet_build_updates": false,
+                "fleet_notifications": true
+            })
+        );
+
+        let manifest = entries
+            .iter()
+            .find(|(name, _)| name == "manifest.json")
+            .expect("bundle manifest");
+        let manifest: Value = serde_json::from_slice(&manifest.1).expect("manifest JSON");
+        assert_eq!(&manifest["postgres_authentication"], projection);
+        assert!(manifest["issues"].as_array().is_some_and(|issues| {
+            issues.iter().any(|issue| {
+                issue.as_str().is_some_and(|issue| {
+                    issue.contains("postgres_authentication")
+                        && issue.contains("unavailable")
+                        && issue.contains("inferred")
+                })
+            })
+        }));
+        drop(harness);
+    }
+
+    // --- Gate 100 production wrapper ----------------------------------------
+    //
+    // The `run` entry point now resolves runtime metadata from the server's
+    // authenticated deployment-config transport before reaching the internal
+    // seam. These tests drive the real wrapper end to end.
+
+    /// Serves the reviewed deployment-config transport on top of the basic
+    /// fake, standing in for a server whose boot composition published
+    /// credential-free runtime metadata through the additive options. The
+    /// denial is stored closed and rebuilt per call because `ClientError`
+    /// is not `Clone`.
+    enum Served {
+        Document(Value),
+        Denied,
+    }
+
+    impl Served {
+        fn answer(&self) -> std::result::Result<Value, crate::client::ClientError> {
+            match self {
+                Served::Document(document) => Ok(document.clone()),
+                Served::Denied => Err(crate::client::ClientError::Api {
+                    status: 403,
+                    message: "deployment configuration is not authorized".to_owned(),
+                }),
+            }
+        }
+    }
+
+    struct MetadataControlPlane {
+        inner: FakeControlPlane,
+        deployment_config: Served,
+    }
+
+    #[async_trait::async_trait]
+    impl ControlPlane for MetadataControlPlane {
+        async fn send(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> std::result::Result<Value, crate::client::ClientError> {
+            if path == "/api/v1/deployment/config" {
+                return self.deployment_config.answer();
+            }
+            self.inner.send(ctx, method, path, body).await
+        }
+    }
+
+    fn served_deployment_config(mode: &str, seconds: u64) -> Value {
+        json!({
+            "read_only": true,
+            "config": {
+                "postgres.authentication_mode": mode,
+                "postgres.refresh_before_seconds": seconds,
+                "postgres.url": Value::Null,
+            },
+            "options": [],
+        })
+    }
+
+    fn bundle_entry(entries: &[(String, Vec<u8>)], name: &str) -> Value {
+        serde_json::from_slice(
+            &entries
+                .iter()
+                .find(|(entry, _)| entry == name)
+                .unwrap_or_else(|| panic!("missing entry {name}"))
+                .1,
+        )
+        .expect("entry JSON")
+    }
+
+    fn manifest_issue_mentions(entries: &[(String, Vec<u8>)], needle: &str) -> bool {
+        bundle_entry(entries, "manifest.json")["issues"]
+            .as_array()
+            .is_some_and(|issues| {
+                issues.iter().any(|issue| {
+                    issue.as_str().is_some_and(|issue| issue.contains(needle))
+                })
+            })
+    }
+
+    #[tokio::test]
+    async fn production_wrapper_projects_server_resolved_metadata_into_the_bundle() {
+        let harness = bundle_harness();
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        let cp = MetadataControlPlane {
+            inner: FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            deployment_config: Served::Document(served_deployment_config("awsiamrds", 45)),
+        };
+        let mut out = Vec::new();
+        run(
+            &cp,
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect("production bundle with server-resolved metadata");
+        let expected = json!({
+            "status": "available",
+            "authentication_mode": "awsiamrds",
+            "refresh_before_seconds": 45
+        });
+        let entries = stored_entries(&std::fs::read(&output).expect("ZIP output"));
+        let server = bundle_entry(&entries, "server.json");
+        assert_eq!(server["postgres_authentication"], expected);
+        assert_closed_postgres_projection(&server["postgres_authentication"]);
+        let manifest = bundle_entry(&entries, "manifest.json");
+        assert_eq!(manifest["postgres_authentication"], expected);
+        assert_closed_postgres_projection(&manifest["postgres_authentication"]);
+        // An available runtime projection records no availability issue,
+        // and the gate-84 experiment entries survive the additive wiring.
+        assert!(!manifest_issue_mentions(&entries, "postgres_authentication"));
+        assert_eq!(
+            server["experiments"],
+            json!({
+                "fleet_build_updates": false,
+                "fleet_notifications": true
+            })
+        );
+
+        // Parity: the wrapper resolves exactly what the internal seam is
+        // handed for the same runtime metadata.
+        let mut seam_out = Vec::new();
+        run_with_metadata(
+            &cp,
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut seam_out,
+            Some(&SupportBundleMetadata {
+                authentication_mode: "awsiamrds",
+                refresh_before_seconds: 45,
+            }),
+        )
+        .await
+        .expect("seam bundle with identical metadata");
+        let seam_entries = stored_entries(&std::fs::read(&output).expect("seam ZIP"));
+        assert_eq!(
+            bundle_entry(&seam_entries, "server.json")["postgres_authentication"],
+            server["postgres_authentication"]
+        );
+        assert_eq!(
+            bundle_entry(&seam_entries, "manifest.json")["postgres_authentication"],
+            manifest["postgres_authentication"]
+        );
+        drop(harness);
+    }
+
+    #[tokio::test]
+    async fn production_wrapper_denied_metadata_read_keeps_the_existing_fatal_lane() {
+        let harness = bundle_harness();
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        // A resolver denial is swallowed (no error envelope enters the basic
+        // document), while the bundle's own deployment-config collection
+        // still surfaces the denial through the pre-existing fatal lane:
+        // no ZIP and no summary. The wrapper must not reorder that.
+        let cp = MetadataControlPlane {
+            inner: FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            deployment_config: Served::Denied,
+        };
+        let mut out = Vec::new();
+        let error = run(
+            &cp,
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect_err("an authorized-read denial stays fatal for archives");
+        assert!(error.to_string().contains("denied"), "{error}");
+        assert!(!output.exists(), "a denied read writes no bundle");
+        assert!(out.is_empty(), "a denied read writes no summary");
+        drop(harness);
+    }
+
+    #[tokio::test]
+    async fn production_wrapper_rejects_hostile_metadata_without_echo() {
+        let harness = bundle_harness();
+        let output = harness
+            .args
+            .output_file
+            .clone()
+            .expect("harness sets an output file");
+        let cp = MetadataControlPlane {
+            inner: FakeControlPlane {
+                logs: FakeLogs::Complete,
+                child_detail_error: None,
+            },
+            deployment_config: Served::Document(served_deployment_config(
+                "postgresql://user:rds-secret@db.internal",
+                30,
+            )),
+        };
+        let mut out = Vec::new();
+        run(
+            &cp,
+            &harness.ctx,
+            &harness.args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect("a hostile mode stays the honest unavailable state");
+        let entries = stored_entries(&std::fs::read(&output).expect("ZIP output"));
+        let expected = postgres_authentication_projection(None);
+        let server = bundle_entry(&entries, "server.json");
+        assert_eq!(server["postgres_authentication"], expected);
+        assert_closed_postgres_projection(&server["postgres_authentication"]);
+        let projection = &server["postgres_authentication"];
+        assert!(!projection.to_string().contains("rds-secret"), "echoed mode");
+        assert!(!projection.to_string().contains("postgresql://"), "echoed URL");
+        assert_eq!(
+            bundle_entry(&entries, "manifest.json")["postgres_authentication"],
+            expected
+        );
+        assert!(manifest_issue_mentions(&entries, "postgres_authentication"));
+        drop(harness);
+    }
+
+    #[tokio::test]
+    async fn a_named_bundle_target_resolves_through_the_shared_bounded_lookup() {
+        // The old support path scanned up to 40 pages of 25 unfiltered
+        // rows and reported "not found" for legal targets past its 1,000
+        // row bound. The shared resolver answers with one bounded
+        // `?owner=me&name=...&limit=2` query instead — the fake only
+        // understands that query (other list shapes hit its `Unsupported`
+        // arm), so a resolved bundle proves the page scan is gone.
+        let harness = bundle_harness();
+        let mut args = harness.args.clone();
+        args.workspace = Some("dev".to_owned());
+        let output = args.output_file.clone().expect("harness sets an output file");
+        let mut out = Vec::new();
+        run(
+            &FakeControlPlane {
+                logs: FakeLogs::Unavailable,
+                child_detail_error: None,
+            },
+            &harness.ctx,
+            &args,
+            OutputFormat::Json,
+            &mut out,
+        )
+        .await
+        .expect("named bundle");
+        let bytes = std::fs::read(&output).expect("ZIP output");
+        let entries = stored_entries(&bytes);
+        assert!(
+            entries
+                .iter()
+                .any(|(name, _)| name == "workspace/workspace.json"),
+            "the name resolved to the workspace document: {:?}",
+            entries.iter().map(|(name, _)| name).collect::<Vec<_>>()
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|(name, _)| name == "workspace/error.json"),
+            "a resolved target must not record a resolution error"
+        );
         drop(harness);
     }
 
@@ -1776,7 +2371,8 @@ mod tests {
         let mut args = harness.args.clone();
         args.agent = Some("db".to_owned());
         let mut out = Vec::new();
-        let error = run(
+        let metadata = mock_postgres_metadata();
+        let error = run_with_metadata(
             &FakeControlPlane {
                 logs: FakeLogs::Complete,
                 child_detail_error: Some(403),
@@ -1785,10 +2381,23 @@ mod tests {
             &args,
             OutputFormat::Json,
             &mut out,
+            Some(&metadata),
         )
         .await
         .expect_err("a denied child read must fail the bundle");
         assert!(error.to_string().contains("HTTP 403"), "{error}");
+        let error_text = format!("{error:#}").to_ascii_lowercase();
+        for forbidden in [
+            "token",
+            "request",
+            "signer",
+            "factory",
+            "credential",
+            "password",
+            "://",
+        ] {
+            assert!(!error_text.contains(forbidden), "error leaked {forbidden}");
+        }
         assert!(out.is_empty(), "denied reads must not write a summary: {out:?}");
         assert!(!output.exists(), "denied reads must not create a ZIP");
     }

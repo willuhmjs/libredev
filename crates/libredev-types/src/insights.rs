@@ -44,8 +44,10 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct InsightsSummary {
     /// Period start.
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub period_start: Timestamp,
     /// Period end (exclusive in every aggregate).
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub period_end: Timestamp,
     /// Distinct users with workspace activity in the period.
     pub active_user_count: i64,
@@ -82,10 +84,12 @@ pub struct DausResponse {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserActivity {
     /// Templates this user's activity touched.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     /// End-user attribution; `None` (wire `null`, or a missing key) is an
     /// unknown end user, never a stand-in for the workspace owner.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Uuid>))]
     pub user_id: Option<Id>,
     /// Recorded username for [`Self::user_id`]; `None` only for unknown
     /// end users.
@@ -113,8 +117,11 @@ impl UserActivity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserActivityReport {
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub start_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub end_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub users: Vec<UserActivity>,
 }
@@ -143,10 +150,12 @@ pub struct ConnectionLatency {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserLatency {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     /// End-user attribution; `None` (wire `null`, or a missing key) is an
     /// unknown end user, never a stand-in for the workspace owner.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Uuid>))]
     pub user_id: Option<Id>,
     /// Recorded username for [`Self::user_id`]; `None` only for unknown
     /// end users.
@@ -172,8 +181,11 @@ impl UserLatency {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserLatencyReport {
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub start_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub end_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub users: Vec<UserLatency>,
 }
@@ -189,6 +201,7 @@ pub struct UserLatencyResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TemplateAppUsage {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub method: String,
     pub display_name: String,
@@ -213,6 +226,7 @@ pub struct TemplateParameterValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TemplateParameterUsage {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub display_name: String,
     pub name: String,
@@ -230,8 +244,11 @@ pub struct TemplateParameterUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TemplateInsightsReport {
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub start_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub end_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub active_users: i64,
     pub usage_total_seconds: i64,
@@ -243,8 +260,11 @@ pub struct TemplateInsightsReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TemplateInsightsIntervalReport {
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub start_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub end_time: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Vec<Uuid>))]
     pub template_ids: Vec<Id>,
     pub interval: InsightsInterval,
     pub active_users: i64,
@@ -270,6 +290,7 @@ pub struct TemplateInsightsResponse {
 pub struct UserStatusChangeCount {
     /// Local day start (the response day boundary under the request's
     /// `timezone`/`tz_offset`), serialized as an RFC 3339 timestamp.
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub date: Timestamp,
     pub count: i64,
 }

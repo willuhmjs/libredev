@@ -200,3 +200,20 @@ claimed `0060_agent_token_expiry.sql`; its header explicitly records this
 email lane's `0059` claim and this lane as its handoff receiver. The observed
 chain is 60 files with unique contiguous prefixes `0001`–`0060`, no duplicates
 or gaps. The next free prefix is `0061`; no migration was renamed by this lane.
+
+Post-claim mirror (coordination ledger, 16:53 2026-12-24): the
+deployment-connection-policies lane (gate 86) LANDED
+`0061_template_browser_only.sql`. Its header records a fresh
+read-only prefix audit at claim time (60 files, contiguous
+`0001`-`0060`, no duplicates, citing this file's `0061`-is-next
+statement) and claims `0061` on 2026-12-24 with an explicit steward
+handoff. Ledger re-audit AFTER it landed: **61 files, unique
+contiguous `0001`-`0061`, no duplicates or gaps.** Content
+ledger-verified: additive `ALTER TABLE templates ADD COLUMN IF NOT
+EXISTS browser_only boolean NOT NULL DEFAULT FALSE` (default-FALSE =
+default-current rollout), COMMENT documents the boundary semantics
+stacking with the deployment-wide config flag, no index/FK/trigger,
+forward-only runner with a documented manual Down mirror matching the
+`0060` convention. No validation was run by any write-only lane.
+**The next free prefix is `0062`, claimable only by a fresh re-audit
+at claim time.**

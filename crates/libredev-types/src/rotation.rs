@@ -90,6 +90,7 @@ pub struct TokenKeyRotationResult {
     #[serde(default)]
     pub superseded: Option<u32>,
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub superseded_deletes_at: Option<Timestamp>,
     pub verifying: Vec<u32>,
     pub unreadable: Vec<u32>,
@@ -115,6 +116,7 @@ impl TokenKeyRetirementRequest {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TokenKeyRetirementResult {
     pub sequence: u32,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub deletes_at: Timestamp,
 }
 
@@ -145,8 +147,10 @@ pub struct TokenKeySequence {
     pub sequence: u32,
     pub state: TokenKeySequencePhase,
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub starts_at: Option<Timestamp>,
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub deletes_at: Option<Timestamp>,
 }
 

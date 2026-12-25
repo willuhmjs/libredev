@@ -64,6 +64,19 @@ impl AuthContext {
         }
     }
 
+    /// Whether the request authenticated with the browser session cookie.
+    /// Cookie credentials are the browser dashboard plane: browsers attach
+    /// the session cookie automatically to same-origin HTTP and WebSocket
+    /// traffic, while CLIs, IDE integrations, and scripts authenticate with
+    /// bearer tokens, the token echo header, or a query token. The
+    /// browser-only connection policy (see [`crate::connection_policy`])
+    /// treats anything that is not a cookie session as a non-browser
+    /// connection.
+    #[must_use]
+    pub fn is_browser_session(&self) -> bool {
+        self.transport == CredentialTransport::Cookie
+    }
+
     /// The credential's derived authorization-engine
     /// [`crate::authorization::model::Scope`], or `None` when the
     /// credential is fully unrestricted (see
@@ -106,6 +119,13 @@ impl FromRequestParts<AppState> for AuthContext {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        // Sync the owner-role workspace-execution posture into grant
+        // resolution. The configuration is a per-process constant, so this
+        // is an idempotent no-op after the first request and stays truthful
+        // across restarts and replicas sharing one config.
+        crate::authorization::resolve::set_owner_role_workspace_execution_disabled(
+            state.config.disable_owner_role_workspace_execution,
+        );
         let service = AuthService::from_request_parts(parts, state).await?;
         require_session(&service, parts).await
     }

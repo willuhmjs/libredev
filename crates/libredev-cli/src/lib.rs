@@ -12,9 +12,15 @@ pub mod configssh;
 pub mod diagnostics;
 mod edge;
 pub mod dotfiles;
+pub mod experiments;
+pub mod external_workspaces;
 pub mod migrate;
+pub mod migration_preflight;
+pub mod oidc_migration;
 pub mod operations;
 pub mod portforward;
+pub mod prebuilds;
+mod publickey;
 mod resolution;
 pub mod session;
 mod sharing;
@@ -23,6 +29,8 @@ pub mod ssh;
 mod state;
 pub mod support_bundle;
 mod template;
+mod user_oidc_claims;
+pub mod vapid_rotation;
 mod workspace_recovery;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,6 +95,9 @@ const CLIENT_ENV_NAMES: &[&str] = &[
     "LIBREDEV_ORGANIZATION_ID",
     "LIBREDEV_HEADER",
     "LIBREDEV_HEADER_COMMAND",
+    "LIBREDEV_FORCE_TTY",
+    "LIBREDEV_VERBOSE",
+    "LIBREDEV_CLIENT_TLS_CA_FILE",
 ];
 
 /// True when `name` is a canonical server config environment name
@@ -240,6 +251,12 @@ pub struct Context {
     pub no_open: bool,
     /// `--force-tty`.
     pub force_tty: bool,
+    /// `--client-tls-ca-file` (or its environment layer) parsed at resolve
+    /// time: when set, this rustls config replaces the default trust roots
+    /// on both the HTTP and WebSocket control-plane transports. An
+    /// unreadable or malformed bundle fails resolution locally, before any
+    /// network call.
+    pub client_tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
 
 impl Context {
@@ -309,6 +326,33 @@ impl Context {
             headers.push(parse_header(header)?);
             proxy_headers.push(header.to_owned());
         }
+        // Global transport flags resolve flag > env (spec 11 precedence).
+        // `--verbose` repeats, so the environment layer provides a count too
+        // (`LIBREDEV_VERBOSE=2` behaves like `-vv`).
+        let verbose = if global.verbose > 0 {
+            global.verbose
+        } else {
+            env.lookup("LIBREDEV_VERBOSE")
+                .map(|value| parse_env_count("LIBREDEV_VERBOSE", value))
+                .transpose()?
+                .unwrap_or(0)
+        };
+        let force_tty = global.force_tty
+            || env
+                .lookup("LIBREDEV_FORCE_TTY")
+                .map(|value| parse_env_bool("LIBREDEV_FORCE_TTY", value))
+                .transpose()?
+                .unwrap_or(false);
+        // Parsing the CA bundle here (not lazily at first request) makes an
+        // unreadable or malformed file a local failure for every command,
+        // with a credential-safe message and zero wire traffic.
+        let client_tls = global
+            .client_tls_ca_file
+            .clone()
+            .or_else(|| env.lookup("LIBREDEV_CLIENT_TLS_CA_FILE").map(PathBuf::from))
+            .as_deref()
+            .map(client::client_tls_config)
+            .transpose()?;
         Ok(Self {
             url,
             token,
@@ -328,9 +372,10 @@ impl Context {
                 .or_else(|| env.lookup("LIBREDEV_HEADER_COMMAND").map(str::to_owned)),
             global_config_dir: dir,
             store,
-            verbose: global.verbose,
+            verbose,
             no_open: global.no_open,
-            force_tty: global.force_tty,
+            force_tty,
+            client_tls,
         })
     }
 
@@ -403,6 +448,167 @@ pub fn color_enabled(env: &Env, stdout_is_terminal: bool, force_tty: bool) -> bo
     stdout_is_terminal || force_tty
 }
 
+/// Parse a boolean global-flag environment layer
+/// (`LIBREDEV_FORCE_TTY`-style). An unusable value is an error, never a
+/// silently ignored input.
+fn parse_env_bool(name: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("invalid {name}={value:?}: expected a boolean (true or false)"),
+    }
+}
+
+/// Parse the `LIBREDEV_VERBOSE` layer: either a repeat count (`2` behaves
+/// like `-vv`) or a boolean (`true` behaves like `-v`).
+fn parse_env_count(name: &str, value: &str) -> Result<u8> {
+    let trimmed = value.trim();
+    if let Ok(count) = trimmed.parse::<u8>() {
+        return Ok(count);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Ok(1),
+        "false" | "no" | "off" => Ok(0),
+        _ => bail!("invalid {name}={value:?}: expected a count (0-255) or a boolean"),
+    }
+}
+
+/// Redact credential material from a diagnostic string before it reaches
+/// stderr under `--verbose`: bearer values, `Authorization` headers, URL
+/// userinfo passwords, and query parameters whose names name credentials.
+/// Non-secret text passes through unchanged.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    let mut redacted = text.to_owned();
+    for secret_param in [
+        "token",
+        "session_token",
+        "access_token",
+        "refresh_token",
+        "password",
+        "secret",
+        "api_key",
+    ] {
+        for separator in ['=', ':'] {
+            let prefix = format!("{secret_param}{separator}");
+            let mut from = 0;
+            let mut replacements = Vec::new();
+            while let Some(found) = redacted[from..].find(prefix.as_str()) {
+                let start = from + found + prefix.len();
+                let end = redacted[start..]
+                    .find(['&', ' ', ',', ';'])
+                    .map_or(redacted.len(), |offset| start + offset);
+                replacements.push((start, end));
+                from = end;
+            }
+            for (start, end) in replacements.into_iter().rev() {
+                redacted.replace_range(start..end, "[redacted]");
+            }
+        }
+    }
+    for separator in ["bearer ", "Bearer "] {
+        let mut from = 0;
+        let mut replacements = Vec::new();
+        while let Some(found) = redacted[from..].find(separator) {
+            let start = from + found + separator.len();
+            let end = redacted[start..]
+                .find([' ', ',', ';'])
+                .map_or(redacted.len(), |offset| start + offset);
+            if start < end {
+                replacements.push((start, end));
+            }
+            from = end.max(start);
+        }
+        for (start, end) in replacements.into_iter().rev() {
+            redacted.replace_range(start..end, "[redacted]");
+        }
+    }
+    if let Some(authority_end) = redacted.find("://").map(|at| at + 3)
+        && let Some(authority_end) = redacted[authority_end..]
+            .find(['/', '?', '#'])
+            .map_or(Some(redacted.len()), |offset| Some(authority_end + offset))
+        && let Some(at) = redacted[authority_end..]
+            .rfind('@')
+            .map(|offset| authority_end + offset)
+        && let Some(colon) = redacted[authority_end..at].find(':')
+        .map(|offset| authority_end + offset)
+        && colon + 1 < at
+    {
+        redacted.replace_range(colon + 1..at, "[redacted]");
+    }
+    redacted
+}
+
+/// `--verbose`/`-v` diagnostics, written to the caller's stderr stream so
+/// embedders capture them like every other CLI message. Secrets never
+/// appear: the token layer is reported by source, header values are
+/// omitted, and free text goes through [`redact_secrets`]. `input_is_terminal`
+/// is the raw detected state; the reported policy applies `--force-tty` on
+/// top of it exactly as dispatch does.
+fn verbose_diagnostics(
+    ctx: &Context,
+    env: &Env,
+    input_is_terminal: bool,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let token_source = if ctx.token.is_some() && ctx.token_from_store {
+        "session store"
+    } else if env.get("LIBREDEV_SESSION_TOKEN").is_some()
+        || env.get("CODER_SESSION_TOKEN").is_some()
+    {
+        "environment"
+    } else if ctx.token.is_some() {
+        "explicit flag"
+    } else {
+        "none"
+    };
+    writeln!(
+        err,
+        "debug: libredev {} ({} {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )?;
+    match &ctx.url {
+        Some(url) => writeln!(err, "debug: deployment: {}", redact_secrets(url.as_str()))?,
+        None => writeln!(err, "debug: deployment: unresolved")?,
+    }
+    writeln!(err, "debug: session token source: {token_source} (value not shown)")?;
+    if ctx.headers.is_empty() {
+        writeln!(err, "debug: extra headers: none")?;
+    } else {
+        let names: Vec<&str> = ctx.headers.iter().map(|(name, _)| name.as_str()).collect();
+        writeln!(err, "debug: extra headers: {} (names only)", names.join(", "))?;
+    }
+    if ctx.client_tls.is_some() {
+        writeln!(
+            err,
+            "debug: client tls: custom CA bundle (default roots replaced) on HTTP and WebSocket transports"
+        )?;
+    } else {
+        writeln!(err, "debug: client tls: system trust roots")?;
+    }
+    let tty = match (input_is_terminal, ctx.force_tty) {
+        (true, _) => "terminal",
+        (false, true) => "not a terminal, forced",
+        (false, false) => "not a terminal",
+    };
+    // The color half of `--force-tty` is the `color_enabled` policy; this
+    // build renders no ANSI, and dispatch never observes the stdout
+    // terminal, so the diagnostics honestly report the policy inputs rather
+    // than a rendering decision they cannot make.
+    let color_policy = if env.get("NO_COLOR").is_some() {
+        "disabled by NO_COLOR"
+    } else {
+        "follows the stdout terminal at render time"
+    };
+    writeln!(
+        err,
+        "debug: verbosity: {}; input: {tty}; color: {color_policy}",
+        ctx.verbose
+    )?;
+    Ok(())
+}
+
 /// Run the CLI end-to-end with injected environment and streams. Returns the
 /// process exit code (0/1/2, 130/255 reserved for signals and tunnels).
 pub async fn execute<I, S>(argv: I, env: &Env, out: &mut dyn Write, err: &mut dyn Write) -> i32
@@ -418,7 +624,59 @@ where
 /// Run the CLI with injectable stdin. Secret values never appear in argv:
 /// non-interactive calls read stdin, while terminal calls use a no-echo
 /// prompt unless `--value-stdin` explicitly selects the input stream.
+///
+/// Gate 118: an injected-stream run also captures the per-request
+/// `--verbose` transport lines (gate 112 emitted those to the process
+/// stderr, because `client::remote()` has no stream in its signature).
+/// A buffering [`client::VerboseSink`] is installed for the whole dispatch,
+/// and its bytes are drained into the caller's `err` when the run ends, so
+/// embedders see the request lines in the same buffer as the `debug:`
+/// block, the initial diagnostics, and handled errors. Ordering caveat:
+/// drained lines follow whatever the command itself wrote to `err` (deep
+/// call sites cannot interleave into a borrow they do not hold); the
+/// binary's live streaming UX is preserved by `main()`, which installs a
+/// direct stderr sink instead of the buffer.
 pub async fn execute_with_input<I, S>(
+    argv: I,
+    env: &Env,
+    input: &mut dyn std::io::Read,
+    input_is_terminal: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString> + Clone,
+{
+    let (sink, buffer) = client::buffering_verbose_sink();
+    let code = client::with_verbose_sink(
+        sink,
+        execute_streams(
+            argv,
+            env,
+            input,
+            input_is_terminal,
+            out,
+            err,
+        ),
+    )
+    .await;
+    let pending = std::mem::take(
+        &mut *buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if !pending.is_empty() {
+        let _ = err.write_all(&pending);
+    }
+    code
+}
+
+/// The parse-and-dispatch core shared by the injected-stream entry point
+/// and the binary. Kept private: every public path decides its own verbose
+/// transport sink first, so `client::remote()` lines can never be
+/// double-delivered (sink or process-stderr fallback, never both).
+async fn execute_streams<I, S>(
     argv: I,
     env: &Env,
     input: &mut dyn std::io::Read,
@@ -469,22 +727,287 @@ pub fn main() -> ExitCode {
     let input_is_terminal = input.is_terminal();
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
-    let code = runtime.block_on(execute_with_input(
-        std::env::args_os(),
-        &env,
-        &mut input,
-        input_is_terminal,
-        &mut out,
-        &mut err,
+    // Real-binary verbose transport lines stream live to the process stderr
+    // through a direct sink (no buffering): `client::remote()` writes each
+    // line through the shared stderr handle as its request starts, exactly
+    // the gate-112 user experience, while the sink installation also makes
+    // the "one destination per line" rule uniform across entry points.
+    let transport_sink: client::VerboseSink =
+        std::sync::Arc::new(std::sync::Mutex::new(std::io::stderr()));
+    let code = runtime.block_on(client::with_verbose_sink(
+        transport_sink,
+        execute_streams(
+            std::env::args_os(),
+            &env,
+            &mut input,
+            input_is_terminal,
+            &mut out,
+            &mut err,
+        ),
     ));
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 #[derive(Debug, Serialize)]
 struct VersionJson {
-    version: &'static str,
-    os: &'static str,
-    arch: &'static str,
+    version: String,
+    commit: Option<String>,
+    os: String,
+    arch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installation: Option<CliInstallMetadata>,
+}
+
+/// The public, credential-free projection returned by gate 114's
+/// `/api/v1/cli-install` route. Unknown response members are deliberately not
+/// retained: a hostile deployment cannot make credentials or private paths
+/// part of this CLI's output.
+#[derive(Debug, Deserialize, Serialize)]
+struct CliInstallMetadata {
+    origin: Option<String>,
+    version: String,
+    commit: Option<String>,
+    available: bool,
+    reason: Option<String>,
+    #[serde(default)]
+    artifacts: Vec<CliInstallArtifact>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct CliInstallArtifact {
+    platform: String,
+    os: String,
+    arch: String,
+    url: String,
+    sha256: String,
+}
+
+impl VersionJson {
+    fn current() -> Self {
+        let build = libredev_common::buildinfo::BuildInfo::current();
+        Self {
+            version: build.version,
+            commit: build.commit,
+            os: build.target_os,
+            arch: build.target_arch,
+            installation: None,
+        }
+    }
+}
+
+fn local_version_line(version: &VersionJson) -> String {
+    let mut line = format!("libredev v{}", version.version);
+    if let Some(commit) = version.commit.as_deref() {
+        line.push_str(" (");
+        line.push_str(commit);
+        line.push(')');
+    }
+    line
+}
+
+fn invalid_cli_install_metadata() -> anyhow::Error {
+    anyhow!(
+        "deployment returned invalid CLI installation metadata; no installation instructions are shown"
+    )
+}
+
+/// Accept only an HTTP(S) origin with no userinfo, path, query, or fragment.
+/// In particular, never turn a request Host/Forwarded value into an origin.
+fn public_install_origin(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" {
+        None
+    } else {
+        Some(origin.trim_end_matches('/').to_owned())
+    }
+}
+
+fn safe_release_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+        })
+}
+
+fn valid_install_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Normalize the same closed OS/architecture vocabulary as the install page.
+/// The returned platform key is canonical; aliases cannot produce a different
+/// artifact path or bypass the manifest grammar.
+fn normalize_install_platform(os: &str, arch: &str) -> Option<(String, String, String)> {
+    let os = match os {
+        "linux" => "linux",
+        "macos" | "darwin" => "macos",
+        "windows" | "win32" => "windows",
+        _ => return None,
+    };
+    let arch = match arch {
+        "x86_64" | "amd64" | "x64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return None,
+    };
+    Some((
+        os.to_owned(),
+        arch.to_owned(),
+        format!("{os}-{arch}"),
+    ))
+}
+
+/// Validate the complete public projection before rendering any URL or
+/// instruction. Available metadata must describe a complete, approved release;
+/// unavailable metadata must not smuggle artifact URLs or private details.
+fn validate_cli_install_metadata(
+    mut metadata: CliInstallMetadata,
+) -> Result<CliInstallMetadata> {
+    if !safe_release_component(&metadata.version) {
+        return Err(invalid_cli_install_metadata());
+    }
+    if metadata
+        .commit
+        .as_deref()
+        .is_some_and(|commit| !safe_release_component(commit))
+    {
+        return Err(invalid_cli_install_metadata());
+    }
+    if let Some(origin) = metadata.origin.clone() {
+        metadata.origin = Some(
+            public_install_origin(&origin).ok_or_else(invalid_cli_install_metadata)?,
+        );
+    }
+    if metadata.reason.as_deref().is_some_and(|reason| {
+        !matches!(
+            reason,
+            "origin-unavailable"
+                | "artifacts-unavailable"
+                | "invalid-artifact-metadata"
+                | "version-mismatch"
+                | "checksum-mismatch"
+        )
+    }) {
+        return Err(invalid_cli_install_metadata());
+    }
+    if metadata.available {
+        if metadata.reason.is_some()
+            || metadata.origin.is_none()
+            || metadata.commit.is_none()
+            || metadata.artifacts.is_empty()
+        {
+            return Err(invalid_cli_install_metadata());
+        }
+    } else if metadata.reason.is_none() || !metadata.artifacts.is_empty() {
+        return Err(invalid_cli_install_metadata());
+    }
+
+    let version = metadata.version.clone();
+    let commit = metadata.commit.clone();
+    let mut platforms = BTreeSet::new();
+    for artifact in &mut metadata.artifacts {
+        let (os, arch, platform) =
+            normalize_install_platform(&artifact.os, &artifact.arch)
+                .ok_or_else(invalid_cli_install_metadata)?;
+        if artifact.platform != platform || !platforms.insert(platform.clone()) {
+            return Err(invalid_cli_install_metadata());
+        }
+        let filename = if os == "windows" {
+            "libredev.exe"
+        } else {
+            "libredev"
+        };
+        artifact.os = os;
+        artifact.arch = arch;
+        artifact.platform = platform.clone();
+        let Some(commit) = commit.as_deref() else {
+            return Err(invalid_cli_install_metadata());
+        };
+        let expected_url = format!("/cli/{version}/{commit}/{platform}/{filename}");
+        if artifact.url != expected_url || !valid_install_sha256(&artifact.sha256) {
+            return Err(invalid_cli_install_metadata());
+        }
+        artifact.sha256.make_ascii_lowercase();
+    }
+    Ok(metadata)
+}
+
+/// The installation metadata route is public. Do not forward a session token,
+/// extra headers, header-command output, or a stored-token refusal to it.
+fn public_install_context(ctx: &Context) -> Context {
+    let mut public = ctx.clone();
+    public.token = None;
+    public.token_from_store = false;
+    public.stored_token_url = None;
+    public.refused_stored_token = None;
+    public.headers.clear();
+    public.proxy_headers.clear();
+    public.header_command = None;
+    public
+}
+
+fn write_install_instructions(
+    out: &mut dyn Write,
+    local: &VersionJson,
+    metadata: &CliInstallMetadata,
+) -> Result<()> {
+    let origin = metadata
+        .origin
+        .as_deref()
+        .ok_or_else(invalid_cli_install_metadata)?;
+    let commit = metadata
+        .commit
+        .as_deref()
+        .ok_or_else(invalid_cli_install_metadata)?;
+    writeln!(out, "deployment-local CLI installation:")?;
+    writeln!(out, "  installation page: {origin}/install")?;
+    writeln!(out, "  canonical origin: {origin}")?;
+    writeln!(out, "  artifact version: {}", metadata.version)?;
+    writeln!(out, "  artifact commit: {commit}")?;
+    if local.version != metadata.version || local.commit != metadata.commit {
+        writeln!(
+            out,
+            "  version skew: local CLI and deployment artifact identities differ; verify the downloaded artifact before installation"
+        )?;
+    }
+    for artifact in &metadata.artifacts {
+        let download = format!("{origin}{}", artifact.url);
+        writeln!(
+            out,
+            "  artifact: {} ({})", artifact.platform, artifact.url
+        )?;
+        writeln!(out, "  download: {download}")?;
+        writeln!(out, "  checksum: {download}.sha256")?;
+        writeln!(out, "  sha256: {}", artifact.sha256)?;
+    }
+    writeln!(out, "Verification (before any downloaded executable runs):")?;
+    writeln!(
+        out,
+        "  1. Download the artifact and its .sha256 sidecar separately; do not pipe or execute install.sh."
+    )?;
+    writeln!(
+        out,
+        "  2. Verify SHA-256 against both the sidecar and manifest value before execution; refuse on any mismatch."
+    )?;
+    writeln!(
+        out,
+        "  3. Only after checksum verification, run the downloaded binary with `libredev version`; refuse installation on a version/commit mismatch."
+    )?;
+    writeln!(
+        out,
+        "  4. Use the checked platform instructions at {origin}/install; no unverified script execution is part of this guidance."
+    )?;
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -533,15 +1056,17 @@ impl From<TokenListRow> for TokenMetadata {
 }
 
 fn reject_unsupported_global_flags(global: &cli::GlobalArgs) -> Result<()> {
+    // `--force-tty`, `--verbose`, and `--client-tls-ca-file` are implemented
+    // (input/output policy, stderr diagnostics, and a custom rustls trust
+    // bundle shared by the HTTP and WebSocket transports). The three below
+    // would change behavior this build does not have, so they stay loud
+    // refusals rather than silently accepted inputs (spec 11 honesty).
     let unsupported = [
         (global.no_version_warning, "--no-version-warning"),
-        (global.force_tty, "--force-tty"),
-        (global.verbose > 0, "--verbose"),
         (
             global.disable_direct_connections,
             "--disable-direct-connections",
         ),
-        (global.client_tls_ca_file.is_some(), "--client-tls-ca-file"),
         (global.use_keyring, "--use-keyring"),
     ];
     if let Some((_, flag)) = unsupported
@@ -570,7 +1095,15 @@ async fn dispatch(
         writeln!(err, "warning: {notice}")?;
     }
     let ctx = Context::resolve(&cli.global, env)?;
-    let cp = HttpClient::new();
+    if ctx.verbose > 0 {
+        verbose_diagnostics(&ctx, env, input_is_terminal, err)?;
+    }
+    // `--force-tty` promises TTY prompt behavior: honor it for every
+    // interactive path by treating this invocation's input as a terminal.
+    // The color half of the policy is `color_enabled`, which honors the
+    // same flag from a single source of truth.
+    let input_is_terminal = input_is_terminal || ctx.force_tty;
+    let cp = HttpClient::for_context(&ctx);
     match cli.command {
         Command::Server(args) => server(*args, env, &cp, &ctx, out, err).await,
         Command::Login(args) => login(args, &cp, &ctx, out).await,
@@ -606,6 +1139,25 @@ async fn dispatch(
             }
             Ok(EXIT_OK)
         }
+        Command::Publickey { reset, confirm } => {
+            if confirm.is_some() && !reset {
+                bail!("--confirm is only valid with --reset");
+            }
+            // Gate 118 rewiring (gate-117 table): the typed client carries
+            // the ONE resolved `--client-tls-ca-file` policy, never the
+            // default-roots `Client::new`.
+            let client = client::typed_client(&ctx)?;
+            publickey::run(
+                reset,
+                confirm.as_deref(),
+                &client,
+                input,
+                input_is_terminal,
+                out,
+                err,
+            )
+            .await
+        }
         Command::Workspace(args) => {
             workspace(args.action, &cp, &ctx, input, input_is_terminal, out, err).await
         }
@@ -632,6 +1184,24 @@ async fn dispatch(
         Command::Netcheck(args) => diagnostics::netcheck(args, &cp, &ctx, out).await,
         Command::Ping(args) => diagnostics::ping(args, &cp, &ctx, out).await,
         Command::Speedtest(args) => diagnostics::speedtest(args, &cp, &ctx, out).await,
+        Command::Loadtest(args) => {
+            // Scenario names are a usage contract, not an operational failure.
+            // Validate through the harness parser before delegating so an
+            // unknown name exits 2 without starting a run. Valid result codes
+            // (0 PASS, 1 FAIL, 2 BLOCKED) pass through unchanged; configuration,
+            // missing-input, and output I/O errors use the root handled-error
+            // path (exit 1).
+            if let Err(error) = args
+                .scenario
+                .parse::<libredev_loadtest::ScenarioId>()
+            {
+                writeln!(err, "error: {error}")?;
+                return Ok(EXIT_USAGE);
+            }
+            libredev_loadtest::cli::run_cli(*args)
+                .await
+                .map_err(anyhow::Error::new)
+        }
         Command::Debug(args) => debug_command(args, &ctx, out, err).await,
         Command::Tokens(tokens) => match tokens.action {
             cli::TokensCommand::List {
@@ -812,6 +1382,15 @@ async fn dispatch(
                     out,
                 )
                 .await
+            }
+            cli::UsersCommand::OidcClaims { output } => {
+                // SELF-service route only: the typed client sends this
+                // session's own credential to `/users/me/oidc-claims`, and
+                // the server answers with its own redacted claims object.
+                // Rewired to the seam so the dial honors the resolved TLS
+                // policy (gate-117 table).
+                let client = client::typed_client(&ctx)?;
+                user_oidc_claims::run(output, &client, out).await
             }
             cli::UsersCommand::Edit { username, role } => {
                 if role.is_empty() {
@@ -1135,6 +1714,16 @@ async fn dispatch(
                 table_get(&cp, &ctx, "/api/v1/insights/usage", table, out).await
             }
         },
+        Command::Experiments(args) => {
+            experiments_command(&args, &cp, &ctx, input, out).await
+        }
+        Command::ExternalWorkspaces(args) => {
+            external_workspaces::run(args.action, &cp, &ctx, out, err).await
+        }
+        Command::Prebuilds(args) => {
+            let client = client::typed_client(&ctx)?;
+            Ok(prebuilds::execute(args, &client, out, err).await)
+        }
         Command::Doctor(DoctorArgs { output }) => operations::doctor(&cp, &ctx, output, out).await,
         Command::Support(args) => {
             if support_bundle::wants_archive(&args) {
@@ -1465,25 +2054,51 @@ async fn dispatch(
             MigrateCommand::FromCoder(args) => migrate::from_coder(&args, &cp, &ctx, out).await,
         },
         Command::Update => {
-            writeln!(out, "libredev v{}", env!("CARGO_PKG_VERSION"))?;
+            let version = VersionJson::current();
+            writeln!(out, "{}", local_version_line(&version))?;
             Err(blocked(
                 "update",
-                "no signed self-update channel exists; install updates through the channel \
-                 that provided this binary",
+                "no signed self-update channel exists; use the deployment's `/install` page \
+                 for checked installation instructions",
             ))
         }
         Command::Version(args) => {
-            let version = VersionJson {
-                version: env!("CARGO_PKG_VERSION"),
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-            };
+            let mut version = VersionJson::current();
+            if args.install {
+                let public_ctx = public_install_context(&ctx);
+                let body = client::remote(
+                    &cp,
+                    &public_ctx,
+                    "GET",
+                    "/api/v1/cli-install",
+                    None,
+                )
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "deployment-local CLI installation metadata is unavailable; no download URL or install command is shown"
+                    )
+                })?;
+                let metadata: CliInstallMetadata = serde_json::from_value(body)
+                    .map_err(|_| invalid_cli_install_metadata())?;
+                let metadata = validate_cli_install_metadata(metadata)?;
+                if !metadata.available {
+                    let reason = metadata.reason.as_deref().unwrap_or("artifacts-unavailable");
+                    bail!(
+                        "deployment-local CLI installation is unavailable ({reason}); no download URL or install command is shown"
+                    );
+                }
+                version.installation = Some(metadata);
+            }
             match args.output {
                 OutputFormat::Json => {
                     writeln!(out, "{}", serde_json::to_string_pretty(&version)?)?;
                 }
                 OutputFormat::Table => {
-                    writeln!(out, "libredev v{}", version.version)?;
+                    writeln!(out, "{}", local_version_line(&version))?;
+                    if let Some(metadata) = version.installation.as_ref() {
+                        write_install_instructions(out, &version, metadata)?;
+                    }
                 }
             }
             Ok(EXIT_OK)
@@ -1639,8 +2254,9 @@ async fn secrets_command(
             };
             // Use the existing typed client rather than maintaining a second
             // env/JSON/YAML parser or a second batch-write implementation.
-            let client =
-                libredev_client::Client::new(ctx.require_url()?.as_str(), ctx.require_token()?);
+            // Rewired to the seam so the batch write honors the resolved TLS
+            // policy (gate-117 table).
+            let client = client::typed_client(&ctx)?;
             let organization = organization.as_deref().or(ctx.organization.as_deref());
             let created = client
                 .batch_import_vault_secrets(organization, &request)
@@ -2045,25 +2661,31 @@ async fn workspace(
             hours,
             extend,
         } => {
-            let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
+            // Local input is validated before any wire traffic: the shared
+            // resolver now performs a real id read, so a rejected duration
+            // must not cost a workspace request.
             let duration_ms = match (hours, extend.as_deref()) {
-                (None, None) => {
-                    return get_json(
-                        cp,
-                        ctx,
-                        &ws_path(&workspace_id, "scheduling"),
-                        OutputFormat::Table,
-                        out,
-                    )
-                    .await;
-                }
+                (None, None) => None,
                 (Some(_), Some(_)) => {
                     bail!("`ws schedule` takes either --hours or --extend, not both");
                 }
-                (Some(hours), None) => i64::from(hours)
-                    .checked_mul(60 * 60 * 1000)
-                    .ok_or_else(|| anyhow!("schedule duration is too large"))?,
-                (None, Some(raw)) => parse_duration_ms(raw)?,
+                (Some(hours), None) => Some(
+                    i64::from(hours)
+                        .checked_mul(60 * 60 * 1000)
+                        .ok_or_else(|| anyhow!("schedule duration is too large"))?,
+                ),
+                (None, Some(raw)) => Some(parse_duration_ms(raw)?),
+            };
+            let workspace_id = resolve_workspace_id(cp, ctx, &workspace).await?;
+            let Some(duration_ms) = duration_ms else {
+                return get_json(
+                    cp,
+                    ctx,
+                    &ws_path(&workspace_id, "scheduling"),
+                    OutputFormat::Table,
+                    out,
+                )
+                .await;
             };
             mutate_with_body(
                 cp,
@@ -2693,7 +3315,7 @@ fn app_open_url<'a>(
 /// the same organization-scoped template lookup and bounded workspace
 /// lookup; the re-export keeps the historic `crate::` call sites intact.
 pub(crate) use crate::resolution::{
-    find_template_id, resolve_template_id, resolve_workspace_id,
+    find_template_id, find_template_row, resolve_template_id, resolve_workspace_id,
 };
 
 async fn resolve_api_id(
@@ -4459,6 +5081,26 @@ async fn server(
             writeln!(out, "Created administrator {username} <{email}>")?;
             return Ok(EXIT_OK);
         }
+        Some(ServerCommand::MigrationPreflightCheck(args)) => {
+            // Read-only preflight (reports/migration-preflight-operator-
+            // workflow.md): `run_url` is the zero-write path and must stay
+            // the only thing this arm calls. It deliberately does not use
+            // `server_start`, `boot::connect_pool`, `boot::assemble_with`,
+            // or the startup migration path, any of which can apply
+            // migrations. `Ok(0)` is a readable success, `Ok(1)` a rendered
+            // typed refusal; DB/connection/output failures propagate to the
+            // top-level error handler.
+            let url = db_connection_url(args.pg_connection_url.as_deref(), env)?;
+            let migrations = bundled_migrations().context("failed to load bundled migrations")?;
+            return migration_preflight::run_url(
+                &url,
+                &migrations,
+                env!("CARGO_PKG_VERSION"),
+                out,
+            )
+            .await
+            .map_err(anyhow::Error::new);
+        }
         Some(ServerCommand::Migrate) => {
             let config = server_config_loader(&args, env).load()?;
             let url = config
@@ -4473,6 +5115,59 @@ async fn server(
                     )
                 })?;
             return run_schema_migrations(MigrateDirection::Up, &url, out).await;
+        }
+        Some(ServerCommand::OidcMigration { args: raw }) => {
+            // Direct-database break-glass recovery
+            // (reports/oidc-issuer-migration-recovery.md): no HTTP route.
+            // The module owns the safety posture: the dry run is the
+            // default (its synthetic preview confirmation is discarded and
+            // only the operator's literal `--confirm-issuer` reaches the
+            // apply path), a `None` configured issuer still analyzes but
+            // refuses every recovery, and the in-transaction site-owner
+            // recheck is the durable authority. The audit rows are durable
+            // `audit_logs` only (`without_exporters`); webhook fan-out is a
+            // documented server-process follow-up, not a CLI safety gap.
+            let config = server_config_loader(&args, env).load()?;
+            let pool = libredev_server::boot::connect_pool(&config).await?;
+            let configured = config.oidc.as_ref().map(|oidc| oidc.issuer.clone());
+            let invocation = match oidc_migration::parse_invocation(&raw) {
+                Ok(invocation) => invocation,
+                // Parse refusals are usage errors: the clap tree stays a
+                // thin pass-through and the hand-rolled parser names the
+                // exact problem (spec 11 exit-code idiom: usage is 2).
+                Err(oidc_migration::CliError::Usage(message)) => {
+                    let _ = writeln!(err, "error: {message}");
+                    return Ok(EXIT_USAGE);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            return match oidc_migration::execute(&pool, &invocation, configured).await {
+                Ok(report) => {
+                    write!(out, "{report}")?;
+                    Ok(EXIT_OK)
+                }
+                Err(oidc_migration::CliError::Usage(message)) => {
+                    let _ = writeln!(err, "error: {message}");
+                    Ok(EXIT_USAGE)
+                }
+                // Honest refusals (unverified continuity, confirmation
+                // mismatch, off-config target, store rollbacks) are handled
+                // errors: exit 1 with the module's remediation message.
+                Err(error) => Err(error.into()),
+            };
+        }
+        Some(ServerCommand::RotateVapidKeypair { confirm }) => {
+            // The module owns the args, the exact-phrase confirmation gate
+            // (non-TTY and wrong-phrase refusals), the config-supplied-key
+            // refusal that happens before any database connection, the
+            // rotation call, and public-only output. Nothing else to plumb.
+            let config = server_config_loader(&args, env).load()?;
+            return vapid_rotation::rotate_vapid_keypair(
+                &vapid_rotation::RotateVapidKeyPairArgs { confirm },
+                &config,
+                out,
+            )
+            .await;
         }
         Some(ServerCommand::Healthcheck { health_address }) => {
             return server_healthcheck(cp, ctx, env, health_address.as_deref(), out).await;
@@ -4524,10 +5219,11 @@ async fn server_start(
     let resolved = server_config_loader(args, env).resolve_validated()?;
     let deployment = resolved.config.clone();
     guard_root_key_policy(&deployment)?;
-    guard_log_file(&deployment)?;
     // Tracing installs before the pool dials so every boot line, including
-    // connection failures, flows through the configured subscriber; the
-    // handle holds OTLP export open to process exit (spec 17 section 2.4).
+    // connection failures, flows through the configured subscriber. The ops
+    // seam also opens `log.file` here, so an invalid path fails before any
+    // database work; the handle holds OTLP export open to process exit (spec
+    // 17 section 2.4).
     let _trace = libredev_server::ops::init_tracing(&deployment)
         .map_err(|error| anyhow::anyhow!("failed to install the log subscriber: {error}"))?;
     // Config compatibility notices reach the operator twice over: as
@@ -4672,22 +5368,6 @@ pub const fn server_exit_code(outcome: ServeOutcome) -> i32 {
         ServeOutcome::Interrupt => EXIT_CANCELLED,
         ServeOutcome::Programmatic => EXIT_ERROR,
     }
-}
-
-/// `log.file` has no writer behind it yet and fails closed rather than
-/// being silently ignored. Tracing installation itself lives in the
-/// server crate's ops seam ([`libredev_server::ops::init_tracing`]), which
-/// also records the spec-35 boot warnings and gates OTLP export behind the
-/// `otel` feature (spec 17 sections 2.4/2.8).
-fn guard_log_file(deployment: &Deployment) -> Result<()> {
-    if let Some(path) = &deployment.log.file {
-        bail!(
-            "--log-file (log.file) is not wired in this build: logs go to stderr, \
-             requested file {}",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 /// One stdout line per startup migration outcome, mirroring the
@@ -5597,12 +6277,11 @@ async fn debug_profile(
 
 /// Build the bearer SDK client from the resolved CLI context. Credentials
 /// never appear in rendered output anywhere on this path (the SDK redacts
-/// its own debug/error shapes).
+/// its own debug/error shapes). Since gate 118 this is the gate-117 seam
+/// itself: `debug profile` dials with the ONE reviewed `--client-tls-ca-file`
+/// `Arc` from `Context::resolve`, exactly like every other typed command.
 fn profile_client(ctx: &Context) -> Result<libredev_client::Client> {
-    Ok(libredev_client::Client::new(
-        ctx.require_url()?.as_str(),
-        ctx.require_token()?,
-    ))
+    client::typed_client(ctx)
 }
 
 /// Resolve the positional profile and `--duration` into the request. All
@@ -5725,9 +6404,114 @@ fn profile_failure_text(error: &libredev_client::Error) -> String {
     format!("{error}{hint}")
 }
 
+// ---- `libredev experiments` — effective static experiment state ----------
+//
+// Thin dispatch glue over the gate 84 helpers (`reports/static-experiments-
+// effective-state.md`): the rendering and both decode paths live in
+// [`experiments`], and the wire contract is the existing additive
+// `GET /buildinfo` content — no new server route. Missing or malformed
+// effective state is a decode error (exit 1), never a synthetic default,
+// and the SDK's closed deserializer refuses unknown experiment keys.
+
+async fn experiments_command(
+    args: &cli::ExperimentsArgs,
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    input: &mut dyn std::io::Read,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    let state = match &args.bundle {
+        Some(path) => {
+            let raw = if path == Path::new("-") {
+                let mut text = String::new();
+                input
+                    .read_to_string(&mut text)
+                    .context("cannot read the support bundle from stdin")?;
+                text
+            } else {
+                std::fs::read_to_string(path).with_context(|| {
+                    format!("cannot read support bundle {}", path.display())
+                })?
+            };
+            let bundle: Value = serde_json::from_str(&raw).with_context(|| {
+                format!("support bundle {} is not valid JSON", path.display())
+            })?;
+            experiments::from_support_bundle(&bundle)
+                .context("the support bundle carries no valid effective experiment state")?
+        }
+        None => {
+            let buildinfo = client::remote(cp, ctx, "GET", "/api/v1/buildinfo", None).await?;
+            experiments::from_build_info(&buildinfo)
+                .context("the deployment build info carries no valid effective experiment state")?
+        }
+    };
+    write!(out, "{}", experiments::render(&state, args.output)?)?;
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_metadata(available: bool) -> serde_json::Value {
+        let artifacts = if available {
+            vec![serde_json::json!({
+                "platform": "linux-x86_64",
+                "os": "linux",
+                "arch": "x86_64",
+                "url": "/cli/1.2.3/abc123/linux-x86_64/libredev",
+                "sha256": "a".repeat(64),
+            })]
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "origin": "https://canonical.example",
+            "version": "1.2.3",
+            "commit": "abc123",
+            "available": available,
+            "reason": if available {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!("artifacts-unavailable")
+            },
+            "artifacts": artifacts,
+            // Unknown members model a hostile response and must never be
+            // retained by the CLI's closed public projection.
+            "token": "INSTALL-TOKEN-NEVER-PRINT",
+            "private_key": "INSTALL-PRIVATE-KEY-NEVER-PRINT",
+            "private_path": "/home/private/install",
+        })
+    }
+
+    async fn run_install_cli(argv: &[&str], env: &Env) -> (i32, String, String) {
+        let mut full = vec!["libredev".to_owned()];
+        full.extend(argv.iter().map(|argument| (*argument).to_owned()));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute(full, env, &mut out, &mut err).await;
+        (
+            code,
+            String::from_utf8(out).expect("stdout is UTF-8"),
+            String::from_utf8(err).expect("stderr is UTF-8"),
+        )
+    }
+
+    fn install_env(uri: String, dir: &std::path::Path) -> Env {
+        Env::default()
+            .with("LIBREDEV_URL", uri)
+            .with("LIBREDEV_SESSION_TOKEN", "INSTALL-SESSION-TOKEN-NEVER-PRINT")
+            .with("LIBREDEV_CONFIG_DIR", dir.to_str().expect("UTF-8 config dir"))
+    }
+
+    async fn mount_install_metadata(server: &wiremock::MockServer, body: Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v1/cli-install"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
 
     // ---- `libredev debug profile` shape, rendering, and redaction ----
 
@@ -5916,6 +6700,85 @@ mod tests {
     }
 
     #[test]
+    fn global_env_layers_parse_only_sane_values() {
+        for truthy in ["1", "true", "YES", "on"] {
+            assert!(parse_env_bool("X", truthy).unwrap(), "{truthy}");
+        }
+        for falsy in ["0", "false", "No", "off"] {
+            assert!(!parse_env_bool("X", falsy).unwrap(), "{falsy}");
+        }
+        let error = parse_env_bool("LIBREDEV_FORCE_TTY", "perhaps")
+            .expect_err("an unusable boolean must be an error, not a silence");
+        assert!(error.to_string().contains("invalid LIBREDEV_FORCE_TTY"));
+
+        assert_eq!(parse_env_count("X", "0").unwrap(), 0);
+        assert_eq!(parse_env_count("X", "2").unwrap(), 2);
+        assert_eq!(parse_env_count("X", "true").unwrap(), 1);
+        assert_eq!(parse_env_count("X", "off").unwrap(), 0);
+        let error = parse_env_count("LIBREDEV_VERBOSE", "maybe")
+            .expect_err("an unusable count must be an error, not a silence");
+        assert!(error.to_string().contains("invalid LIBREDEV_VERBOSE"));
+        let error = parse_env_count("LIBREDEV_VERBOSE", "999")
+            .expect_err("a count beyond u8 is not a verbosity level");
+        assert!(error.to_string().contains("invalid LIBREDEV_VERBOSE"));
+    }
+
+    #[test]
+    fn verbose_diagnostics_redact_credential_shaped_text() {
+        // Query parameters naming credentials.
+        assert_eq!(
+            redact_secrets("/api/v1/debug?session_token=super-secret&kind=x"),
+            "/api/v1/debug?session_token=[redacted]&kind=x"
+        );
+        // Header-style pairs and bearer values.
+        assert_eq!(
+            redact_secrets("authorization: Bearer dlp_some_token"),
+            "authorization: Bearer [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("token: abc123, kind=template"),
+            "token: [redacted], kind=template"
+        );
+        // URL userinfo passwords.
+        assert_eq!(
+            redact_secrets("https://admin:hunter2@deploy.example/api"),
+            "https://admin:[redacted]@deploy.example/api"
+        );
+        // Ordinary diagnostic text passes through untouched.
+        assert_eq!(
+            redact_secrets("GET /api/v1/workspaces?limit=5"),
+            "GET /api/v1/workspaces?limit=5"
+        );
+        assert_eq!(
+            redact_secrets("https://deploy.example/api/v1/users/me"),
+            "https://deploy.example/api/v1/users/me"
+        );
+    }
+
+    #[test]
+    fn verbose_diagnostics_never_print_the_token_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env::default()
+            .with("LIBREDEV_URL", "https://deploy.example")
+            .with("LIBREDEV_SESSION_TOKEN", "dlp_super_secret_value")
+            .with("LIBREDEV_CONFIG_DIR", dir.path().to_str().unwrap());
+        let ctx = Context::resolve(
+            &cli::Cli::try_parse_from(["libredev", "whoami"]).expect("parses").global,
+            &env,
+        )
+        .expect("resolves");
+        let mut err = Vec::new();
+        verbose_diagnostics(&ctx, &env, false, &mut err).expect("writes");
+        let rendered = String::from_utf8(err).expect("UTF-8");
+        assert!(rendered.contains("debug: deployment: https://deploy.example/"), "{rendered}");
+        assert!(
+            rendered.contains("session token source: environment (value not shown)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("dlp_super_secret_value"), "{rendered}");
+    }
+
+    #[test]
     fn cli_auth_url_preserves_the_deployment_prefix_and_drops_query_or_fragment() {
         let base = Url::parse("https://dev.example.com/base?old=query#old").unwrap();
         assert_eq!(
@@ -5966,6 +6829,267 @@ mod tests {
         );
         let blank_env = Env::default().with("LIBREDEV_ORGANIZATION", "");
         assert!(resolve_daemon_organization(None, &blank_env).is_err());
+    }
+
+    #[test]
+    fn install_help_and_clap_tree_are_unique_and_preserve_existing_verbs() {
+        Cli::command_tree().debug_assert();
+        let mut root = Cli::command_tree();
+        let version = root.find_subcommand_mut("version").expect("version command");
+        let help = version.render_long_help().to_string();
+        let flattened = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "--install",
+            "/api/v1/cli-install",
+            "/install",
+            "SHA-256",
+            "version/commit",
+        ] {
+            assert!(flattened.contains(expected), "version help missing {expected}:\n{help}");
+        }
+        assert_eq!(
+            version
+                .get_arguments()
+                .filter(|argument| argument.get_long() == Some("install"))
+                .count(),
+            1,
+            "the opt-in install flag must be registered exactly once"
+        );
+
+        let root = Cli::command_tree();
+        let find = |name: &str| root.get_subcommands().find(|command| command.get_name() == name);
+        assert!(find("publickey").is_some_and(|command| {
+            command.get_visible_aliases().any(|alias| alias == "pubkey")
+        }));
+        assert!(find("prebuilds").is_some_and(|command| {
+            command.get_visible_aliases().any(|alias| alias == "prebuild")
+        }));
+        assert!(find("external-workspaces").is_some());
+        assert!(find("experiments").is_some());
+        assert!(find("migrate").is_some_and(clap::Command::is_hide_set));
+        assert!(find("ssh").is_some_and(clap::Command::is_hide_set));
+        for flag in ["url", "token", "force-tty", "verbose", "client-tls-ca-file"] {
+            assert!(
+                root.get_arguments()
+                    .any(|argument| argument.get_long() == Some(flag)),
+                "existing global flag {flag} was changed"
+            );
+        }
+        assert!(
+            !root
+                .get_arguments()
+                .any(|argument| argument.get_long() == Some("access-url")),
+            "installation must not duplicate the server-only access-url flag"
+        );
+
+        let server = find("server").expect("server command");
+        let server_verb = |name: &str| {
+            server
+                .get_subcommands()
+                .find(|command| command.get_name() == name)
+        };
+        assert!(server_verb("healthcheck").is_some_and(clap::Command::is_hide_set));
+        assert!(server_verb("migrate").is_some_and(clap::Command::is_hide_set));
+        for verb in [
+            "migration-preflight-check",
+            "oidc-migration",
+            "rotate-vapid-keypair",
+        ] {
+            assert!(server_verb(verb).is_some(), "gate-85 verb {verb} changed");
+        }
+        for flag in ["access-url", "proxy-trusted-origins"] {
+            assert!(
+                server
+                    .get_arguments()
+                    .any(|argument| argument.get_long() == Some(flag)),
+                "inventory-driven server flag {flag} is missing"
+            );
+        }
+        let users = find("users").expect("users command");
+        assert!(users
+            .get_subcommands()
+            .any(|command| command.get_name() == "oidc-claims"));
+    }
+
+    #[test]
+    fn install_metadata_validation_preserves_platforms_and_drops_secrets() {
+        for (os, arch, platform) in [
+            ("linux", "x86_64", "linux-x86_64"),
+            ("linux", "aarch64", "linux-aarch64"),
+            ("macos", "x86_64", "macos-x86_64"),
+            ("macos", "aarch64", "macos-aarch64"),
+            ("windows", "x86_64", "windows-x86_64"),
+            ("windows", "aarch64", "windows-aarch64"),
+        ] {
+            assert_eq!(
+                normalize_install_platform(os, arch).expect("supported platform").2,
+                platform
+            );
+        }
+        assert_eq!(
+            normalize_install_platform("darwin", "arm64")
+                .expect("install-page aliases")
+                .2,
+            "macos-aarch64"
+        );
+        assert!(normalize_install_platform("plan9", "x86_64").is_none());
+        assert!(normalize_install_platform("linux", "mips").is_none());
+
+        let metadata: CliInstallMetadata =
+            serde_json::from_value(install_metadata(true)).expect("public fixture");
+        let metadata = validate_cli_install_metadata(metadata).expect("valid release");
+        assert_eq!(metadata.artifacts[0].sha256, "a".repeat(64));
+        let mut local = VersionJson::current();
+        local.version = "0.0.0-local".to_owned();
+        local.commit = None;
+        let mut rendered = Vec::new();
+        write_install_instructions(&mut rendered, &local, &metadata).expect("instructions");
+        let rendered = String::from_utf8(rendered).expect("UTF-8 instructions");
+        assert!(rendered.contains("version skew"), "{rendered}");
+        let mut version = VersionJson::current();
+        version.installation = Some(metadata);
+        let value = serde_json::to_value(&version).expect("version JSON");
+        assert!(value["installation"]["available"].as_bool().expect("available flag"));
+        assert!(value.get("private_key").is_none());
+        assert!(!value.to_string().contains("INSTALL-"));
+
+        let mut bad_artifact: CliInstallMetadata =
+            serde_json::from_value(install_metadata(true)).expect("public fixture");
+        bad_artifact.artifacts[0].url =
+            "/cli/1.2.3/abc123/linux-x86_64/../libredev".to_owned();
+        let error = validate_cli_install_metadata(bad_artifact).expect_err("traversal refuses");
+        assert!(!error.to_string().contains("/home/private"));
+
+        let mut wrong_version: CliInstallMetadata =
+            serde_json::from_value(install_metadata(true)).expect("public fixture");
+        wrong_version.artifacts[0].url =
+            "/cli/9.9.9/abc123/linux-x86_64/libredev".to_owned();
+        assert!(
+            validate_cli_install_metadata(wrong_version).is_err(),
+            "an artifact whose version does not match the manifest must refuse"
+        );
+
+        let mut bad_origin: CliInstallMetadata =
+            serde_json::from_value(install_metadata(true)).expect("public fixture");
+        bad_origin.origin = Some(
+            "https://user:password@canonical.example/private?token=secret".to_owned(),
+        );
+        let error = validate_cli_install_metadata(bad_origin).expect_err("unsafe origin refuses");
+        assert!(!error.to_string().contains("password"));
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn local_version_uses_build_identity_without_install_metadata() {
+        let version = VersionJson::current();
+        let line = local_version_line(&version);
+        assert!(line.starts_with("libredev v"), "{line}");
+        assert!(version.installation.is_none());
+        if let Some(commit) = version.commit.as_deref() {
+            assert!(line.contains(commit), "commit missing from {line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn install_version_uses_canonical_metadata_and_credential_free_precedence() {
+        let env_server = wiremock::MockServer::start().await;
+        let flag_server = wiremock::MockServer::start().await;
+        let mut env_body = install_metadata(true);
+        env_body["origin"] = serde_json::json!("https://env-canonical.example");
+        mount_install_metadata(&env_server, env_body).await;
+        mount_install_metadata(&flag_server, install_metadata(true)).await;
+        let dir = tempfile::tempdir().expect("config dir");
+        let env_url = env_server.uri();
+        let flag_url = flag_server.uri();
+        let env = install_env(env_url, dir.path());
+
+        let (code, out, err) = run_install_cli(
+            &[
+                "--url",
+                flag_url.as_str(),
+                "--header",
+                "Host=attacker.example",
+                "--header",
+                "Forwarded=host=attacker.example;proto=https",
+                "version",
+                "--install",
+            ],
+            &env,
+        )
+        .await;
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("https://canonical.example/install"), "{out}");
+        assert!(!out.contains("env-canonical.example"), "{out}");
+        assert!(!out.contains("attacker.example"), "{out}");
+        assert!(out.contains("1.2.3") && out.contains("abc123"), "{out}");
+        let expected_sha = "a".repeat(64);
+        assert!(out.contains(expected_sha.as_str()), "{out}");
+        assert!(out.contains("SHA-256"), "{out}");
+        assert!(
+            out.find("Verify SHA-256").expect("checksum step")
+                < out
+                    .find("Only after checksum verification")
+                    .expect("execution step"),
+            "checksum verification must precede execution: {out}"
+        );
+        for marker in [
+            "INSTALL-TOKEN-NEVER-PRINT",
+            "INSTALL-PRIVATE-KEY-NEVER-PRINT",
+            "/home/private/install",
+            "INSTALL-SESSION-TOKEN-NEVER-PRINT",
+        ] {
+            assert!(!out.contains(marker) && !err.contains(marker), "leaked {marker}");
+        }
+
+        let requests = flag_server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(request.headers.get("authorization").is_none());
+        assert!(request.headers.get("forwarded").is_none());
+        assert!(request.headers.get("x-forwarded-host").is_none());
+        assert_ne!(
+            request
+                .headers
+                .get("host")
+                .and_then(|value| value.to_str().ok()),
+            Some("attacker.example")
+        );
+        assert!(
+            env_server.received_requests().await.expect("requests").is_empty(),
+            "the flag URL must win over LIBREDEV_URL"
+        );
+
+        let (code, out, err) = run_install_cli(&["version", "--install"], &env).await;
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("https://env-canonical.example/install"), "{out}");
+        assert_eq!(
+            env_server.received_requests().await.expect("requests").len(),
+            1,
+            "the environment URL is used when no flag is present"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_version_reports_unavailable_artifacts_without_urls_or_secrets() {
+        let server = wiremock::MockServer::start().await;
+        let mut body = install_metadata(false);
+        body["download_url"] = serde_json::json!("https://attacker.example/cli/private");
+        mount_install_metadata(&server, body).await;
+        let dir = tempfile::tempdir().expect("config dir");
+        let env = install_env(server.uri(), dir.path());
+        let (code, out, err) = run_install_cli(&["version", "--install"], &env).await;
+        assert_eq!(code, 1, "stdout: {out}; stderr: {err}");
+        assert!(out.is_empty(), "unavailable install wrote stdout: {out}");
+        assert!(err.contains("unavailable") && err.contains("artifacts-unavailable"), "{err}");
+        for forbidden in [
+            "/cli/",
+            "attacker.example",
+            "INSTALL-TOKEN-NEVER-PRINT",
+            "INSTALL-PRIVATE-KEY-NEVER-PRINT",
+            "/home/private/install",
+        ] {
+            assert!(!out.contains(forbidden) && !err.contains(forbidden), "leaked {forbidden}");
+        }
     }
 
     #[test]

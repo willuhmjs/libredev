@@ -58,6 +58,7 @@ pub struct EligiblePrincipal {
     /// `principal_type`, so a selection needs no remapping on PUT/DELETE.
     pub principal_type: TemplatePrincipalKind,
     /// Principal row id, ready to use as `principal_id`.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub principal_id: Id,
     /// Username or group name (the `@handle` the UI shows).
     pub name: String,

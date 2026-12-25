@@ -56,3 +56,23 @@ describe('template lifecycle-policy editor', () => {
 		expect(page).toContain('policiesSavedNotice()');
 	});
 });
+
+/**
+ * The browser-only connection policy checkbox (deployment-connection-policies
+ * lane). The pure form/patch semantics live in `template-settings.test.ts`;
+ * this pins the page wiring: the checkbox binds the form field, and the
+ * help text states both honest semantics — the browser plane stays, and
+ * saved values apply to existing workspaces at their next attempt.
+ */
+describe('template browser-only connection checkbox', () => {
+	it('binds the browser_only form field', () => {
+		expect(page).toContain('bind:checked={form.browser_only}');
+		expect(page).toContain('Browser-only connections');
+	});
+
+	it('states the preserved browser plane and the live propagation', () => {
+		expect(page).toContain('The dashboard in a browser');
+		expect(page).toContain('apply to existing workspaces at their next');
+		expect(page).toContain('deployment configured browser-only refuses');
+	});
+});

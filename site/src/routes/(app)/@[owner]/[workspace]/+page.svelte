@@ -57,7 +57,11 @@
 		type AppEntryPoints,
 	} from '$lib/app-launch';
 	import { mintAppHostToken } from '$lib/api/apps';
-	import { regionsQueryOptions } from '$lib/api/queries/meta';
+	import {
+		deploymentConfigQueryOptions,
+		regionsQueryOptions,
+	} from '$lib/api/queries/meta';
+	import { deploymentBrowserOnly } from '$lib/api/meta';
 	import { withTemplateIdentity } from '$lib/template-identity';
 	import { deleteConfirmationMatches } from '$lib/workspace-delete';
 	import { externalAgentsFromResources } from '$lib/external-agent';
@@ -154,6 +158,11 @@
 	// click time through the API's own hops, and every open respects the
 	// declared `open_in` mode.
 	const regions = reactiveQuery(() => regionsQueryOptions());
+	// Secret-safe deployment projection; deployment-config read RBAC means
+	// many viewers see an error here, which simply reads as "not browser
+	// only" (absence is never treated as a restriction).
+	const deploymentConfig = reactiveQuery(() => deploymentConfigQueryOptions());
+	const browserOnlyDeployment = $derived(deploymentBrowserOnly(deploymentConfig.data));
 	const appEntry = $derived((): AppEntryPoints => {
 		const region = regions.data?.[0];
 		return {
@@ -551,8 +560,14 @@
 
 		{#if desktopAgents.length > 0}
 			<p class="text-content-muted -mt-2 mb-4 text-xs">
-				One-time desktop setup after <code>libredev login</code>:
-				<code>libredev config-ssh</code>
+				{#if browserOnlyDeployment}
+					This deployment is browser-only: desktop SSH transports
+					(<code>libredev config-ssh</code>) are refused. Open workspace apps and the
+					terminal from the dashboard.
+				{:else}
+					One-time desktop setup after <code>libredev login</code>:
+					<code>libredev config-ssh</code>
+				{/if}
 			</p>
 		{/if}
 

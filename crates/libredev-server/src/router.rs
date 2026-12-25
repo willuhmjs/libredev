@@ -14,6 +14,7 @@ use axum::{
     middleware::{Next, from_fn, from_fn_with_state},
     routing::{get, post},
 };
+use serde::Serialize;
 use tower_http::add_extension::AddExtensionLayer;
 
 use crate::{
@@ -75,6 +76,7 @@ pub fn base_router(state: AppState) -> Router {
         .map_or_else(Router::new, crate::terminal_auth::dial_keys_routes);
 
     let rotation = state.rotation_metrics.clone();
+    let csp_additions = state.csp_additions.clone();
     let site = embedded::site_assets();
     let fallback = site
         .as_ref()
@@ -85,6 +87,10 @@ pub fn base_router(state: AppState) -> Router {
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
         .merge(dial_keys)
+        // Public deployment-local CLI installer and its manifest-approved
+        // artifact bytes. These routes remain inside the existing security,
+        // canonicalization, CSRF, and rate-limit middleware chain.
+        .merge(embedded::cli_install::routes())
         .nest("/api/v1", api_router(&state))
         // OAuth2 provider data plane (spec 10): `/oauth2/{authorize,tokens,
         // revoke}` answer RFC 6749 shapes, not the spec-17 envelope, so they
@@ -128,6 +134,14 @@ pub fn base_router(state: AppState) -> Router {
         Some(policy) => app.layer(axum::Extension(policy)),
         None => app,
     };
+    // Additive CSP origins validated at boot (`reports/additive-csp-policy-
+    // configuration.md`): like HSTS above, the extension is installed only
+    // when a non-empty policy exists, so the default header remains
+    // byte-identical to the pre-lane baseline.
+    let app = match csp_additions {
+        Some(policy) => app.layer(axum::Extension(policy)),
+        None => app,
+    };
     // Rotation admin view reports live counters when boot installed them
     // (rotation lane HANDOFFS item 4).
     let app = match rotation {
@@ -151,9 +165,16 @@ pub fn api_router(state: &AppState) -> Router<AppState> {
 /// Assembles the API with an explicit authentication service.
 pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -> Router<AppState> {
     let webpush = std::sync::Arc::new(crate::webpush::WebpushService::from_state(state));
+    // Share one identity store between the conditional owner routes and the
+    // always-mounted administrator read. In memory-only deployments this is
+    // essential: constructing a second store would make the two views disagree.
+    let identities = crate::oidc::handlers::identity_store(state, &auth);
     let api = Router::new()
         // System identity answers locally from build-time environment.
         .route("/buildinfo", get(buildinfo))
+        // Public, credential-free CLI installation metadata. Artifact URLs
+        // are empty unless the embedded release passed all integrity checks.
+        .route("/cli-install", get(embedded::cli_install::metadata))
         // Sectioned health report (spec 17 section 2.2).
         .route("/health", get(health::health_report))
         // CSP violation reports (spec 18 item 9): the `report-uri` target of
@@ -169,7 +190,14 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         // authorization and audit inside the handlers.
         .merge(crate::authn::rotation::router())
         // Provider login surface exists only when a provider is configured.
-        .merge(crate::oidc::oidc_routes_for(state, &auth).unwrap_or_default())
+        .merge(
+            crate::oidc::handlers::oidc_routes_for_with_identities(
+                state,
+                &auth,
+                identities.clone(),
+            )
+            .unwrap_or_default(),
+        )
         // GitHub relying-party sign-in (distinct from the external-auth
         // linking surface above): conditional browser handoff + device pair.
         .merge(crate::github_auth::github_routes_for(state, &auth).unwrap_or_default())
@@ -297,7 +325,8 @@ pub fn api_router_with_auth(state: &AppState, auth: crate::authn::AuthService) -
         Some(service) => api.merge(crate::mfa::mfa_router(service.clone())),
         None => api,
     };
-    api.layer(AddExtensionLayer::new(auth))
+    api.layer(AddExtensionLayer::new(identities))
+        .layer(AddExtensionLayer::new(auth))
         .layer(AddExtensionLayer::new(webpush))
         .with_state(state.clone())
 }
@@ -344,9 +373,15 @@ pub fn admin_routes() -> Router<AppState> {
 /// generated `openapi.json` snapshot (xtask), and the ops health and
 /// metrics listeners serve their own ports (spec 17 section 2.6), not this
 /// router — the profiler deliberately has no ops-listener twin, so no
-/// unauthenticated deployment can ever collect a profile.
+/// unauthenticated deployment can ever collect a profile. Target-user OIDC
+/// claim inspection is mounted at `/debug/users/{user}/oidc-claims` by
+/// `users_routes()` so it remains available without an OIDC provider and uses
+/// the same deployment-read boundary. The live mesh-coordinator JSON read is
+/// mounted at `/debug/coordinator` by the focused debug coordinator module.
 pub fn debug_routes() -> Router<AppState> {
-    crate::health::debug_routes().merge(crate::debug::profile::routes())
+    crate::health::debug_routes()
+        .merge(crate::debug::profile::routes())
+        .merge(crate::debug::coordinator::routes())
 }
 
 /// Mesh coordination, relay-token, and relay WebSocket routes (specs 08/22).
@@ -354,13 +389,17 @@ pub fn mesh_routes() -> Router<AppState> {
     crate::mesh::mesh_routes()
 }
 
-/// `GET /api/v1/buildinfo`: local build identity from the canonical
-/// `libredev_common::buildinfo::BuildInfo`, enriched with the runtime
-/// access URL, zero outbound calls (spec 17 section 2.8).
-async fn buildinfo(
-    State(state): State<AppState>,
-    RequestIdExt(_request_id): RequestIdExt,
-) -> axum::Json<libredev_types::LocalBuildInfo> {
+/// Additive build-info response. The original typed build identity is
+/// flattened so existing JSON consumers keep their fields, while the closed
+/// experiment snapshot is explicit and contains no configuration credentials.
+#[derive(Debug, Serialize)]
+struct BuildInfoResponse {
+    #[serde(flatten)]
+    build: libredev_types::LocalBuildInfo,
+    experiments: libredev_config::ExperimentsConfig,
+}
+
+fn buildinfo_response(state: &AppState) -> BuildInfoResponse {
     let build = libredev_common::buildinfo::BuildInfo::current();
     // Reachability answer for clients: the configured access URL when the
     // operator set one, the listening address in its place otherwise.
@@ -368,17 +407,33 @@ async fn buildinfo(
         || format!("http://{}", state.config.http_address),
         ToString::to_string,
     );
-    axum::Json(libredev_types::LocalBuildInfo {
-        version: build.version,
-        commit: build.commit,
-        build_time: build.build_time,
-        dirty: build.dirty,
-        target_os: build.target_os,
-        target_arch: build.target_arch,
-        agent_api_version: build.agent_api_version,
-        provisioner_api_version: build.provisioner_api_version,
-        external_url,
-    })
+    BuildInfoResponse {
+        build: libredev_types::LocalBuildInfo {
+            version: build.version,
+            commit: build.commit,
+            build_time: build.build_time,
+            dirty: build.dirty,
+            target_os: build.target_os,
+            target_arch: build.target_arch,
+            agent_api_version: build.agent_api_version,
+            provisioner_api_version: build.provisioner_api_version,
+            external_url,
+        },
+        // Read the serving snapshot on every request. A rebuilt/reloaded
+        // AppState therefore cannot leave a stale effective-state projection.
+        experiments: state.config.experiments,
+    }
+}
+
+/// `GET /api/v1/buildinfo`: local build identity from the canonical
+/// `libredev_common::buildinfo::BuildInfo`, enriched with the runtime
+/// access URL and effective static experiments, with zero outbound calls
+/// (spec 17 section 2.8).
+async fn buildinfo(
+    State(state): State<AppState>,
+    RequestIdExt(_request_id): RequestIdExt,
+) -> axum::Json<BuildInfoResponse> {
+    axum::Json(buildinfo_response(&state))
 }
 
 /// Methods CSRF guards (spec 10 section "CSRF strategy"): everything that is

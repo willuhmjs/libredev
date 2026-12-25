@@ -395,6 +395,101 @@ impl RequireMfa {
     }
 }
 
+/// The closed, LibreDev-owned static experiment catalog.
+///
+/// This is deliberately not a user-scoped experiment system and does not
+/// include Coder Agents experiments or runtime CEL rules. Each variant has a
+/// stable wire name and a default that preserves the behavior of a deployment
+/// which predates the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Experiment {
+    /// Publish fleet-wide workspace build updates on the global realtime topic.
+    FleetBuildUpdates,
+    /// Enqueue and dispatch fleet notifications.
+    FleetNotifications,
+}
+
+impl Experiment {
+    /// Stable LibreDev TOML/JSON name for this experiment.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FleetBuildUpdates => "fleet_build_updates",
+            Self::FleetNotifications => "fleet_notifications",
+        }
+    }
+
+    /// Whether this experiment preserves current behavior when unset.
+    #[must_use]
+    #[allow(clippy::match_same_arms)]
+    pub const fn default_enabled(self) -> bool {
+        match self {
+            Self::FleetBuildUpdates | Self::FleetNotifications => true,
+        }
+    }
+
+    /// Read this experiment's effective value from a configuration snapshot.
+    #[must_use]
+    pub const fn enabled(self, config: &ExperimentsConfig) -> bool {
+        match self {
+            Self::FleetBuildUpdates => config.fleet_build_updates,
+            Self::FleetNotifications => config.fleet_notifications,
+        }
+    }
+
+    /// Set only this experiment, leaving every other flag independent.
+    pub fn set(self, config: &mut ExperimentsConfig, enabled: bool) {
+        match self {
+            Self::FleetBuildUpdates => config.fleet_build_updates = enabled,
+            Self::FleetNotifications => config.fleet_notifications = enabled,
+        }
+    }
+}
+
+/// The complete static catalog. Adding a flag requires adding an explicit
+/// variant here; unknown names are never accepted as a dynamic extension.
+pub const EXPERIMENT_CATALOG: &[Experiment] = &[
+    Experiment::FleetBuildUpdates,
+    Experiment::FleetNotifications,
+];
+
+/// LibreDev-owned static experiment switches.
+///
+/// Both switches default to `true`, which is the behavior before the catalog
+/// existed. The struct is closed to unknown fields so a typo or a Coder-only
+/// experiment cannot silently become a no-op configuration key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExperimentsConfig {
+    /// Whether fleet build updates are published and dispatched.
+    pub fleet_build_updates: bool,
+    /// Whether fleet notifications are enqueued and dispatched.
+    pub fleet_notifications: bool,
+}
+
+impl Default for ExperimentsConfig {
+    fn default() -> Self {
+        Self {
+            fleet_build_updates: Experiment::FleetBuildUpdates.default_enabled(),
+            fleet_notifications: Experiment::FleetNotifications.default_enabled(),
+        }
+    }
+}
+
+impl ExperimentsConfig {
+    /// Read one member of the closed catalog.
+    #[must_use]
+    pub const fn get(&self, experiment: Experiment) -> bool {
+        experiment.enabled(self)
+    }
+
+    /// Change one member of the closed catalog without coupling the others.
+    pub fn set(&mut self, experiment: Experiment, enabled: bool) {
+        experiment.set(self, enabled);
+    }
+}
+
 /// Everything the control plane needs to boot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -578,10 +673,39 @@ pub struct ServerConfig {
     /// delivery for the same stored paths. Boot maps this onto the secrets
     /// service's file-path policy.
     pub disable_user_secret_file_path: bool,
+    /// Deployment-wide browser-only connection policy (the Coder
+    /// `BrowserOnly` counterpart). Off by default, which keeps every
+    /// connection path available. When set, the server refuses non-browser
+    /// connections to workspaces — the raw SSH tunnel (`/agents/{id}/ssh`),
+    /// TCP port forwarding (`/agents/{id}/listen`), terminal tickets minted
+    /// with a non-session credential, and the desktop SSH flows that ride
+    /// those transports. Browser dashboard traffic (cookie-session app dials,
+    /// the dashboard terminal) is unaffected, and the template-level
+    /// `browser_only` flag stacks onto this one: either one refusing is
+    /// enough. Enforcement lives in `libredev-server/src/connection_policy.rs`
+    /// and the agent-side relay posture is projected through the manifest's
+    /// `disable_direct_connections`.
+    pub browser_only: bool,
+    /// Deployment-wide owner-role workspace-execution removal (the Coder
+    /// `DisableOwnerRoleWorkspaceAccess` counterpart). Off by default, which
+    /// keeps the coarse owner role's legacy site-wide `connect` reach. When
+    /// set, the deployment-owner site grant no longer covers
+    /// `(workspace, connect)`: owner-role users keep every other deployment
+    /// privilege, keep connecting to workspaces they personally own, and keep
+    /// connecting to foreign workspaces only when a real role grant gives
+    /// them `connect` (delegated administrators are unaffected). Engine
+    /// semantics, explicit-deny precedence, and every other role's grants
+    /// are untouched. Enforcement lives in
+    /// `libredev-server/src/authorization/resolve.rs` with the matching
+    /// bypass removals in the terminal authorizer and the dial minter.
+    pub disable_owner_role_workspace_execution: bool,
     /// Custom-protocol external app handlers allowed to receive a click-time
     /// session token. Empty by default; entries must be absolute non-HTTP(S)
     /// URLs without credentials, query strings, or fragments.
     pub token_handler_allowlist: TokenHandlerAllowlist,
+    /// Closed LibreDev-owned static experiment switches. Both default to the
+    /// pre-catalog behavior (enabled).
+    pub experiments: ExperimentsConfig,
 }
 
 /// Backwards-compatible name for [`ServerConfig`].
@@ -602,6 +726,15 @@ pub struct HttpConfig {
     /// Maximum idle connection time.
     #[serde(with = "serde_str::duration_secs_opt")]
     pub idle_timeout: Option<Duration>,
+    /// Additional Content-Security-Policy origins, one directive per entry
+    /// (`script-src https://scripts.example.com`). Empty by default, which
+    /// keeps the emitted header byte-identical to the fixed baseline. The
+    /// additive grammar can only widen `script-src`, `frame-src`, `img-src`,
+    /// and `connect-src`; parsing and baseline composition are validated once
+    /// at boot (`reports/additive-csp-policy-configuration.md`), never per
+    /// request, and an unparseable list refuses the boot rather than being
+    /// logged and skipped.
+    pub additional_csp_policy: Vec<String>,
 }
 
 /// Health listener and report settings.
@@ -695,6 +828,16 @@ pub struct PostgresConfig {
     pub max_open_conns: u32,
     /// Maximum pooled idle connections.
     pub max_idle_conns: u32,
+    /// Authentication mode: the exact strings `password` (default when
+    /// absent) or `awsiamrds` (AWS RDS IAM token per connection). Boot maps
+    /// the validated value through `libredev_db::PostgresAuthMode::from_str`
+    /// so no config/db dependency cycle exists. Runtime tokens are never
+    /// configuration: an RDS IAM token never enters `url` or any rendered
+    /// config representation (`reports/aws-rds-iam-postgresql-authentication.md`).
+    pub authentication_mode: Option<String>,
+    /// AWS region for the RDS IAM token signer. Required in `awsiamrds`
+    /// mode; ignored in `password` mode. Not a secret.
+    pub aws_region: Option<String>,
 }
 
 impl Default for PostgresConfig {
@@ -703,6 +846,8 @@ impl Default for PostgresConfig {
             url: None,
             max_open_conns: 25,
             max_idle_conns: 5,
+            authentication_mode: None,
+            aws_region: None,
         }
     }
 }
@@ -962,8 +1107,28 @@ pub struct OidcConfig {
     pub offline_access: bool,
     /// Cookie-signing key for the OIDC flow state. Unset derives a key from
     /// the client secret, which invalidates in-flight flows whenever the
-    /// secret rotates.
+    /// secret rotates. Assertion mode (`client_key_file`) has no secret to
+    /// derive from, so this key is required there.
     pub flow_cookie_key: Option<SecretString>,
+    /// PEM RSA private key file for `private_key_jwt` (RFC 7523). Mutually
+    /// exclusive with `client_secret`. Kept as a path, never inline PEM, so
+    /// private material never enters TOML/env/Debug surfaces: private-key
+    /// content must never reach config `Debug`, TOML/JSON rendering, audit,
+    /// or support bundles (`reports/oidc-pki-jwt-client-assertions.md`).
+    pub client_key_file: Option<PathBuf>,
+    /// PEM client certificate chain file enrolled with the provider
+    /// (optional; required only for `assertion_x5t` thumbprints). A path,
+    /// never inline PEM, for the same redaction reason as `client_key_file`.
+    pub client_cert_file: Option<PathBuf>,
+    /// Assertion `sub` override (default: the client id).
+    pub assertion_subject: Option<String>,
+    /// Assertion `kid` header (default: none).
+    pub assertion_kid: Option<String>,
+    /// `none` | `sha1` | `sha256` certificate thumbprint header (default `none`).
+    pub assertion_x5t: Option<String>,
+    /// Assertion lifetime seconds, 1..=300 (default 120; bounded by
+    /// `pki::AssertionParams::validate` at the boot resolution too).
+    pub assertion_lifetime_secs: Option<i64>,
     /// Returning-user claim reconciliation (groups, organization
     /// memberships, roles, suspension). Disabled by default.
     pub group_sync: OidcGroupSyncConfig,
@@ -996,6 +1161,12 @@ impl Default for OidcConfig {
             prompt: None,
             offline_access: false,
             flow_cookie_key: None,
+            client_key_file: None,
+            client_cert_file: None,
+            assertion_subject: None,
+            assertion_kid: None,
+            assertion_x5t: None,
+            assertion_lifetime_secs: None,
             group_sync: OidcGroupSyncConfig::default(),
         }
     }
@@ -1277,6 +1448,16 @@ pub struct SmtpConfig {
     pub tls_server_name: Option<String>,
     /// Optional additional CA bundle for STARTTLS certificate verification.
     pub ca_file: Option<PathBuf>,
+    /// PEM client certificate chain file presented during STARTTLS
+    /// (`reports/smtp-client-certificate-authentication.md`). Must be paired
+    /// with `client_key_file`. A path only: the private key's PEM content
+    /// must never enter config `Debug`, TOML/JSON rendering, audit, or
+    /// support output.
+    pub client_cert_file: Option<PathBuf>,
+    /// PEM private key file for `client_cert_file`. Both halves of the pair
+    /// are required together; a half-configured pair is a validation error
+    /// rather than a silent drop of client authentication.
+    pub client_key_file: Option<PathBuf>,
 }
 
 impl Default for SmtpConfig {
@@ -1290,6 +1471,8 @@ impl Default for SmtpConfig {
             start_tls: false,
             tls_server_name: None,
             ca_file: None,
+            client_cert_file: None,
+            client_key_file: None,
         }
     }
 }
@@ -1774,7 +1957,10 @@ impl Default for ServerConfig {
             path_apps: false,
             disable_password_auth: false,
             disable_user_secret_file_path: false,
+            browser_only: false,
+            disable_owner_role_workspace_execution: false,
             token_handler_allowlist: TokenHandlerAllowlist::default(),
+            experiments: ExperimentsConfig::default(),
         }
     }
 }
@@ -2361,6 +2547,15 @@ const OVERRIDES: &[Override] = &[
         |c, v| set_optional_duration_secs(&mut c.http.idle_timeout, v),
     ),
     binding(
+        "http-additional-csp-policy",
+        "LIBREDEV_HTTP_ADDITIONAL_CSP_POLICY",
+        "http.additional_csp_policy",
+        |c, v| {
+            c.http.additional_csp_policy = parse_strings(v);
+            Ok(())
+        },
+    ),
+    binding(
         "healthcheck-address",
         "LIBREDEV_HEALTHCHECK_ADDRESS",
         "health.address",
@@ -2487,6 +2682,35 @@ const OVERRIDES: &[Override] = &[
         "postgres.max_idle_conns",
         |c, v| {
             c.postgres.max_idle_conns = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "postgres-authentication-mode",
+        "LIBREDEV_POSTGRES_AUTHENTICATION_MODE",
+        "postgres.authentication_mode",
+        |c, v| {
+            // Closed set at the binding boundary too: the mode selects the
+            // authentication path, so a typo must refuse immediately rather
+            // than reach the pool. Cross-field rules (AWS mode needs a
+            // region and a credential-free URL) live in `validate`.
+            match v.trim() {
+                "password" | "awsiamrds" => {
+                    c.postgres.authentication_mode = Some(v.trim().to_owned());
+                    Ok(())
+                }
+                other => Err(format!(
+                    "expected password or awsiamrds, got {other:?}"
+                )),
+            }
+        },
+    ),
+    binding(
+        "postgres-aws-region",
+        "LIBREDEV_POSTGRES_AWS_REGION",
+        "postgres.aws_region",
+        |c, v| {
+            c.postgres.aws_region = Some(v.to_owned());
             Ok(())
         },
     ),
@@ -2968,6 +3192,63 @@ const OVERRIDES: &[Override] = &[
         "LIBREDEV_OIDC_FLOW_COOKIE_KEY_FILE",
         set_oidc_flow_cookie_key,
     ),
+    // PKI client authentication (RFC 7523 `private_key_jwt`): paths only.
+    // The engine reads PEM bytes at boot resolution; neither file's contents
+    // ever enter TOML/env provenance/`Debug` output.
+    binding(
+        "oidc-client-key-file",
+        "LIBREDEV_OIDC_CLIENT_KEY_FILE",
+        "oidc.client_key_file",
+        |c, v| {
+            oidc_mut(c).client_key_file = Some(PathBuf::from(v));
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-client-cert-file",
+        "LIBREDEV_OIDC_CLIENT_CERT_FILE",
+        "oidc.client_cert_file",
+        |c, v| {
+            oidc_mut(c).client_cert_file = Some(PathBuf::from(v));
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-assertion-subject",
+        "LIBREDEV_OIDC_ASSERTION_SUBJECT",
+        "oidc.assertion_subject",
+        |c, v| {
+            oidc_mut(c).assertion_subject = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-assertion-kid",
+        "LIBREDEV_OIDC_ASSERTION_KID",
+        "oidc.assertion_kid",
+        |c, v| {
+            oidc_mut(c).assertion_kid = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-assertion-x5t",
+        "LIBREDEV_OIDC_ASSERTION_X5T",
+        "oidc.assertion_x5t",
+        |c, v| {
+            oidc_mut(c).assertion_x5t = Some(v.to_owned());
+            Ok(())
+        },
+    ),
+    binding(
+        "oidc-assertion-lifetime-secs",
+        "LIBREDEV_OIDC_ASSERTION_LIFETIME_SECS",
+        "oidc.assertion_lifetime_secs",
+        |c, v| {
+            oidc_mut(c).assertion_lifetime_secs = Some(parse_value(v)?);
+            Ok(())
+        },
+    ),
     binding(
         "oidc-group-sync",
         "LIBREDEV_OIDC_GROUP_SYNC",
@@ -3115,6 +3396,26 @@ const OVERRIDES: &[Override] = &[
         "smtp.ca_file",
         |c, v| {
             smtp_mut(c).ca_file = Some(PathBuf::from(v));
+            Ok(())
+        },
+    ),
+    // STARTTLS client-certificate pair: paths only; the private key's PEM
+    // content never enters config surfaces.
+    binding(
+        "smtp-client-cert-file",
+        "LIBREDEV_SMTP_CLIENT_CERT_FILE",
+        "smtp.client_cert_file",
+        |c, v| {
+            smtp_mut(c).client_cert_file = Some(PathBuf::from(v));
+            Ok(())
+        },
+    ),
+    binding(
+        "smtp-client-key-file",
+        "LIBREDEV_SMTP_CLIENT_KEY_FILE",
+        "smtp.client_key_file",
+        |c, v| {
+            smtp_mut(c).client_key_file = Some(PathBuf::from(v));
             Ok(())
         },
     ),
@@ -3637,6 +3938,37 @@ const OVERRIDES: &[Override] = &[
         "disable_user_secret_file_path",
         |c, v| {
             c.disable_user_secret_file_path = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding("browser-only", "LIBREDEV_BROWSER_ONLY", "browser_only", |c, v| {
+        c.browser_only = parse_value(v)?;
+        Ok(())
+    }),
+    binding(
+        "disable-owner-role-workspace-execution",
+        "LIBREDEV_DISABLE_OWNER_ROLE_WORKSPACE_EXECUTION",
+        "disable_owner_role_workspace_execution",
+        |c, v| {
+            c.disable_owner_role_workspace_execution = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "fleet-build-updates",
+        "LIBREDEV_FLEET_BUILD_UPDATES",
+        "experiments.fleet_build_updates",
+        |c, v| {
+            c.experiments.fleet_build_updates = parse_value(v)?;
+            Ok(())
+        },
+    ),
+    binding(
+        "fleet-notifications",
+        "LIBREDEV_FLEET_NOTIFICATIONS",
+        "experiments.fleet_notifications",
+        |c, v| {
+            c.experiments.fleet_notifications = parse_value(v)?;
             Ok(())
         },
     ),
@@ -4445,7 +4777,9 @@ impl ServerConfig {
     /// for files) and deliberately have no cross-field rules here: each
     /// stands alone, neither implies the other, and neither may change the
     /// `initial_setup` bootstrap policy, so every combination validates.
-    /// Enforcement lanes own runtime behavior behind each flag.
+    /// Enforcement lanes own runtime behavior behind each flag. The two static
+    /// experiment switches likewise have no cross-field rules: every boolean
+    /// combination is valid and independently effective.
     ///
     /// # Errors
     ///
@@ -4486,6 +4820,75 @@ impl ServerConfig {
                 )),
                 Err(error) => problems.push(format!("postgres.url is not a valid URL: {error}")),
             },
+        }
+
+        // Postgres authentication mode (reports/aws-rds-iam-postgresql-
+        // authentication.md): closed set of exact strings; absent is the
+        // existing password behavior. Boot maps the validated value through
+        // `libredev_db::PostgresAuthMode::from_str`.
+        let aws_iam_mode = match self.postgres.authentication_mode.as_deref() {
+            None | Some("password") => false,
+            Some("awsiamrds") => true,
+            // The rejected value is deliberately not echoed: configuration
+            // values can themselves contain credentials, and error output
+            // must not copy them (mirrors `AuthModeParseError`).
+            Some(_) => {
+                problems.push(
+                    "postgres.authentication_mode must be the exact string \"password\" or \
+                     \"awsiamrds\""
+                        .to_owned(),
+                );
+                false
+            }
+        };
+        if aws_iam_mode {
+            if self
+                .postgres
+                .aws_region
+                .as_deref()
+                .is_none_or(|region| region.trim().is_empty())
+            {
+                problems.push(
+                    "postgres.aws_region is required when postgres.authentication_mode is \
+                     \"awsiamrds\" (password mode ignores it)"
+                        .to_owned(),
+                );
+            }
+            // AWS mode derives hostname, port, and the IAM database username
+            // from a credential-free URL: an RDS token is a runtime
+            // credential and never travels through `postgres.url`, so a
+            // URL-embedded password here would only ever be a silent
+            // fallback path. The checks above already refused a malformed or
+            // wrong-scheme URL; only the credential-free rules are added.
+            if let Some(url) = &self.postgres.url
+                && let Ok(parsed) = Url::parse(url.reveal())
+            {
+                if parsed.password().is_some() {
+                    problems.push(
+                        "postgres.url must not carry a password when postgres.authentication_mode \
+                         is \"awsiamrds\" (the IAM token never enters configuration)"
+                            .to_owned(),
+                    );
+                }
+                if parsed.username().is_empty() {
+                    problems.push(
+                        "postgres.url must include the IAM database username when \
+                         postgres.authentication_mode is \"awsiamrds\""
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        // Additional CSP entries (reports/additive-csp-policy-configuration.
+        // md): the config layer only refuses structurally empty entries; the
+        // full additive grammar is parsed once at boot through
+        // `AdditiveCspPolicy::new`, which refuses the boot on anything the
+        // additive grammar rejects (never a logged-and-continued warning).
+        for entry in &self.http.additional_csp_policy {
+            if entry.trim().is_empty() {
+                problems.push("http.additional_csp_policy entries must not be empty".to_owned());
+            }
         }
 
         if self.mesh.enable && self.mesh.wireguard_port == 0 {
@@ -4632,10 +5035,101 @@ impl ServerConfig {
                 problems
                     .push("oidc.client_id is required when the [oidc] section is set".to_owned());
             }
-            if oidc.client_secret.is_empty() {
+            // Client credential matrix (`reports/oidc-pki-jwt-client-assertions.md`):
+            // `client_secret` (Basic/post flow) and `client_key_file`
+            // (RFC 7523 `private_key_jwt`) are mutually exclusive, and one
+            // of them is required. An empty secret alone used to be the
+            // classic refusal; it is now acceptable only with a configured
+            // assertion key file, and the boot resolution re-checks the full
+            // matrix through `pki::resolve_client_credential`.
+            let has_secret = !oidc.client_secret.reveal().trim().is_empty();
+            let has_key_file = oidc.client_key_file.is_some();
+            match (has_secret, has_key_file) {
+                (false, false) => problems.push(
+                    "oidc.client_secret is required when the [oidc] section is set (or \
+                     configure oidc.client_key_file for private_key_jwt client authentication)"
+                        .to_owned(),
+                ),
+                (true, true) => problems.push(
+                    "oidc.client_secret and oidc.client_key_file are mutually exclusive: unset \
+                     oidc.client_secret when oidc.client_key_file is configured"
+                        .to_owned(),
+                ),
+                (true, false) | (false, true) => {}
+            }
+            if let Some(path) = &oidc.client_key_file
+                && path.as_os_str().is_empty()
+            {
+                problems.push("oidc.client_key_file must not be empty".to_owned());
+            }
+            if let Some(path) = &oidc.client_cert_file
+                && path.as_os_str().is_empty()
+            {
+                problems.push("oidc.client_cert_file must not be empty".to_owned());
+            }
+            if oidc.client_cert_file.is_some() && !has_key_file {
                 problems.push(
-                    "oidc.client_secret is required when the [oidc] section is set".to_owned(),
+                    "oidc.client_cert_file is only meaningful with oidc.client_key_file \
+                     (a certificate without its private key cannot sign assertions)"
+                        .to_owned(),
                 );
+            }
+            if has_key_file
+                && oidc
+                    .flow_cookie_key
+                    .as_ref()
+                    .is_none_or(|key| key.reveal().is_empty())
+            {
+                // Assertion mode has no client secret, and `flow::derive_flow_key`
+                // falls back to an ephemeral random key for an empty secret —
+                // flow cookies would break across restarts and never validate
+                // across replicas. Refuse the mode instead (the OIDC route
+                // registration repeats this guard at construction).
+                problems.push(
+                    "oidc.flow_cookie_key is required when oidc.client_key_file is configured: \
+                     assertion mode has no client secret to derive the flow cookie key from, \
+                     and an ephemeral key would break in-flight flows across restarts and replicas"
+                        .to_owned(),
+                );
+            }
+            if oidc
+                .assertion_lifetime_secs
+                .is_some_and(|secs| secs < 1 || secs > 300)
+            {
+                problems.push(
+                    "oidc.assertion_lifetime_secs must be between 1 and 300 seconds \
+                     (default 120; pki::AssertionParams refuses anything else at boot)"
+                        .to_owned(),
+                );
+            }
+            let x5t_mode = match oidc.assertion_x5t.as_deref() {
+                None | Some("") | Some("none") => "none",
+                Some("sha1") => "sha1",
+                Some("sha256") => "sha256",
+                // Honest refusal naming the value: the x5t knob is a closed
+                // enum in `pki::X5tMode` and is never secret material.
+                Some(other) => {
+                    problems.push(format!(
+                        "oidc.assertion_x5t must be one of \"none\", \"sha1\", or \"sha256\", \
+                         got {other:?}"
+                    ));
+                    "none"
+                }
+            };
+            if x5t_mode != "none" && oidc.client_cert_file.is_none() {
+                problems.push(
+                    "oidc.client_cert_file is required when oidc.assertion_x5t selects a \
+                     certificate thumbprint"
+                        .to_owned(),
+                );
+            }
+            for (name, value) in [
+                ("oidc.assertion_subject", oidc.assertion_subject.as_deref()),
+                ("oidc.assertion_kid", oidc.assertion_kid.as_deref()),
+            ] {
+                if value.is_some_and(|value| value.trim().is_empty()) {
+                    problems.push(format!("{name} must not be empty when set"));
+                }
             }
             if let Some(redirect) = &oidc.redirect_url
                 && let Err(error) = Url::parse(redirect)
@@ -4703,6 +5197,28 @@ impl ServerConfig {
                 .is_some_and(|path| path.as_os_str().is_empty())
             {
                 problems.push("smtp.ca_file must not be empty".to_owned());
+            }
+            // STARTTLS client-certificate pair (reports/smtp-client-
+            // certificate-authentication.md): both halves required together.
+            // A half-configured pair must refuse at validation rather than
+            // silently drop client authentication at delivery time; the
+            // boot call sites reuse the same pairing rule through
+            // `SmtpClientCertificatePair` + `validate`.
+            if smtp.client_cert_file.is_some() != smtp.client_key_file.is_some() {
+                problems.push(
+                    "smtp.client_cert_file and smtp.client_key_file must be configured together \
+                     (a half-configured client-certificate pair would silently disable SMTP \
+                     client authentication)"
+                        .to_owned(),
+                );
+            }
+            for (name, path) in [
+                ("smtp.client_cert_file", smtp.client_cert_file.as_ref()),
+                ("smtp.client_key_file", smtp.client_key_file.as_ref()),
+            ] {
+                if path.is_some_and(|path| path.as_os_str().is_empty()) {
+                    problems.push(format!("{name} must not be empty"));
+                }
             }
         }
         if let Some(webhook) = &self.webhook {

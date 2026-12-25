@@ -455,6 +455,141 @@ pub struct UserDefaultSchedule {
     pub excluded_workspace_ids: Vec<Uuid>,
 }
 
+/// `PUT /users/{user}/workspace-schedule` merge document. A field omitted on
+/// the wire leaves the stored value unchanged; a present field replaces it —
+/// including an explicit `false` bulk scope, an explicit empty exclusion
+/// list, an explicit empty autostart string, and an explicit `null` TTL that
+/// clears the autostop override back to template inheritance. Treating the
+/// body as sparse means an older or narrower client can never silently erase
+/// a saved bulk scope or exclusion list by omitting fields it does not model,
+/// while the browser's schedule form sends the complete document and keeps
+/// full replace semantics from the user's point of view. Explicit JSON
+/// `null` on the string, boolean, and list fields is a malformed body, not a
+/// clear; only `ttl_ms` has a meaningful null.
+///
+/// This mirrors the repository's established sparse-PUT pattern
+/// (`UpdateSchedulingRequest`'s `deserialize_nullable`, the appearance
+/// route's `present_*` helpers): field absence is `None` via
+/// `#[serde(default)]`, and `deserialize_with` re-reads the raw value so a
+/// present `null` stays distinct from absence.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[allow(clippy::option_option)] // Outer None = unchanged; inner None = explicit TTL clear.
+pub struct UpdateUserDefaultScheduleRequest {
+    /// Absent leaves the stored autostart unchanged; present replaces it
+    /// (the empty string clears autostart).
+    #[serde(default, deserialize_with = "present_string")]
+    pub autostart_schedule: Option<String>,
+    /// Absent leaves the stored TTL unchanged; `null` inherits the template
+    /// TTL; an integer is the stored override (`0` disables autostop).
+    #[serde(default, deserialize_with = "present_or_null_ttl")]
+    pub ttl_ms: Option<Option<i64>>,
+    /// Absent leaves the stored bulk scope unchanged; present replaces it,
+    /// so `false` is the explicit opt-out.
+    #[serde(default, deserialize_with = "present_bool")]
+    pub apply_to_existing_workspaces: Option<bool>,
+    /// Absent leaves the stored exclusion list unchanged; present replaces
+    /// it, so `[]` is the explicit clear. IDs arrive as strings so a
+    /// malformed UUID produces a field-level validation error from
+    /// [`parse_excluded_workspace_ids`] instead of a generic body rejection.
+    #[serde(default, deserialize_with = "present_workspace_ids")]
+    pub excluded_workspace_ids: Option<Vec<String>>,
+}
+
+fn present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn present_or_null_ttl<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
+fn present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
+fn present_workspace_ids<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Validate exclusion id syntax supplied by a PUT before any write. Every
+/// malformed id is reported individually under `excluded_workspace_ids`
+/// rather than dropped, so a typo can never silently discard the user's
+/// exclusion intent. The returned list is deduplicated, first occurrence
+/// wins, keeping the stored document canonical. `Ok(None)` means the field
+/// was absent (preserve the stored list).
+pub(crate) fn parse_excluded_workspace_ids(
+    provided: &Option<Vec<String>>,
+) -> Result<Option<Vec<Uuid>>, libredev_common::Error> {
+    let Some(ids) = provided else {
+        return Ok(None);
+    };
+    let mut parsed: Vec<Uuid> = Vec::with_capacity(ids.len());
+    let mut malformed: Vec<&str> = Vec::new();
+    for id in ids {
+        match Uuid::parse_str(id) {
+            Ok(id) => {
+                if !parsed.contains(&id) {
+                    parsed.push(id);
+                }
+            }
+            Err(_) => malformed.push(id),
+        }
+    }
+    let Some((first, rest)) = malformed.split_first() else {
+        return Ok(Some(parsed));
+    };
+    let mut error = validation(
+        "excluded_workspace_ids",
+        format!("{first:?} is not a valid workspace id"),
+    );
+    for id in rest {
+        error = error.with_validation(
+            "excluded_workspace_ids",
+            format!("{id:?} is not a valid workspace id"),
+        );
+    }
+    Err(error)
+}
+
+/// Merge a sparse PUT document into the stored default. Omitted fields are
+/// preserved verbatim; supplied fields replace, including the explicit
+/// clears (`false`, the empty list, the empty cron, and the null TTL). The
+/// caller must hand in the parsed `excluded_workspace_ids` from
+/// [`parse_excluded_workspace_ids`]; `None` marks the field as absent.
+pub(crate) fn merge_user_default_schedule(
+    stored: &UserDefaultSchedule,
+    request: &UpdateUserDefaultScheduleRequest,
+    excluded_workspace_ids: Option<Vec<Uuid>>,
+) -> UserDefaultSchedule {
+    UserDefaultSchedule {
+        autostart_schedule: request
+            .autostart_schedule
+            .clone()
+            .unwrap_or_else(|| stored.autostart_schedule.clone()),
+        ttl_ms: match request.ttl_ms {
+            Some(ttl_ms) => ttl_ms,
+            None => stored.ttl_ms,
+        },
+        apply_to_existing_workspaces: request
+            .apply_to_existing_workspaces
+            .unwrap_or(stored.apply_to_existing_workspaces),
+        excluded_workspace_ids: excluded_workspace_ids
+            .unwrap_or_else(|| stored.excluded_workspace_ids.clone()),
+    }
+}
+
 pub(crate) async fn get_user_default_schedule_tx(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
@@ -607,5 +742,103 @@ mod tests {
                 .iter()
                 .any(|validation| validation.field == "autostart_schedule")
         );
+    }
+
+    #[test]
+    fn default_schedule_put_distinguishes_absent_from_explicit_clears() {
+        let empty: UpdateUserDefaultScheduleRequest =
+            serde_json::from_str("{}").expect("empty merge document");
+        assert_eq!(empty, UpdateUserDefaultScheduleRequest::default());
+        let cleared: UpdateUserDefaultScheduleRequest = serde_json::from_str(
+            r#"{"autostart_schedule":"","ttl_ms":null,
+                "apply_to_existing_workspaces":false,"excluded_workspace_ids":[]}"#,
+        )
+        .expect("explicit clearing document");
+        assert_eq!(cleared.autostart_schedule.as_deref(), Some(""));
+        assert_eq!(cleared.ttl_ms, Some(None));
+        assert_eq!(cleared.apply_to_existing_workspaces, Some(false));
+        assert_eq!(cleared.excluded_workspace_ids, Some(Vec::new()));
+        // Explicit null on the string, boolean, and list fields is a
+        // malformed body, never a silent clear; a wrong TTL type is refused.
+        for invalid in [
+            r#"{"autostart_schedule":null}"#,
+            r#"{"apply_to_existing_workspaces":null}"#,
+            r#"{"excluded_workspace_ids":null}"#,
+            r#"{"ttl_ms":"1h"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<UpdateUserDefaultScheduleRequest>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_preserves_omitted_bulk_fields_and_applies_explicit_clears() {
+        let excluded = Uuid::now_v7();
+        let stored = UserDefaultSchedule {
+            autostart_schedule: "CRON_TZ=UTC 30 9 * * 1-5".to_owned(),
+            ttl_ms: Some(7_200_000),
+            apply_to_existing_workspaces: true,
+            excluded_workspace_ids: vec![excluded],
+        };
+        // The exact older-client body that used to erase the bulk scope:
+        // absent fields must be preserved verbatim by the merge.
+        let legacy: UpdateUserDefaultScheduleRequest = serde_json::from_str(
+            r#"{"autostart_schedule":"0 10 * * *","ttl_ms":3600000}"#,
+        )
+        .expect("older-client document");
+        let legacy_excluded =
+            parse_excluded_workspace_ids(&legacy.excluded_workspace_ids).expect("absent list");
+        let merged = merge_user_default_schedule(&stored, &legacy, legacy_excluded);
+        assert_eq!(merged.autostart_schedule, "0 10 * * *");
+        assert_eq!(merged.ttl_ms, Some(3_600_000));
+        assert!(merged.apply_to_existing_workspaces, "bulk scope survives");
+        assert_eq!(merged.excluded_workspace_ids, vec![excluded], "exclusions survive");
+        // Explicit false/empty/null are honored when actually supplied.
+        let clears: UpdateUserDefaultScheduleRequest = serde_json::from_str(
+            r#"{"apply_to_existing_workspaces":false,"excluded_workspace_ids":[],"ttl_ms":null}"#,
+        )
+        .expect("explicit clear document");
+        let cleared_ids =
+            parse_excluded_workspace_ids(&clears.excluded_workspace_ids).expect("empty list");
+        let merged = merge_user_default_schedule(&stored, &clears, cleared_ids);
+        assert!(!merged.apply_to_existing_workspaces);
+        assert!(merged.excluded_workspace_ids.is_empty());
+        assert_eq!(merged.ttl_ms, None);
+        assert_eq!(merged.autostart_schedule, stored.autostart_schedule);
+    }
+
+    #[test]
+    fn malformed_excluded_ids_report_every_offender_and_dedupe_valid_ones() {
+        let valid = Uuid::now_v7();
+        let request: UpdateUserDefaultScheduleRequest = serde_json::from_str(&format!(
+            r#"{{"excluded_workspace_ids":["not-a-uuid","{valid}","{valid}","also-bad"]}}"#
+        ))
+        .expect("document with malformed ids");
+        let error =
+            parse_excluded_workspace_ids(&request.excluded_workspace_ids).expect_err("malformed");
+        let validations = error.validations();
+        assert_eq!(validations.len(), 2, "one entry per malformed id");
+        assert!(
+            validations
+                .iter()
+                .all(|validation| validation.field == "excluded_workspace_ids")
+        );
+        let details: String = validations
+            .iter()
+            .map(|validation| validation.detail.as_str())
+            .collect();
+        assert!(details.contains("not-a-uuid") && details.contains("also-bad"));
+        assert!(!details.contains(&valid.to_string()), "valid id is not an error");
+        // Once every id parses, duplicates collapse in first-occurrence order.
+        let request: UpdateUserDefaultScheduleRequest = serde_json::from_str(&format!(
+            r#"{{"excluded_workspace_ids":["{valid}","{valid}"]}}"#
+        ))
+        .expect("duplicate ids");
+        let parsed = parse_excluded_workspace_ids(&request.excluded_workspace_ids)
+            .expect("valid")
+            .expect("supplied");
+        assert_eq!(parsed, vec![valid]);
     }
 }

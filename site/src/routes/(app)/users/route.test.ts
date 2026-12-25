@@ -163,6 +163,12 @@ describe('user detail route', () => {
 		expect(code).toContain('removeUser.isPending');
 	});
 
+	it('includes read-only target-user OIDC claim inspection', () => {
+		expect(code).toContain('OidcClaimsCard');
+		expect(page).toContain('userId={profile.id}');
+		expect(page).toContain('username={profile.username}');
+	});
+
 	it('drops the stale placeholder copy', () => {
 		for (const claim of FALSE_CLAIMS) expect(page).not.toMatch(claim);
 	});

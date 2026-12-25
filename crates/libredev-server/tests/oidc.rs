@@ -46,6 +46,7 @@ use libredev_server::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use tower_http::add_extension::AddExtensionLayer;
 use url::Url;
 
 const ISSUER: &str = "https://idp.invalid";
@@ -222,8 +223,12 @@ fn harness_with_mfa(
             mfa_settings,
         ));
     }
+    let identity_store: Arc<dyn OidcStore> = identities.clone();
     let app = Router::new()
         .nest("/api/v1", oidc_routes(Arc::clone(&service), auth.clone()))
+        .merge(libredev_server::users::routes())
+        .layer(AddExtensionLayer::new(identity_store))
+        .layer(AddExtensionLayer::new(auth.clone()))
         .with_state(state);
     Harness {
         app,
@@ -1709,7 +1714,8 @@ async fn personal_oidc_claims_are_owner_only_and_cross_user_isolated() {
     );
     assert_ne!(alice_claims, bob_claims);
 
-    // There is no foreign-user claims route to bypass the `/me` owner binding.
+    // The owner route remains fixed; target inspection uses the separate
+    // deployment-read `/debug/users/{user}/oidc-claims` route below.
     let foreign_response = send_get(
         &harness.app,
         &format!("/api/v1/users/{}/oidc-claims", alice.id),
@@ -1908,6 +1914,297 @@ async fn personal_oidc_claims_require_read_personal_not_generic_or_empty_pats() 
             "scope {scopes:?} must not read personal claims"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Deployment-read target-user claims inspection
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn administrative_oidc_claims_require_deployment_read_and_hide_missing_targets() {
+    let harness = harness(|_| {});
+    let target = harness
+        .identities
+        .provision_user(
+            "claims-admin-target@example.com",
+            "claims-admin-target",
+            Role::Member,
+            ISSUER,
+            "claims-admin-target-sub",
+            &IdpTokens::default(),
+            &json!({"sub": "claims-admin-target-sub", "marker": "target"}),
+        )
+        .await
+        .expect("provision target");
+    let owner = seed_password_user(
+        &harness,
+        "claims-admin-owner@example.com",
+        "claims-admin-owner",
+        Role::Owner,
+        "correct-password",
+    )
+    .await;
+    let member = seed_password_user(
+        &harness,
+        "claims-admin-member@example.com",
+        "claims-admin-member",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let (owner_token, _) = issue_password_session(&harness, &owner).await;
+    let (member_token, _) = issue_password_session(&harness, &member).await;
+    let target_uri = format!("/api/v1/debug/users/{}/oidc-claims", target.id);
+
+    let anonymous = send_get(&harness.app, &target_uri, None).await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let forbidden = send_get(&harness.app, &target_uri, Some(&member_token)).await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Authorization is checked before lookup, and an authorized lookup of an
+    // unknown id or username has one generic existence-hiding response.
+    let missing_name = send_get(
+        &harness.app,
+        "/api/v1/debug/users/no-such-user/oidc-claims",
+        Some(&owner_token),
+    )
+    .await;
+    assert_eq!(missing_name.status(), StatusCode::NOT_FOUND);
+    let missing_id = send_get(
+        &harness.app,
+        &format!("/api/v1/debug/users/{}/oidc-claims", uuid::Uuid::now_v7()),
+        Some(&owner_token),
+    )
+    .await;
+    assert_eq!(missing_id.status(), StatusCode::NOT_FOUND);
+    let missing_from_member = send_get(
+        &harness.app,
+        "/api/v1/debug/users/no-such-user/oidc-claims",
+        Some(&member_token),
+    )
+    .await;
+    assert_eq!(missing_from_member.status(), StatusCode::FORBIDDEN);
+
+    // Both username and id address the same target and reuse the claims schema.
+    for uri in [
+        target_uri,
+        format!("/api/v1/debug/users/{}/oidc-claims", target.username),
+    ] {
+        let allowed = send_get(&harness.app, &uri, Some(&owner_token)).await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(
+            allowed
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            json_body(allowed).await,
+            json!({"sub": "claims-admin-target-sub", "marker": "target"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn administrative_oidc_claims_reject_non_oidc_with_the_self_service_error() {
+    let harness = harness(|_| {});
+    let target = seed_password_user(
+        &harness,
+        "claims-admin-password@example.com",
+        "claims-admin-password",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let owner = seed_password_user(
+        &harness,
+        "claims-admin-password-owner@example.com",
+        "claims-admin-password-owner",
+        Role::Owner,
+        "correct-password",
+    )
+    .await;
+    let (owner_token, _) = issue_password_session(&harness, &owner).await;
+    let (target_token, _) = issue_password_session(&harness, &target).await;
+
+    let administrative = send_get(
+        &harness.app,
+        &format!("/api/v1/debug/users/{}/oidc-claims", target.id),
+        Some(&owner_token),
+    )
+    .await;
+    assert_eq!(administrative.status(), StatusCode::BAD_REQUEST);
+    let administrative_message = message(administrative).await;
+
+    let personal = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&target_token),
+    )
+    .await;
+    assert_eq!(personal.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(message(personal).await, administrative_message);
+}
+
+#[tokio::test]
+async fn administrative_oidc_claims_redact_recursively_without_changing_self_service() {
+    let harness = harness(|_| {});
+    let stored_claims = json!({
+        "sub": "claims-admin-redacted-sub",
+        "access_token": "admin-access-canary",
+        "refresh_token": "admin-refresh-canary",
+        "nested": {
+            "safe": "visible-nested-value",
+            "client_secret": "admin-client-canary",
+            "list": [{"api_key": "admin-api-canary", "role": "admin"}]
+        }
+    });
+    let target = harness
+        .identities
+        .provision_user(
+            "claims-admin-redacted@example.com",
+            "claims-admin-redacted",
+            Role::Member,
+            ISSUER,
+            "claims-admin-redacted-sub",
+            &IdpTokens {
+                access_token: Some("column-access-canary".to_owned()),
+                refresh_token: Some("column-refresh-canary".to_owned()),
+                expiry: None,
+            },
+            &stored_claims,
+        )
+        .await
+        .expect("provision redacted target");
+    let owner = seed_password_user(
+        &harness,
+        "claims-admin-redacted-owner@example.com",
+        "claims-admin-redacted-owner",
+        Role::Owner,
+        "correct-password",
+    )
+    .await;
+    let (owner_token, _) = issue_password_session(&harness, &owner).await;
+    let (target_token, _) = issue_password_session(&harness, &target).await;
+
+    let response = send_get(
+        &harness.app,
+        &format!("/api/v1/debug/users/{}/oidc-claims", target.id),
+        Some(&owner_token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("administrative response body");
+    let raw = String::from_utf8(bytes.to_vec()).expect("UTF-8 response");
+    let body: Value = serde_json::from_str(&raw).expect("claims JSON");
+    assert_eq!(body["sub"], json!("claims-admin-redacted-sub"));
+    assert_eq!(body["access_token"], json!("[redacted]"));
+    assert_eq!(body["refresh_token"], json!("[redacted]"));
+    assert_eq!(body["nested"]["safe"], json!("visible-nested-value"));
+    assert_eq!(body["nested"]["client_secret"], json!("[redacted]"));
+    assert_eq!(body["nested"]["list"][0]["api_key"], json!("[redacted]"));
+    assert_eq!(body["nested"]["list"][0]["role"], json!("admin"));
+    for canary in [
+        "admin-access-canary",
+        "admin-refresh-canary",
+        "admin-client-canary",
+        "admin-api-canary",
+        "column-access-canary",
+        "column-refresh-canary",
+    ] {
+        assert!(!raw.contains(canary), "response leaked {canary}");
+    }
+
+    // The owner route still returns the identical redacted projection and the
+    // stored reconciliation document is not mutated by either read.
+    let personal = send_get(
+        &harness.app,
+        "/api/v1/users/me/oidc-claims",
+        Some(&target_token),
+    )
+    .await;
+    assert_eq!(personal.status(), StatusCode::OK);
+    assert_eq!(json_body(personal).await, body);
+    assert_eq!(
+        harness
+            .identities
+            .identity_claims_by_user(target.id)
+            .await
+            .expect("read stored claims"),
+        Some(stored_claims)
+    );
+}
+
+#[tokio::test]
+async fn administrative_oidc_claims_use_existing_deployment_read_scope() {
+    let harness = harness(|_| {});
+    let target = harness
+        .identities
+        .provision_user(
+            "claims-admin-scope-target@example.com",
+            "claims-admin-scope-target",
+            Role::Member,
+            ISSUER,
+            "claims-admin-scope-target-sub",
+            &IdpTokens::default(),
+            &json!({"sub": "claims-admin-scope-target-sub"}),
+        )
+        .await
+        .expect("provision scope target");
+    let owner = seed_password_user(
+        &harness,
+        "claims-admin-scope-owner@example.com",
+        "claims-admin-scope-owner",
+        Role::Owner,
+        "correct-password",
+    )
+    .await;
+    let member = seed_password_user(
+        &harness,
+        "claims-admin-scope-member@example.com",
+        "claims-admin-scope-member",
+        Role::Member,
+        "correct-password",
+    )
+    .await;
+    let uri = format!("/api/v1/debug/users/{}/oidc-claims", target.id);
+
+    let deployment_read = issue_pat(&harness, &owner, &["deployment:read"]).await;
+    let allowed = send_get(&harness.app, &uri, Some(&deployment_read)).await;
+    assert_eq!(allowed.status(), StatusCode::OK);
+
+    let user_manage_only = issue_pat(&harness, &owner, &["user:manage"]).await;
+    let wrong_scope = send_get(&harness.app, &uri, Some(&user_manage_only)).await;
+    assert_eq!(wrong_scope.status(), StatusCode::FORBIDDEN);
+
+    let member_with_scope = issue_pat(&harness, &member, &["deployment:read"]).await;
+    let still_forbidden = send_get(&harness.app, &uri, Some(&member_with_scope)).await;
+    assert_eq!(still_forbidden.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn administrative_claims_route_is_mounted_without_an_oidc_provider() {
+    let config = Deployment::default();
+    let auth = AuthService::with_store(Arc::new(InMemoryAuthStore::new()), &config);
+    let state = AppState::new(config);
+    let app = Router::new()
+        .nest(
+            "/api/v1",
+            libredev_server::router::api_router_with_auth(&state, auth),
+        )
+        .with_state(state);
+
+    let response = send_get(
+        &app,
+        "/api/v1/debug/users/no-such-user/oidc-claims",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 // ---------------------------------------------------------------------------

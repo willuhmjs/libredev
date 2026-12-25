@@ -115,4 +115,12 @@ describe('app-shell navigation', () => {
 		expect(dropdown).toContain('href={resolve(item.href)}');
 		expect(dropdown).not.toContain('tabindex={-1}');
 	});
+
+	it('exposes CLI installation as a keyboard-navigable account-menu link', () => {
+		expect(code).toContain("{ label: 'Install CLI', href: '/install' }");
+		const dropdown = readFileSync(new URL('./ui/dropdown-menu.svelte', import.meta.url), 'utf8');
+		expect(dropdown).toContain('role="menuitem"');
+		expect(dropdown).toContain('href={resolve(item.href)}');
+		expect(dropdown).not.toContain('tabindex={-1}');
+	});
 });

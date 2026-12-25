@@ -4,6 +4,9 @@
 //! [`HttpClient`]; tests substitute a fake. Transport, API, and unsupported
 //! behavior failures remain distinct so callers can report them accurately.
 
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -285,11 +288,200 @@ pub(crate) async fn effective_headers(ctx: &Context) -> Result<Vec<(String, Stri
     Ok(headers)
 }
 
+/// Parse one PEM CA bundle into the rustls client config every
+/// control-plane transport shares when `--client-tls-ca-file` (or
+/// `LIBREDEV_CLIENT_TLS_CA_FILE`) is set. The bundle *replaces* the default
+/// trust roots (mirroring the flag's Coder semantics): deployments behind a
+/// private CA verify against exactly this file. Errors are credential-safe:
+/// they name the path and the structural defect, never the file contents.
+pub(crate) fn client_tls_config(path: &Path) -> Result<Arc<rustls::ClientConfig>, ClientError> {
+    let pem = std::fs::read(path).map_err(|error| {
+        ClientError::Unsupported(format!(
+            "cannot read --client-tls-ca-file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut accepted = 0_usize;
+    for certificate in pem_certificates(&pem)? {
+        roots.add(certificate).map_err(|error| {
+            ClientError::Unsupported(format!(
+                "--client-tls-ca-file {} contains an unusable certificate: {error}",
+                path.display()
+            ))
+        })?;
+        accepted += 1;
+    }
+    if accepted == 0 {
+        return Err(ClientError::Unsupported(format!(
+            "--client-tls-ca-file {} contains no PEM certificates",
+            path.display()
+        )));
+    }
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// Extract every `BEGIN CERTIFICATE` section from a PEM bundle. Non-cert
+/// sections are ignored; malformed base64 surfaces as an error.
+fn pem_certificates(pem: &[u8]) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, ClientError> {
+    use rustls::pki_types::pem::{SectionKind, from_buf};
+    let mut reader = std::io::BufReader::new(pem);
+    let mut certificates = Vec::new();
+    loop {
+        let parsed = from_buf(&mut reader)
+            .map_err(|error| ClientError::Unsupported(format!("malformed PEM certificate: {error}")))?;
+        let Some((kind, der)) = parsed else {
+            return Ok(certificates);
+        };
+        if kind == SectionKind::Certificate {
+            certificates.push(rustls::pki_types::CertificateDer::from(der));
+        }
+    }
+}
+
+/// The WebSocket TLS connector matching the HTTP transport: when a custom CA
+/// bundle was resolved, `wss://` dials pin exactly the same rustls config
+/// (one root store, both transports); otherwise the tokio-tungstenite
+/// default (compiled-in webpki roots) applies.
+#[must_use]
+pub(crate) fn ws_connector(ctx: &Context) -> Option<tokio_tungstenite::Connector> {
+    ctx.client_tls
+        .as_ref()
+        .map(|config| tokio_tungstenite::Connector::Rustls(Arc::clone(config)))
+}
+
+/// Typed SDK client carrying the resolved `--client-tls-ca-file` policy.
+///
+/// This is the configuration handoff from gate 112's [`Context::client_tls`]
+/// to `libredev_client::Client` (gate 117): the ONE reviewed `ClientConfig`
+/// parsed during `Context::resolve` (flag > `LIBREDEV_*` env > deprecated
+/// `CODER_*` alias; unreadable or malformed bundles already failed locally,
+/// credential-safe, before this point) is installed into the SDK by `Arc`
+/// identity, never re-parsed and never merged with defaults. The returned
+/// client's HTTP transport and its parameter-evaluation WebSocket dial both
+/// pin this exact config (`libredev_client::Client::tls_policy` proves it),
+/// so typed-client commands verify against the same root store as
+/// `HttpClient::for_context` and the three `ws_connector` dial sites
+/// (`ssh --stdio`, `port-forward --listen`, `speed test`). Without the flag
+/// the policy is `None` and the SDK keeps its compiled-in default roots,
+/// byte-identical to the pre-seam `Client::new` behavior.
+///
+/// Deployment URL and token follow the existing `require_*` rules: missing
+/// values and credential isolation failures are local `anyhow` errors that
+/// never leak token values.
+///
+/// # Errors
+///
+/// [`anyhow`] when no deployment URL or no usable token resolved (the same
+/// explanations `require_url`/`require_token` give).
+pub fn typed_client(ctx: &Context) -> Result<libredev_client::Client> {
+    Ok(libredev_client::Client::with_tls(
+        ctx.require_url()?.as_str(),
+        ctx.require_token()?,
+        ctx.client_tls.clone(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Verbose transport sink (gate 118: injected-stream integration)
+// ---------------------------------------------------------------------------
+
+/// Where per-request `--verbose` transport lines go while the CLI runs.
+///
+/// Gate 112 resolved the diagnostics *policy* onto [`Context::verbose`] and
+/// wrote the initial `debug:` block to the caller's injected stderr stream,
+/// but `remote()` had no stream in its signature, so its per-request lines
+/// went to the process stderr (`eprintln!`) and were invisible to embedders
+/// and tests that inject a buffer. This sink closes that gap without
+/// changing any of the ~70 `remote()` call sites: an installed sink is
+/// carried by the current task, deep call sites write through it, and when
+/// no sink is installed the old process-stderr behavior is the fallback.
+pub type VerboseSink = Arc<Mutex<dyn Write + Send>>;
+
+tokio::task_local! {
+    static VERBOSE_SINK: VerboseSink;
+}
+
+/// Run `future` with `sink` installed as the verbose transport line
+/// destination for everything it awaits on this task. Spawned child tasks
+/// deliberately do not inherit the sink; their lines take the process-stderr
+/// fallback, exactly like before this seam existed.
+pub async fn with_verbose_sink<T>(
+    sink: VerboseSink,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    VERBOSE_SINK.scope(sink, future).await
+}
+
+/// A [`VerboseSink`] that buffers bytes in memory (shared, flush-on-write)
+/// plus a handle to read what was written. `execute_with_input` installs one
+/// per invocation and drains it into the caller's injected stderr stream, so
+/// per-request verbose lines land in the same buffer embedders captured the
+/// `debug:` block from.
+#[must_use]
+pub fn buffering_verbose_sink() -> (VerboseSink, Arc<Mutex<Vec<u8>>>) {
+    let buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink: VerboseSink = Arc::clone(&buffer);
+    (sink, buffer)
+}
+
+/// True when the current task runs with a verbose sink installed. The
+/// process-stderr fallback is taken exactly when this is `false`.
+#[must_use]
+pub fn verbose_sink_installed() -> bool {
+    VERBOSE_SINK.try_with(|_| ()).is_ok()
+}
+
+/// Emit one transport-level verbose line. Delivery goes to the sink
+/// installed on the current task (written and flushed immediately so live
+/// sinks stream the line), and to the process stderr when none is installed
+/// — preserving gate 112's behavior for direct callers that never enter an
+/// injected-stream run. Lines are pre-redacted by the caller; a sink write
+/// error is swallowed exactly like `eprintln!`'s, because verbose output
+/// must never change a command's handled-error or exit-code behavior, and
+/// exactly one destination is chosen per line (sink or fallback, never
+/// both), so no line can duplicate.
+pub(crate) fn emit_verbose(line: &str) {
+    let delivered = VERBOSE_SINK
+        .try_with(|sink| {
+            let mut sink = sink.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = writeln!(sink, "{line}");
+            let _ = sink.flush();
+        })
+        .is_ok();
+    if !delivered {
+        eprintln!("{line}");
+    }
+}
+
 impl HttpClient {
     /// A client with default settings (rustls only, per workspace policy).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A client honoring the context's transport policy. When
+    /// `--client-tls-ca-file` resolved into [`Context::client_tls`], the
+    /// preconfigured rustls config (and only its PEM bundle's roots) verifies
+    /// the control plane — the same `ClientConfig` the WebSocket transports
+    /// dial with via [`ws_connector`]. Without the flag the default rustls
+    /// trust store applies, exactly as before.
+    #[must_use]
+    pub(crate) fn for_context(ctx: &Context) -> Self {
+        let Some(config) = &ctx.client_tls else {
+            return Self::new();
+        };
+        Self {
+            client: reqwest::Client::builder()
+                .tls_backend_preconfigured((**config).clone())
+                .build()
+                .expect("reqwest client with a preconfigured rustls config"),
+        }
     }
 
     async fn apply_auth(
@@ -571,6 +763,12 @@ impl ControlPlane for HttpClient {
 /// Send a control-plane request with the session context applied, mapping
 /// [`ClientError`] into `anyhow` so handlers propagate unchanged.
 ///
+/// Under `--verbose` the request line is emitted through
+/// [`emit_verbose`]: the injected stderr stream's sink when a run installed
+/// one (`execute_with_input` does), the process stderr otherwise (gate 112
+/// fallback). The line itself is unchanged from gate 112 — one
+/// `libredev: METHOD path` per `remote()` call, never duplicated.
+///
 /// # Errors
 ///
 /// [`ClientError`] mapped into `anyhow`: unreachable servers surface as
@@ -582,6 +780,14 @@ pub async fn remote(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
+    if ctx.verbose > 0 {
+        // Verbatim request line for troubleshooting; secrets inside query
+        // strings are redacted before they reach the terminal.
+        emit_verbose(&format!(
+            "libredev: {method} {}",
+            crate::redact_secrets(path)
+        ));
+    }
     Ok(cp.send(ctx, method, path, body).await?)
 }
 
@@ -705,6 +911,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         }
     }
 
@@ -744,5 +951,275 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ClientError::Unreachable(_)), "{error}");
+    }
+
+    /// A throwaway self-signed CA in the same rcgen shape the notify and
+    /// mesh lanes use for TLS fixtures.
+    fn mint_ca_pem(common_name: &str) -> String {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("P-384 key");
+        let mut params =
+            rcgen::CertificateParams::new(vec![common_name.to_owned()]).expect("CA params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .self_signed(&key)
+            .expect("self-signed CA")
+            .pem()
+    }
+
+    #[test]
+    fn client_tls_config_accepts_a_pem_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.pem");
+        std::fs::write(
+            &path,
+            format!("{}{}", mint_ca_pem("unit-a"), mint_ca_pem("unit-b")),
+        )
+        .unwrap();
+        let config = client_tls_config(&path).expect("bundle parses into a client config");
+        // The config exists and is shared shape: both transports would clone
+        // the same Arc allocation.
+        let again = Arc::clone(&config);
+        assert!(Arc::ptr_eq(&config, &again));
+    }
+
+    #[test]
+    fn client_tls_config_failures_are_credential_safe_and_local() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("nope.pem");
+        let error = client_tls_config(&missing).expect_err("missing file must fail");
+        assert!(error.to_string().contains("cannot read"), "{error}");
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "just some text, no PEM anywhere\n").unwrap();
+        let error = client_tls_config(&empty).expect_err("no certificates must fail");
+        assert!(
+            error.to_string().contains("no PEM certificates"),
+            "{error}"
+        );
+
+        let broken = dir.path().join("broken.pem");
+        std::fs::write(
+            &broken,
+            "-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let error = client_tls_config(&broken).expect_err("malformed PEM must fail");
+        let message = error.to_string();
+        assert!(message.contains("malformed PEM"), "{message}");
+        // Failures name the defect, never the bundle contents.
+        assert!(!message.contains("not-base64"), "{message}");
+    }
+
+    #[test]
+    fn ws_connector_mirrors_the_resolved_trust_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        // Default policy: tokio-tungstenite keeps its compiled-in roots.
+        assert!(ws_connector(&ctx).is_none());
+
+        // Custom CA policy: the WebSocket connector carries the very same
+        // rustls config the reqwest client was preconfigured with.
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, mint_ca_pem("unit-ws")).unwrap();
+        ctx.client_tls = Some(client_tls_config(&path).expect("valid bundle"));
+        let connector = ws_connector(&ctx);
+        assert!(
+            matches!(connector, Some(tokio_tungstenite::Connector::Rustls(_))),
+            "a resolved CA bundle must pin the WebSocket transport too"
+        );
+        // The HTTP client honors the same policy without panicking.
+        let _client = HttpClient::for_context(&ctx);
+    }
+
+    #[test]
+    fn typed_client_installs_the_resolved_policy_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        // Unset: typed-client commands keep the compiled-in default roots,
+        // byte-identical to the pre-seam `Client::new` behavior.
+        let client = typed_client(&ctx).expect("URL and token are set");
+        assert!(client.tls_policy().is_none());
+
+        // Set: the very `Arc` `Context::resolve` parsed is installed —
+        // never re-parsed, never merged with defaults, never rebuilt.
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, mint_ca_pem("typed-unit")).unwrap();
+        ctx.client_tls = Some(client_tls_config(&path).expect("valid bundle"));
+        let client = typed_client(&ctx).expect("typed client builds");
+        let policy = client.tls_policy().expect("custom policy installed");
+        assert!(
+            Arc::ptr_eq(
+                policy,
+                ctx.client_tls.as_ref().expect("resolved policy")
+            ),
+            "the typed client must reuse the one reviewed policy, not a second config"
+        );
+        // The three WebSocket dial sites (`ssh --stdio`, `port-forward
+        // --listen`, `speed test`) route through `ws_connector`, which
+        // pins this same `Arc`; the typed client's own parameter-
+        // evaluation dial pins it inside the SDK. One root store, every
+        // transport.
+        match ws_connector(&ctx).expect("a resolved bundle pins WebSocket dials") {
+            tokio_tungstenite::Connector::Rustls(shared) => assert!(Arc::ptr_eq(&shared, policy)),
+        }
+    }
+
+    #[test]
+    fn typed_client_fails_locally_without_a_deployment_or_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context {
+            url: None,
+            ..diagnostic_context(base("https://deploy.example"), dir.path())
+        };
+        let error = typed_client(&ctx).expect_err("a deployment URL is required");
+        let message = error.to_string();
+        assert!(message.contains("no deployment URL"), "{message}");
+
+        let ctx = Context {
+            token: None,
+            ..diagnostic_context(base("https://deploy.example"), dir.path())
+        };
+        let error = typed_client(&ctx).expect_err("a token is required");
+        let message = error.to_string();
+        assert!(
+            message.to_lowercase().contains("token"),
+            "the failure must explain the credential layers: {message}"
+        );
+    }
+
+    /// A control-plane fake that answers every request with `null`: the
+    /// gate-118 verbose-sink tests exercise the diagnostics plumbing, not
+    /// transport bytes (wiremock and the rustls suites own those).
+    struct SilentPlane;
+
+    #[async_trait]
+    impl ControlPlane for SilentPlane {
+        async fn send(
+            &self,
+            _ctx: &Context,
+            _method: &str,
+            _path: &str,
+            _body: Option<Value>,
+        ) -> std::result::Result<Value, ClientError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn captured_verbose(
+        buffer: &Mutex<Vec<u8>>,
+    ) -> String {
+        String::from_utf8(
+            buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+        .expect("captured verbose output is UTF-8")
+    }
+
+    #[tokio::test]
+    async fn verbose_request_lines_route_through_the_installed_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        ctx.verbose = 1;
+        let (sink, buffer) = buffering_verbose_sink();
+        with_verbose_sink(sink, async {
+            assert!(
+                verbose_sink_installed(),
+                "inside the scope the sink is the verbose destination"
+            );
+            remote(&SilentPlane, &ctx, "GET", "/api/v1/users/me", None)
+                .await
+                .expect("the fake answers");
+            remote(&SilentPlane, &ctx, "DELETE", "/api/v1/auth/session", None)
+                .await
+                .expect("the fake answers");
+        })
+        .await;
+        let captured = captured_verbose(&buffer);
+        assert_eq!(
+            captured,
+            "libredev: GET /api/v1/users/me\nlibredev: DELETE /api/v1/auth/session\n",
+            "one flushed line per request, in request order, and nothing else"
+        );
+        assert!(
+            !verbose_sink_installed(),
+            "the sink is scoped to the run; after it ends the fallback returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn verbose_sink_capture_redacts_secret_shaped_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        ctx.verbose = 2;
+        let (sink, buffer) = buffering_verbose_sink();
+        with_verbose_sink(sink, async {
+            remote(
+                &SilentPlane,
+                &ctx,
+                "GET",
+                "/api/v1/debug?session_token=dlp_never_surface&kind=x",
+                None,
+            )
+            .await
+            .expect("the fake answers");
+            remote(&SilentPlane, &ctx, "GET", "/api/v1/ping?api_key:secret-value", None)
+                .await
+                .expect("the fake answers");
+        })
+        .await;
+        let captured = captured_verbose(&buffer);
+        assert!(
+            captured.contains("session_token=[redacted]") && captured.contains("kind=x"),
+            "{captured}"
+        );
+        assert!(captured.contains("api_key=[redacted]"), "{captured}");
+        assert!(
+            !captured.contains("dlp_never_surface") && !captured.contains("secret-value"),
+            "secret parameter values never enter the captured stream: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_runs_write_no_verbose_lines_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        assert_eq!(ctx.verbose, 0);
+        let (sink, buffer) = buffering_verbose_sink();
+        with_verbose_sink(sink, async {
+            remote(&SilentPlane, &ctx, "GET", "/api/v1/users/me", None)
+                .await
+                .expect("the fake answers");
+        })
+        .await;
+        assert!(
+            captured_verbose(&buffer).is_empty(),
+            "no verbosity, no transport lines"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_installed_sink_the_fallback_path_keeps_working() {
+        // The process-stderr fallback must never turn a request into an
+        // error and never double-delivers (the line goes to exactly one
+        // destination). The bytes themselves reaching the real process
+        // stderr are pinned by the subprocess test in
+        // `tests/gate118_verbose_injected_stream.rs`; unit tests here cannot
+        // capture the harness' own stderr.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = diagnostic_context(base("https://deploy.example"), dir.path());
+        ctx.verbose = 1;
+        assert!(
+            !verbose_sink_installed(),
+            "no scope was entered, so this is the fallback configuration"
+        );
+        remote(&SilentPlane, &ctx, "GET", "/api/v1/users/me", None)
+            .await
+            .expect("verbose lines never change request outcomes");
     }
 }

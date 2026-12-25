@@ -21,6 +21,7 @@
 		starterTemplateDraft,
 		workspaceCreationHref,
 	} from '$lib/template-starters';
+	import { withTemplateIdentity } from '$lib/template-identity';
 	import { buildTar, normalizeArchivePaths } from '$lib/templates-archive';
 	import { reactiveQuery } from '$lib/query.svelte';
 
@@ -154,7 +155,16 @@
 				await goto(resolve(workspaceCreationHref(template.id)));
 				return;
 			}
-			await goto(resolve('/(app)/templates/[name]', { name: trimmed }));
+			// Land on the new template WITH its organization identity so the
+			// name-addressed route resolves this exact row, not a same-named
+			// template in another organization.
+			await goto(
+				withTemplateIdentity(
+					resolve('/(app)/templates/[name]', { name: trimmed }),
+					template.organization_id,
+					template.id
+				)
+			);
 		} catch (error) {
 			tagError = tagValidationError(error);
 			// The editor surfaces tag refusals inline; everything else stays

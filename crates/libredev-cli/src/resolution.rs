@@ -103,9 +103,7 @@ async fn read_json(
     fetch: Fetch,
 ) -> std::result::Result<Value, WorkspaceResolutionError> {
     match fetch {
-        Fetch::Plain => cp.get(ctx, path).await.map_err(|error| {
-            WorkspaceResolutionError::Failed(error)
-        }),
+        Fetch::Plain => cp.get(ctx, path).await.map_err(WorkspaceResolutionError::Failed),
         Fetch::Bounded {
             max_bytes,
             timeout,
@@ -185,10 +183,13 @@ async fn resolve_workspace_reference(
         .append_pair("name", &name)
         .append_pair("limit", "2")
         .finish();
-    let body =
-        read_json(cp, ctx, &format!("/api/v1/workspaces?{query}"), fetch).await?;
+    let body = read_json(cp, ctx, &format!("/api/v1/workspaces?{query}"), fetch).await?;
+    // A list response we cannot even read rows from is a contract violation,
+    // not a miss: report it honestly rather than claim "not found".
+    let rows = list_rows(&body, "workspaces")
+        .map_err(|error| WorkspaceResolutionError::Unavailable(error.to_string()))?;
     let mut found = Vec::new();
-    for row in list_rows(&body, "workspaces")? {
+    for row in rows {
         let Some(row_name) = row.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -353,10 +354,7 @@ pub(crate) async fn resolve_template_id(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
-    use crate::client::ControlPlane;
     use crate::session::SessionStore;
 
     fn context(dir: &std::path::Path, organization: Option<&str>) -> Context {
@@ -375,6 +373,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         }
     }
 
@@ -721,11 +720,16 @@ mod tests {
             .await
             .expect_err("404 is preserved for non-name-shaped ids");
         assert!(
-            matches!(
-                error.downcast_ref::<ClientError>(),
-                Some(ClientError::Api { status: 404, .. })
-            ),
-            "the original 404 must survive: {error}"
+            error.downcast_ref::<WorkspaceResolutionError>().is_some(),
+            "the resolver error stays the outer type: {error}"
+        );
+        let survived = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<ClientError>())
+            .any(|cause| matches!(cause, ClientError::Api { status: 404, .. }));
+        assert!(
+            survived,
+            "the original 404 must survive the transparent source chain: {error}"
         );
         assert_eq!(cp.paths(), vec![format!("/api/v1/workspaces/{WORKSPACE_ID}")]);
     }
@@ -742,9 +746,16 @@ mod tests {
             let error = resolve_workspace_id(&cp, &ctx, WORKSPACE_ID)
                 .await
                 .expect_err("non-404 errors must surface verbatim");
+            assert!(
+                error
+                    .downcast_ref::<WorkspaceResolutionError>()
+                    .is_some(),
+                "the resolver error stays the outer type: {error}"
+            );
             let inner = error
-                .downcast_ref::<ClientError>()
-                .expect("the client error stays on the chain");
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<ClientError>())
+                .expect("the client error stays on the transparent source chain");
             assert!(
                 matches!(inner, ClientError::Api { status: code, .. } if *code == status),
                 "{error}"

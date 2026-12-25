@@ -21,6 +21,11 @@
 //!   `coordination_state('dial_keys')` epoch), so every replica mints and
 //!   publishes the same keys, and bumping the epoch rotates the deployment's
 //!   dial identity (the JWKS keeps the previous epoch during its grace).
+//! - [`vapid_keys`] - Web Push VAPID identity rotation invalidation: every
+//!   durable VAPID identity replacement bumps the shared `vapid_keys` epoch
+//!   and notifies `libredev_vapid_keys` inside the same transaction; this
+//!   listener adopts the epoch so no replica keeps signing with cached key
+//!   material a committed rotation invalidated.
 //! - [`peers`] - the Postgres-backed mesh `PeerStore` so peer facts (public
 //!   keys, ULA, endpoints) survive the coordinator replica dying.
 //!
@@ -36,3 +41,4 @@ pub mod leader;
 pub mod mesh_runtime;
 pub mod peers;
 pub mod replay;
+pub mod vapid_keys;

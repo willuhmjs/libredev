@@ -31,6 +31,8 @@ pub mod conversion;
 pub mod flow;
 pub mod handlers;
 pub mod idpsync_settings;
+pub mod issuer_migration;
+pub mod pki;
 pub mod provider;
 pub mod reconcile;
 pub mod store;
@@ -303,6 +305,33 @@ impl OidcService {
         audit: Arc<AuditRecorder>,
     ) -> Result<Self, ProviderError> {
         let provider = OpenidConnectProvider::new(settings.provider.clone())?;
+        Ok(Self::with_provider(
+            settings, provider, store, identities, audit,
+        ))
+    }
+
+    /// Production constructor for `private_key_jwt` client authentication
+    /// (RFC 7523): the provider mints a signed assertion per token request
+    /// instead of sending a secret. The boot sequence resolves the PEM
+    /// config through [`pki::resolve_client_credential`] and passes the
+    /// parsed key here — see `reports/oidc-pki-jwt-client-assertions.md`
+    /// for the queued config-registration handoff (the assertion mode also
+    /// requires an explicit `oidc.flow_cookie_key`, since with no client
+    /// secret there is no secret to derive the legacy key from).
+    ///
+    /// # Errors
+    ///
+    /// Propagates provider construction failures (see
+    /// [`OpenidConnectProvider::new_with_client_assertion`]).
+    pub fn new_with_client_assertions(
+        settings: OidcSettings,
+        assertion_key: Arc<pki::ClientAssertionKey>,
+        store: StoreHandle,
+        identities: Arc<dyn OidcStore>,
+        audit: Arc<AuditRecorder>,
+    ) -> Result<Self, ProviderError> {
+        let provider =
+            OpenidConnectProvider::new_with_client_assertion(settings.provider.clone(), assertion_key)?;
         Ok(Self::with_provider(
             settings, provider, store, identities, audit,
         ))

@@ -47,6 +47,7 @@
 	} from '$lib/user-admin';
 	import { CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
 	import RolePicker from '../role-picker.svelte';
+	import OidcClaimsCard from '../oidc-claims-card.svelte';
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
@@ -700,6 +701,10 @@
 					{/if}
 				</Card>
 			{/if}
+		</div>
+
+		<div class="mt-6">
+			<OidcClaimsCard userId={profile.id} username={profile.username} />
 		</div>
 
 		<a class="text-action mt-5 inline-block text-sm hover:underline" href={resolve('/(app)/users')}>

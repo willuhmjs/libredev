@@ -26,6 +26,11 @@ pub(crate) struct AgentContext {
     pub(crate) owner_username: String,
     pub(crate) template_id: Uuid,
     pub(crate) template_name: String,
+    /// Whether workspaces built from this agent's template refuse non-browser
+    /// connections (`templates.browser_only`, read live so a saved change
+    /// applies at the next connection attempt). See
+    /// [`crate::connection_policy`].
+    pub(crate) template_browser_only: bool,
     pub(crate) build_id: Uuid,
 }
 
@@ -38,6 +43,7 @@ SELECT a.id AS agent_id, a.name AS agent_name,
        a.parent_id, a.directory, a.motd_file, a.connection_timeout_s,
        w.id AS workspace_id, w.name AS workspace_name, w.organization_id, w.owner_id,
        u.username AS owner_username, w.template_id, t.name AS template_name,
+       t.browser_only AS template_browser_only,
        wb.id AS build_id
 FROM workspace_agents a
 JOIN workspace_resources r ON r.id = a.resource_id

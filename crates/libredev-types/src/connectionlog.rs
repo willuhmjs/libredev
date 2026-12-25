@@ -59,20 +59,25 @@ wire_enum! {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ConnectionLogView {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub connect_time: Timestamp,
     /// `None` marks an ongoing connection.
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub disconnect_time: Option<Timestamp>,
     /// Agent-reported close reason, redacted of URL credentials.
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
     pub disconnect_reason: Option<String>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub organization_id: Id,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
     pub organization_name: Option<String>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub workspace_id: Id,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
@@ -83,6 +88,7 @@ pub struct ConnectionLogView {
     pub workspace_owner: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Uuid>))]
     pub agent_id: Option<Id>,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]

@@ -16,6 +16,7 @@
 pub mod channel;
 pub mod dispatcher;
 pub mod error;
+pub mod mtls;
 pub mod retention;
 pub mod store;
 pub mod transports;
@@ -23,6 +24,10 @@ pub mod transports;
 pub use channel::{Channel, DeliverError, InboxChannel, RecordingChannel};
 pub use dispatcher::{Dispatcher, DispatcherConfig, TickReport};
 pub use error::NotifyError;
+pub use mtls::{
+    MtlsError, ParsedSmtpClientIdentity, SmtpClientCertificate, SmtpClientCertificatePair,
+    SmtpClientPrivateKey, SmtpTlsConfig, SmtpTlsTransport, smtp_tls_config,
+};
 pub use retention::{
     DEFAULT_PURGE_BATCH_LIMIT, NotificationPurgeOutcome, NotificationPurgeReport,
     NotificationPurger, NotificationRetention,

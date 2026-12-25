@@ -60,7 +60,14 @@ describe('templateSettingsForm', () => {
 			deprecation_message: 'use k8s',
 			allow_renames: false,
 			max_port_share_level: 'owner',
+			// Absent on the row (pre-column deployment) seeds as unrestricted.
+			browser_only: false,
 		});
+	});
+
+	it('seeds a stored browser-only restriction as checked', () => {
+		const form = templateSettingsForm(template({ browser_only: true }));
+		expect(form.browser_only).toBe(true);
 	});
 });
 
@@ -143,6 +150,23 @@ describe('buildTemplateUpdate', () => {
 		const form = templateSettingsForm(record);
 		form.deprecation_message = '';
 		expect(buildTemplateUpdate(form, record)).toEqual({ deprecation_message: '' });
+	});
+
+	it('sends browser_only alone when only the checkbox moved', () => {
+		const record = template();
+		const form = templateSettingsForm(record);
+		form.browser_only = true;
+		expect(buildTemplateUpdate(form, record)).toEqual({ browser_only: true });
+	});
+
+	it('sends an explicit false to restore every connection path', () => {
+		// false is a real write (not an omitted key): the restriction was
+		// stored and must be cleared on the server.
+		const record = template({ browser_only: true });
+		const form = templateSettingsForm(record);
+		expect(buildTemplateUpdate(form, record)).toBeNull();
+		form.browser_only = false;
+		expect(buildTemplateUpdate(form, record)).toEqual({ browser_only: false });
 	});
 });
 

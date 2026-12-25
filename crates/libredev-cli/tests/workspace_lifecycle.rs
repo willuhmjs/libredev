@@ -79,6 +79,8 @@ async fn mount_workspace(server: &MockServer, transition: &str, template_version
         }),
         None => json!({ "id": BUILD_ID, "transition": transition }),
     };
+    // Every id reference now costs two reads of the same document: the
+    // shared resolver's existence check plus the command's own fetch.
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -86,6 +88,20 @@ async fn mount_workspace(server: &MockServer, transition: &str, template_version
             "name": "dev",
             "template_active_version_id": ACTIVE_VERSION_ID,
             "latest_build": latest
+        })))
+        .expect(2)
+        .mount(server)
+        .await;
+}
+
+/// The resolver's standalone existence check for commands that otherwise
+/// never read the workspace document (`ws start`/`ws stop` enqueue paths).
+async fn mount_id_read(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": WORKSPACE_ID,
+            "name": "dev",
         })))
         .expect(1)
         .mount(server)
@@ -167,6 +183,7 @@ async fn default_create_waits_for_its_first_build_and_renders_logs() {
 async fn default_start_and_stop_wait_for_their_builds() {
     for (command, transition) in [("start", "start"), ("stop", "stop")] {
         let server = MockServer::start().await;
+        mount_id_read(&server).await;
         mount_build_post(
             &server,
             json!({
@@ -203,6 +220,7 @@ async fn default_start_and_stop_wait_for_their_builds() {
 #[tokio::test]
 async fn provisioner_failure_is_nonzero_after_rendering_final_logs() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     mount_build_post(
         &server,
         json!({ "transition": "start", "dry_run": false, "orphan": false }),
@@ -233,6 +251,7 @@ async fn provisioner_failure_is_nonzero_after_rendering_final_logs() {
 #[tokio::test]
 async fn canceled_build_is_nonzero_after_rendering_final_logs() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     mount_build_post(
         &server,
         json!({ "transition": "stop", "dry_run": false, "orphan": false }),
@@ -346,6 +365,7 @@ async fn update_reports_a_failed_version_start() {
 #[tokio::test]
 async fn explicit_no_wait_stop_enqueues_without_status_or_log_reads() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     mount_build_post(
         &server,
         json!({ "transition": "stop", "dry_run": false, "orphan": false }),
@@ -364,7 +384,17 @@ async fn explicit_no_wait_stop_enqueues_without_status_or_log_reads() {
         STOP_BUILD_ID
     );
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1, "no-wait must only enqueue: {requests:?}");
+    assert_eq!(
+        requests.len(),
+        2,
+        "no-wait must only verify the target and enqueue: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|request| {
+            request.method != "GET" || request.url.path() == format!("/api/v1/workspaces/{WORKSPACE_ID}")
+        }),
+        "the only read is the resolver's id check: {requests:?}"
+    );
     server.verify().await;
 }
 

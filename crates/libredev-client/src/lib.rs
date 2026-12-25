@@ -3,6 +3,14 @@
 //! One method per spec 02 endpoint group over `reqwest` (rustls only).
 //! No retries; non-2xx responses decode into the spec 17 error envelope.
 //! Wire types come from `libredev_types` with its `utoipa` feature off.
+//!
+//! Custom trust roots are threaded through one reviewed policy: when a
+//! caller installs a `rustls::ClientConfig` via [`Client::with_tls`] (the
+//! typed-client seam behind the CLI's `--client-tls-ca-file`), that single
+//! config *replaces* the default roots for every dial — all `reqwest`
+//! requests (including SSE streams and handoff redirect probes) and the
+//! parameter-evaluation WebSocket. Without it, the compiled-in default
+//! roots apply, exactly as before the seam.
 
 // Every method fails exactly through `Error` (transport or decoded API
 // envelope); an `# Errors` block on each of ~100 thin wrappers would restate
@@ -55,6 +63,12 @@ pub mod template_version_cleanup;
 pub mod template_version_compare;
 pub mod workspace_operations;
 pub mod workspace_proxy;
+// Organization-safe workspace target resolution lane
+// (reports/cli-organization-safe-resolution.md): bounded `owner/name` and
+// bare-name resolution over the existing `GET /workspaces` filters plus the
+// id read with a UUID-shaped-name 404 fallback. Built only on existing
+// public primitives; no `endpoints.rs` growth, no new server routes.
+pub mod workspace_resolution;
 // Operational SDK families lane (reports/operational-sdk-families-lane.md).
 pub mod account;
 pub mod connectionlog;
@@ -154,6 +168,17 @@ pub struct Client {
     bearer_auth: bool,
     /// Retained for the independent WebSocket handshake; never included in Debug.
     bearer_token: Option<String>,
+    /// Custom trust policy installed by the `*_with_tls` constructors (the
+    /// typed-client seam for the CLI's `--client-tls-ca-file`, gate 117):
+    /// when `Some`, its root store *replaces* the compiled-in default roots
+    /// for every HTTPS dial this client makes — reqwest requests, the
+    /// parameter-evaluation WebSocket, and the browser-handoff redirect
+    /// probes — exactly as the CLI's resolved bundle replaces defaults for
+    /// `ControlPlane`/`HttpClient` (gate 112). The policy is shared by
+    /// `Arc` and never rebuilt, so all transports verify against one
+    /// reviewed `ClientConfig`; nothing here ever adds default roots to
+    /// it. Never included in Debug.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -342,15 +367,18 @@ impl fmt::Debug for Client {
 impl Client {
     /// Build a client for `base_url` (e.g. `http://127.0.0.1:3001`) sending
     /// `Authorization: Bearer <token>` on every request.
+    ///
+    /// This keeps the compiled-in default trust roots; for a deployment
+    /// behind a private CA use [`Self::with_tls`] with the reviewed policy.
     #[must_use]
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
-        Self::with_credential(base_url.into(), Some(token.into()), None)
+        Self::with_credential(base_url.into(), Some(token.into()), None, None)
     }
 
     /// Build an unauthenticated client (public endpoints, login flows).
     #[must_use]
     pub fn anonymous(base_url: impl Into<String>) -> Self {
-        Self::with_credential(base_url.into(), None, None)
+        Self::with_credential(base_url.into(), None, None, None)
     }
 
     /// Build a client that stores session, CSRF, and GitHub browser-flow cookies
@@ -358,7 +386,7 @@ impl Client {
     /// subsequent same-origin requests.
     #[must_use]
     pub fn cookie_jar(base_url: impl Into<String>) -> Self {
-        Self::with_credential(base_url.into(), None, Some(CookieJar::default()))
+        Self::with_credential(base_url.into(), None, Some(CookieJar::default()), None)
     }
 
     /// Build a cookie-authenticated client from an existing session and CSRF
@@ -380,36 +408,91 @@ impl Client {
                 csrf_token: (!csrf_token.is_empty()).then(|| Cookie::new(csrf_token)),
                 ..CookieJar::default()
             }),
+            None,
         )
+    }
+
+    /// Build a bearer client with a custom trust policy — the additive
+    /// custom-CA seam behind the CLI's `--client-tls-ca-file` (gate 117).
+    ///
+    /// When `tls` is `Some`, its root store **replaces** the compiled-in
+    /// default roots (private-CA parity with the CLI's resolved bundle,
+    /// gate 112): every HTTPS request, the parameter-evaluation WebSocket
+    /// dial, and the browser-handoff redirect probes of this client verify
+    /// against exactly this one `ClientConfig` — it is never merged with
+    /// defaults and never rebuilt per dial. Passing `None` preserves the
+    /// default roots, exactly as [`Self::new`].
+    ///
+    /// Parsing (PEM bundle → `ClientConfig`) stays on the caller side so an
+    /// unreadable or malformed file fails where it is reviewed, with
+    /// credential-safe errors, before any network request; the CLI does
+    /// this during `Context::resolve`. This client stores the reviewed
+    /// config by `Arc` only and can surface it back verbatim through
+    /// [`Self::tls_policy`], which lets callers prove with `Arc::ptr_eq`
+    /// that HTTP and WebSocket transports share one policy.
+    #[must_use]
+    pub fn with_tls(
+        base_url: impl Into<String>,
+        token: impl Into<String>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Self {
+        Self::with_credential(base_url.into(), Some(token.into()), None, tls)
+    }
+
+    /// [`Self::anonymous`] with the custom trust policy of [`Self::with_tls`].
+    #[must_use]
+    pub fn anonymous_with_tls(
+        base_url: impl Into<String>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Self {
+        Self::with_credential(base_url.into(), None, None, tls)
+    }
+
+    /// [`Self::cookie_jar`] with the custom trust policy of [`Self::with_tls`].
+    #[must_use]
+    pub fn cookie_jar_with_tls(
+        base_url: impl Into<String>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> Self {
+        Self::with_credential(base_url.into(), None, Some(CookieJar::default()), tls)
     }
 
     fn with_credential(
         base_url: impl Into<String>,
         token: Option<String>,
         cookies: Option<CookieJar>,
+        tls: Option<Arc<rustls::ClientConfig>>,
     ) -> Self {
         let base_url = base_url.into();
         let bearer_token = token.clone();
         let bearer_auth = token.is_some();
-        let http = reqwest::Client::builder()
-            .default_headers({
-                let mut headers = reqwest::header::HeaderMap::new();
-                if let Some(token) = token
-                    && let Ok(value) =
-                        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                {
-                    headers.insert(reqwest::header::AUTHORIZATION, value);
-                }
-                headers
-            })
+        let mut builder = reqwest::Client::builder().default_headers({
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Some(token) = token
+                && let Ok(value) =
+                    reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+            headers
+        });
+        // Reuse the reviewed policy rather than build a second trust
+        // decision: reqwest verifies with exactly this `ClientConfig`
+        // (and only its roots) when one is set; without one the default
+        // rustls trust store applies, unchanged.
+        if let Some(config) = tls.as_deref() {
+            builder = builder.tls_backend_preconfigured(config.clone());
+        }
+        let http = builder
             .build()
-            .expect("reqwest client with default builder settings");
+            .expect("reqwest client with default builder settings and an optional preconfigured trust policy");
         Self {
             http,
             base_url: normalize_base(&base_url),
             cookies: cookies.map(|jar| Arc::new(Mutex::new(jar))),
             bearer_auth,
             bearer_token,
+            tls,
         }
     }
 
@@ -417,6 +500,41 @@ impl Client {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The custom trust policy installed by the `*_with_tls` constructors,
+    /// or `None` when this client keeps the compiled-in default roots.
+    ///
+    /// The returned `Arc` is the very config every transport of this client
+    /// dials with (reqwest requests, the parameter-evaluation WebSocket,
+    /// and the redirect probes); callers threading `--client-tls-ca-file`
+    /// use `Arc::ptr_eq` against their resolved policy to prove there is
+    /// one reviewed root store, not a second conflicting one.
+    #[must_use]
+    pub fn tls_policy(&self) -> Option<&Arc<rustls::ClientConfig>> {
+        self.tls.as_ref()
+    }
+
+    /// Redirect-probe transport for the browser-handoff flows: the same
+    /// custom trust policy as every other dial of this client, with
+    /// redirects never followed.
+    pub(crate) fn probe_client(&self) -> std::result::Result<reqwest::Client, reqwest::Error> {
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if let Some(config) = self.tls.as_deref() {
+            builder = builder.tls_backend_preconfigured(config.clone());
+        }
+        builder.build()
+    }
+
+    /// The WebSocket TLS connector matching the HTTP transport: when a
+    /// custom policy is installed, `wss://` dials pin the very same
+    /// `ClientConfig` (one root store, both transports); otherwise the
+    /// `None` connector keeps tokio-tungstenite's compiled-in default
+    /// roots, exactly as before the seam.
+    pub(crate) fn ws_connector(&self) -> Option<tokio_tungstenite::Connector> {
+        self.tls
+            .as_ref()
+            .map(|config| tokio_tungstenite::Connector::Rustls(Arc::clone(config)))
     }
 
     fn credential_headers_for_url(
@@ -531,9 +649,10 @@ impl Client {
         let url = format!("{}{API_PREFIX}{path}", self.base_url);
         let (cookie_header, csrf_header) =
             self.credential_headers_for_url(&reqwest::Method::GET, &url);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        // The redirect probe is part of this client's transport: with a
+        // custom policy installed it verifies against the very same
+        // `ClientConfig`, never a fresh default-roots client.
+        let http = self.probe_client()?;
         let mut request = http.get(url);
         if let Some(value) = cookie_header
             && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)
@@ -1245,10 +1364,18 @@ impl Client {
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(64 * 1024))
             .max_frame_size(Some(64 * 1024));
-        let (socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
-                .await
-                .map_err(map_ws_error)?;
+        // One reviewed policy, both transports: a custom CA bundle
+        // installed via `with_tls` pins the very same rustls config this
+        // client's reqwest transport verifies with; without one the
+        // `None` connector keeps the compiled-in default roots.
+        let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(config),
+            false,
+            self.ws_connector(),
+        )
+        .await
+        .map_err(map_ws_error)?;
         Ok(ParameterEvaluationStream { socket })
     }
 }
@@ -1358,6 +1485,99 @@ mod tests {
     fn base_url_trims_trailing_slashes() {
         let client = Client::new("http://127.0.0.1:3001///", "ldv_at_x");
         assert_eq!(client.base_url(), "http://127.0.0.1:3001");
+    }
+
+    /// A throwaway trust policy in the exact shape the CLI resolves for
+    /// `--client-tls-ca-file` (a reviewed `ClientConfig` shared by `Arc`).
+    /// An empty root store is enough for policy-plumbing assertions.
+    fn custom_tls_policy() -> Arc<rustls::ClientConfig> {
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )
+    }
+
+    #[test]
+    fn existing_constructors_keep_the_old_call_syntax_and_default_roots() {
+        // Source compatibility (gate 117): every pre-seam constructor call
+        // shape still compiles unchanged and keeps the compiled-in default
+        // trust roots; `with_tls(…, None)` behaves identically to `new`.
+        let clients = [
+            Client::new("http://127.0.0.1:3001///", "ldv_at_token"),
+            Client::anonymous("http://127.0.0.1:3001"),
+            Client::cookie_jar("http://127.0.0.1:3001"),
+            Client::with_cookies("http://127.0.0.1:3001", "session", "csrf"),
+            Client::with_tls("http://127.0.0.1:3001", "ldv_at_token", None),
+            Client::anonymous_with_tls("http://127.0.0.1:3001", None),
+            Client::cookie_jar_with_tls("http://127.0.0.1:3001", None),
+        ];
+        for client in &clients {
+            assert_eq!(client.base_url(), "http://127.0.0.1:3001");
+            assert!(
+                client.tls_policy().is_none(),
+                "unset policy must leave the default roots untouched"
+            );
+            assert!(
+                client.ws_connector().is_none(),
+                "unset policy must leave WebSocket dials on the default connector"
+            );
+            // The redirect probes build successfully under the default policy.
+            let _ = client.probe_client().expect("default probe client");
+        }
+    }
+
+    #[test]
+    fn custom_policy_is_shared_by_identity_across_every_dial() {
+        let policy = custom_tls_policy();
+        let client =
+            Client::with_tls("https://deploy.example", "ldv_at_secret", Some(Arc::clone(&policy)));
+        // The reqwest transport was preconfigured from this exact config…
+        assert!(Arc::ptr_eq(
+            client.tls_policy().expect("policy installed"),
+            &policy
+        ));
+        // …and the WebSocket dial builds its connector from the very same
+        // `Arc`, not a second, conflicting `ClientConfig`. A single-arm
+        // match is deliberate: the workspace is rustls-only, and if a
+        // second TLS backend ever entered the graph this must fail to
+        // compile until reviewed on purpose.
+        let connector = client
+            .ws_connector()
+            .expect("a custom policy must pin the WebSocket transport too");
+        assert!(matches!(
+            connector,
+            tokio_tungstenite::Connector::Rustls(_)
+        ));
+        let shared = match connector {
+            tokio_tungstenite::Connector::Rustls(shared) => shared,
+        };
+        assert!(Arc::ptr_eq(&shared, &policy));
+        // The handoff redirect probe builds under the custom policy too.
+        let _ = client.probe_client().expect("custom probe client");
+        // The anonymous and cookie-jar seams install the same policy shape.
+        let anonymous = Client::anonymous_with_tls("https://deploy.example", Some(Arc::clone(&policy)));
+        assert!(Arc::ptr_eq(anonymous.tls_policy().expect("policy"), &policy));
+        let jar = Client::cookie_jar_with_tls("https://deploy.example", Some(Arc::clone(&policy)));
+        assert!(Arc::ptr_eq(jar.tls_policy().expect("policy"), &policy));
+    }
+
+    #[test]
+    fn clone_shares_the_policy_and_debug_never_shows_credentials() {
+        let policy = custom_tls_policy();
+        let client = Client::with_tls(
+            "https://deploy.example",
+            "ldv_at_supersecret",
+            Some(Arc::clone(&policy)),
+        );
+        let clone = client.clone();
+        assert!(Arc::ptr_eq(
+            clone.tls_policy().expect("policy survives clone"),
+            client.tls_policy().expect("policy")
+        ));
+        assert!(Arc::ptr_eq(clone.tls_policy().expect("clone"), &policy));
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("ldv_at_supersecret"), "Debug leaked the token: {debug}");
     }
 
     #[test]

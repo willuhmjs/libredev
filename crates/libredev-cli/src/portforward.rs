@@ -352,12 +352,18 @@ async fn tunnel(
 ) -> Result<()> {
     let url = listen_url(&base, &agent_id, spec.remote_port)?;
     let request = listen_request(&url, &ctx).await?;
-    // `connect_async` opens its own connection to the deployment (TCP +
-    // TLS + WS handshake); `stream` stays the user's local connection that
-    // the pump bridges over the tunnel.
+    // `connect_async_tls_with_config` opens its own connection to the
+    // deployment (TCP + TLS + WS handshake); `stream` stays the user's local
+    // connection that the pump bridges over the tunnel. The custom-CA
+    // connector keeps this tunnel on the same root store as the HTTP client.
     let (socket, _response) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            crate::client::ws_connector(&ctx),
+        ),
     )
     .await
     .with_context(|| format!("timed out opening the forward tunnel to {url}"))?
@@ -638,6 +644,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         }
     }
 
@@ -656,7 +663,9 @@ mod tests {
         ) -> Result<Value, ClientError> {
             assert_eq!(method, "GET");
             match path {
-                "/api/v1/workspaces" => Ok(json!({
+                // The shared resolver always sends a bounded `?owner=...&name=...`
+                // query; the fake answers any filtered listing identically.
+                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
                     "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
                 })),
                 "/api/v1/workspaces/workspace-1" => Ok(json!({
@@ -705,7 +714,9 @@ mod tests {
             _body: Option<Value>,
         ) -> Result<Value, ClientError> {
             match path {
-                "/api/v1/workspaces" => Ok(json!({
+                // The shared resolver always sends a bounded `?owner=...&name=...`
+                // query; the fake answers any filtered listing identically.
+                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
                     "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
                 })),
                 "/api/v1/workspaces/workspace-1" => Ok(json!({
@@ -807,7 +818,9 @@ mod tests {
                 _body: Option<Value>,
             ) -> Result<Value, ClientError> {
                 match path {
-                    "/api/v1/workspaces" => Ok(json!({
+                    // The shared resolver always sends a bounded `?owner=...&name=...`
+                    // query; the fake answers any filtered listing identically.
+                    p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
                         "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
                     })),
                     "/api/v1/workspaces/workspace-1" => Ok(json!({

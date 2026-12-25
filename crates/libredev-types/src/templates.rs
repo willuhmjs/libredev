@@ -106,6 +106,18 @@ pub struct Template {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = bool, required))]
     pub allow_user_cancel_jobs: Option<bool>,
+    /// Whether workspaces built from this template refuse non-browser
+    /// connections (raw SSH tunnel, TCP port forward, terminal tickets
+    /// minted with a non-session credential, desktop SSH transports).
+    /// `None` means the deployment predates the column; the pre-column
+    /// behavior allowed every connection path, so callers treat absence as
+    /// the schema default (`false`), never as a restriction. `Some(true)`
+    /// refuses non-browser connections for this template's workspaces on
+    /// top of the deployment-wide `browser_only` configuration; browser
+    /// dashboard traffic is unaffected either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = bool, required))]
+    pub browser_only: Option<bool>,
     pub active_version_id: Option<uuid::Uuid>,
     pub created_by: uuid::Uuid,
     pub deprecated_reason: String,
@@ -188,6 +200,15 @@ pub struct CreateTemplateRequest {
     /// running jobs without touching owner or pending-job semantics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_user_cancel_jobs: Option<bool>,
+    /// Whether workspaces built from this template refuse non-browser
+    /// connections. Absent keeps the schema default (`false`: all connection
+    /// paths allowed, subject to RBAC); `true` refuses raw SSH, TCP port
+    /// forwarding, non-session terminal tickets, and desktop SSH transports
+    /// for this template's workspaces. Browser dashboard traffic is
+    /// unaffected; the deployment-wide `browser_only` configuration stacks
+    /// on top regardless of this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_only: Option<bool>,
 }
 
 /// `PATCH /templates/{id}` merge document.
@@ -227,6 +248,14 @@ pub struct UpdateTemplateRequest {
     /// restores it. Absent keeps the stored value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_user_cancel_jobs: Option<bool>,
+    /// `true` makes this template's workspaces refuse non-browser
+    /// connections (raw SSH, TCP port forwarding, non-session terminal
+    /// tickets, desktop SSH transports); `false` restores them. Merge
+    /// semantics: absent keeps the stored value. Saved values apply to
+    /// EXISTING workspaces at their next connection attempt — the boundary
+    /// reads the template row live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_only: Option<bool>,
     /// Non-empty message marks the template deprecated; empty clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deprecation_message: Option<String>,
@@ -878,6 +907,7 @@ mod tests {
             auto_delete_when_dormant_ms: Some(3),
             activity_bump_ms: Some(4),
             allow_user_cancel_jobs: Some(true),
+            browser_only: Some(false),
             ..Default::default()
         };
         let encoded = serde_json::to_value(&full).expect("serialize");
@@ -889,6 +919,7 @@ mod tests {
                 "auto_delete_when_dormant_ms": 3,
                 "activity_bump_ms": 4,
                 "allow_user_cancel_jobs": true,
+                "browser_only": false,
             })
         );
         assert_eq!(
@@ -970,6 +1001,7 @@ mod tests {
             auto_delete_when_dormant_ms: Some(604_800_000),
             activity_bump_ms: Some(3_600_000),
             allow_user_cancel_jobs: Some(false),
+            browser_only: Some(true),
         };
         let encoded = serde_json::to_value(&full).expect("serialize");
         assert_eq!(
@@ -988,11 +1020,48 @@ mod tests {
                 "dormant_after_ms": 0,
                 "auto_delete_when_dormant_ms": 604_800_000,
                 "activity_bump_ms": 3_600_000,
-                "allow_user_cancel_jobs": false
+                "allow_user_cancel_jobs": false,
+                "browser_only": true
             })
         );
         let decoded: CreateTemplateRequest = serde_json::from_value(encoded).expect("deserialize");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn browser_only_is_tolerantly_optional_on_row_and_patch() {
+        // Absent on a pre-column row (the fixture above never carries the
+        // key): None, never a restriction.
+        let legacy: Template = serde_json::from_value(record(true, "terraform")).expect("decode legacy row");
+        assert_eq!(legacy.browser_only, None);
+        // Present round-trips exactly, and `false` is a real value that
+        // serializes (the skip is only for absence).
+        let mut row = record(true, "terraform");
+        row["browser_only"] = json!(true);
+        let locked: Template = serde_json::from_value(row).expect("decode locked row");
+        assert_eq!(locked.browser_only, Some(true));
+        assert_eq!(
+            serde_json::to_value(&locked).expect("serialize")["browser_only"],
+            json!(true)
+        );
+        // A sparse patch carries ONLY the browser-only key: a settings save
+        // that just toggles the checkbox never resends other policy fields.
+        let sparse = UpdateTemplateRequest {
+            browser_only: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&sparse).expect("serialize"),
+            json!({"browser_only": true})
+        );
+        // Explicit null decodes as "leave unchanged".
+        let decoded: UpdateTemplateRequest =
+            serde_json::from_value(json!({"browser_only": null})).expect("decode null");
+        assert_eq!(decoded.browser_only, None);
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("serialize"),
+            json!({})
+        );
     }
 
     #[test]

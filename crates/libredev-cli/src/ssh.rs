@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-use tokio_tungstenite::{WebSocketStream, connect_async};
+use tokio_tungstenite::{WebSocketStream, connect_async_tls_with_config};
 use url::Url;
 
 use crate::agentresolve::{collect_agents, select_agent};
@@ -52,9 +52,17 @@ pub async fn run(args: &SshArgs, cp: &dyn ControlPlane, ctx: &Context) -> Result
     if args.stdio {
         let url = websocket_url(ctx.require_url()?, &target.agent_id)?;
         let request = websocket_request(&url, ctx).await?;
-        let (socket, _) = connect_async(request)
-            .await
-            .context("failed to connect to the workspace SSH WebSocket")?;
+        // A resolved `--client-tls-ca-file` pins the same rustls config the
+        // HTTP transport uses; without one the connector stays `None` and
+        // tokio-tungstenite's compiled-in roots apply.
+        let (socket, _) = connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            crate::client::ws_connector(ctx),
+        )
+        .await
+        .context("failed to connect to the workspace SSH WebSocket")?;
         Box::pin(pump_websocket(
             socket,
             tokio::io::stdin(),
@@ -544,6 +552,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         }
     }
 
@@ -560,7 +569,9 @@ mod tests {
         ) -> Result<Value, ClientError> {
             assert_eq!(method, "GET");
             match path {
-                "/api/v1/workspaces" => Ok(json!({
+                // The shared resolver always sends a bounded `?owner=...&name=...`
+                // query; the fake answers any filtered listing identically.
+                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
                     "items": [{
                         "id": "workspace-1",
                         "name": "dev",
@@ -602,7 +613,9 @@ mod tests {
         ) -> Result<Value, ClientError> {
             assert_eq!(method, "GET");
             match path {
-                "/api/v1/workspaces" => Ok(json!({
+                // The shared resolver always sends a bounded `?owner=...&name=...`
+                // query; the fake answers any filtered listing identically.
+                p if p.starts_with("/api/v1/workspaces?") => Ok(json!({
                     "items": [{"id": "workspace-1", "name": "dev", "owner_name": "alice"}]
                 })),
                 "/api/v1/workspaces/workspace-1" => Ok(json!({

@@ -14,13 +14,14 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures_util::{SinkExt as _, StreamExt as _};
 use libredev_common::redact;
+use libredev_db::SupportBundleMetadata;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_tls_with_config};
 use url::Url;
 
 use crate::agentresolve::{self, AgentCandidate};
@@ -73,9 +74,14 @@ impl RelayConnector for WebSocketRelay {
             .max_message_size(Some(MAX_RELAY_FRAME_BYTES))
             .max_frame_size(Some(MAX_RELAY_FRAME_BYTES))
             .max_write_buffer_size(2 * MAX_RELAY_FRAME_BYTES);
-        let (socket, _) = connect_async_with_config(request, Some(config), false)
-            .await
-            .context("authorized mesh WebSocket handshake failed")?;
+        let (socket, _) = connect_async_tls_with_config(
+            request,
+            Some(config),
+            false,
+            crate::client::ws_connector(&self.ctx),
+        )
+        .await
+        .context("authorized mesh WebSocket handshake failed")?;
         Ok(Box::new(WebSocketRelayStream { socket }))
     }
 }
@@ -352,6 +358,25 @@ pub(crate) async fn netcheck(
     ctx: &Context,
     out: &mut dyn std::io::Write,
 ) -> Result<i32> {
+    // Gate 100 (`reports/rds-production-metadata-integration.md`): resolve
+    // the credential-free runtime metadata over the server's authenticated
+    // deployment-config transport. A missing, denied (RBAC-gated readers
+    // legitimately lack this permission), or malformed read resolves to
+    // `None` without echoing anything, keeping the additive projection's
+    // honest unavailable state; unlike the requested diagnostics reads, an
+    // unavailable metadata projection is never fatal. `netcheck_with_metadata`
+    // remains the internal test seam, not a public API.
+    let metadata = crate::operations::postgres_authentication_metadata(cp, ctx).await;
+    netcheck_with_metadata(args, cp, ctx, out, metadata.as_ref()).await
+}
+
+async fn netcheck_with_metadata(
+    args: cli::NetcheckArgs,
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+    out: &mut dyn std::io::Write,
+    metadata: Option<&SupportBundleMetadata>,
+) -> Result<i32> {
     let timeout = parse_duration(&args.timeout)?;
     if args.workspace.is_some() && args.port.is_none() {
         bail!("netcheck with a workspace requires --port for the authorized mesh probe");
@@ -439,8 +464,24 @@ pub(crate) async fn netcheck(
         && latency_error.is_none()
         && mesh_ok
         && (args.workspace.is_none() || mesh.is_object());
+    let postgres_authentication =
+        crate::support_bundle::postgres_authentication_projection(metadata);
+    let postgres_status = postgres_authentication["status"].clone();
+    let postgres_detail = match (
+        postgres_authentication["authentication_mode"].as_str(),
+        postgres_authentication["refresh_before_seconds"].as_u64(),
+    ) {
+        (Some(mode), Some(seconds)) => {
+            format!("authentication_mode={mode} refresh_before_seconds={seconds}")
+        }
+        _ => postgres_authentication["note"]
+            .as_str()
+            .unwrap_or("runtime metadata unavailable")
+            .to_owned(),
+    };
     let report = json!({
         "probe": "libredev-relay-and-authorized-mesh",
+        "postgres_authentication": postgres_authentication.clone(),
         "relay_map": relay_map,
         "relay_map_latency_ms": relay_map_elapsed.map(milliseconds),
         "relay_map_error": relay_map_error.clone(),
@@ -462,6 +503,7 @@ pub(crate) async fn netcheck(
                 {"check": "mesh", "status": if args.workspace.is_none() { "not_requested" } else if mesh_ok { "ok" } else { "error" }, "latency_ms": mesh.get("latency_ms").cloned().unwrap_or(Value::Null), "detail": mesh.get("error").and_then(Value::as_str).unwrap_or(if args.workspace.is_none() { "pass workspace and --port to probe" } else { "authorized tunnel probe" })},
                 {"check": "derp", "status": "unavailable", "latency_ms": Value::Null, "detail": "not a LibreDev data source"},
                 {"check": "stun", "status": "unavailable", "latency_ms": Value::Null, "detail": "not a LibreDev data source"},
+                {"check": "postgres_authentication", "status": postgres_status, "latency_ms": Value::Null, "detail": postgres_detail},
             ]);
             write_rows(out, rows, &["check", "status", "latency_ms", "detail"])?;
         }
@@ -864,6 +906,71 @@ pub(crate) async fn speedtest(
 mod tests {
     use super::*;
 
+    fn mock_postgres_metadata() -> SupportBundleMetadata {
+        SupportBundleMetadata {
+            authentication_mode: "awsiamrds",
+            refresh_before_seconds: 30,
+        }
+    }
+
+    fn netcheck_args(output: OutputFormat) -> cli::NetcheckArgs {
+        cli::NetcheckArgs {
+            workspace: None,
+            agent: None,
+            port: None,
+            output,
+            timeout: "1s".to_owned(),
+        }
+    }
+
+    fn assert_no_runtime_fields(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let key = key.to_ascii_lowercase();
+                    for forbidden in [
+                        "token",
+                        "request",
+                        "signer",
+                        "factory",
+                        "url",
+                        "credential",
+                        "password",
+                    ] {
+                        assert!(!key.contains(forbidden), "forbidden key {key}");
+                    }
+                    assert_no_runtime_fields(child);
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    assert_no_runtime_fields(row);
+                }
+            }
+            Value::String(text) => {
+                let text = text.to_ascii_lowercase();
+                for forbidden in [
+                    "ldv_at_",
+                    "rds_token",
+                    "connectioncredentials",
+                    "connectionfactory",
+                    "token",
+                    "request",
+                    "signer",
+                    "factory",
+                    "url",
+                    "credential",
+                    "postgresql://",
+                    "postgres://",
+                    "password",
+                ] {
+                    assert!(!text.contains(forbidden), "forbidden value {text}");
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn durations_are_bounded_and_explicit() {
         assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
@@ -918,6 +1025,7 @@ mod tests {
             verbose: 0,
             no_open: false,
             force_tty: false,
+            client_tls: None,
         }
     }
 
@@ -937,6 +1045,12 @@ mod tests {
             path: &str,
             _body: Option<Value>,
         ) -> std::result::Result<Value, ClientError> {
+            if path == "/api/v1/mesh/relaymap" {
+                return Ok(json!({"regions": []}));
+            }
+            if path == "/api/v1/relay/latency-check" {
+                return Ok(json!({}));
+            }
             if path == format!("/api/v1/workspaces/{WORKSPACE_ID}") {
                 return Ok(json!({"id": WORKSPACE_ID, "latest_build": {"id": "build-1"}}));
             }
@@ -964,6 +1078,246 @@ mod tests {
             {"id": 42, "name": "numeric-id"},
             {"id": "bad-parent", "name": "bad", "parent_id": 42},
         ]}])
+    }
+
+    #[tokio::test]
+    async fn netcheck_projects_only_mock_postgres_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path());
+        let cp = AgentControlPlane {
+            resources: json!([]),
+            deny_resources: false,
+        };
+        let metadata = mock_postgres_metadata();
+        let mut out = Vec::new();
+        let code = netcheck_with_metadata(
+            netcheck_args(OutputFormat::Json),
+            &cp,
+            &ctx,
+            &mut out,
+            Some(&metadata),
+        )
+        .await
+        .expect("netcheck with closed metadata");
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_slice(&out).expect("netcheck JSON");
+        assert_eq!(
+            report["postgres_authentication"],
+            json!({
+                "status": "available",
+                "authentication_mode": "awsiamrds",
+                "refresh_before_seconds": 30
+            })
+        );
+        assert_no_runtime_fields(&report);
+
+        let debug = format!("{:?}", mock_postgres_metadata()).to_ascii_lowercase();
+        for forbidden in [
+            "token",
+            "request",
+            "signer",
+            "factory",
+            "url",
+            "credential",
+            "password",
+            "://",
+        ] {
+            assert!(!debug.contains(forbidden), "Debug leaked {forbidden}");
+        }
+
+        let mut table = Vec::new();
+        let table_metadata = mock_postgres_metadata();
+        netcheck_with_metadata(
+            netcheck_args(OutputFormat::Table),
+            &cp,
+            &ctx,
+            &mut table,
+            Some(&table_metadata),
+        )
+        .await
+        .expect("table netcheck with closed metadata");
+        let table = String::from_utf8(table).expect("table UTF-8");
+        assert!(table.contains("postgres_authentication"), "{table}");
+        assert!(table.contains("awsiamrds"), "{table}");
+        assert!(table.contains("refresh_before_seconds=30"), "{table}");
+    }
+
+    #[tokio::test]
+    async fn netcheck_reports_unavailable_postgres_metadata_without_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path());
+        let cp = AgentControlPlane {
+            resources: json!([]),
+            deny_resources: false,
+        };
+        let mut out = Vec::new();
+        // The production wrapper has no runtime connector metadata.
+        netcheck(
+            netcheck_args(OutputFormat::Json),
+            &cp,
+            &ctx,
+            &mut out,
+        )
+        .await
+        .expect("netcheck with unavailable metadata");
+        let report: Value = serde_json::from_slice(&out).expect("netcheck JSON");
+        let projection = &report["postgres_authentication"];
+        assert_eq!(projection["status"], "unavailable");
+        assert!(projection.get("authentication_mode").is_none());
+        assert!(projection.get("refresh_before_seconds").is_none());
+        assert!(!projection.to_string().contains("password"));
+        assert_no_runtime_fields(&report);
+    }
+
+    /// Serves a real-shaped `deployment/config` document on top of the
+    /// diagnostics fake, standing in for a server whose boot composition
+    /// published runtime metadata through the reviewed transport (gate 100).
+    /// The denial is stored closed and rebuilt per call because
+    /// `ClientError` is not `Clone`.
+    enum Served {
+        Document(Value),
+        Denied,
+    }
+
+    impl Served {
+        fn answer(&self) -> std::result::Result<Value, ClientError> {
+            match self {
+                Served::Document(document) => Ok(document.clone()),
+                Served::Denied => Err(ClientError::Api {
+                    status: 403,
+                    message: "deployment configuration is not authorized".to_owned(),
+                }),
+            }
+        }
+    }
+
+    struct MetadataControlPlane {
+        inner: AgentControlPlane,
+        deployment_config: Served,
+    }
+
+    #[async_trait::async_trait]
+    impl ControlPlane for MetadataControlPlane {
+        async fn send(
+            &self,
+            ctx: &Context,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> std::result::Result<Value, ClientError> {
+            if path == "/api/v1/deployment/config" {
+                return self.deployment_config.answer();
+            }
+            self.inner.send(ctx, method, path, body).await
+        }
+    }
+
+    fn served_deployment_config(mode: &str, seconds: u64) -> Value {
+        json!({
+            "read_only": true,
+            "config": {
+                "postgres.authentication_mode": mode,
+                "postgres.refresh_before_seconds": seconds,
+                "postgres.url": Value::Null,
+            },
+            "options": [],
+        })
+    }
+
+    #[tokio::test]
+    async fn netcheck_production_wrapper_projects_server_resolved_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path());
+        let cp = MetadataControlPlane {
+            inner: AgentControlPlane {
+                resources: json!([]),
+                deny_resources: false,
+            },
+            deployment_config: Served::Document(served_deployment_config("awsiamrds", 45)),
+        };
+        let mut out = Vec::new();
+        let code = netcheck(netcheck_args(OutputFormat::Json), &cp, &ctx, &mut out)
+            .await
+            .expect("netcheck with server-resolved metadata");
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_slice(&out).expect("netcheck JSON");
+        assert_eq!(
+            report["postgres_authentication"],
+            json!({
+                "status": "available",
+                "authentication_mode": "awsiamrds",
+                "refresh_before_seconds": 45
+            })
+        );
+        assert_no_runtime_fields(&report);
+
+        let mut table = Vec::new();
+        netcheck(netcheck_args(OutputFormat::Table), &cp, &ctx, &mut table)
+            .await
+            .expect("table netcheck with server-resolved metadata");
+        let table = String::from_utf8(table).expect("table UTF-8");
+        assert!(table.contains("postgres_authentication"), "{table}");
+        assert!(table.contains("awsiamrds"), "{table}");
+        assert!(table.contains("refresh_before_seconds=45"), "{table}");
+    }
+
+    #[tokio::test]
+    async fn netcheck_production_wrapper_keeps_denied_metadata_probe_non_fatal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path());
+        // RBAC-gated readers legitimately lack the deployment-config
+        // permission; netcheck must stay reportable with the honest
+        // unavailable projection and must not echo the denial envelope.
+        let cp = MetadataControlPlane {
+            inner: AgentControlPlane {
+                resources: json!([]),
+                deny_resources: false,
+            },
+            deployment_config: Served::Denied,
+        };
+        let mut out = Vec::new();
+        let code = netcheck(netcheck_args(OutputFormat::Json), &cp, &ctx, &mut out)
+            .await
+            .expect("a denied metadata probe is not fatal");
+        assert_eq!(code, EXIT_OK);
+        let report: Value = serde_json::from_slice(&out).expect("netcheck JSON");
+        let projection = &report["postgres_authentication"];
+        assert_eq!(projection["status"], "unavailable");
+        assert!(projection.get("authentication_mode").is_none());
+        assert!(projection.get("refresh_before_seconds").is_none());
+        let rendered = report.to_string().to_ascii_lowercase();
+        assert!(!rendered.contains("not authorized"), "echoed denial text");
+        assert!(!rendered.contains("password"));
+        assert_no_runtime_fields(&report);
+    }
+
+    #[tokio::test]
+    async fn netcheck_production_wrapper_rejects_hostile_metadata_without_echo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path());
+        let cp = MetadataControlPlane {
+            inner: AgentControlPlane {
+                resources: json!([]),
+                deny_resources: false,
+            },
+            deployment_config: Served::Document(served_deployment_config(
+                "postgresql://user:rds-secret@db.internal",
+                30,
+            )),
+        };
+        let mut out = Vec::new();
+        netcheck(netcheck_args(OutputFormat::Json), &cp, &ctx, &mut out)
+            .await
+            .expect("hostile metadata remains the honest unavailable state");
+        let report: Value = serde_json::from_slice(&out).expect("netcheck JSON");
+        let projection = &report["postgres_authentication"];
+        assert_eq!(projection["status"], "unavailable");
+        assert!(projection.get("authentication_mode").is_none());
+        assert!(projection.get("refresh_before_seconds").is_none());
+        let rendered = report.to_string();
+        assert!(!rendered.contains("rds-secret"), "echoed hostile mode");
+        assert!(!rendered.contains("postgresql://"), "echoed URL-shaped mode");
+        assert_no_runtime_fields(&report);
     }
 
     #[tokio::test]

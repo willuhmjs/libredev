@@ -41,6 +41,8 @@ mod resource_stats;
 mod startup_logs;
 mod store;
 
+pub(crate) use store::load_agent_context;
+
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

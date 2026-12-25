@@ -348,10 +348,11 @@ pub struct UpdateQuietHoursRequest {
     pub schedule: String,
 }
 
-/// Default workspace schedule stored for one user (`GET`/`PUT
-/// /users/{user}/workspace-schedule`). The empty autostart string means no
-/// default; `ttl_ms: 0` means autostop disabled, while `None` inherits the
-/// template TTL.
+/// Complete default workspace schedule stored for one user (`GET` response and
+/// legacy complete PUT document for `/users/{user}/workspace-schedule`). Use
+/// [`UpdateUserDefaultScheduleRequest`] for sparse merge updates. The empty
+/// autostart string means no default; `ttl_ms: 0` means autostop disabled, while
+/// `None` inherits the template TTL.
 ///
 /// When `apply_to_existing_workspaces` is true, the server applies the complete
 /// document to every owned, live, non-prebuild workspace except the explicit
@@ -369,6 +370,67 @@ pub struct UserDefaultSchedule {
     pub apply_to_existing_workspaces: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_workspace_ids: Vec<uuid::Uuid>,
+}
+
+/// Read deserializer for a sparse merge field whose JSON `null` is invalid.
+/// The field-level `#[serde(default)]` handles absence; when the field is
+/// present, deserialize the inner value and wrap it in `Some`. In particular,
+/// this does not use `Option<T>` here, which would collapse null into absence.
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Sparse `PUT /users/{user}/workspace-schedule` merge document.
+///
+/// Outer `None` means the field was absent and the server preserves its stored
+/// value. A present value replaces that field: `Some(false)` explicitly opts
+/// out of bulk application, `Some(vec![])` clears exclusions, and
+/// `Some(String::new())` clears the autostart schedule. `ttl_ms` is nested so
+/// `Some(None)` sends the one meaningful JSON null (template TTL inheritance),
+/// while `None` omits the field and preserves the stored TTL. JSON null on the
+/// string, boolean, or list fields is rejected during deserialization, matching
+/// the server's body-error contract.
+///
+/// This is deliberately separate from [`UserDefaultSchedule`], which remains
+/// the complete GET/PUT response document. Keeping the response fields concrete
+/// avoids changing existing readers; keeping this request sparse avoids
+/// serializing default false/empty values during unrelated updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[allow(clippy::option_option)] // Outer None = absent; inner None = explicit TTL clear.
+pub struct UpdateUserDefaultScheduleRequest {
+    /// Absent preserves the stored cron; present replaces it, including `""`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub autostart_schedule: Option<String>,
+    /// Absent preserves the stored TTL; `Some(None)` sends `null` to clear it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_ms: Option<Option<i64>>,
+    /// Absent preserves the bulk scope; `Some(false)` is an explicit opt-out.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub apply_to_existing_workspaces: Option<bool>,
+    /// Absent preserves exclusions; `Some(vec![])` explicitly clears them.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub excluded_workspace_ids: Option<Vec<uuid::Uuid>>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -492,6 +554,108 @@ mod tests {
         assert_eq!(
             serde_json::to_value(null).expect("serialize null"),
             serde_json::json!({"autostart_schedule": null, "ttl_ms": null})
+        );
+    }
+
+    #[test]
+    fn default_schedule_update_presence_and_legacy_wire_shape() {
+        let absent: UpdateUserDefaultScheduleRequest =
+            serde_json::from_str("{}").expect("empty merge document");
+        assert_eq!(absent, UpdateUserDefaultScheduleRequest::default());
+        assert_eq!(
+            serde_json::to_value(&absent).expect("serialize absent"),
+            serde_json::json!({})
+        );
+
+        // This is the exact body emitted by older two-field clients. Both
+        // bulk fields remain absent, so the server must preserve them.
+        let legacy: UpdateUserDefaultScheduleRequest = serde_json::from_str(
+            r#"{"autostart_schedule":"0 10 * * *","ttl_ms":3600000}"#,
+        )
+        .expect("legacy two-field body");
+        assert_eq!(legacy.autostart_schedule.as_deref(), Some("0 10 * * *"));
+        assert_eq!(legacy.ttl_ms, Some(Some(3_600_000)));
+        assert_eq!(legacy.apply_to_existing_workspaces, None);
+        assert_eq!(legacy.excluded_workspace_ids, None);
+        assert_eq!(
+            serde_json::to_value(&legacy).expect("serialize legacy"),
+            serde_json::json!({
+                "autostart_schedule": "0 10 * * *",
+                "ttl_ms": 3_600_000
+            })
+        );
+
+        let id = uuid::Uuid::nil();
+        let values = UpdateUserDefaultScheduleRequest {
+            autostart_schedule: Some("CRON_TZ=UTC 30 9 * * 1-5".to_owned()),
+            ttl_ms: Some(Some(60_000)),
+            apply_to_existing_workspaces: Some(true),
+            excluded_workspace_ids: Some(vec![id]),
+        };
+        assert_eq!(
+            serde_json::to_value(&values).expect("serialize values"),
+            serde_json::json!({
+                "autostart_schedule": "CRON_TZ=UTC 30 9 * * 1-5",
+                "ttl_ms": 60_000,
+                "apply_to_existing_workspaces": true,
+                "excluded_workspace_ids": [id.to_string()]
+            })
+        );
+        let round_trip: UpdateUserDefaultScheduleRequest =
+            serde_json::from_value(serde_json::to_value(&values).expect("values"))
+                .expect("round trip");
+        assert_eq!(round_trip, values);
+    }
+
+    #[test]
+    fn default_schedule_update_explicit_clears_and_null_contract() {
+        let cleared = UpdateUserDefaultScheduleRequest {
+            autostart_schedule: Some(String::new()),
+            ttl_ms: Some(None),
+            apply_to_existing_workspaces: Some(false),
+            excluded_workspace_ids: Some(Vec::new()),
+        };
+        assert_eq!(
+            serde_json::to_value(&cleared).expect("serialize clears"),
+            serde_json::json!({
+                "autostart_schedule": "",
+                "ttl_ms": null,
+                "apply_to_existing_workspaces": false,
+                "excluded_workspace_ids": []
+            })
+        );
+        let decoded: UpdateUserDefaultScheduleRequest =
+            serde_json::from_value(serde_json::to_value(&cleared).expect("clears"))
+                .expect("decode clears");
+        assert_eq!(decoded, cleared);
+        assert_eq!(decoded.ttl_ms, Some(None));
+        assert_eq!(decoded.apply_to_existing_workspaces, Some(false));
+        assert_eq!(
+            decoded.excluded_workspace_ids,
+            Some(Vec::<uuid::Uuid>::new())
+        );
+
+        // Null is meaningful only for TTL. The other fields must not collapse
+        // null into absence, because that would turn a bad body into a preserve.
+        for invalid in [
+            r#"{"autostart_schedule":null}"#,
+            r#"{"apply_to_existing_workspaces":null}"#,
+            r#"{"excluded_workspace_ids":null}"#,
+            r#"{"ttl_ms":"1h"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<UpdateUserDefaultScheduleRequest>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let ttl_only = UpdateUserDefaultScheduleRequest {
+            ttl_ms: Some(None),
+            ..UpdateUserDefaultScheduleRequest::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&ttl_only).expect("serialize TTL clear"),
+            serde_json::json!({"ttl_ms": null})
         );
     }
 

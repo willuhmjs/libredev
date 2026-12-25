@@ -1,18 +1,24 @@
 /**
- * Owner-scoped OIDC claims read used by account-security troubleshooting.
+ * Owner-scoped and deployment-admin OIDC claims reads.
  *
  * The server returns the merged claims object itself, not a `{ claims }`
- * envelope. The browser never needs an identifier: `/users/me` is the complete
- * owner scope and the server applies the personal-owner authorization floor.
+ * envelope. `/users/me` is the complete owner scope and the server applies the
+ * personal-owner authorization floor; the administrator view addresses an
+ * explicit target through the deployment-read debug route.
  */
 import { api } from './client';
 
-/** The flattened top-level claims map returned by `GET /users/me/oidc-claims`. */
+/** The flattened top-level claims map returned by either OIDC claims route. */
 export type OidcClaimsResponse = Record<string, unknown>;
 
 /** Read only the authenticated user's merged OIDC claims. */
 export function getMyOidcClaims(): Promise<OidcClaimsResponse> {
 	return api<OidcClaimsResponse>('/users/me/oidc-claims');
+}
+
+/** Read a target user's claims through the deployment-read administrator route. */
+export function getUserOidcClaims(user: string): Promise<OidcClaimsResponse> {
+	return api<OidcClaimsResponse>(`/debug/users/${encodeURIComponent(user)}/oidc-claims`);
 }
 
 // Keep this list aligned with the server's shared sensitive-field redaction

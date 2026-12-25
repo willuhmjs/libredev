@@ -13,6 +13,10 @@ workspace = true
 libredev-types = { path = "../libredev-types", default-features = false }
 base64 = { workspace = true }
 reqwest = { workspace = true, features = ["query", "stream"] }
+# One reviewed rustls `ClientConfig` is the custom-trust seam shared by the
+# reqwest transports and the WebSocket dial (`Client::with_tls`), mirroring
+# the CLI's resolved `--client-tls-ca-file` policy (gate 112/gate 117).
+rustls = { workspace = true }
 futures-util = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
@@ -23,5 +27,11 @@ tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+# TLS fixtures for the custom-CA seam tests (`tests/client_tls.rs`) mint
+# throwaway CAs exactly like the notify/mesh/server TLS suites.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls-pemfile = "2"
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-rustls = "0.26"
 wiremock = "0.6"

@@ -312,6 +312,10 @@ async fn update_template(
         patch.allow_user_cancel_jobs = Some(allow_user_cancel_jobs);
         fields += 1;
     }
+    if let Some(browser_only) = body.browser_only {
+        patch.browser_only = Some(browser_only);
+        fields += 1;
+    }
     if let Some(reason) = body.deprecation_message {
         patch.deprecated_reason = Some(reason);
         fields += 1;
@@ -336,7 +340,7 @@ async fn update_template(
         return Err(ApiError::from(
             Error::validation("at least one template field is required").with_validation(
                 "name",
-                "provide name, display_name, description, icon, default_ttl_ms, deprecation_message, allow_renames, max_port_share_level, failure_ttl_ms, dormant_after_ms, auto_delete_when_dormant_ms, activity_bump_ms, or allow_user_cancel_jobs",
+                "provide name, display_name, description, icon, default_ttl_ms, deprecation_message, allow_renames, max_port_share_level, failure_ttl_ms, dormant_after_ms, auto_delete_when_dormant_ms, activity_bump_ms, allow_user_cancel_jobs, or browser_only",
             ),
         ));
     }
@@ -463,6 +467,7 @@ pub(crate) fn with_template_ttl_diff(
         after.allow_user_cancel_jobs,
         |t| t.allow_user_cancel_jobs,
     );
+    insert(&mut event, "browser_only", before, after.browser_only, |t| t.browser_only);
     event
 }
 
@@ -794,6 +799,7 @@ pub(crate) fn snapshot(template: &TemplateRecord) -> Value {
         "auto_delete_when_dormant_ms": template.auto_delete_when_dormant_ms,
         "activity_bump_ms": template.activity_bump_ms,
         "allow_user_cancel_jobs": template.allow_user_cancel_jobs,
+        "browser_only": template.browser_only,
         "deprecated_reason": template.deprecated_reason,
         "allow_renames": template.allow_renames,
         "max_port_share_level": template.max_port_share_level,

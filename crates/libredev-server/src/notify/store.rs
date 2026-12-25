@@ -106,6 +106,9 @@ pub async fn insert_inbox_deduped(
     pool: &PgPool,
     row: &DedupedInbox<'_>,
 ) -> Result<Option<Uuid>, libredev_common::Error> {
+    if !libredev_notify::store::fleet_notifications_enabled() {
+        return Ok(None);
+    }
     let delivery_state = direct_delivery_state(pool, row.user_id, row.kind).await?;
     let template = notify_store(pool)
         .template_by_name(row.kind)
@@ -192,6 +195,9 @@ async fn write_inbox_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     row: &DedupedInbox<'_>,
 ) -> Result<Option<crate::realtime::stream::NotificationStreamEvent>, libredev_common::Error> {
+    if !libredev_notify::store::fleet_notifications_enabled() {
+        return Ok(None);
+    }
     // `Store::enqueue` appends `:inbox` to its dedupe base. Use the same
     // final key for the immediate path so a deferred event cannot be delivered
     // twice when a caller retries it after resume.

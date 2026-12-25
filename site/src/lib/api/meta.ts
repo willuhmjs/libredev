@@ -44,6 +44,27 @@ export interface DeploymentConfig {
 	options: DeploymentOption[];
 }
 
+/**
+ * Whether the deployment refuses non-browser workspace connections (raw SSH
+ * tunnel, TCP port forward, non-session terminal tickets, desktop SSH
+ * transports). Absence means an older server that allowed every path, so
+ * unknown is never treated as a restriction.
+ */
+export function deploymentBrowserOnly(config: DeploymentConfig | undefined): boolean {
+	return config?.config.browser_only === true;
+}
+
+/**
+ * Whether the owner role's site-wide workspace connect privilege is removed.
+ * Workspace owners and explicitly granted roles keep their own access
+ * regardless; absence (older server) means false.
+ */
+export function deploymentOwnerWorkspaceExecDisabled(
+	config: DeploymentConfig | undefined
+): boolean {
+	return config?.config.disable_owner_role_workspace_execution === true;
+}
+
 export interface WorkspaceConnectionLatencyMs {
 	p50: number | null;
 	p95: number | null;

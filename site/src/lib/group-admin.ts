@@ -2,6 +2,81 @@ import type { UpdateGroupRequest } from './api/directories';
 import type { Group, User } from './api/types.gen';
 
 export const GROUP_NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export const GROUP_ORGANIZATION_PARAM = 'organization';
+
+/** The fields needed to address a group without confusing it with another row. */
+export interface GroupRouteIdentity {
+	id: string;
+	name: string;
+	organization_id: string;
+}
+
+export type GroupNameResolution<T extends GroupRouteIdentity = Group> =
+	| { status: 'found'; group: T }
+	| { status: 'not-found' }
+	| { status: 'ambiguous'; matches: T[] };
+
+/**
+ * Resolve a route segment only against canonical names in one organization.
+ *
+ * Display names are deliberately not consulted: they are human-friendly
+ * search aliases and are not unique. A case-insensitive duplicate in the same
+ * organization is an inconsistent scoped result, so fail closed rather than
+ * letting list order choose a row.
+ */
+export function resolveGroupName<T extends GroupRouteIdentity>(
+	items: readonly T[],
+	name: string,
+	organizationId: string
+): GroupNameResolution<T> {
+	const needle = name.trim().toLowerCase();
+	const organization = organizationId.trim();
+	if (!needle || !organization) return { status: 'not-found' };
+
+	const matches = items.filter(
+		(item) => item.organization_id === organization && item.name.toLowerCase() === needle
+	);
+	if (matches.length === 0) return { status: 'not-found' };
+	if (matches.length > 1) return { status: 'ambiguous', matches };
+	return { status: 'found', group: matches[0] };
+}
+
+/**
+ * Return a mutation target only for the currently verified resolution.
+ * `expected` prevents an async membership workflow from reusing a row after
+ * the route or organization has changed.
+ */
+export function groupMutationTarget<T extends GroupRouteIdentity>(
+	resolution: GroupNameResolution<T>,
+	expected?: Pick<T, 'id' | 'organization_id'>
+): T | null {
+	if (resolution.status !== 'found') return null;
+	if (
+		expected &&
+		(expected.id !== resolution.group.id ||
+			expected.organization_id !== resolution.group.organization_id)
+	) {
+		return null;
+	}
+	return resolution.group;
+}
+
+/** Carry the resolving organization on a name-addressed group link. */
+export function withGroupOrganization(href: string, organizationId: string): string {
+	const organization = organizationId.trim();
+	if (!organization) return href;
+
+	const hashAt = href.indexOf('#');
+	const hash = hashAt >= 0 ? href.slice(hashAt) : '';
+	const withoutHash = hashAt >= 0 ? href.slice(0, hashAt) : href;
+	const queryAt = withoutHash.indexOf('?');
+	const path = queryAt >= 0 ? withoutHash.slice(0, queryAt) : withoutHash;
+	const params = new URLSearchParams(queryAt >= 0 ? withoutHash.slice(queryAt + 1) : '');
+	// set, rather than append, keeps organization switching from leaving a
+	// stale deep-link override alongside the new selection.
+	params.set(GROUP_ORGANIZATION_PARAM, organization);
+	return `${path}?${params.toString()}${hash}`;
+}
 
 export interface GroupIdentityInput {
 	name: string;

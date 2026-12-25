@@ -8,6 +8,7 @@
 //! (`notification_template_id`, `attempt_count`, `next_retry_at`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
@@ -23,6 +24,24 @@ pub const NOTIFIER_PAUSED_SETTING: &str = "notifier_paused";
 /// Coder-compatible JSON settings key. The store maintains this alongside the
 /// boolean key so existing installations and API clients see the same state.
 pub const NOTIFICATIONS_SETTINGS_SETTING: &str = "notifications_settings";
+
+/// Process-local default for stores which have not been given an explicit
+/// policy. Server boot adopts the resolved deployment config; tests and
+/// embedders can instead use [`Store::with_fleet_notifications_enabled`].
+static PROCESS_FLEET_NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Adopt the fleet-notifications experiment for subsequently used stores and
+/// for the process default used by existing stores. This is process-local,
+/// like the server configuration itself; each replica adopts its own config.
+pub fn configure_fleet_notifications(enabled: bool) {
+    PROCESS_FLEET_NOTIFICATIONS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the process default currently permits fleet notifications.
+#[must_use]
+pub fn fleet_notifications_enabled() -> bool {
+    PROCESS_FLEET_NOTIFICATIONS_ENABLED.load(Ordering::Relaxed)
+}
 
 /// One explicit per-user template preference. `id` is the template id, matching
 /// the Coder wire shape; `notification_template_id` is retained for libredev's
@@ -115,6 +134,10 @@ pub enum InboxInsertOutcome {
 #[derive(Debug, Clone)]
 pub struct Store {
     pool: PgPool,
+    /// `None` follows the process default so config adoption also reaches
+    /// stores constructed before a reload. `Some` is an explicit test or
+    /// embedding policy and is never changed by process configuration.
+    fleet_notifications_enabled: Option<bool>,
 }
 
 impl Store {
@@ -122,7 +145,26 @@ impl Store {
     /// applied; see `libredev_db::migrate`).
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            fleet_notifications_enabled: None,
+        }
+    }
+
+    /// Pin this store to an explicit fleet-notifications policy. This is
+    /// useful for isolated consumers and tests; the default follows the
+    /// process policy adopted from `ServerConfig`.
+    #[must_use]
+    pub fn with_fleet_notifications_enabled(mut self, enabled: bool) -> Self {
+        self.fleet_notifications_enabled = Some(enabled);
+        self
+    }
+
+    /// Effective notification policy for this store.
+    #[must_use]
+    pub fn fleet_notifications_enabled(&self) -> bool {
+        self.fleet_notifications_enabled
+            .unwrap_or_else(|| fleet_notifications_enabled())
     }
 
     /// The underlying pool.
@@ -292,6 +334,11 @@ impl Store {
         user_id: Uuid,
         template_name: &str,
     ) -> Result<DeliveryState, NotifyError> {
+        if !self.fleet_notifications_enabled() {
+            // The experiment gate is a deployment-wide no-op, distinct from
+            // a recipient preference. Existing pause semantics remain intact.
+            return Ok(DeliveryState::Paused);
+        }
         if read_notifier_paused(&self.pool).await? {
             return Ok(DeliveryState::Paused);
         }
@@ -468,6 +515,11 @@ impl Store {
     /// [`NotifyError::Render`] when a template fails to render, and
     /// [`NotifyError::Sqlx`] when the transaction fails.
     pub async fn enqueue(&self, req: &EnqueueRequest<'_>) -> Result<Vec<Uuid>, NotifyError> {
+        if !self.fleet_notifications_enabled() {
+            // A disabled experiment is an honest no-op: do not render,
+            // validate recipient state, or leave an undeliverable queue row.
+            return Ok(Vec::new());
+        }
         let mut tx = self.pool.begin().await?;
         let template_row = sqlx::query(
             "SELECT id, name, title_template, body_template, group_name, methods,
@@ -553,6 +605,9 @@ impl Store {
         max_attempts: i16,
         limit: i64,
     ) -> Result<Vec<Delivered>, NotifyError> {
+        if !self.fleet_notifications_enabled() {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
             "UPDATE notification_messages m
                 SET status = 'leased', leased_until = now() + $1, updated_at = now()

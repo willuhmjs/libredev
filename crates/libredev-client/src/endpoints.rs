@@ -180,6 +180,17 @@ pub struct FleetTokensQuery {
     pub kind: Option<String>,
 }
 
+/// Body accepted by the user default-schedule PUT.
+///
+/// The sparse [`types::UpdateUserDefaultScheduleRequest`] is the preferred
+/// request for merge semantics. [`types::UserDefaultSchedule`] remains
+/// accepted so existing callers keep compiling; its historical serialization
+/// still omits false/empty bulk fields, so callers intending to clear those
+/// fields must use the sparse request instead.
+pub trait DefaultSchedulePutRequest: Serialize {}
+impl DefaultSchedulePutRequest for types::UserDefaultSchedule {}
+impl DefaultSchedulePutRequest for types::UpdateUserDefaultScheduleRequest {}
+
 impl Client {
     // ---- auth ----
 
@@ -1871,19 +1882,25 @@ impl Client {
         .await
     }
 
-    /// Replace one user's default workspace schedule
-    /// (`PUT /users/{user}/workspace-schedule`). This is one transactional
-    /// server operation, not a client-side loop: `apply_to_existing_workspaces`
-    /// and `excluded_workspace_ids` are sent unchanged. The server applies the
-    /// default and every included workspace update atomically, skips only the
-    /// explicit exclusions, and rolls back all writes on any error. The mounted
-    /// route permits only the authenticated user's own default write;
-    /// deployment-owner read resolution does not delegate that write to
-    /// another user.
+    /// Update one user's default workspace schedule with one atomic PUT
+    /// (`PUT /users/{user}/workspace-schedule`).
+    ///
+    /// Use [`types::UpdateUserDefaultScheduleRequest`] for sparse merge
+    /// semantics: an absent field is omitted and preserved by the server;
+    /// `Some(false)`, `Some(vec![])`, `Some("")`, and `Some(None)` for TTL send
+    /// the explicit values that clear or replace it. The legacy
+    /// [`types::UserDefaultSchedule`] body is also accepted for source
+    /// compatibility, but its false/empty bulk values remain omitted and therefore
+    /// cannot be used to request an explicit clear. There is no per-workspace
+    /// fan-out: the server applies the default and every included workspace
+    /// update in one transaction and rolls back all writes on any error. The
+    /// mounted route permits only the authenticated user's own default write;
+    /// deployment-owner read resolution does not delegate that write to another
+    /// user.
     pub async fn put_user_default_schedule(
         &self,
         user: &str,
-        request: &types::UserDefaultSchedule,
+        request: &impl DefaultSchedulePutRequest,
     ) -> Result<types::UserDefaultSchedule> {
         self.put(&format!("/users/{user}/workspace-schedule"), request)
             .await
@@ -1897,11 +1914,12 @@ impl Client {
         self.user_default_schedule(user).await
     }
 
-    /// Alias for [`Client::put_user_default_schedule`].
+    /// Alias for [`Client::put_user_default_schedule`]. Accepts either the
+    /// sparse update request or the legacy complete schedule document.
     pub async fn put_user_workspace_schedule(
         &self,
         user: &str,
-        request: &types::UserDefaultSchedule,
+        request: &impl DefaultSchedulePutRequest,
     ) -> Result<types::UserDefaultSchedule> {
         self.put_user_default_schedule(user, request).await
     }

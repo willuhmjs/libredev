@@ -76,6 +76,13 @@ pub struct TemplateRecord {
     /// Owner and pending-job cancellation semantics are unaffected; the
     /// enforcement lane consumes the column live at request time.
     pub allow_user_cancel_jobs: bool,
+    /// Whether workspaces built from this template refuse non-browser
+    /// connections (column `browser_only`, schema default false — the
+    /// pre-column behavior allowed every connection path). Live-read at the
+    /// SSH/port-forward/terminal-ticket boundaries; the deployment-wide
+    /// `browser_only` configuration stacks on top of this value and browser
+    /// dashboard traffic is unaffected by both.
+    pub browser_only: bool,
     pub active_version_id: Option<Uuid>,
     pub created_by: Uuid,
     pub deprecated_reason: String,
@@ -174,6 +181,10 @@ pub struct NewTemplate {
     /// Optional initial running-job cancellation policy. Omitted preserves
     /// the schema default (true: workspace users may cancel running jobs).
     pub allow_user_cancel_jobs: Option<bool>,
+    /// Optional initial browser-only connection policy. Omitted preserves
+    /// the schema default (false: every connection path stays available,
+    /// subject to RBAC).
+    pub browser_only: Option<bool>,
     /// Optional initial cap; omitted preserves the schema's owner default.
     pub max_port_share_level: Option<AppSharingLevel>,
 }
@@ -250,6 +261,12 @@ pub struct TemplatePatch {
     /// unchanged. `Some(false)` restricts non-owner cancellation of running
     /// jobs; owner and pending-job semantics stay unchanged.
     pub allow_user_cancel_jobs: Option<bool>,
+    /// New browser-only connection policy. `None` leaves the stored value
+    /// unchanged. `Some(true)` makes this template's workspaces refuse
+    /// non-browser connections; `Some(false)` restores them. The boundary
+    /// reads the row live, so a saved change applies to EXISTING workspaces
+    /// at their next connection attempt.
+    pub browser_only: Option<bool>,
     /// Non-empty marks the template deprecated; empty clears the mark.
     pub deprecated_reason: Option<String>,
     pub allow_renames: Option<bool>,
@@ -689,11 +706,15 @@ const DEFAULT_TEMPLATE_ACTIVITY_BUMP_MS: i64 = 3_600_000;
 /// Baseline schema default for `allow_user_cancel_jobs` (migration 0001):
 /// workspace users may cancel running jobs unless the template opts out.
 const DEFAULT_TEMPLATE_ALLOW_USER_CANCEL_JOBS: bool = true;
+/// Baseline schema default for `browser_only` (migration 0061): every
+/// connection path stays available (subject to RBAC) unless the template
+/// opts into browser-only connections.
+const DEFAULT_TEMPLATE_BROWSER_ONLY: bool = false;
 
 const TEMPLATE_COLUMNS: &str = "id, organization_id, name, display_name, description, icon, \
                                 provisioner::text AS provisioner, default_ttl_ms, autostop_warn_ms, \
                                 failure_ttl_ms, dormant_after_ms, auto_delete_when_dormant_ms, \
-                                activity_bump_ms, allow_user_cancel_jobs, \
+                                activity_bump_ms, allow_user_cancel_jobs, browser_only, \
                                 active_version_id, created_by, \
                                 deprecated_reason, allow_renames, \
                                 max_port_sharing_level::text AS max_port_share_level, \
@@ -835,6 +856,7 @@ fn template_from_row(row: &sqlx::postgres::PgRow) -> Result<TemplateRecord, Stor
         allow_user_cancel_jobs: row
             .try_get("allow_user_cancel_jobs")
             .map_err(sqlx_error)?,
+        browser_only: row.try_get("browser_only").map_err(sqlx_error)?,
         active_version_id: row.try_get("active_version_id").map_err(sqlx_error)?,
         created_by: row.try_get("created_by").map_err(sqlx_error)?,
         deprecated_reason: row.try_get("deprecated_reason").map_err(sqlx_error)?,
@@ -1876,6 +1898,7 @@ async fn update_template_on(
              auto_delete_when_dormant_ms = COALESCE($13, auto_delete_when_dormant_ms), \
              activity_bump_ms = COALESCE($14, activity_bump_ms), \
              allow_user_cancel_jobs = COALESCE($15, allow_user_cancel_jobs), \
+             browser_only = COALESCE($16, browser_only), \
              updated_at = now() \
          WHERE id = $1 AND deleted_at IS NULL \
          RETURNING {TEMPLATE_COLUMNS}"
@@ -1895,6 +1918,7 @@ async fn update_template_on(
     .bind(patch.auto_delete_when_dormant_ms)
     .bind(patch.activity_bump_ms)
     .bind(patch.allow_user_cancel_jobs)
+    .bind(patch.browser_only)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|error| {
@@ -2094,9 +2118,9 @@ async fn create_template_on(
         "INSERT INTO templates (organization_id, name, display_name, description, icon, \
          provisioner, created_by, max_port_sharing_level, default_ttl_ms, autostop_warn_ms, \
          failure_ttl_ms, dormant_after_ms, auto_delete_when_dormant_ms, activity_bump_ms, \
-         allow_user_cancel_jobs) \
+         allow_user_cancel_jobs, browser_only) \
          VALUES ($1, $2, $3, $4, $5, $6::provisioner_type, $7, $8::app_sharing_level, $9, $10, \
-                 $11, $12, $13, $14, $15) \
+                 $11, $12, $13, $14, $15, $16) \
          RETURNING {TEMPLATE_COLUMNS}"
     )))
     .bind(organization_id)
@@ -2137,6 +2161,11 @@ async fn create_template_on(
         input
             .allow_user_cancel_jobs
             .unwrap_or(DEFAULT_TEMPLATE_ALLOW_USER_CANCEL_JOBS),
+    )
+    .bind(
+        input
+            .browser_only
+            .unwrap_or(DEFAULT_TEMPLATE_BROWSER_ONLY),
     )
     .fetch_one(&mut *conn)
     .await
@@ -2632,6 +2661,7 @@ impl TemplateStore for InMemoryTemplateStore {
             allow_user_cancel_jobs: input
                 .allow_user_cancel_jobs
                 .unwrap_or(DEFAULT_TEMPLATE_ALLOW_USER_CANCEL_JOBS),
+            browser_only: input.browser_only.unwrap_or(DEFAULT_TEMPLATE_BROWSER_ONLY),
             active_version_id: None,
             created_by: actor.id,
             deprecated_reason: String::new(),
@@ -2917,6 +2947,9 @@ impl TemplateStore for InMemoryTemplateStore {
         if let Some(allow_user_cancel_jobs) = patch.allow_user_cancel_jobs {
             template.allow_user_cancel_jobs = allow_user_cancel_jobs;
         }
+        if let Some(browser_only) = patch.browser_only {
+            template.browser_only = browser_only;
+        }
         if let Some(reason) = &patch.deprecated_reason {
             template.deprecated_reason = reason.clone();
         }
@@ -3145,6 +3178,7 @@ mod tests {
             auto_delete_when_dormant_ms: DEFAULT_TEMPLATE_AUTO_DELETE_WHEN_DORMANT_MS,
             activity_bump_ms: DEFAULT_TEMPLATE_ACTIVITY_BUMP_MS,
             allow_user_cancel_jobs: DEFAULT_TEMPLATE_ALLOW_USER_CANCEL_JOBS,
+            browser_only: DEFAULT_TEMPLATE_BROWSER_ONLY,
             active_version_id: None,
             created_by: Uuid::now_v7(),
             deprecated_reason: String::new(),
@@ -3213,6 +3247,7 @@ mod tests {
                     auto_delete_when_dormant_ms: None,
                     activity_bump_ms: None,
                     allow_user_cancel_jobs: None,
+                    browser_only: None,
                     max_port_share_level: None,
                 },
             )
@@ -3298,6 +3333,7 @@ mod tests {
                     auto_delete_when_dormant_ms: None,
                     activity_bump_ms: None,
                     allow_user_cancel_jobs: None,
+                    browser_only: None,
                     max_port_share_level: None,
                 },
             )
@@ -4064,6 +4100,7 @@ mod tests {
                     auto_delete_when_dormant_ms: None,
                     activity_bump_ms: None,
                     allow_user_cancel_jobs: None,
+                    browser_only: None,
                     max_port_share_level: None,
                 },
             )
@@ -4105,6 +4142,7 @@ mod tests {
                     auto_delete_when_dormant_ms: Some(0),
                     activity_bump_ms: Some(0),
                     allow_user_cancel_jobs: Some(false),
+                    browser_only: None,
                     max_port_share_level: None,
                 },
             )

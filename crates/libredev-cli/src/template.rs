@@ -90,34 +90,18 @@ async fn select_version(
     template_name: &str,
     selector: &str,
 ) -> Result<VersionRef> {
-    let templates = client::remote(cp, ctx, "GET", "/api/v1/templates", None).await?;
-    let items = templates
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("template list returned no items"))?;
-    let mut matches: Vec<&Value> = items
-        .iter()
-        .filter(|item| item.get("name").and_then(Value::as_str) == Some(template_name))
-        .collect();
-    if matches.len() > 1 {
-        let organization = ctx.organization.as_deref().ok_or_else(|| {
-            anyhow!("template {template_name} exists in multiple organizations; set LIBREDEV_ORGANIZATION")
+    // The shared organization-scoped lookup (one case-insensitive match in
+    // the configured/default organization, explicit ids stay direct): pull
+    // never accepts a same-named template from another organization, and a
+    // lone wrong-organization row is not even visible to this request.
+    let template = super::find_template_row(cp, ctx, template_name)
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "template {template_name} was not found in organization {}",
+                ctx.organization.as_deref().unwrap_or("default")
+            )
         })?;
-        let organization_id = super::resolve_organization_id(cp, ctx).await?;
-        matches.retain(|item| {
-            item.get("organization_id").and_then(Value::as_str) == Some(organization_id.as_str())
-                || item.get("organization_name").and_then(Value::as_str) == Some(organization)
-        });
-        if matches.len() != 1 {
-            bail!(
-                "template {template_name} does not have exactly one match in organization {organization}"
-            );
-        }
-    }
-    let template = matches
-        .first()
-        .copied()
-        .ok_or_else(|| anyhow!("template {template_name} was not found"))?;
     let template_id = template
         .get("id")
         .and_then(Value::as_str)
@@ -510,11 +494,15 @@ pub(crate) async fn plan(
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("pass --template when the directory has no usable name"))?,
     };
+    // Organization-scoped lookup shared with push/pull: the plan can only
+    // ever target a template in the configured/default organization.
     let template_id = super::find_template_id(cp, ctx, &template_name)
         .await?
         .ok_or_else(|| {
             anyhow!(
-                "template {template_name} does not exist; create it before running templates plan"
+                "template {template_name} does not exist in organization {}; create it before \
+                 running templates plan",
+                ctx.organization.as_deref().unwrap_or("default")
             )
         })?;
     let mut files = Vec::new();

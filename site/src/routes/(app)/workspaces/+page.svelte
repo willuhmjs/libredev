@@ -20,6 +20,7 @@
 	} from '$lib/api/workspaces';
 	import { CONTROL_PLANE_DESCRIPTION, CONTROL_PLANE_TITLE, errorPresentation } from '$lib/status';
 	import { formatRelativeTime } from '$lib/time';
+	import { withTemplateIdentity } from '$lib/template-identity';
 	import { workspaceHref } from '$lib/urls';
 	import {
 		runWorkspaceBulkAction,
@@ -535,9 +536,16 @@
 					</td>
 					<td class={tdClass}>@{ws.owner.username}</td>
 					<td class={tdClass}>
+						<!-- Workspace rows know the exact template row, so the
+						     name-addressed link carries its organization (and
+						     id) instead of letting the route re-guess. -->
 						<a
 							class="text-content-muted hover:text-content"
-							href={resolve('/(app)/templates/[name]', { name: ws.template_name })}
+							href={withTemplateIdentity(
+								resolve('/(app)/templates/[name]', { name: ws.template_name }),
+								ws.organization_id,
+								ws.template_id
+							)}
 						>
 							{ws.template_name}
 						</a>

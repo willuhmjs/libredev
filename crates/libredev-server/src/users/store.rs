@@ -1007,21 +1007,115 @@ pub(crate) async fn list_groups(
         .collect())
 }
 
-/// Live member ids of a group.
-pub(crate) async fn group_member_ids(pool: &PgPool, group_id: Uuid) -> Result<Vec<Uuid>, ApiError> {
+/// Ids of live members of a group who are also live members of
+/// `organization_id`.
+///
+/// Both member reads (`GET /groups/{group}/members` and the replacement
+/// response) project through this filter. A legacy `group_members` row that
+/// points at a user outside the group's organization — one written before
+/// the organization boundary landed — stays in the table until an
+/// authorized replacement drops it, but it never projects a full profile
+/// here, because the write path would refuse to create such a row today.
+pub(crate) async fn group_member_ids_in_organization(
+    pool: &PgPool,
+    group_id: Uuid,
+    organization_id: Uuid,
+) -> Result<Vec<Uuid>, ApiError> {
     let rows = sqlx::query(
         "SELECT gm.user_id FROM group_members gm \
          JOIN users u ON u.id = gm.user_id AND u.deleted_at IS NULL \
+         JOIN organization_members om ON om.user_id = gm.user_id \
+              AND om.organization_id = $2 \
          WHERE gm.group_id = $1 ORDER BY gm.user_id",
     )
     .bind(group_id)
+    .bind(organization_id)
     .fetch_all(pool)
     .await
     .map_err(|error| internal("group member ids", &error))?;
     Ok(rows.into_iter().map(|row| row.get("user_id")).collect())
 }
 
+/// Lock the live group row (`FOR UPDATE`) and return its owning
+/// organization.
+///
+/// Whole-set membership replacement validates through this lock, so two
+/// concurrent replacements on one group queue: the later one validates
+/// against the state the earlier one committed instead of racing its own
+/// check against it. The organization is re-derived from the authoritative
+/// row inside the write transaction, so the validation predicate can never
+/// be evaluated against a stale scope read.
+pub(crate) async fn lock_group_organization(
+    conn: &mut PgConnection,
+    group_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    let row = sqlx::query(
+        "SELECT organization_id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| internal("lock group", &error))?
+    .ok_or_else(not_found)?;
+    Ok(row.get("organization_id"))
+}
+
+/// Reject an id set that cannot lawfully form a whole group membership in
+/// `organization_id`, with the same `users` validation shape as
+/// [`require_live_users`].
+///
+/// The ENTIRE intended final set is validated (for a whole-set replacement
+/// that is exactly the distinct requested ids), never merely the additions,
+/// so an authorized caller can always clean up a legacy cross-organization
+/// row by omitting it. The distinct requested ids are compared against the
+/// eligible rows — live users (same liveness rule as
+/// [`require_live_users`]: no `deleted_at`) holding an `organization_members`
+/// row in `organization_id`, mirroring how the authorization lane requires
+/// organization membership at decision time. Eligible organization-membership
+/// and user rows are locked `FOR SHARE`, so a concurrent organization
+/// membership revocation or user deletion queues behind this transaction
+/// instead of slipping between the check and the writes that follow. The
+/// caller must hold [`lock_group_organization`] so a concurrent replacement
+/// on the same group cannot interleave either.
+pub(crate) async fn require_organization_member_ids(
+    conn: &mut PgConnection,
+    organization_id: Uuid,
+    user_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    let requested: std::collections::HashSet<Uuid> = user_ids.iter().copied().collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let rows = sqlx::query(
+        "SELECT om.user_id FROM organization_members om \
+         JOIN users u ON u.id = om.user_id AND u.deleted_at IS NULL \
+         WHERE om.organization_id = $1 AND om.user_id = ANY($2) \
+         FOR SHARE OF om, u",
+    )
+    .bind(organization_id)
+    .bind(user_ids)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|error| internal("list eligible organization members", &error))?;
+    // Every eligible row names a requested id (the `ANY` predicate), and
+    // `organization_members` is keyed on `(user_id, organization_id)` so
+    // each user appears at most once: matching counts mean matching sets.
+    if rows.len() != requested.len() {
+        return Err(validation(
+            "users",
+            "every id must name a live member of the group's organization",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject ids that are not live users.
+///
+/// This is the global existence gate. Group membership additionally runs
+/// [`require_organization_member_ids`] inside the write transaction; this
+/// check keeps its unchanged pre-transaction answer (and its duplicate-id
+/// rejection, since duplicate ids can never match a live-row count) for
+/// every lane that shares it.
 pub(crate) async fn require_live_users(pool: &PgPool, user_ids: &[Uuid]) -> Result<(), ApiError> {
     if user_ids.is_empty() {
         return Ok(());
@@ -1040,7 +1134,11 @@ pub(crate) async fn require_live_users(pool: &PgPool, user_ids: &[Uuid]) -> Resu
     Ok(())
 }
 
-/// Replace the group membership; returns `(added, removed)` ids.
+/// Replace the group membership; returns `(added, removed)` ids. The
+/// removal side deliberately drops every stored row the intended set omits,
+/// including legacy cross-organization rows: eligibility is validated by
+/// the caller (see [`lock_group_organization`] and
+/// [`require_organization_member_ids`]) before this runs.
 pub(crate) async fn replace_group_members(
     conn: &mut PgConnection,
     group_id: Uuid,

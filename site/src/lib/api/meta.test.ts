@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	deploymentBrowserOnly,
+	deploymentOwnerWorkspaceExecDisabled,
 	getDeploymentConfig,
 	getDeploymentSshConfig,
 	getDeploymentStats,
 	listRegions,
+	type DeploymentConfig,
 } from './meta';
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -147,5 +150,36 @@ describe('operational meta API', () => {
 			'/api/v1/deployment/stats',
 			'/api/v1/deployment/ssh',
 		]);
+	});
+});
+
+describe('connection-policy config readers', () => {
+	const config = (values: DeploymentConfig['config']): DeploymentConfig => ({
+		read_only: false,
+		config: values,
+		options: [],
+	});
+
+	it('reads both projected booleans', () => {
+		expect(deploymentBrowserOnly(config({ browser_only: true }))).toBe(true);
+		expect(deploymentOwnerWorkspaceExecDisabled(config({ disable_owner_role_workspace_execution: true }))).toBe(
+			true
+		);
+	});
+
+	it('treats false, non-boolean, and absence as unrestricted', () => {
+		for (const values of [
+			{ browser_only: false, disable_owner_role_workspace_execution: false },
+			{ browser_only: 'yes', disable_owner_role_workspace_execution: 1 },
+			{},
+		]) {
+			expect(deploymentBrowserOnly(config(values))).toBe(false);
+			expect(deploymentOwnerWorkspaceExecDisabled(config(values))).toBe(false);
+		}
+	});
+
+	it('treats an undefined config (older server, failed read) as unrestricted', () => {
+		expect(deploymentBrowserOnly(undefined)).toBe(false);
+		expect(deploymentOwnerWorkspaceExecDisabled(undefined)).toBe(false);
 	});
 });

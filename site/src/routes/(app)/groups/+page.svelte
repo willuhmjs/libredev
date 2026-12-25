@@ -12,6 +12,7 @@
 	import Table from '$lib/components/ui/table.svelte';
 	import { useOrganizationContext } from '$lib/organization-context.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
+	import { withGroupOrganization } from '$lib/group-admin';
 
 	// Organization-aware lookups: the persisted switcher selection (and any
 	// `?organization=` deep link) replaces the old `organization_ids[0]`.
@@ -43,7 +44,10 @@
 		variant="secondary"
 		disabled={createDisabled}
 		title={createDisabled ? 'Your role does not allow creating groups.' : undefined}
-		onclick={() => void goto(resolve('/(app)/groups/new'))}
+		onclick={() => {
+			// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path with organization identity appended
+			void goto(withGroupOrganization(resolve('/(app)/groups/new'), orgId));
+		}}
 	>
 		Create group
 	</Button>

@@ -266,6 +266,30 @@ fn deployment_config_view(state: &AppState) -> DeploymentConfig {
             json!(config.path_apps),
         ),
         safe_option(
+            "browser_only",
+            "boolean",
+            "Whether non-browser connections to workspaces (raw SSH tunnel, TCP port forward, non-session terminal tickets, desktop SSH transports) are refused deployment-wide.",
+            json!(config.browser_only),
+        ),
+        safe_option(
+            "disable_owner_role_workspace_execution",
+            "boolean",
+            "Whether the owner role's site-wide workspace connect privilege is removed (workspace owners and explicitly granted roles keep their own access).",
+            json!(config.disable_owner_role_workspace_execution),
+        ),
+        safe_option(
+            "experiments.fleet_build_updates",
+            "boolean",
+            "Whether the closed fleet build-updates experiment is enabled.",
+            json!(config.experiments.fleet_build_updates),
+        ),
+        safe_option(
+            "experiments.fleet_notifications",
+            "boolean",
+            "Whether the closed fleet-notifications experiment is enabled.",
+            json!(config.experiments.fleet_notifications),
+        ),
+        safe_option(
             "token_handler_allowlist",
             "array",
             "Custom-protocol external app handlers allowed to receive click-time tokens.",
@@ -534,6 +558,29 @@ fn deployment_config_view(state: &AppState) -> DeploymentConfig {
             "Docker connection string; never returned.",
         ),
     ];
+    // Runtime PostgreSQL authentication metadata (gate 100,
+    // `reports/rds-production-metadata-integration.md`): installed by boot
+    // from the actual connector composition, this is the reviewed additive
+    // transport for the credential-free support projection. Only the closed
+    // mode strings and the refresh-window seconds can ever appear here — an
+    // unknown mode (a defensive branch; boot refuses one) projects nothing,
+    // and the `postgres.url` entry above stays fully redacted.
+    if let Some(metadata) = &state.postgres_authentication {
+        if matches!(metadata.authentication_mode, "password" | "awsiamrds") {
+            options.push(safe_option(
+                "postgres.authentication_mode",
+                "string",
+                "Runtime PostgreSQL authentication mode adopted by boot (`password` or `awsiamrds`); credential-free.",
+                json!(metadata.authentication_mode),
+            ));
+            options.push(safe_option(
+                "postgres.refresh_before_seconds",
+                "integer",
+                "Seconds before expiry at which the runtime credential connector refreshes; credential-free.",
+                json!(metadata.refresh_before_seconds),
+            ));
+        }
+    }
     // Keep the response deterministic if another safe field is added above.
     options.sort_by(|left, right| left.name.cmp(right.name));
     let config = options
@@ -705,4 +752,148 @@ async fn deployment_ssh(State(_state): State<AppState>, auth: AuthContext) -> Ap
         )
     })?;
     Ok(no_store_json(response))
+}
+
+#[cfg(test)]
+mod static_experiment_tests {
+    use super::*;
+
+    #[test]
+    fn deployment_config_projects_only_safe_effective_experiment_flags() {
+        // Keep this state-only unit test on defaults so it cannot change the
+        // process policy while the realtime unit tests are running. The
+        // integration suite covers disabled and independent snapshots.
+        let state = AppState::new(libredev_config::Deployment::default());
+        let view = deployment_config_view(&state);
+        let build = view
+            .options
+            .iter()
+            .find(|option| option.name == "experiments.fleet_build_updates")
+            .expect("build flag option");
+        assert_eq!(build.value, json!(true));
+        assert!(!build.redacted);
+        let notifications = view
+            .options
+            .iter()
+            .find(|option| option.name == "experiments.fleet_notifications")
+            .expect("notification flag option");
+        assert_eq!(notifications.value, json!(true));
+        assert_eq!(view.config["experiments.fleet_build_updates"], json!(true));
+        let postgres = view
+            .options
+            .iter()
+            .find(|option| option.name == "postgres.url")
+            .expect("redacted postgres option");
+        assert!(postgres.redacted);
+        assert!(postgres.value.is_null());
+
+        // Connection-policy options ride the safe view on defaults: both
+        // project false (today's behavior) and are never redacted.
+        let browser_only = view
+            .options
+            .iter()
+            .find(|option| option.name == "browser_only")
+            .expect("browser_only option");
+        assert_eq!(browser_only.value, json!(false));
+        assert!(!browser_only.redacted);
+        assert_eq!(view.config["browser_only"], json!(false));
+        let owner_exec = view
+            .options
+            .iter()
+            .find(|option| option.name == "disable_owner_role_workspace_execution")
+            .expect("disable_owner_role_workspace_execution option");
+        assert_eq!(owner_exec.value, json!(false));
+        assert!(!owner_exec.redacted);
+        assert_eq!(
+            view.config["disable_owner_role_workspace_execution"],
+            json!(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod postgres_authentication_projection_tests {
+    use super::*;
+
+    fn state_with(metadata: Option<libredev_db::SupportBundleMetadata>) -> AppState {
+        let mut state = AppState::new(libredev_config::Deployment::default());
+        state.postgres_authentication = metadata;
+        state
+    }
+
+    fn option<'a>(view: &'a DeploymentConfig, name: &str) -> &'a DeploymentOption {
+        view.options
+            .iter()
+            .find(|option| option.name == name)
+            .unwrap_or_else(|| panic!("missing option {name}"))
+    }
+
+    fn carries_postgres_authentication(view: &DeploymentConfig) -> bool {
+        view.options.iter().any(|option| {
+            matches!(
+                option.name,
+                "postgres.authentication_mode" | "postgres.refresh_before_seconds"
+            )
+        })
+    }
+
+    #[test]
+    fn awsiamrds_metadata_projects_closed_mode_and_actual_window() {
+        let view = deployment_config_view(&state_with(Some(libredev_db::SupportBundleMetadata {
+            authentication_mode: "awsiamrds",
+            refresh_before_seconds: 45,
+        })));
+        let mode = option(&view, "postgres.authentication_mode");
+        assert_eq!(mode.value, json!("awsiamrds"));
+        assert_eq!(mode.value_type, "string");
+        assert!(!mode.redacted);
+        let window = option(&view, "postgres.refresh_before_seconds");
+        assert_eq!(window.value, json!(45));
+        assert_eq!(window.value_type, "integer");
+        assert!(!window.redacted);
+        assert_eq!(view.config["postgres.authentication_mode"], json!("awsiamrds"));
+        assert_eq!(view.config["postgres.refresh_before_seconds"], json!(45));
+        // The connection string stays redacted next to the new safe entries.
+        assert!(option(&view, "postgres.url").redacted);
+        assert!(option(&view, "postgres.url").value.is_null());
+    }
+
+    #[test]
+    fn password_metadata_projects_with_its_actual_window() {
+        let view = deployment_config_view(&state_with(Some(libredev_db::SupportBundleMetadata {
+            authentication_mode: "password",
+            refresh_before_seconds: 12,
+        })));
+        assert_eq!(option(&view, "postgres.authentication_mode").value, json!("password"));
+        assert_eq!(option(&view, "postgres.refresh_before_seconds").value, json!(12));
+        assert_eq!(view.config["postgres.refresh_before_seconds"], json!(12));
+    }
+
+    #[test]
+    fn absent_metadata_projects_no_authentication_options() {
+        let view = deployment_config_view(&state_with(None));
+        assert!(!carries_postgres_authentication(&view));
+        assert!(view.config.get("postgres.authentication_mode").is_none());
+        assert!(view.config.get("postgres.refresh_before_seconds").is_none());
+        // Consumers must fall back to their honest `unavailable` state; the
+        // redacted connection-string entry is the only postgres option.
+        assert!(option(&view, "postgres.url").redacted);
+    }
+
+    #[test]
+    fn unknown_mode_is_omitted_and_never_echoed() {
+        // Defensive branch: boot refuses unknown modes, but even a hostile
+        // metadata value must not surface its text (it could be
+        // credential-shaped or token-bearing) or its window.
+        let hostile = libredev_db::SupportBundleMetadata {
+            authentication_mode: "postgresql://user:rds-secret@db.internal",
+            refresh_before_seconds: 30,
+        };
+        let view = deployment_config_view(&state_with(Some(hostile)));
+        assert!(!carries_postgres_authentication(&view));
+        let serialized = serde_json::to_string(&view).expect("serializable");
+        assert!(!serialized.contains("rds-secret"), "leaked mode text");
+        assert!(!serialized.contains("postgresql://"), "leaked URL-shaped text");
+        assert!(!serialized.contains("\"refresh_before_seconds\""), "leaked window");
+    }
 }

@@ -503,6 +503,14 @@ struct CreateTemplateBody {
     /// schema default (true).
     #[serde(default)]
     allow_user_cancel_jobs: Option<bool>,
+    /// Whether this template's workspaces refuse non-browser connections
+    /// (raw SSH tunnel, TCP port forward, non-session terminal tickets,
+    /// desktop SSH transports). Omitted keeps the schema default (false:
+    /// every connection path stays available, subject to RBAC). The
+    /// deployment-wide `browser_only` configuration stacks on top either
+    /// way; browser dashboard traffic is never refused by this flag.
+    #[serde(default)]
+    browser_only: Option<bool>,
     #[serde(default)]
     provisioner: Option<String>,
     #[serde(default, alias = "max_port_sharing_level")]
@@ -625,6 +633,7 @@ async fn create_template(
         auto_delete_when_dormant_ms: body.auto_delete_when_dormant_ms,
         activity_bump_ms: body.activity_bump_ms,
         allow_user_cancel_jobs: body.allow_user_cancel_jobs,
+        browser_only: body.browser_only,
         max_port_share_level: body.max_port_share_level,
     };
     // Durable stores commit the new template row and its creation audit row
@@ -2053,6 +2062,7 @@ mod tests {
                     auto_delete_when_dormant_ms: None,
                     activity_bump_ms: None,
                     allow_user_cancel_jobs: None,
+                    browser_only: None,
                     max_port_share_level: None,
                 },
             )

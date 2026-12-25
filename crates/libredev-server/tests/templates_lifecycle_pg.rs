@@ -1440,6 +1440,7 @@ async fn template_create_pair_rolls_back_and_commits_atomically() {
         auto_delete_when_dormant_ms: None,
         activity_bump_ms: None,
         allow_user_cancel_jobs: None,
+        browser_only: None,
         max_port_share_level: None,
     };
 

@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { createMutation, useQueryClient } from '@tanstack/svelte-query';
+	import { createQueries, createMutation, useQueryClient } from '@tanstack/svelte-query';
 	import { SvelteMap } from 'svelte/reactivity';
 	import {
+		dedupeInboxNotifications,
 		markAllInboxReadMutationOptions,
 		notificationKeys,
 		notificationPreferencesQueryOptions,
@@ -10,8 +11,7 @@
 		setNotificationReadMutationOptions,
 		updateNotificationPreferencesMutationOptions,
 	} from '$lib/api/queries/notifications';
-	import { listInbox, type InboxNotification } from '$lib/api/notifications';
-	import type { Page } from '$lib/api/types.gen';
+	import type { InboxNotification } from '$lib/api/notifications';
 	import Button from '$lib/components/ui/button.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
@@ -27,6 +27,7 @@
 	type InboxFilter = 'all' | 'unread';
 
 	let filter = $state<InboxFilter>('all');
+	const queryClient = useQueryClient();
 	const firstPage = reactiveQuery(() =>
 		notificationsInboxQueryOptions({
 			limit: 25,
@@ -34,11 +35,28 @@
 		})
 	);
 
-	// Cursor history lives in component state: the first page rides the query
-	// factory, and Load older appends subsequent keyset pages fetched directly.
-	let olderPages = $state<Page<InboxNotification>[]>([]);
-	let loadingMore = $state(false);
-	let moreError = $state<string | null>(null);
+	// Keep cursor history in component state, but put every loaded page in the
+	// query cache. Live/read-state invalidation then refreshes older pages too.
+	let olderCursors = $state<string[]>([]);
+	const olderQueries = createQueries(() => ({
+		queries: olderCursors.map((after) =>
+			notificationsInboxQueryOptions({
+				limit: 25,
+				after,
+				unread: filter === 'unread' ? true : undefined,
+			})
+		),
+	}));
+	const loadingMore = $derived(olderQueries.some((query) => query.isPending));
+	const moreError = $derived.by(() => {
+		for (let index = olderQueries.length - 1; index >= 0; index -= 1) {
+			const error = olderQueries[index]?.error;
+			if (error) {
+				return error instanceof Error ? error.message : 'Could not load older notifications.';
+			}
+		}
+		return null;
+	});
 	// Optimistic read-state overrides keyed by row id; cleared whenever a
 	// mutation invalidates the server truth.
 	const overrides = new SvelteMap<string, boolean>();
@@ -47,11 +65,17 @@
 
 	const markAll = createMutation(() => markAllInboxReadMutationOptions());
 	const setRow = createMutation(() => setNotificationReadMutationOptions());
-	const queryClient = useQueryClient();
 
 	const items = $derived.by(() => {
-		const merged = [...(firstPage.data?.items ?? []), ...olderPages.flatMap((p) => p.items)];
-		return merged.filter((item) => (filter === 'unread' ? !isRead(item) : true));
+		// New first-page rows can overlap a previously loaded keyset page after
+		// invalidation. Keep the newest projection and each row only once.
+		const rows = [
+			...(firstPage.data?.items ?? []),
+			...olderQueries.flatMap((query) => query.data?.items ?? []),
+		];
+		return dedupeInboxNotifications(rows).filter((item) =>
+			filter === 'unread' ? !isRead(item) : true
+		);
 	});
 
 	function isRead(item: InboxNotification): boolean {
@@ -62,28 +86,25 @@
 	const unavailable = $derived(failure.kind === 'unavailable');
 
 	function oldestCursor(): string | null {
-		const last = olderPages[olderPages.length - 1];
-		if (last) return last.next_cursor;
+		const lastQuery = olderQueries[olderQueries.length - 1];
+		if (lastQuery) {
+			if (lastQuery.data) return lastQuery.data.next_cursor;
+			// While pending or after an error, retain the requested cursor so the
+			// existing Load older control stays visible and can retry it.
+			return olderCursors[olderCursors.length - 1] ?? null;
+		}
 		return firstPage.data?.next_cursor ?? null;
 	}
 
-	async function loadOlder() {
-		const cursor = oldestCursor();
-		if (!cursor || loadingMore) return;
-		loadingMore = true;
-		moreError = null;
-		try {
-			const page = await listInbox({
-				limit: 25,
-				after: cursor,
-				unread: filter === 'unread' ? true : undefined,
-			});
-			olderPages = [...olderPages, page];
-		} catch (error) {
-			moreError = error instanceof Error ? error.message : 'Could not load older notifications.';
-		} finally {
-			loadingMore = false;
+	function loadOlder(): void {
+		const lastQuery = olderQueries[olderQueries.length - 1];
+		if (lastQuery?.isError) {
+			void lastQuery.refetch();
+			return;
 		}
+		const cursor = oldestCursor();
+		if (!cursor || loadingMore || olderCursors.includes(cursor)) return;
+		olderCursors = [...olderCursors, cursor];
 	}
 
 	/**
@@ -133,7 +154,7 @@
 	}
 
 	function clearFilterState(): void {
-		olderPages = [];
+		olderCursors = [];
 		overrides.clear();
 		expanded.clear();
 		actionError = null;
@@ -293,13 +314,14 @@
 				? parseWeeklyDigest(item.content)
 				: null}
 			{@const open = expanded.get(item.id) ?? false}
-			<li
-				class={cn('flex flex-col gap-2 px-4 py-3', isRead(item) && 'bg-canvas')}
-			>
+			<li class={cn('flex flex-col gap-2 px-4 py-3', isRead(item) && 'bg-canvas')}>
 				<div class="flex items-start justify-between gap-4">
 					<div class="min-w-0">
 						<p
-							class={cn('text-sm', isRead(item) ? 'text-content-muted' : 'text-content font-medium')}
+							class={cn(
+								'text-sm',
+								isRead(item) ? 'text-content-muted' : 'text-content font-medium'
+							)}
 						>
 							{item.title}
 							{#if digest}
@@ -368,8 +390,10 @@
 								{#each digest.versions as version (version.versionName)}
 									<li>
 										<h3 class="text-content text-sm font-medium">
-											Version {version.versionName} — {version.failedBuilds} failed
-											build{version.failedBuilds === 1 ? '' : 's'}
+											Version {version.versionName} — {version.failedBuilds} failed build{version.failedBuilds ===
+											1
+												? ''
+												: 's'}
 										</h3>
 										<ul class="text-content-muted mt-1 list-disc space-y-0.5 pl-5 text-sm">
 											{#each version.entries as entry, index (index)}
@@ -381,9 +405,8 @@
 													</li>
 												{:else}
 													<li class="text-content-faint list-none" role="note">
-														{entry.omitted} older failure(s) omitted — the digest
-														lists the 10 most recent per version; totals above stay
-														exact.
+														{entry.omitted} older failure(s) omitted — the digest lists the 10 most recent
+														per version; totals above stay exact.
 													</li>
 												{/if}
 											{/each}

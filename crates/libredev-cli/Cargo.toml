@@ -35,6 +35,7 @@ libredev-client = { path = "../libredev-client" }
 libredev-common = { path = "../libredev-common" }
 libredev-config = { path = "../libredev-config", features = ["cli"] }
 libredev-db = { path = "../libredev-db" }
+libredev-loadtest = { path = "../libredev-loadtest", features = ["cli"] }
 libredev-provisioner-terraform = { path = "../libredev-provisioner-terraform" }
 libredev-provisionerd = { path = "../libredev-provisionerd" }
 libredev-relay = { path = "../libredev-relay" }
@@ -60,8 +61,15 @@ axum = { workspace = true }
 http = { workspace = true }
 tower-http = { workspace = true }
 sqlx = { workspace = true }
+# TLS fixtures for `--client-tls-ca-file` tests mint throwaway CAs exactly
+# like the notify/mesh lanes' TLS suites.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Gate 118: the call-site rewiring tests dial real rustls servers for the
+# rewired typed commands (same pin as `libredev-client`'s TLS suite; already
+# vendored so no new crates enter the lock).
+tokio-rustls = "0.26"
 wiremock = "0.6"
 
 # NOTE: cargo forbids layering overrides on `workspace = true`, so this mirrors

@@ -172,10 +172,12 @@
 			Editing values from version
 			<a
 				class="text-action font-code text-xs hover:underline"
-				href={resolve('/(app)/templates/[name]/versions/[num]', {
-					name,
-					num: activeVersion.name || activeVersion.id,
-				})}
+				href={identity.withIdentity(
+					resolve('/(app)/templates/[name]/versions/[num]', {
+						name,
+						num: activeVersion.name || activeVersion.id,
+					})
+				)}
 			>
 				{activeVersion.name || activeVersion.id}
 			</a>.

@@ -40,6 +40,9 @@ pub mod boot;
 pub mod builds;
 pub mod coder_agents;
 pub mod connectionlog;
+/// Browser-only workspace-connection policy (deployment-wide and per-template
+/// refusal of non-browser SSH/terminal/port-forward connections).
+pub mod connection_policy;
 // Runtime profile collection lane (reports/runtime-profile-collection.md):
 // the `/debug/profile*` adapter; route merging into the debug tree lives
 // in `router::debug_routes`.
@@ -305,6 +308,13 @@ pub struct AppState {
     /// the handle as a request extension so the admin state view reports
     /// live re-hash counts.
     pub rotation_metrics: Option<Arc<crate::authn::rotation::RotationMetrics>>,
+    /// Boot-validated additive CSP policy
+    /// (`reports/additive-csp-policy-configuration.md`). `base_router`
+    /// installs it as a request extension only when present, so the default
+    /// (state-only or empty-config) deployment emits the byte-identical
+    /// baseline header. Boot parses and pre-composes the list; invalid input
+    /// refuses the boot (`boot::BootError::Csp`), never a logged warning.
+    pub csp_additions: Option<crate::middleware::csp::AdditiveCspPolicy>,
     /// Deployment envelope keyring for the rotation lane's at-rest wrapping
     /// of `encryption_keys` rows (spec 35 section 2.4). Boot installs the
     /// root-key keyring ([`boot`]); `None` keeps the legacy plain-base64url
@@ -368,6 +378,16 @@ pub struct AppState {
     /// the embedded map — and the CRUD/plane surfaces swap it after every
     /// registration mutation while a boot sweeper keeps replicas honest.
     pub workspace_proxies: Arc<workspace_proxy::store::RegionSnapshot>,
+    /// Credential-free runtime PostgreSQL authentication metadata composed
+    /// at the boot boundary (`reports/rds-production-metadata-integration.md`).
+    /// [`boot::assemble_with`] installs the closed mode string plus the
+    /// connector refresh window — the same closed mapping
+    /// [`boot::connect_pool`] uses to select the runtime pool path — and the
+    /// `deployment/config` projection carries it for support consumers.
+    /// `None` (state-only fixtures, or a deployment without a connected
+    /// pool) keeps the options absent so the CLI reports `unavailable`
+    /// rather than inventing a mode or a window.
+    pub postgres_authentication: Option<libredev_db::SupportBundleMetadata>,
 }
 
 impl AppState {
@@ -391,6 +411,13 @@ impl AppState {
         connections: Arc<dyn ConnectionRegistry>,
     ) -> Self {
         let config = Arc::new(config);
+        // Adopt the closed static experiment policy with the same config
+        // snapshot used by request projections. Boot repeats this at the
+        // durable assembly boundary; direct state fixtures get the same gates.
+        crate::realtime::wake::configure_experiments(&config.experiments);
+        libredev_notify::store::configure_fleet_notifications(
+            config.experiments.fleet_notifications,
+        );
         let audit_store: Arc<dyn audit::AuditStore> = match &db {
             Some(pool) => Arc::new(audit::SqlAuditStore::new(pool.clone())),
             None => Arc::new(audit::InMemoryStore::new()),
@@ -445,6 +472,10 @@ impl AppState {
             app_tokens: apps::AppTokenRing::generate(),
             ha_leader: None,
             rotation_metrics: None,
+            // Boot installs the validated additive CSP projection after the
+            // state exists; state-only fixtures keep the byte-identical
+            // baseline header.
+            csp_additions: None,
             rotation_keyring: None,
             token_ring: None,
             mesh: Arc::new(health::UnwiredMesh),
@@ -464,6 +495,12 @@ impl AppState {
             realtime,
             health_reports: Arc::new(health::HealthReportCache::with_system_clock()),
             workspace_proxies: Arc::new(workspace_proxy::store::RegionSnapshot::default()),
+            // Boot installs the credential-free runtime PostgreSQL
+            // authentication projection; state-only fixtures keep `None` so
+            // the deployment-config view carries no authentication-mode or
+            // refresh-window option and support consumers report
+            // `unavailable` honestly.
+            postgres_authentication: None,
         }
     }
 

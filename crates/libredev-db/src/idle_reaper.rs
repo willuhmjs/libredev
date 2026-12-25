@@ -75,8 +75,8 @@ impl IdlePool for SqlxIdlePool {
         let Some(conn) = self.0.try_acquire() else {
             return false;
         };
-        let mut conn = conn.detach();
-        if sqlx::Connection::close(&mut conn).await.is_err() {
+        let conn = conn.detach();
+        if sqlx::Connection::close(conn).await.is_err() {
             // Already dead on the wire: still out of the idle set, which is
             // the whole point. Log and move on.
             tracing::debug!("idle reaper: connection close failed; connection discarded");
@@ -236,11 +236,11 @@ mod tests {
         let pool = MockPool::new(7);
         let reaper = pool.clone();
         let handle = tokio::spawn(run(pool, 5, TICK));
-        eventually(move || reaper.idle() == 5 && reaper.reaped() == 2).await;
+        eventually(|| reaper.idle() == 5 && reaper.reaped() == 2).await;
 
         // A later burst of returns is trimmed back on the next tick, too.
         reaper.set_idle(9);
-        eventually(move || reaper.idle() == 5 && reaper.reaped() == 6).await;
+        eventually(|| reaper.idle() == 5 && reaper.reaped() == 6).await;
 
         reaper.close();
         tokio::time::timeout(Duration::from_secs(5), handle)
@@ -255,11 +255,12 @@ mod tests {
         let pool = MockPool::new(5);
         let observed = pool.clone();
         let handle = tokio::spawn(run(pool, 5, TICK));
-        eventually(move || observed.ticks() >= 3).await;
+        eventually(|| observed.ticks() >= 3).await;
         observed.close();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("reaper exits on close");
+            .expect("reaper exits on close")
+            .expect("reaper task does not panic");
         assert_eq!(observed.attempts(), 0, "no reap attempt at the bound");
         assert_eq!(observed.idle(), 5);
 
@@ -267,11 +268,12 @@ mod tests {
         let pool = MockPool::new(3);
         let observed = pool.clone();
         let handle = tokio::spawn(run(pool, 5, TICK));
-        eventually(move || observed.ticks() >= 3).await;
+        eventually(|| observed.ticks() >= 3).await;
         observed.close();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("reaper exits on close");
+            .expect("reaper exits on close")
+            .expect("reaper task does not panic");
         assert_eq!(observed.attempts(), 0, "no reap attempt below the bound");
         assert_eq!(observed.idle(), 3);
     }
@@ -284,18 +286,19 @@ mod tests {
         pool.set_reapable(false);
         let observed = pool.clone();
         let handle = tokio::spawn(run(pool, 5, TICK));
-        eventually(move || observed.attempts() >= 2).await;
+        eventually(|| observed.attempts() >= 2).await;
         assert_eq!(observed.idle(), 7, "refused reaps must not shrink the pool");
         assert_eq!(observed.reaped(), 0);
 
         // ...once the waiters are gone, the bound is enforced normally.
         observed.set_reapable(true);
-        eventually(move || observed.idle() == 5).await;
+        eventually(|| observed.idle() == 5).await;
 
         observed.close();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("reaper exits on close");
+            .expect("reaper exits on close")
+            .expect("reaper task does not panic");
     }
 
     #[tokio::test]
@@ -310,16 +313,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pool_close_interrupts_sqlx_reaper_wait() {
+        // A lazy pool opens no connections, so this exercises the real
+        // close_event() path without requiring a database or network access.
+        let pool = PgPool::connect_lazy("postgres://postgres@localhost/postgres")
+            .expect("lazy pool URL should parse");
+        let handle = tokio::spawn(run(
+            SqlxIdlePool(pool.clone()),
+            0,
+            Duration::from_secs(60),
+        ));
+        tokio::task::yield_now().await;
+        pool.close().await;
+
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("pool close must interrupt the reaper's long wait")
+            .expect("reaper task does not panic");
+    }
+
+    #[tokio::test]
     async fn zero_bound_keeps_no_idle_connections() {
         // `postgres.max_idle_conns = 0`: every returned connection goes away.
         let pool = MockPool::new(4);
         let observed = pool.clone();
         let handle = tokio::spawn(run(pool, 0, TICK));
-        eventually(move || observed.idle() == 0).await;
+        eventually(|| observed.idle() == 0).await;
         assert_eq!(observed.reaped(), 4);
         observed.close();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
-            .expect("reaper exits on close");
+            .expect("reaper exits on close")
+            .expect("reaper task does not panic");
     }
 }

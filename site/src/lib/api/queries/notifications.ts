@@ -13,6 +13,7 @@ import {
 	updateNotificationTemplateMethod,
 	updateNotificationSettings,
 	type InboxFilter,
+	type InboxNotification,
 	type NotificationPreference,
 	type NotificationTemplate,
 	type NotificationsSettings,
@@ -20,6 +21,9 @@ import {
 } from '../notifications';
 
 const ALL = ['notifications'] as const;
+
+/** REST remains the backup and the honest fallback when live delivery degrades. */
+export const NOTIFICATION_REST_POLL_INTERVAL_MS = 30_000;
 
 export const notificationKeys = {
 	all: ALL,
@@ -30,6 +34,13 @@ export const notificationKeys = {
 	settings: [...ALL, 'settings'] as const,
 	dispatchMethods: [...ALL, 'dispatch-methods'] as const,
 };
+
+/** Keep the first (newest) projection of each row when keyset pages overlap. */
+export function dedupeInboxNotifications(rows: Iterable<InboxNotification>): InboxNotification[] {
+	const merged = new Map<string, InboxNotification>();
+	for (const row of rows) if (!merged.has(row.id)) merged.set(row.id, row);
+	return [...merged.values()];
+}
 
 /**
  * One inbox page. Use `notificationsInboxQueryOptions` style paging via
@@ -45,6 +56,7 @@ export const notificationsInboxQueryOptions = (filter: InboxFilter = {}) =>
 		}),
 		queryFn: () => listInbox({ limit: 25, ...filter }),
 		staleTime: 30_000,
+		refetchInterval: NOTIFICATION_REST_POLL_INTERVAL_MS,
 		retry: 0,
 	});
 
@@ -58,6 +70,7 @@ export const notificationsUnreadCountQueryOptions = () =>
 		queryKey: notificationKeys.unread,
 		queryFn: () => getUnreadCount(),
 		staleTime: 30_000,
+		refetchInterval: NOTIFICATION_REST_POLL_INTERVAL_MS,
 		retry: 0,
 	});
 

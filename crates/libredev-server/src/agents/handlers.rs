@@ -338,6 +338,7 @@ mod tests {
                 owner_username: "ada".to_owned(),
                 template_id: uuid::Uuid::now_v7(),
                 template_name: "dev".to_owned(),
+                template_browser_only: false,
                 build_id: uuid::Uuid::now_v7(),
             },
             bootstrap: None,

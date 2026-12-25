@@ -52,6 +52,16 @@ async fn workspace_logs_resume_and_cancel_use_authorized_routes() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let env = remote_env(&server, dir.path());
+    // Both runs verify the id reference with one bounded read first.
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": WORKSPACE_ID,
+            "name": "dev",
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
@@ -335,6 +345,15 @@ async fn cli_surfaces_cancellation_permission_denial() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let env = remote_env(&server, dir.path());
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": WORKSPACE_ID,
+            "name": "dev",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{

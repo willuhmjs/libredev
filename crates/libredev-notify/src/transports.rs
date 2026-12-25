@@ -4,22 +4,21 @@
 //! [`crate::channel`]. Enqueueing remains available while paused; a paused or
 //! opted-out message is deferred/inhibited before any network write.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rustls::pki_types::ServerName;
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
-use tokio_rustls::TlsConnector;
 use url::Url;
 
 use crate::{
     Channel, DeliverError, Method,
     channel::ensure_delivery_allowed,
+    mtls::{SmtpClientCertificatePair, SmtpTlsTransport},
     store::{Delivered, Store},
 };
 
@@ -68,97 +67,142 @@ impl std::fmt::Debug for SmtpChannelConfig {
 pub struct SmtpChannel {
     store: Store,
     config: SmtpChannelConfig,
+    client_identity: Option<SmtpClientCertificatePair>,
 }
 
 impl SmtpChannel {
-    /// Construct a channel from deployment SMTP settings.
+    /// Construct a channel from deployment SMTP settings without a client
+    /// certificate, preserving the original no-client-auth behavior.
     #[must_use]
     pub fn new(store: Store, config: SmtpChannelConfig) -> Self {
-        Self { store, config }
+        Self {
+            store,
+            config,
+            client_identity: None,
+        }
+    }
+
+    /// Construct a channel that presents a client certificate during
+    /// STARTTLS. The pair remains separate from `SmtpChannelConfig` so existing
+    /// configuration struct literals and callers remain source-compatible.
+    #[must_use]
+    pub fn new_with_client_identity(
+        store: Store,
+        config: SmtpChannelConfig,
+        client_identity: SmtpClientCertificatePair,
+    ) -> Self {
+        Self {
+            store,
+            config,
+            client_identity: Some(client_identity),
+        }
+    }
+
+    /// Add a client identity to an existing channel builder.
+    #[must_use]
+    pub fn with_client_identity(mut self, client_identity: SmtpClientCertificatePair) -> Self {
+        self.client_identity = Some(client_identity);
+        self
     }
 
     async fn send(&self, message: &Delivered) -> Result<(), DeliverError> {
-        let from = self.config.from.as_deref().unwrap_or("");
-        if !valid_email(from) {
-            return Err(DeliverError::Permanent(
-                "SMTP from address is not configured or is invalid".to_owned(),
-            ));
-        }
-        let to = message
-            .payload
-            .get("user")
-            .and_then(|user| user.get("email"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if !valid_email(to) {
-            return Err(DeliverError::Permanent(
-                "notification recipient has no valid email address".to_owned(),
-            ));
-        }
-        if self.config.host.trim().is_empty() || self.config.port == 0 {
-            return Err(DeliverError::Permanent(
-                "SMTP smarthost is not configured".to_owned(),
-            ));
-        }
-
-        let stream = TcpStream::connect((self.config.host.as_str(), self.config.port))
-            .await
-            .map_err(|_| DeliverError::Temporary("SMTP connection failed".to_owned()))?;
-        let mut connection = SmtpConnection::new(stream);
-        let greeting = connection.read_response().await?;
-        SmtpConnection::expect(&greeting, &[220])?;
-        let mut ehlo = connection.command("EHLO libredev").await?;
-        SmtpConnection::expect(&ehlo, &[250])?;
-        if self.config.start_tls {
-            if !smtp_extension(&ehlo, "STARTTLS") {
-                return Err(DeliverError::Permanent(
-                    "SMTP server does not advertise STARTTLS; refusing plaintext fallback"
-                        .to_owned(),
-                ));
-            }
-            let response = connection.command("STARTTLS").await?;
-            SmtpConnection::expect(&response, &[220])?;
-            connection = connection.starttls(&self.config).await?;
-            // AUTH and message commands must only be sent after a fresh EHLO
-            // over the authenticated TLS channel.
-            ehlo = connection.command("EHLO libredev").await?;
-            SmtpConnection::expect(&ehlo, &[250])?;
-        }
-
-        if let Some(username) = self.config.username.as_deref().filter(|v| !v.is_empty()) {
-            if !smtp_extension(&ehlo, "AUTH") {
-                return Err(DeliverError::Permanent(
-                    "SMTP server does not support authentication".to_owned(),
-                ));
-            }
-            let password = self
-                .config
-                .password
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    DeliverError::Permanent(
-                        "SMTP authentication password is not configured".to_owned(),
-                    )
-                })?;
-            let token = STANDARD.encode(format!("\0{username}\0{password}"));
-            let response = connection.command(&format!("AUTH PLAIN {token}")).await?;
-            SmtpConnection::expect(&response, &[235])?;
-        }
-
-        let response = connection.command(&format!("MAIL FROM:<{from}>")).await?;
-        SmtpConnection::expect(&response, &[250])?;
-        let response = connection.command(&format!("RCPT TO:<{to}>")).await?;
-        SmtpConnection::expect(&response, &[250, 251])?;
-        let response = connection.command("DATA").await?;
-        SmtpConnection::expect(&response, &[354])?;
-        connection.write_message(message, from, to).await?;
-        let response = connection.read_response().await?;
-        SmtpConnection::expect(&response, &[250])?;
-        // QUIT is best-effort; the message has already been accepted.
-        let _ = connection.command("QUIT").await;
-        Ok(())
+        send_smtp(&self.config, self.client_identity.as_ref(), message).await
     }
+}
+
+/// Send one message without applying the durable delivery gate.
+///
+/// `SmtpChannel::deliver` applies that gate before calling this routine. The
+/// routine is crate-private so the loopback transport tests can exercise SMTP
+/// without a database while production callers retain the gate.
+pub(crate) async fn send_smtp(
+    config: &SmtpChannelConfig,
+    client_identity: Option<&SmtpClientCertificatePair>,
+    message: &Delivered,
+) -> Result<(), DeliverError> {
+    let from = config.from.as_deref().unwrap_or("");
+    if !valid_email(from) {
+        return Err(DeliverError::Permanent(
+            "SMTP from address is not configured or is invalid".to_owned(),
+        ));
+    }
+    let to = message
+        .payload
+        .get("user")
+        .and_then(|user| user.get("email"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !valid_email(to) {
+        return Err(DeliverError::Permanent(
+            "notification recipient has no valid email address".to_owned(),
+        ));
+    }
+    if config.host.trim().is_empty() || config.port == 0 {
+        return Err(DeliverError::Permanent(
+            "SMTP smarthost is not configured".to_owned(),
+        ));
+    }
+    if client_identity.is_some() && !config.start_tls {
+        return Err(DeliverError::Permanent(
+            "SMTP client certificate requires STARTTLS".to_owned(),
+        ));
+    }
+
+    let stream = TcpStream::connect((config.host.as_str(), config.port))
+        .await
+        .map_err(|_| DeliverError::Temporary("SMTP connection failed".to_owned()))?;
+    let mut connection = SmtpConnection::new(stream);
+    let greeting = connection.read_response().await?;
+    SmtpConnection::expect(&greeting, &[220])?;
+    let mut ehlo = connection.command("EHLO libredev").await?;
+    SmtpConnection::expect(&ehlo, &[250])?;
+    if config.start_tls {
+        if !smtp_extension(&ehlo, "STARTTLS") {
+            return Err(DeliverError::Permanent(
+                "SMTP server does not advertise STARTTLS; refusing plaintext fallback".to_owned(),
+            ));
+        }
+        let response = connection.command("STARTTLS").await?;
+        SmtpConnection::expect(&response, &[220])?;
+        connection = connection.starttls(config, client_identity).await?;
+        // AUTH and message commands must only be sent after a fresh EHLO
+        // over the authenticated TLS channel.
+        ehlo = connection.command("EHLO libredev").await?;
+        SmtpConnection::expect(&ehlo, &[250])?;
+    }
+
+    if let Some(username) = config.username.as_deref().filter(|v| !v.is_empty()) {
+        if !smtp_extension(&ehlo, "AUTH") {
+            return Err(DeliverError::Permanent(
+                "SMTP server does not support authentication".to_owned(),
+            ));
+        }
+        let password = config
+            .password
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                DeliverError::Permanent(
+                    "SMTP authentication password is not configured".to_owned(),
+                )
+            })?;
+        let token = STANDARD.encode(format!("\0{username}\0{password}"));
+        let response = connection.command(&format!("AUTH PLAIN {token}")).await?;
+        SmtpConnection::expect(&response, &[235])?;
+    }
+
+    let response = connection.command(&format!("MAIL FROM:<{from}>")).await?;
+    SmtpConnection::expect(&response, &[250])?;
+    let response = connection.command(&format!("RCPT TO:<{to}>")).await?;
+    SmtpConnection::expect(&response, &[250, 251])?;
+    let response = connection.command("DATA").await?;
+    SmtpConnection::expect(&response, &[354])?;
+    connection.write_message(message, from, to).await?;
+    let response = connection.read_response().await?;
+    SmtpConnection::expect(&response, &[250])?;
+    // QUIT is best-effort; the message has already been accepted.
+    let _ = connection.command("QUIT").await;
+    Ok(())
 }
 
 #[async_trait]
@@ -209,7 +253,11 @@ impl SmtpConnection {
         .map_err(|_| DeliverError::Temporary("SMTP command flush failed".to_owned()))
     }
 
-    async fn starttls(self, config: &SmtpChannelConfig) -> Result<Self, DeliverError> {
+    async fn starttls(
+        self,
+        config: &SmtpChannelConfig,
+        client_identity: Option<&SmtpClientCertificatePair>,
+    ) -> Result<Self, DeliverError> {
         let Self::Plain(reader) = self else {
             return Err(DeliverError::Permanent(
                 "SMTP STARTTLS was requested twice".to_owned(),
@@ -220,18 +268,18 @@ impl SmtpConnection {
                 "SMTP server sent unexpected data after STARTTLS".to_owned(),
             ));
         }
-        let server_name = config.tls_server_name.as_deref().unwrap_or(&config.host);
-        let server_name = ServerName::try_from(server_name.to_owned())
-            .map_err(|_| DeliverError::Permanent("SMTP TLS server name is invalid".to_owned()))?;
-        let tls_config = smtp_tls_config(config)?;
-        let stream = TlsConnector::from(Arc::new(tls_config))
-            .connect(server_name, reader.into_inner())
-            .await
-            .map_err(|_| {
-                DeliverError::Temporary(
-                    "SMTP STARTTLS certificate or hostname verification failed".to_owned(),
-                )
-            })?;
+        let tls_transport = SmtpTlsTransport::new(
+            config.ca_file.as_deref(),
+            client_identity,
+            &config.host,
+            config.tls_server_name.as_deref(),
+        )
+        .map_err(|error| DeliverError::Permanent(error.to_string()))?;
+        let stream = tls_transport.connect(reader.into_inner()).await.map_err(|_| {
+            DeliverError::Temporary(
+                "SMTP STARTTLS certificate or hostname verification failed".to_owned(),
+            )
+        })?;
         Ok(Self::Tls(BufReader::new(stream)))
     }
 
@@ -324,49 +372,6 @@ fn smtp_extension(response: &str, extension: &str) -> bool {
                 .starts_with(&extension.to_ascii_uppercase())
         })
     })
-}
-
-fn smtp_tls_config(config: &SmtpChannelConfig) -> Result<rustls::ClientConfig, DeliverError> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    let mut added = native.certs.len();
-    for certificate in native.certs {
-        roots
-            .add(certificate)
-            .map_err(|_| DeliverError::Permanent("SMTP native CA bundle is invalid".to_owned()))?;
-    }
-    if let Some(path) = &config.ca_file {
-        let file = std::fs::File::open(path).map_err(|_| {
-            DeliverError::Permanent("SMTP CA bundle could not be opened".to_owned())
-        })?;
-        let mut custom = 0_usize;
-        for certificate in rustls_pemfile::certs(&mut std::io::BufReader::new(file)) {
-            let certificate = certificate
-                .map_err(|_| DeliverError::Permanent("SMTP CA bundle is invalid".to_owned()))?;
-            roots
-                .add(certificate)
-                .map_err(|_| DeliverError::Permanent("SMTP CA bundle is invalid".to_owned()))?;
-            custom += 1;
-        }
-        if custom == 0 {
-            return Err(DeliverError::Permanent(
-                "SMTP CA bundle contains no certificates".to_owned(),
-            ));
-        }
-        added += custom;
-    }
-    if added == 0 {
-        return Err(DeliverError::Permanent(
-            "SMTP has no trusted CA certificates".to_owned(),
-        ));
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| DeliverError::Permanent("SMTP TLS protocol configuration failed".to_owned()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(config)
 }
 
 fn valid_email(value: &str) -> bool {

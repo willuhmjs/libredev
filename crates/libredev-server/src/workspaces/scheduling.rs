@@ -26,7 +26,9 @@ use crate::authorization::{Acl, Action, Authz, Resource, resources};
 use crate::builds::store as build_store;
 use crate::{ApiError, AppState};
 
-use super::schedule_policy::{self, DailySchedule, UserDefaultSchedule};
+use super::schedule_policy::{
+    self, DailySchedule, UpdateUserDefaultScheduleRequest, UserDefaultSchedule,
+};
 use super::store::{self, TemplateRow, WorkspaceRow};
 use super::{WorkspaceService, WorkspaceView, validate_workspace_name};
 
@@ -984,6 +986,10 @@ async fn template_schedule_view(
     })
 }
 
+/// Validate and normalize the complete merged default document. The merge
+/// happens before this point, so supplied values are checked exactly as if
+/// the user had sent the whole document, and preserved values re-pass the
+/// same checks they were stored with.
 fn normalize_default_schedule(
     input: &UserDefaultSchedule,
 ) -> Result<UserDefaultSchedule, libredev_common::Error> {
@@ -1099,6 +1105,55 @@ async fn apply_default_to_existing_tx(
         .map_err(|error| store::db_err("apply default schedule to workspace", error))?;
     }
     Ok(())
+}
+
+/// A supplied exclusion list must reference the caller's own workspace
+/// rows. An id that resolves to nothing or to someone else's workspace
+/// would otherwise be stored as an exclusion that silently excludes nothing
+/// while looking intentional in the UI, so it is rejected with a per-id
+/// validation error instead. Soft-deleted rows are still accepted: a saved
+/// exclusion must not wedge later saves when its workspace is deleted, and
+/// the bulk loop's owned-live query naturally skips those rows.
+async fn validate_excluded_workspaces_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    excluded: &[Uuid],
+) -> Result<(), libredev_common::Error> {
+    if excluded.is_empty() {
+        return Ok(());
+    }
+    let rows = sqlx::query("SELECT id FROM workspaces WHERE id = ANY($1) AND owner_id = $2")
+        .bind(excluded)
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|error| store::db_err("load excluded workspaces", error))?;
+    let owned: Vec<Uuid> = rows
+        .iter()
+        .map(|row| {
+            row.try_get("id")
+                .map_err(|error| store::db_err("decode excluded workspace id", error))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rejected: Vec<Uuid> = excluded
+        .iter()
+        .copied()
+        .filter(|id| !owned.contains(id))
+        .collect();
+    let Some((first, rest)) = rejected.split_first() else {
+        return Ok(());
+    };
+    let mut error = validation(
+        "excluded_workspace_ids",
+        format!("{first} is not one of your workspaces"),
+    );
+    for id in rest {
+        error = error.with_validation(
+            "excluded_workspace_ids",
+            format!("{id} is not one of your workspaces"),
+        );
+    }
+    Err(error)
 }
 
 async fn get_user_quiet_hours(
@@ -1249,7 +1304,7 @@ async fn put_user_default_schedule(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(user): Path<String>,
-    body: Result<Json<UserDefaultSchedule>, JsonRejection>,
+    body: Result<Json<UpdateUserDefaultScheduleRequest>, JsonRejection>,
 ) -> Result<Json<UserDefaultSchedule>, ApiError> {
     let Json(request) = body.map_err(|error| body_error(error, "default workspace schedule"))?;
     require_scope(&auth, "workspace:update")?;
@@ -1261,29 +1316,50 @@ async fn put_user_default_schedule(
         )
         .into());
     }
-    let schedule = normalize_default_schedule(&request)?;
+    // Id syntax is checked before opening the transaction so a malformed
+    // exclusion id answers with a field-level validation error and no
+    // write, rollback, or bulk pass ever starts.
+    let excluded = schedule_policy::parse_excluded_workspace_ids(&request.excluded_workspace_ids)?;
     let mut tx = service
         .pool
         .begin()
         .await
         .map_err(|error| store::db_err("begin default schedule update", error))?;
     let update = async {
+        // Sparse merge inside the same transaction as the write: fields the
+        // caller omitted keep their stored values, so an older or narrower
+        // client can never silently disable a saved bulk scope or erase the
+        // exclusion list, while supplied fields (explicit `false`, `[]`,
+        // `""`, and the null TTL) still replace as the user intended.
+        let stored = schedule_policy::get_user_default_schedule_tx(&mut tx, user_id).await?;
+        if let Some(excluded) = excluded.as_deref() {
+            validate_excluded_workspaces_tx(&mut tx, user_id, excluded).await?;
+        }
+        let merged = schedule_policy::merge_user_default_schedule(&stored, &request, excluded);
+        let schedule = normalize_default_schedule(&merged)?;
         schedule_policy::put_user_default_schedule_tx(&mut tx, user_id, &schedule).await?;
         apply_default_to_existing_tx(&service, &mut tx, &auth, user_id, &schedule).await?;
-        Ok::<(), libredev_common::Error>(())
+        Ok::<UserDefaultSchedule, libredev_common::Error>(schedule)
     }
     .await;
-    if let Err(error) = update {
-        // Roll back before answering so callers can immediately verify that
-        // neither the default nor any earlier workspace update was committed.
-        tx.rollback().await.map_err(|rollback_error| {
-            store::db_err("rollback default schedule update", rollback_error)
-        })?;
-        return Err(error.into());
-    }
+    let schedule = match update {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            // Roll back before answering so callers can immediately verify
+            // that neither the default nor any earlier workspace update was
+            // committed.
+            tx.rollback().await.map_err(|rollback_error| {
+                store::db_err("rollback default schedule update", rollback_error)
+            })?;
+            return Err(error.into());
+        }
+    };
     tx.commit()
         .await
         .map_err(|error| store::db_err("commit default schedule update", error))?;
+    // The response is the complete post-merge document — exactly what was
+    // persisted — so every client sees the bulk scope and exclusions it
+    // omitted (or supplied) without a follow-up GET.
     Ok(Json(schedule))
 }
 
@@ -1580,5 +1656,48 @@ mod tests {
         let validated = validate_scheduling(&UpdateSchedulingRequest::default(), now())
             .expect("empty merge document");
         assert!(validated.is_empty());
+    }
+
+    #[test]
+    fn default_schedule_merge_normalizes_cron_and_preserves_bulk_fields() {
+        let excluded = Uuid::now_v7();
+        let stored = UserDefaultSchedule {
+            autostart_schedule: "CRON_TZ=UTC 30 9 * * 1-5".to_owned(),
+            ttl_ms: Some(7_200_000),
+            apply_to_existing_workspaces: true,
+            excluded_workspace_ids: vec![excluded],
+        };
+        // An older client PUTs only the two legacy fields (with loose cron
+        // whitespace): normalization applies while the merge keeps the bulk
+        // scope and exclusions in the document that gets stored.
+        let request: UpdateUserDefaultScheduleRequest =
+            serde_json::from_str(r#"{"autostart_schedule":"  0 10 * * *  ","ttl_ms":2700000}"#)
+                .expect("older-client document");
+        let merged = schedule_policy::merge_user_default_schedule(
+            &stored,
+            &request,
+            schedule_policy::parse_excluded_workspace_ids(&request.excluded_workspace_ids)
+                .expect("absent list parses as None"),
+        );
+        let normalized = normalize_default_schedule(&merged).expect("valid merged document");
+        assert_eq!(normalized.autostart_schedule, "0 10 * * *");
+        assert_eq!(normalized.ttl_ms, Some(2_700_000));
+        assert!(normalized.apply_to_existing_workspaces);
+        assert_eq!(normalized.excluded_workspace_ids, vec![excluded]);
+    }
+
+    #[test]
+    fn malformed_exclusion_ids_are_field_validation_errors() {
+        let request: UpdateUserDefaultScheduleRequest =
+            serde_json::from_str(r#"{"excluded_workspace_ids":["nope"]}"#).expect("document");
+        let error = schedule_policy::parse_excluded_workspace_ids(&request.excluded_workspace_ids)
+            .expect_err("malformed id is rejected");
+        assert!(
+            error
+                .validations()
+                .iter()
+                .all(|validation| validation.field == "excluded_workspace_ids"),
+            "the error names the excluded_workspace_ids field"
+        );
     }
 }

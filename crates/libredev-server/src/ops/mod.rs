@@ -99,6 +99,7 @@ fn log_options(config: &ServerConfig) -> libredev_common::LogOptions {
             Some(libredev_config::LogFormat::Json) => libredev_common::LogFormat::Json,
             None => libredev_common::LogFormat::Auto,
         },
+        file: config.log.file.clone(),
     }
 }
 
@@ -126,5 +127,18 @@ mod tests {
     #[test]
     fn empty_warning_list_is_a_no_op() {
         log_config_warnings(&[]);
+    }
+
+    #[test]
+    fn log_options_preserve_filter_format_and_file() {
+        let mut config = ServerConfig::default();
+        config.log.filter = Some("info,libredev_server=debug".to_owned());
+        config.log.format = Some(libredev_config::LogFormat::Human);
+        config.log.file = Some(std::path::PathBuf::from("operator-selected.log"));
+
+        let options = log_options(&config);
+        assert_eq!(options.filter.as_deref(), config.log.filter.as_deref());
+        assert_eq!(options.format, libredev_common::LogFormat::Human);
+        assert_eq!(options.file, config.log.file);
     }
 }

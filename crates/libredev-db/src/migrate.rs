@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgAdvisoryLock;
+use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Row, Transaction, raw_sql};
 
 /// Key for the session-scoped advisory lock guarding the migration runner.
@@ -203,6 +203,9 @@ pub enum MigrateError {
         found: String,
     },
 
+    #[error("database schema is dirty at migration(s): {versions:?}")]
+    Dirty { versions: Vec<String> },
+
     #[error("failed to apply migration {version}")]
     Apply {
         version: String,
@@ -277,6 +280,44 @@ pub enum MigrationState {
     AppliedMissingLocal {
         applied_at: chrono::DateTime<chrono::Utc>,
     },
+}
+
+/// The granted holders of the migration advisory lock, observed without
+/// requesting or releasing the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationLockProbe {
+    /// Postgres backend identifiers holding the migration lock.
+    pub holders: Vec<i32>,
+}
+
+impl MigrationLockProbe {
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        !self.holders.is_empty()
+    }
+}
+
+/// A read-only view of the same logical state used by status and dry-run.
+/// `pending` contains complete local migration values so callers can render
+/// checksums and inspect SQL without loading the files a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationPreflightPlan {
+    pub statuses: Vec<MigrationStatus>,
+    pub pending: Vec<Migration>,
+    /// Versions marked dirty by a `schema_migrations.dirty` boolean column,
+    /// when that optional column is present. The current transactional runner
+    /// does not create this column; older/external migration tooling may use
+    /// it, and preflight must not ignore such a marker.
+    pub dirty: Vec<String>,
+}
+
+/// Postgres' pre-upgrade size and row estimate for one relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationTableStats {
+    /// Total relation size, including indexes and TOAST, in bytes.
+    pub total_bytes: i64,
+    /// `pg_class.reltuples`, rounded to a bigint by Postgres.
+    pub estimated_rows: i64,
 }
 
 /// Resolves the migrations directory (see crate docs for precedence).
@@ -693,6 +734,329 @@ pub async fn migrate_dry_run(
         .filter(|m| !resolution.applied.contains_key(&m.version))
         .map(|m| m.version.clone())
         .collect())
+}
+
+/// Starts a transaction that can only read. In particular, preflight must not
+/// call [`ensure_state_table`]: on a fresh database even that idempotent DDL is
+/// a write and would violate the operator-facing zero-write contract.
+async fn begin_read_only(
+    conn: &mut PgConnection,
+) -> Result<Transaction<'_, Postgres>, MigrateError> {
+    let mut tx = conn.begin().await?;
+    let result = raw_sql(
+        "SET TRANSACTION READ ONLY;
+         SET LOCAL lock_timeout = '1s';
+         SET LOCAL statement_timeout = '5s';",
+    )
+    .execute(&mut *tx)
+    .await;
+    if let Err(source) = result {
+        let _ = tx.rollback().await;
+        return Err(MigrateError::Sqlx(source));
+    }
+    Ok(tx)
+}
+
+async fn fetch_applied_read_only(
+    conn: &mut PgConnection,
+) -> Result<BTreeMap<String, (String, chrono::DateTime<chrono::Utc>)>, MigrateError> {
+    let state_table = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT to_regclass('schema_migrations')::text",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if state_table.is_none() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(fetch_applied(conn).await?)
+}
+
+/// Reads the optional dirty marker without adding it to the canonical state
+/// table. A missing table or column means that this runner has no dirty marker.
+async fn fetch_dirty_versions(conn: &mut PgConnection) -> Result<Vec<String>, MigrateError> {
+    let state_table = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT to_regclass('schema_migrations')::text",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if state_table.is_none() {
+        return Ok(Vec::new());
+    }
+    let has_dirty_column = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_attribute
+             WHERE attrelid = to_regclass('schema_migrations')
+               AND attname = 'dirty' AND attnum > 0 AND NOT attisdropped
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_dirty_column {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query("SELECT version FROM schema_migrations WHERE dirty ORDER BY version")
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.get::<String, _>("version"))
+        .collect())
+}
+
+fn preflight_statuses(
+    migrations: &[Migration],
+    resolution: &LegacyAliasResolution,
+) -> Vec<MigrationStatus> {
+    let mut statuses = Vec::new();
+    let mut seen = BTreeSet::new();
+    for migration in migrations {
+        seen.insert(migration.version.clone());
+        let state = match resolution.applied.get(&migration.version) {
+            Some((checksum, applied_at)) => MigrationState::Applied {
+                applied_at: *applied_at,
+                checksum_matches: !resolution.drift.contains(&migration.version)
+                    && checksum == &migration.checksum_hex(),
+            },
+            None => MigrationState::Pending,
+        };
+        statuses.push(MigrationStatus {
+            version: migration.version.clone(),
+            local_checksum: Some(migration.checksum_hex()),
+            state,
+        });
+    }
+    for (version, (_, applied_at)) in &resolution.applied {
+        if !seen.contains(version) {
+            statuses.push(MigrationStatus {
+                version: version.clone(),
+                local_checksum: None,
+                state: MigrationState::AppliedMissingLocal {
+                    applied_at: *applied_at,
+                },
+            });
+        }
+    }
+    statuses
+}
+
+async fn migration_preflight_plan_inner(
+    pool: &PgPool,
+    migrations: &[Migration],
+    strict: bool,
+) -> Result<MigrationPreflightPlan, MigrateError> {
+    validate_migrations(migrations)?;
+    let mut conn = pool.acquire().await?;
+    let mut tx = begin_read_only(&mut conn).await?;
+    let result: Result<MigrationPreflightPlan, MigrateError> = async {
+        let applied = fetch_applied_read_only(&mut tx).await?;
+        let dirty = fetch_dirty_versions(&mut tx).await?;
+        let resolution = resolve_legacy_aliases(migrations, &applied, false)?;
+        let statuses = preflight_statuses(migrations, &resolution);
+        let pending = migrations
+            .iter()
+            .filter(|migration| !resolution.applied.contains_key(&migration.version))
+            .cloned()
+            .collect();
+
+        // A dirty marker is itself a refusal condition. Build the readable
+        // status view first, but do not let alias normalization hide it. The
+        // CLI maps this plan to its typed dirty refusal before rendering a
+        // successful preflight.
+        if strict && dirty.is_empty() {
+            let strict_resolution = resolve_legacy_aliases(migrations, &applied, true)?;
+            detect_drift(migrations, &strict_resolution.applied)?;
+        }
+        Ok(MigrationPreflightPlan {
+            statuses,
+            pending,
+            dirty,
+        })
+    }
+    .await;
+    match result {
+        Ok(plan) => {
+            tx.rollback().await?;
+            Ok(plan)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// Reads status and the exact up-plan in one explicit read-only transaction.
+/// Unlike [`migrate_status`] and [`migrate_dry_run`], this does not ensure that
+/// `schema_migrations` exists. Strict alias resolution and checksum checks are
+/// identical to dry-run; dirty markers are returned for the CLI to refuse.
+pub async fn migrate_preflight_plan(
+    pool: &PgPool,
+    migrations: &[Migration],
+) -> Result<MigrationPreflightPlan, MigrateError> {
+    migration_preflight_plan_inner(pool, migrations, true).await
+}
+
+/// Read-only status twin for callers that need the lenient status view. Drift
+/// remains visible as `checksum_matches = false`, as in [`migrate_status`].
+pub async fn migrate_status_read_only(
+    pool: &PgPool,
+    migrations: &[Migration],
+) -> Result<Vec<MigrationStatus>, MigrateError> {
+    Ok(migration_preflight_plan_inner(pool, migrations, false)
+        .await?
+        .statuses)
+}
+
+/// Read-only dry-run twin. It uses the same strict alias/checksum checks as
+/// [`migrate_dry_run"], refuses an optional dirty marker with [`MigrateError::Dirty`],
+/// and never creates the state table or applies SQL.
+pub async fn migrate_dry_run_read_only(
+    pool: &PgPool,
+    migrations: &[Migration],
+) -> Result<Vec<String>, MigrateError> {
+    let plan = migration_preflight_plan_inner(pool, migrations, true).await?;
+    if !plan.dirty.is_empty() {
+        return Err(MigrateError::Dirty {
+            versions: plan.dirty,
+        });
+    }
+    Ok(plan
+        .pending
+        .into_iter()
+        .map(|migration| migration.version)
+        .collect())
+}
+
+/// Observes granted migration advisory-lock holders through `pg_locks`.
+/// This deliberately uses no `pg_advisory_lock` or `pg_try_advisory_lock`
+/// function, so a successful probe cannot leave a lock behind.
+pub async fn probe_migration_lock(pool: &PgPool) -> Result<MigrationLockProbe, MigrateError> {
+    let key = match PgAdvisoryLock::new(ADVISORY_LOCK_KEY).key() {
+        PgAdvisoryLockKey::BigInt(key) => *key,
+        _ => unreachable!("the string migration lock key is always a bigint"),
+    };
+    let mut conn = pool.acquire().await?;
+    let mut tx = begin_read_only(&mut conn).await?;
+    let result: Result<MigrationLockProbe, MigrateError> = async {
+        let rows = sqlx::query(
+            "SELECT l.pid
+             FROM pg_locks AS l
+             WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+               AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND (((l.classid::bigint << 32) | l.objid::bigint) = $1)
+             ORDER BY l.pid",
+        )
+        .bind(key)
+        .fetch_all(&mut *tx)
+        .await?;
+        Ok(MigrationLockProbe {
+            holders: rows
+                .into_iter()
+                .map(|row| row.get::<i32, _>("pid"))
+                .collect(),
+        })
+    }
+    .await;
+    match result {
+        Ok(probe) => {
+            tx.rollback().await?;
+            Ok(probe)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// Looks up a relation by a bound regclass string. The CLI supplies a safely
+/// quoted identifier; binding it also prevents SQL injection through names.
+/// `Ok(None)` means the relation does not exist.
+pub async fn migration_table_stats(
+    pool: &PgPool,
+    table: &str,
+) -> Result<Option<MigrationTableStats>, MigrateError> {
+    let mut conn = pool.acquire().await?;
+    let mut tx = begin_read_only(&mut conn).await?;
+    let result: Result<Option<MigrationTableStats>, MigrateError> = async {
+        let row = sqlx::query(
+            "SELECT pg_total_relation_size(c.oid) AS total_bytes,
+                    c.reltuples::bigint AS estimated_rows
+             FROM pg_class AS c
+             WHERE c.oid = to_regclass($1)",
+        )
+        .bind(table)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(row.map(|row| MigrationTableStats {
+            total_bytes: row.get("total_bytes"),
+            estimated_rows: row.get("estimated_rows"),
+        }))
+    }
+    .await;
+    match result {
+        Ok(stats) => {
+            tx.rollback().await?;
+            Ok(stats)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+fn undefined_schema_object(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database)
+            if matches!(database.code().as_deref(), Some("42P01" | "42703"))
+    )
+}
+
+/// Returns live control-plane replica versions, or `None` when an older schema
+/// does not have the replica registry columns needed for this comparison.
+/// Liveness uses the same heartbeat interval as the membership read path.
+pub async fn connected_replica_versions(
+    pool: &PgPool,
+) -> Result<Option<Vec<String>>, MigrateError> {
+    let mut conn = pool.acquire().await?;
+    let mut tx = begin_read_only(&mut conn).await?;
+    let result: Result<Option<Vec<String>>, MigrateError> = async {
+        let rows = sqlx::query(
+            "SELECT DISTINCT version
+             FROM nodes
+             WHERE is_replica AND deleted_at IS NULL AND stopped_at IS NULL
+               AND heartbeat_at + heartbeat_interval >= now()
+             ORDER BY version",
+        )
+        .fetch_all(&mut *tx)
+        .await;
+        match rows {
+            Ok(rows) => {
+                let versions = rows
+                    .into_iter()
+                    .map(|row| row.get::<String, _>("version"))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                Ok(Some(versions))
+            }
+            Err(error) if undefined_schema_object(&error) => Ok(None),
+            Err(error) => Err(MigrateError::Sqlx(error)),
+        }
+    }
+    .await;
+    match result {
+        Ok(versions) => {
+            tx.rollback().await?;
+            Ok(versions)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 /// Migrates to the requested target. This is the single schema-change entry

@@ -73,9 +73,21 @@ fn view(overrides: Value) -> Value {
 // favorite / unfavorite
 // ---------------------------------------------------------------------------
 
+/// The shared resolver verifies every id reference with one bounded read
+/// before the command's own call (reports/cli-organization-safe-resolution.md).
+async fn mount_id_read(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(view(Value::Null)))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn favorite_puts_the_subresource_and_reports_success() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     Mock::given(method("PUT"))
         .and(path(format!("/api/v1/workspaces/{WS_ID}/favorite")))
         .and(header("authorization", "Bearer test-token"))
@@ -95,6 +107,7 @@ async fn favorite_puts_the_subresource_and_reports_success() {
 #[tokio::test]
 async fn unfavorite_deletes_the_subresource() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     Mock::given(method("DELETE"))
         .and(path(format!("/api/v1/workspaces/{WS_ID}/favorite")))
         .respond_with(ResponseTemplate::new(204))
@@ -118,6 +131,7 @@ async fn unfavorite_deletes_the_subresource() {
 async fn favorite_refusals_surface_their_status_codes() {
     for (status, expect) in [(403_u16, "HTTP 403"), (404, "HTTP 404")] {
         let server = MockServer::start().await;
+        mount_id_read(&server).await;
         Mock::given(method("PUT"))
             .and(path(format!("/api/v1/workspaces/{WS_ID}/favorite")))
             .respond_with(
@@ -199,6 +213,7 @@ async fn list_without_the_flag_never_sends_the_filter() {
 async fn schedule_extend_posts_milliseconds_for_durations_and_hours() {
     for (arg, expected_ms) in [("--extend", 5_400_000_i64), ("--hours", 43_200_000)] {
         let server = MockServer::start().await;
+        mount_id_read(&server).await;
         Mock::given(method("POST"))
             .and(path(format!("/api/v1/workspaces/{WS_ID}/extend")))
             .and(body_partial_json(json!({"duration_ms": expected_ms})))
@@ -248,6 +263,12 @@ async fn schedule_extend_rejects_bad_input_before_any_request() {
 #[tokio::test]
 async fn schedule_extend_surfaces_server_validation() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(view(Value::Null)))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("POST"))
         .and(path(format!("/api/v1/workspaces/{WS_ID}/extend")))
         .respond_with(ResponseTemplate::new(400).set_body_json(json!({
@@ -270,6 +291,7 @@ async fn schedule_extend_surfaces_server_validation() {
 #[tokio::test]
 async fn schedule_without_flags_reads_the_scheduling_resource() {
     let server = MockServer::start().await;
+    mount_id_read(&server).await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WS_ID}/scheduling")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -303,7 +325,7 @@ async fn update_rides_the_views_active_version() {
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WS_ID}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(outdated_view()))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))

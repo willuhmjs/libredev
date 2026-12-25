@@ -78,6 +78,18 @@ fn remote_env(server: &MockServer, config_dir: &Path) -> Env {
         .with("LIBREDEV_CONFIG_DIR", config_dir.to_str().unwrap())
 }
 
+/// A throwaway self-signed CA PEM for `--client-tls-ca-file` fixtures (the
+/// same rcgen shape the notify/mesh TLS suites use).
+fn test_ca_pem() -> String {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("P-384 key");
+    let mut params = rcgen::CertificateParams::new(vec!["cli-test-ca".to_owned()]).expect("CA params");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "cli-test-ca");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.self_signed(&key).expect("self-signed CA").pem()
+}
+
 fn parse(argv: &[&str]) -> Cli {
     Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"))
 }
@@ -1096,26 +1108,34 @@ async fn config_ssh_rejects_duplicate_blocks_without_modifying_the_file() {
 }
 
 #[tokio::test]
-async fn workspace_create_resolves_template_pages_and_sends_parameters() {
+async fn workspace_create_resolves_its_template_inside_the_configured_organization() {
     let server = MockServer::start().await;
+    // Name lookups carry the configured organization filter and can only
+    // ever see that organization's rows (reports/cli-organization-safe-
+    // resolution.md). The unscoped listing is mounted as a decoy that must
+    // never be consulted.
     Mock::given(method("GET"))
         .and(path("/api/v1/templates"))
-        .and(query_param_is_missing("after"))
+        .and(query_param("organization", ORG_ID))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [],
-            "next_cursor": "next page"
+            "items": [{
+                "id": TEMPLATE_ID,
+                "name": "base",
+                "organization_id": ORG_ID
+            }],
+            "total": 1
         })))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/api/v1/templates"))
-        .and(query_param("after", "next page"))
+        .and(query_param_is_missing("organization"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [{"id": TEMPLATE_ID, "name": "base"}],
-            "next_cursor": null
+            "items": [{ "id": "01890a5c-45d7-7e89-8f3a-bcf4c924f399", "name": "base" }],
+            "total": 1
         })))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1154,68 +1174,130 @@ async fn workspace_create_resolves_template_pages_and_sends_parameters() {
 }
 
 #[tokio::test]
-async fn workspace_lookup_rejects_pagination_cycles() {
+async fn template_name_resolution_never_follows_pagination_cursors() {
     let server = MockServer::start().await;
+    // The scoped templates route is unpaginated; a page that advertises a
+    // cursor anyway must still be answered in exactly one request.
     Mock::given(method("GET"))
         .and(path("/api/v1/templates"))
-        .and(query_param_is_missing("after"))
+        .and(query_param("organization", ORG_ID))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [],
-            "next_cursor": "cursor-a"
+            "items": [{ "id": TEMPLATE_ID, "name": "base", "organization_id": ORG_ID }],
+            "next_cursor": "never-followed"
         })))
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/templates"))
-        .and(query_param("after", "cursor-a"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [],
-            "next_cursor": "cursor-b"
-        })))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/templates"))
-        .and(query_param("after", "cursor-b"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [],
-            "next_cursor": "cursor-a"
-        })))
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&server)
         .await;
 
     let dir = tempfile::tempdir().unwrap();
-    let (code, out, err) = run(
-        &["ws", "create", "dev", "--template", "base", "--no-wait"],
+    let (code, _out, err) = run(
+        &["templates", "delete", "base", "--yes"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_same_named_template_in_another_organization_is_never_targeted() {
+    let server = MockServer::start().await;
+    // The name exists only in another organization: the scoped lookup
+    // answers empty and the command refuses — no unscoped fallback.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .and(query_param("organization", ORG_ID))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [], "total": 0})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .and(query_param_is_missing("organization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{ "id": TEMPLATE_ID, "name": "base" }],
+            "total": 1
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["templates", "delete", "base", "--yes"],
         &remote_env(&server, dir.path()),
     )
     .await;
     assert_eq!(code, 1);
-    assert!(out.is_empty(), "stdout: {out}");
-    assert!(err.contains("repeated pagination cursor"), "stderr: {err}");
-    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    assert!(err.contains("no template"), "stderr: {err}");
+    assert!(
+        err.contains(ORG_ID),
+        "the error names the searched organization: {err}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn foreign_rows_in_a_scoped_listing_are_still_rejected() {
+    let other_org = "01890a5c-45d7-7e89-8f3a-bcf4c924f309";
+    let server = MockServer::start().await;
+    // Defense in depth: even if the endpoint ignores its organization
+    // filter, a foreign row is never accepted as the caller's template.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/templates"))
+        .and(query_param("organization", ORG_ID))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{
+                "id": TEMPLATE_ID,
+                "name": "base",
+                "organization_id": other_org
+            }],
+            "total": 1
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/api/v1/templates/{TEMPLATE_ID}")))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["templates", "delete", "base", "--yes"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no template"), "stderr: {err}");
     server.verify().await;
 }
 
 #[tokio::test]
 async fn workspace_start_resolves_owner_name_and_sends_build_transition() {
     let server = MockServer::start().await;
+    // One bounded filtered query answers the whole lookup — no page scan.
     Mock::given(method("GET"))
         .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "alice"))
+        .and(query_param("name", "dev"))
+        .and(query_param("limit", "2"))
         .and(query_param_is_missing("after"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "items": [],
-            "next_cursor": "cursor/2"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v1/workspaces"))
-        .and(query_param("after", "cursor/2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "items": [{"id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"}],
             "next_cursor": null
@@ -1242,6 +1324,153 @@ async fn workspace_start_resolves_owner_name_and_sends_build_transition() {
     )
     .await;
     assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn bare_workspace_names_default_to_the_caller_and_mismatched_rows_are_rejected() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "me"))
+        .and(query_param("name", "dev"))
+        .and(query_param("limit", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{"id": WORKSPACE_ID, "name": "dev", "owner_name": "alice"}],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
+        .and(body_json(json!({
+            "transition": "stop",
+            "dry_run": false,
+            "orphan": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "build-1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run(
+        &["ws", "stop", "dev", "--no-wait"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+
+    // An owner-qualified lookup verifies the row's identity: a server (or
+    // proxy) answering with another owner's workspace is refused outright.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "alice"))
+        .and(query_param("name", "dev"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{"id": WORKSPACE_ID, "name": "dev", "owner_name": "mallory"}],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let (code, _out, err) = run(
+        &["ws", "start", "alice/dev", "--no-wait"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("no workspace"), "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn uuid_shaped_workspace_names_fall_back_to_the_name_lookup_after_an_id_miss() {
+    // `^[a-z][a-z0-9-]{0,63}$` admits dashed lowercase UUIDs as names, so a
+    // 404 on the id read retries as a name exactly once.
+    let name = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{name}")))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "message": "workspace not found",
+            "code": "NOT_FOUND",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .and(query_param("owner", "me"))
+        .and(query_param("name", name))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [{"id": WORKSPACE_ID, "name": name}],
+            "next_cursor": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}/builds")))
+        .and(body_json(json!({
+            "transition": "start",
+            "dry_run": false,
+            "orphan": false
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "build-1"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _, err) = run(
+        &["ws", "start", name, "--no-wait"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn an_id_read_denial_is_reported_without_a_name_retry() {
+    // Only a 404 may retry as a name; a denial surfaces verbatim and the
+    // list route is never consulted (RBAC/authorization stay intact).
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "message": "workspace read is not authorized",
+            "code": "FORBIDDEN",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/workspaces"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [], "next_cursor": null})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (code, _out, err) = run(
+        &["ws", "stop", WORKSPACE_ID, "--no-wait"],
+        &remote_env(&server, dir.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("403"), "the denial surfaces verbatim: {err}");
     server.verify().await;
 }
 
@@ -1636,15 +1865,9 @@ async fn unsupported_inputs_are_never_silently_ignored() {
             vec!["--no-version-warning", "whoami"],
             "--no-version-warning",
         ),
-        (vec!["--force-tty", "whoami"], "--force-tty"),
-        (vec!["--verbose", "whoami"], "--verbose"),
         (
             vec!["--disable-direct-connections", "whoami"],
             "--disable-direct-connections",
-        ),
-        (
-            vec!["--client-tls-ca-file", "ca.pem", "whoami"],
-            "--client-tls-ca-file",
         ),
         (vec!["--use-keyring", "whoami"], "--use-keyring"),
     ];
@@ -1656,6 +1879,35 @@ async fn unsupported_inputs_are_never_silently_ignored() {
         assert!(
             err.contains(flag) && err.contains("not implemented"),
             "argv {argv:?} did not explain the unsupported input: {err}"
+        );
+    }
+
+    // `--force-tty`, `--verbose`, and `--client-tls-ca-file` are the
+    // implemented half of the global flag surface: they must reach real
+    // behavior instead of the refusal path. Mount `whoami` and prove each
+    // flag runs the command normally (the CA file is a real bundle minted
+    // by the test helper).
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "username": "alice"
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, test_ca_pem()).expect("write CA fixture");
+    for argv in [
+        vec!["--force-tty", "whoami"],
+        vec!["--verbose", "whoami"],
+        vec!["--client-tls-ca-file", ca_path.to_str().unwrap(), "whoami"],
+    ] {
+        let (code, out, err) = run(&argv, &env).await;
+        assert_eq!(code, 0, "argv {argv:?}: {err}");
+        assert!(out.contains("alice"), "argv {argv:?} stdout: {out}");
+        assert!(
+            !err.contains("not implemented"),
+            "argv {argv:?} hit the refusal path: {err}"
         );
     }
 
@@ -1893,7 +2145,7 @@ async fn workspace_restart_stops_waits_then_starts() {
             "name": "dev",
             "latest_build": { "id": BUILD_ID, "transition": "start" }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -1923,7 +2175,8 @@ async fn workspace_restart_stops_waits_then_starts() {
     mount_build_completion(&server, START_BUILD_ID, "succeeded", None, json!([])).await;
 
     let dir = tempfile::tempdir().unwrap();
-    // The workspace id skips name resolution, pinning the stop-wait-start order.
+    // The workspace id still costs one verification read (the shared
+    // resolver checks existence), then pins the stop-wait-start order.
     let (code, out, err) = run(
         &["ws", "restart", WORKSPACE_ID, "--var", "region=override"],
         &remote_env(&server, dir.path()),
@@ -1967,7 +2220,7 @@ async fn workspace_restart_from_stopped_only_starts() {
             "name": "dev",
             "latest_build": { "id": BUILD_ID, "transition": "stop" }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -2005,7 +2258,7 @@ async fn workspace_restart_aborts_when_the_stop_build_fails() {
             "name": "dev",
             "latest_build": { "id": BUILD_ID, "transition": "start" }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -2070,7 +2323,7 @@ async fn workspace_update_pins_the_template_active_version() {
                 "template_version_id": OLD_VERSION_ID
             }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -2123,7 +2376,7 @@ async fn workspace_update_reports_an_already_current_workspace() {
                 "template_version_name": "v4"
             }
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -2151,6 +2404,8 @@ async fn workspace_update_reports_an_already_current_workspace() {
 #[tokio::test]
 async fn workspace_watch_exits_by_job_status() {
     let server = MockServer::start().await;
+    // The first run's id-verification read plus its first poll both see
+    // build #7; the resolver then answers the second run directly with #8.
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -2163,7 +2418,7 @@ async fn workspace_watch_exits_by_job_status() {
                 "job": { "status": "succeeded" }
             }
         })))
-        .up_to_n_times(1)
+        .up_to_n_times(2)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -2197,7 +2452,9 @@ async fn workspace_watch_exits_by_job_status() {
     assert_eq!(code, 1);
     assert!(out.is_empty(), "stdout: {out}");
     assert!(err.contains("--interval"), "stderr: {err}");
-    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    // Two watching runs: each is the resolver's verification read plus one
+    // status poll; the rejected interval issues none.
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
 }
 
 #[tokio::test]

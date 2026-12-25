@@ -38,7 +38,7 @@ use std::{
     collections::HashMap,
     sync::{
         OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,6 +61,32 @@ pub const ROLE_CACHE_TTL: Duration = Duration::from_secs(60);
 const ROLE_CACHE_CAPACITY: usize = 4096;
 
 static ROLE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Deployment-wide owner-role workspace-execution removal
+/// (libredev-config `disable_owner_role_workspace_execution`, the Coder
+/// `DisableOwnerRoleWorkspaceAccess` counterpart). A process-wide latch
+/// synced from the (immutable-per-process) server configuration by the
+/// authentication middleware on every request, so it is truthful after
+/// restart and identical across replicas booting from the same config.
+static OWNER_ROLE_WORKSPACE_EXECUTION_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Publish the deployment's `disable_owner_role_workspace_execution` posture
+/// to grant resolution (see [`owner_role_workspace_execution_disabled`]).
+/// The configuration value is a per-process constant, so this runs as an
+/// idempotent sync from the auth middleware; a genuine flip (tests, or a
+/// future runtime toggle) invalidates the role cache because cached grant
+/// sets were built under the old posture.
+pub fn set_owner_role_workspace_execution_disabled(disabled: bool) {
+    if OWNER_ROLE_WORKSPACE_EXECUTION_DISABLED.swap(disabled, Ordering::SeqCst) != disabled {
+        invalidate_role_cache();
+    }
+}
+
+/// Whether the deployment-owner site grant omits `(workspace, connect)`.
+#[must_use]
+pub fn owner_role_workspace_execution_disabled() -> bool {
+    OWNER_ROLE_WORKSPACE_EXECUTION_DISABLED.load(Ordering::SeqCst)
+}
 
 /// The deployment-wide epoch adopted from `coordination_state('role_cache')`
 /// (migration 0039): bumped by database triggers on every grant-affecting
@@ -260,8 +286,70 @@ impl Authz {
     }
 }
 
+/// The deployment-owner privilege set: today's coarse `Role::Owner` bit
+/// compiled into Site-level grants. Unset deployment posture is the single
+/// `*`/`*` wildcard. With `disable_owner_role_workspace_execution` set, the
+/// wildcard is expanded per action — every action except `connect` keeps a
+/// full resource-type wildcard, so every other owner privilege (including
+/// free-form resource types outside [`resources`]) is bit-for-bit
+/// wildcard-equivalent, and only `(workspace, connect)` loses its Site-level
+/// source. `Action::Connect` is only ever evaluated against workspace
+/// resources, so omitting it site-wide removes exactly the foreign-workspace
+/// connect reach and nothing else.
+///
+/// Expansion (not a Site-level deny on the pair) is required by the
+/// engine's first-matching-level ladder: a Site deny would fire before the
+/// Org/OrgMember/User levels and strip delegated administrators and the
+/// workspace-owner floors alike. With the Site level simply not firing for
+/// this pair, owner-role users keep connecting to their OWN workspaces
+/// through the User-level owner floors (`workspaces::resolve_workspace_actor`,
+/// the terminal and dial owner bypasses), and foreign workspaces open only
+/// through a real role grant or ACL share.
 fn deployment_owner_grants() -> Vec<Grant> {
-    vec![Grant::allow(Level::Site, "*", "*", None)]
+    if owner_role_workspace_execution_disabled() {
+        Action::ALL
+            .iter()
+            .filter(|action| **action != Action::Connect)
+            .map(|action| Grant::allow(Level::Site, "*", action.as_str(), None))
+            .collect()
+    } else {
+        vec![Grant::allow(Level::Site, "*", "*", None)]
+    }
+}
+
+/// The site-level grants the seeded owner role contributes for one stored
+/// grant row while `disable_owner_role_workspace_execution` is set
+/// (see the filter in [`collect_grants`]). A wildcard footprint that covers
+/// `(workspace, connect)` is re-emitted without that pair - exactly the
+/// expansion [`deployment_owner_grants`] applies to the injected wildcard -
+/// and every other row passes through unchanged.
+fn owner_role_site_grants(resource_type: &str, action: &str) -> Vec<Grant> {
+    let type_covers_workspace = matches!(resource_type, "*" | "workspace");
+    let action_covers_connect = matches!(action, "*" | "connect");
+    if !(type_covers_workspace && action_covers_connect) {
+        return vec![Grant::allow(Level::Site, resource_type, action, None)];
+    }
+    if resource_type == "*" && action == "*" {
+        return Action::ALL
+            .iter()
+            .filter(|action| **action != Action::Connect)
+            .map(|action| Grant::allow(Level::Site, "*", action.as_str(), None))
+            .collect();
+    }
+    if resource_type == "*" {
+        // ("*", "connect"): pure foreign-connect reach, nothing left over.
+        return Vec::new();
+    }
+    if action == "*" {
+        return Action::ALL
+            .iter()
+            .filter(|action| **action != Action::Connect)
+            .map(|action| {
+                Grant::allow(Level::Site, resources::WORKSPACE, action.as_str(), None)
+            })
+            .collect();
+    }
+    Vec::new()
 }
 
 /// Resource types whose rows users own personally: the self-service
@@ -390,6 +478,7 @@ async fn fetch_principal(
     let explicit_rows = sqlx::query(
         "SELECT r.organization_id AS role_organization,
                 ra.organization_id AS assignment_organization,
+                r.name AS role_name, r.is_system AS role_is_system,
                 rg.level, rg.effect, rg.resource_type, rg.action
          FROM role_assignments ra
          JOIN roles r ON r.id = ra.role_id AND r.deleted_at IS NULL
@@ -412,6 +501,7 @@ async fn fetch_principal(
     let default_rows = sqlx::query(
         "SELECT r.organization_id AS role_organization,
                 om.organization_id AS assignment_organization,
+                r.name AS role_name, r.is_system AS role_is_system,
                 rg.level, rg.effect, rg.resource_type, rg.action
          FROM organization_members om
          JOIN organizations o ON o.id = om.organization_id AND o.deleted_at IS NULL
@@ -512,6 +602,40 @@ fn collect_grants(
                 Some(organization)
             }
         };
+        // The seeded system owner role carries a site-level `*`/`*` grant
+        // that exists solely to mirror the injected `deployment_owner`
+        // wildcard (see `users::bootstrap::seed_first_owner_tx`). With
+        // `disable_owner_role_workspace_execution` set, that mirror must
+        // lose the `(workspace, connect)` pair exactly like the injected
+        // wildcard does - otherwise the role row would quietly restore the
+        // reach through every funnel that resolves with
+        // `deployment_owner = false`. Only the site-scope system role named
+        // like the owner role is rewritten, and only its wildcard footprints
+        // that cover the pair: every other grant from any role (including
+        // an organization's own custom role that happens to be named
+        // "owner") passes through untouched, so delegated grants and
+        // explicit denies keep their normal posture.
+        if owner_role_workspace_execution_disabled()
+            && level == Level::Site
+            && effect == Effect::Allow
+            && role_organization.is_none()
+            && row.try_get::<Option<bool>, _>("role_is_system")
+                .map_err(|error| ResolveError(error.to_string()))?
+                == Some(true)
+            && row.try_get::<Option<String>, _>("role_name")
+                .map_err(|error| ResolveError(error.to_string()))?
+                .is_some_and(|name| {
+                    name.trim().eq_ignore_ascii_case(crate::users::bootstrap::OWNER_ROLE_NAME)
+                })
+        {
+            let expanded = owner_role_site_grants(&resource_type, &action);
+            for grant in expanded {
+                if !grants.contains(&grant) {
+                    grants.push(grant);
+                }
+            }
+            continue;
+        }
         let grant = Grant {
             level,
             effect,
@@ -524,4 +648,203 @@ fn collect_grants(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authorization::engine::evaluate;
+
+    /// The owner-role latch is process-global; every test here takes this
+    /// lock, sets its posture, and restores the previous posture on exit so
+    /// concurrent tests (and later tests in the binary) never observe a
+    /// half-toggled flag.
+    static LATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct LatchGuard {
+        previous: bool,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl LatchGuard {
+        fn set(disabled: bool) -> Self {
+            let serial = LATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = owner_role_workspace_execution_disabled();
+            set_owner_role_workspace_execution_disabled(disabled);
+            Self {
+                previous,
+                _serial: serial,
+            }
+        }
+    }
+
+    impl Drop for LatchGuard {
+        fn drop(&mut self) {
+            set_owner_role_workspace_execution_disabled(self.previous);
+        }
+    }
+
+    fn workspace_resource(owner: Uuid) -> Resource {
+        Resource::new(resources::WORKSPACE)
+            .with_id(Uuid::now_v7())
+            .with_owner(owner)
+    }
+
+    fn actor(user_id: Uuid, deployment_owner: bool) -> Actor {
+        Actor {
+            deployment_owner,
+            ..Actor::user(user_id)
+        }
+    }
+
+    #[test]
+    fn unset_posture_keeps_the_single_site_wildcard() {
+        let _latch = LatchGuard::set(false);
+        let grants = deployment_owner_grants();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].matches(Action::Connect, resources::WORKSPACE));
+        assert!(grants[0].matches(Action::Read, "anything_at_all"));
+    }
+
+    #[test]
+    fn disabled_posture_strips_only_workspace_connect_from_the_wildcard() {
+        let _latch = LatchGuard::set(true);
+        let grants = deployment_owner_grants();
+        // One grant per action except connect; nothing else.
+        assert_eq!(grants.len(), Action::ALL.len() - 1);
+        assert!(
+            !grants
+                .iter()
+                .any(|grant| grant.matches(Action::Connect, resources::WORKSPACE)),
+            "(workspace, connect) must lose its site-level source"
+        );
+        // Every other action, on workspace resources AND on free-form
+        // resource types, stays wildcard-equivalent.
+        for action in Action::ALL {
+            if *action == Action::Connect {
+                continue;
+            }
+            assert!(
+                grants
+                    .iter()
+                    .any(|grant| grant.matches(*action, resources::WORKSPACE)),
+                "{action} on workspaces must survive"
+            );
+            assert!(
+                grants
+                    .iter()
+                    .any(|grant| grant.matches(*action, "free_form_type")),
+                "{action} on unknown types must survive"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_posture_evaluation_falls_through_the_site_level() {
+        let _latch = LatchGuard::set(true);
+        let user = Uuid::now_v7();
+        let foreign = Uuid::now_v7();
+        let deployment_owner = actor(user, true);
+        let grants = deployment_owner_grants();
+
+        // Foreign workspace connect: no Site grant fires, and without any
+        // lower-level allow the engine denies (previously: wildcard allow).
+        let decision = evaluate(
+            &deployment_owner,
+            &grants,
+            Action::Connect,
+            &workspace_resource(foreign),
+        );
+        assert!(decision.is_deny());
+
+        // Own workspace through the pushed User-level owner floor (exactly
+        // what `workspaces::resolve_workspace_actor` attaches): the Site
+        // level does not fire, the User level does.
+        let mut with_floor = grants.clone();
+        with_floor.push(Grant::allow(
+            Level::User,
+            resources::WORKSPACE,
+            "*",
+            None,
+        ));
+        let decision = evaluate(
+            &deployment_owner,
+            &with_floor,
+            Action::Connect,
+            &workspace_resource(user),
+        );
+        assert!(decision.is_allow());
+
+        // Every other owner privilege is untouched.
+        let decision = evaluate(
+            &deployment_owner,
+            &grants,
+            Action::Read,
+            &workspace_resource(foreign),
+        );
+        assert!(decision.is_allow());
+        let decision = evaluate(
+            &deployment_owner,
+            &grants,
+            Action::Delete,
+            &Resource::new("api_token"),
+        );
+        assert!(decision.is_allow());
+    }
+
+    #[test]
+    fn explicit_denies_still_outrank_lower_level_allows() {
+        // The expansion must not have changed ladder semantics: an explicit
+        // Org deny beats an OrgMember ACL/User allow exactly as before.
+        let _latch = LatchGuard::set(true);
+        let user = Uuid::now_v7();
+        let organization = Uuid::now_v7();
+        let mut subject = actor(user, false);
+        subject.memberships.push(organization);
+        let grants = vec![
+            Grant::deny(Level::Org, resources::WORKSPACE, "connect", Some(organization)),
+            Grant::allow(Level::User, resources::WORKSPACE, "*", None),
+        ];
+        let resource = Resource::new(resources::WORKSPACE)
+            .with_id(Uuid::now_v7())
+            .with_owner(user)
+            .in_org(organization);
+        let decision = evaluate(&subject, &grants, Action::Connect, &resource);
+        assert!(decision.is_deny());
+    }
+
+    #[test]
+    fn owner_role_wildcard_rows_are_rewritten_pair_free() {
+        let _latch = LatchGuard::set(true);
+        // The seeded mirror `*`/`*` row: keeps every action except connect.
+        let expanded = owner_role_site_grants("*", "*");
+        assert_eq!(expanded.len(), Action::ALL.len() - 1);
+        assert!(!expanded.iter().any(|g| g.matches(Action::Connect, "workspace")));
+        assert!(expanded.iter().all(|g| g.level == Level::Site
+            && g.effect == Effect::Allow
+            && g.org.is_none()));
+        // The pure pair rows vanish.
+        assert!(owner_role_site_grants("*", "connect").is_empty());
+        assert!(owner_role_site_grants("workspace", "connect").is_empty());
+        // A workspace-type wildcard keeps its non-connect actions.
+        let workspace_row = owner_role_site_grants("workspace", "*");
+        assert_eq!(workspace_row.len(), Action::ALL.len() - 1);
+        assert!(workspace_row
+            .iter()
+            .all(|g| g.resource_type == resources::WORKSPACE));
+        assert!(!workspace_row.iter().any(|g| g.matches(Action::Connect, "workspace")));
+        // Unrelated rows pass through untouched.
+        let untouched = owner_role_site_grants("template", "connect");
+        assert_eq!(untouched.len(), 1);
+        assert_eq!(untouched[0].resource_type, "template");
+        assert_eq!(untouched[0].action, "connect");
+    }
+
+    #[test]
+    fn setter_round_trip_restores_the_posture() {
+        let _latch = LatchGuard::set(true);
+        assert!(owner_role_workspace_execution_disabled());
+        set_owner_role_workspace_execution_disabled(false);
+        assert!(!owner_role_workspace_execution_disabled());
+    }
 }

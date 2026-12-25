@@ -152,6 +152,26 @@ export function listWorkspaces(options: WorkspaceListOptions = {}): Promise<Page
 	});
 }
 
+/**
+ * Walk every `GET /workspaces` cursor page (server max limit 255) so
+ * scope-selection UIs see the complete owned-workspace set, not just the
+ * dashboard's first page. The loop terminates on the server's `null`
+ * `next_cursor`; a repeated cursor is treated as a server fault and stops
+ * the walk rather than spinning.
+ */
+export async function listAllWorkspaces(
+	options: Omit<WorkspaceListOptions, 'after'> = {}
+): Promise<WorkspaceView[]> {
+	const items: WorkspaceView[] = [];
+	let after: string | undefined;
+	for (;;) {
+		const page = await listWorkspaces({ ...options, limit: 255, after });
+		items.push(...page.items);
+		if (page.next_cursor === null || page.next_cursor === after) return items;
+		after = page.next_cursor;
+	}
+}
+
 /** `GET /workspaces/{id}`; 404 hides workspaces outside the caller's reach. */
 export function getWorkspace(workspaceId: string): Promise<WorkspaceView> {
 	return api<WorkspaceView>(`/workspaces/${encodeURIComponent(workspaceId)}`);
@@ -219,6 +239,26 @@ export interface UserDefaultSchedule {
 	excluded_workspace_ids?: string[];
 }
 
+/**
+ * PUT body for `PUT /users/{user}/workspace-schedule`. The server treats the
+ * body as a sparse merge document: an omitted field preserves the stored
+ * value, while a supplied field replaces it — including `apply_to_existing_
+ * workspaces: false`, `excluded_workspace_ids: []`, an empty
+ * `autostart_schedule`, and `ttl_ms: null` (clear back to template
+ * inheritance). One request applies a bulk-enabled default to the user's
+ * existing workspaces atomically on the server; there is never a
+ * per-workspace fan-out from the browser. The schedule page sends the
+ * complete document so the user always controls every field; partial clients
+ * may omit fields they do not model without erasing the saved bulk scope or
+ * exclusion list.
+ */
+export interface UpdateUserDefaultScheduleRequest {
+	autostart_schedule?: string;
+	ttl_ms?: number | null;
+	apply_to_existing_workspaces?: boolean;
+	excluded_workspace_ids?: string[];
+}
+
 export interface QuietHoursView {
 	raw_schedule: string;
 	user_set: boolean;
@@ -275,7 +315,7 @@ export function getUserDefaultSchedule(user = 'me'): Promise<UserDefaultSchedule
 
 export function updateUserDefaultSchedule(
 	user: string,
-	schedule: UserDefaultSchedule
+	schedule: UpdateUserDefaultScheduleRequest
 ): Promise<UserDefaultSchedule> {
 	return api<UserDefaultSchedule>(`/users/${encodeURIComponent(user)}/workspace-schedule`, {
 		method: 'PUT',
@@ -476,3 +516,19 @@ export async function findWorkspaceByName(owner: string, name: string): Promise<
 
 /** Client-side mirror of the server's `^[a-z][a-z0-9-]{0,63}$` name rule. */
 export const WORKSPACE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+
+/** Client-side mirror of the server's UUID rule for workspace ids. */
+export const WORKSPACE_ID_PATTERN =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Names the default-schedule exclusion ids the server would refuse, so the
+ * form can report them instead of submitting a document that silently drops
+ * the user's exclusion intent. An id that is well formed but no longer
+ * returned by `GET /workspaces` is not reported: it may be a soft-deleted
+ * workspace whose stored exclusion the server still preserves, so the
+ * schedule route owns that check.
+ */
+export function malformedWorkspaceIds(ids: readonly string[]): string[] {
+	return ids.filter((id) => !WORKSPACE_ID_PATTERN.test(id));
+}

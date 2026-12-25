@@ -8,6 +8,7 @@
 		workspaceKeys,
 	} from '$lib/api/queries/workspaces';
 	import type { WorkspaceView } from '$lib/api/workspaces';
+	import { followNotifications } from '$lib/api/queries/notification-follow';
 	import type { User } from '$lib/api/types.gen';
 	import AppShell from '$lib/components/app-shell.svelte';
 	import RealtimeStatus from '$lib/components/realtime-status.svelte';
@@ -29,6 +30,14 @@
 	// detects unmounted routes and degrades to polling, making this a no-op
 	// against servers that predate the realtime lane.
 	const queryClient = useQueryClient();
+
+	// The authenticated layout owns the only notification follower. Its cleanup
+	// closes the stream on unmount; app-shell also stops it explicitly on logout.
+	$effect(() => {
+		if (!me) return;
+		return followNotifications(queryClient);
+	});
+
 	const followAll = (target: string | null): void => {
 		followWorkspace(target, queryClient);
 		// Agent connection watch (lane: agent-connection-watch): per-agent

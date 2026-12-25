@@ -1578,6 +1578,176 @@ async fn user_schedule_routes_persist_defaults_and_quiet_hours() {
     f.finish().await;
 }
 
+async fn stored_default_schedule_row(f: &Fixture) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT value FROM user_configs WHERE user_id = $1 AND key = 'default_workspace_schedule'",
+    )
+    .bind(f.user_id)
+    .fetch_optional(&f.pool)
+    .await
+    .expect("stored default schedule")
+}
+
+async fn stored_workspace_schedule_row(
+    f: &Fixture,
+    workspace: Uuid,
+) -> (Option<String>, Option<i64>) {
+    sqlx::query_as("SELECT autostart_cron, auto_stop_ttl_ms FROM workspaces WHERE id = $1")
+        .bind(workspace)
+        .fetch_one(&f.pool)
+        .await
+        .expect("stored workspace schedule")
+}
+
+#[tokio::test]
+async fn user_default_schedule_merge_preserves_bulk_scope_and_validates_exclusions() {
+    let Some(f) = Fixture::start("ws_default_schedule_merge").await else {
+        return;
+    };
+    grant_workspace_schedule_role(&f, &["read", "update"]).await;
+    let alpha = f.create_workspace("merge-alpha").await;
+    let bravo = f.create_workspace("merge-bravo").await;
+    let alpha_id = Uuid::parse_str(alpha["id"].as_str().expect("id")).expect("alpha uuid");
+    let bravo_id = Uuid::parse_str(bravo["id"].as_str().expect("id")).expect("bravo uuid");
+    let bravo_before = stored_workspace_schedule_row(&f, bravo_id).await;
+    let default_path = "/api/v1/users/me/workspace-schedule";
+
+    // The complete document round-trips through one PUT: the bulk scope and
+    // the exclusion are stored, echoed, and applied — the excluded row is
+    // skipped while the included row adopts the default.
+    let saved = f
+        .json_of(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({
+                "autostart_schedule": "CRON_TZ=UTC 30 9 * * 1-5",
+                "ttl_ms": 7_200_000_i64,
+                "apply_to_existing_workspaces": true,
+                "excluded_workspace_ids": [bravo_id],
+            })),
+        )
+        .await;
+    assert_eq!(saved["apply_to_existing_workspaces"], true);
+    assert_eq!(saved["excluded_workspace_ids"], json!([bravo_id]));
+    let alpha_after = stored_workspace_schedule_row(&f, alpha_id).await;
+    assert_eq!(alpha_after.0.as_deref(), Some("CRON_TZ=UTC 30 9 * * 1-5"));
+    assert_eq!(alpha_after.1, Some(7_200_000));
+    assert_eq!(
+        stored_workspace_schedule_row(&f, bravo_id).await,
+        bravo_before
+    );
+
+    // The exact older-client body that used to silently erase the saved bulk
+    // scope and exclusions: omitted fields are now preserved in the same
+    // transaction, and the preserved exclusion keeps skipping its row.
+    let merged = f
+        .json_of(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({
+                "autostart_schedule": "CRON_TZ=UTC 0 10 * * *",
+                "ttl_ms": 3_600_000_i64,
+            })),
+        )
+        .await;
+    assert_eq!(merged["apply_to_existing_workspaces"], true);
+    assert_eq!(merged["excluded_workspace_ids"], json!([bravo_id]));
+    let alpha_after = stored_workspace_schedule_row(&f, alpha_id).await;
+    assert_eq!(alpha_after.0.as_deref(), Some("CRON_TZ=UTC 0 10 * * *"));
+    assert_eq!(alpha_after.1, Some(3_600_000));
+    assert_eq!(
+        stored_workspace_schedule_row(&f, bravo_id).await,
+        bravo_before,
+        "a preserved exclusion must still be skipped by the merged document"
+    );
+
+    // An explicit null TTL is honored (clear to template inheritance) while
+    // every omitted field stays unchanged.
+    let merged = f
+        .json_of(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({"ttl_ms": null})),
+        )
+        .await;
+    assert!(merged.get("ttl_ms").is_none_or(|ttl| ttl.is_null()));
+    assert_eq!(merged["autostart_schedule"], "CRON_TZ=UTC 0 10 * * *");
+    assert_eq!(merged["apply_to_existing_workspaces"], true);
+
+    // A malformed exclusion id is a field-level validation error raised
+    // before the write, not a silently dropped exclusion.
+    let stored_before = stored_default_schedule_row(&f)
+        .await
+        .expect("saved default before invalid saves");
+    let response = f
+        .request(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({"excluded_workspace_ids": ["not-a-uuid"]})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("malformed id response");
+    assert_eq!(body["validations"][0]["field"], "excluded_workspace_ids");
+    assert!(body["validations"][0]["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("not-a-uuid")));
+
+    // A well-formed id that names no workspace of the caller is refused for
+    // the same field, and the stored default is untouched.
+    let response = f
+        .request(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({"excluded_workspace_ids": [Uuid::now_v7().to_string()]})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = response.json().await.expect("unknown id response");
+    assert_eq!(body["validations"][0]["field"], "excluded_workspace_ids");
+    assert_eq!(
+        stored_default_schedule_row(&f).await.as_deref(),
+        Some(stored_before.as_str()),
+        "rejected saves must write nothing"
+    );
+
+    // An explicit false plus empty list clears the scope when intended, so a
+    // later bulk-enabled save without exclusions reaches every row.
+    let cleared = f
+        .json_of(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({
+                "apply_to_existing_workspaces": false,
+                "excluded_workspace_ids": [],
+            })),
+        )
+        .await;
+    assert!(cleared.get("apply_to_existing_workspaces").is_none());
+    assert!(cleared
+        .get("excluded_workspace_ids")
+        .is_none_or(|ids| ids.as_array().is_none_or(|ids| ids.is_empty())));
+    let applied = f
+        .json_of(
+            reqwest::Method::PUT,
+            default_path,
+            Some(json!({
+                "autostart_schedule": "CRON_TZ=UTC 15 8 * * *",
+                "ttl_ms": 5_400_000_i64,
+                "apply_to_existing_workspaces": true,
+                "excluded_workspace_ids": [],
+            })),
+        )
+        .await;
+    assert!(applied.get("excluded_workspace_ids").is_none());
+    for id in [alpha_id, bravo_id] {
+        let stored = stored_workspace_schedule_row(&f, id).await;
+        assert_eq!(stored.0.as_deref(), Some("CRON_TZ=UTC 15 8 * * *"));
+        assert_eq!(stored.1, Some(5_400_000));
+    }
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn running_deadline_can_be_extended_and_disabled() {
     let Some(f) = Fixture::start("ws_schedule_extend").await else {

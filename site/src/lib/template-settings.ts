@@ -32,6 +32,7 @@ export interface TemplateSettingsForm {
 	deprecation_message: string;
 	allow_renames: boolean;
 	max_port_share_level: PortShareLevel;
+	browser_only: boolean;
 }
 
 /** Seed the form from a template row. */
@@ -46,6 +47,9 @@ export function templateSettingsForm(template: TemplateRecord): TemplateSettings
 		max_port_share_level: isPortShareLevel(template.max_port_share_level)
 			? template.max_port_share_level
 			: 'owner',
+		// Absence means the deployment predates the column, and the
+		// pre-column behavior allowed every connection path.
+		browser_only: Boolean(template.browser_only),
 	};
 }
 
@@ -88,6 +92,9 @@ export function buildTemplateUpdate(
 	}
 	if (form.allow_renames !== Boolean(template.allow_renames)) {
 		patch.allow_renames = form.allow_renames;
+	}
+	if (form.browser_only !== Boolean(template.browser_only)) {
+		patch.browser_only = form.browser_only;
 	}
 	if (!isPortShareLevel(form.max_port_share_level)) {
 		throw new Error(

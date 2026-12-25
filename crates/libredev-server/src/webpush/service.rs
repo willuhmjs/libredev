@@ -3,6 +3,15 @@
 //! The HTTP routes and the notifier adapter share this service. Subscription
 //! reads and deletes are always scoped by `user_id`; delivery checks the same
 //! deployment pause and per-template preference gate as the other channels.
+//!
+//! The durable VAPID identity is created on first use, replaced only through
+//! the explicit confirmed rotation flow
+//! ([`WebpushService::rotate_vapid_identity`]), and invalidated across
+//! replicas through the shared `vapid_keys` epoch in [`crate::ha::vapid_keys`].
+//! Config-supplied keys take precedence over the stored identity and make
+//! rotation an honest restart requirement rather than a silent overwrite.
+//! Private key material has no path into errors, logs, audit events, or
+//! [`Debug`](std::fmt::Debug) output.
 
 use std::{
     collections::BTreeMap,
@@ -24,13 +33,28 @@ use url::Url;
 use uuid::Uuid;
 
 use super::crypto::{CryptoError, VapidKeyPair, decode_subscription_keys, encrypt_payload};
+use crate::audit::{AuditAction, AuditEvent, AuditRecorder, AuditResource, SqlAuditStore};
+use crate::ha::vapid_keys;
 
 pub const VAPID_PUBLIC_KEY_SETTING: &str = "webpush_vapid_public_key";
 pub const VAPID_PRIVATE_KEY_SETTING: &str = "webpush_vapid_private_key";
+/// `AuditResourceType` wire name for deployment VAPID identity changes. It is
+/// an extension resource type (`AuditResourceType::Other`), so the audit trail
+/// records rotations without touching the built-in resource catalog.
+pub const VAPID_ROTATION_RESOURCE: &str = "vapid_keypair";
 const MAX_ENDPOINT_LEN: usize = 4096;
 const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Transaction-scoped advisory lock guarding every durable VAPID identity
+/// transition: first generation, explicit rotation, and the consistent
+/// epoch+identity snapshot read.
 const VAPID_ADVISORY_LOCK: i64 = 0x4c49_4245_5750_5001;
+/// Generation tag for a config-supplied keypair. Configuration material
+/// cannot change while the process runs — rotating away from it requires the
+/// operator to remove the settings and restart (and rotation refuses while
+/// configuration supplies keys) — so no shared rotation epoch may invalidate
+/// it.
+const CONFIGURED_VAPID_GENERATION: u64 = u64::MAX;
 
 /// A Web Push failure safe to return through the API or notifier. Messages
 /// intentionally omit endpoints, subscription keys, and response bodies.
@@ -52,6 +76,13 @@ pub enum WebpushError {
     Permanent(String),
     #[error("Web Push cryptographic configuration failed: {0}")]
     Crypto(#[from] CryptoError),
+    #[error(
+        "the VAPID identity is supplied by deployment configuration, which takes precedence \
+         over the stored identity; remove webpush.vapid_public_key and \
+         webpush.vapid_private_key from the configuration and restart the server to manage \
+         the VAPID identity as stored, rotatable key material"
+    )]
+    Configured,
     #[error("Web Push database operation failed")]
     Database,
 }
@@ -338,6 +369,43 @@ impl DeliveryGate for PgDeliveryGate {
     }
 }
 
+/// One locally cached VAPID identity plus the durable rotation epoch it was
+/// loaded or installed at. The service treats its cache as current only while
+/// `generation >= ` [`vapid_keys::shared_epoch`], so a committed rotation on
+/// any replica (whose listener adopts the bumped epoch) invalidates cached
+/// key material here on the next use instead of letting this replica keep
+/// signing with a key the rotation deleted subscriptions for.
+#[derive(Clone)]
+struct CachedVapidIdentity {
+    keys: VapidKeyPair,
+    generation: u64,
+}
+
+impl CachedVapidIdentity {
+    fn is_current(&self, shared_epoch: u64) -> bool {
+        self.generation >= shared_epoch
+    }
+}
+
+/// Outcome of an explicit, confirmed VAPID keypair rotation. This type is
+/// built exclusively from public material and counters: it structurally
+/// cannot carry a private key, so printing, logging, or auditing it is safe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VapidRotationOutcome {
+    /// The public key the deployment used before the rotation, when a stored
+    /// identity existed.
+    pub previous_public_key: Option<String>,
+    /// The freshly generated public key now used by the deployment.
+    pub public_key: String,
+    /// Browser subscriptions deleted by the rotation. They were encrypted
+    /// and authorized against the previous identity and can never receive
+    /// another push.
+    pub subscriptions_deleted: u64,
+    /// The new shared `coordination_state` epoch every replica adopts at
+    /// this rotation's commit.
+    pub rotation_epoch: u64,
+}
+
 /// Shared Web Push service used by HTTP handlers and the notifier adapter.
 pub struct WebpushService {
     config: Arc<Deployment>,
@@ -345,7 +413,7 @@ pub struct WebpushService {
     subscriptions: Option<Arc<dyn SubscriptionStore>>,
     gate: Option<Arc<dyn DeliveryGate>>,
     transport: Arc<dyn PushTransport>,
-    keys: tokio::sync::RwLock<Option<VapidKeyPair>>,
+    keys: tokio::sync::RwLock<Option<CachedVapidIdentity>>,
     key_init: tokio::sync::Mutex<()>,
 }
 
@@ -665,55 +733,187 @@ impl WebpushService {
     }
 
     async fn keys(&self) -> Result<VapidKeyPair, WebpushError> {
-        if let Some(keys) = self.keys.read().await.clone() {
-            return Ok(keys);
+        // A committed rotation on any replica advances the shared epoch; any
+        // locally cached identity tagged at an older epoch is stale material
+        // and must never sign another push. Config-supplied material carries
+        // [`CONFIGURED_VAPID_GENERATION`] and therefore outlives every epoch.
+        let shared = vapid_keys::shared_epoch();
+        if let Some(entry) = self.keys.read().await.clone()
+            && entry.is_current(shared)
+        {
+            return Ok(entry.keys);
         }
         let _guard = self.key_init.lock().await;
-        if let Some(keys) = self.keys.read().await.clone() {
-            return Ok(keys);
+        let shared = vapid_keys::shared_epoch();
+        if let Some(entry) = self.keys.read().await.clone()
+            && entry.is_current(shared)
+        {
+            return Ok(entry.keys);
         }
-        let keys = if let Some(config) = self.config.webpush.as_ref() {
-            VapidKeyPair::from_encoded(config.vapid_private_key.reveal(), &config.vapid_public_key)?
+        let entry = if let Some(config) = self.config.webpush.as_ref() {
+            CachedVapidIdentity {
+                keys: VapidKeyPair::from_encoded(
+                    config.vapid_private_key.reveal(),
+                    &config.vapid_public_key,
+                )?,
+                generation: CONFIGURED_VAPID_GENERATION,
+            }
         } else {
             self.load_or_create_keys().await?
         };
-        *self.keys.write().await = Some(keys.clone());
+        let keys = entry.keys.clone();
+        *self.keys.write().await = Some(entry);
         Ok(keys)
     }
 
-    async fn load_or_create_keys(&self) -> Result<VapidKeyPair, WebpushError> {
+    /// Whether the deployment configuration supplies the VAPID identity.
+    /// Configured keys take precedence over any stored identity and cannot
+    /// be rotated at runtime: rotation refuses while this is true, and the
+    /// operator must remove both settings and restart to switch back to
+    /// stored, rotatable key material.
+    #[must_use]
+    pub fn identity_is_config_supplied(&self) -> bool {
+        self.config.webpush.is_some()
+    }
+
+    /// Explicit, operator-confirmed VAPID keypair rotation.
+    ///
+    /// One transaction, under the durable VAPID advisory lock:
+    /// 1. deletes every stored browser subscription (all of them were
+    ///    authorized against the old identity and are invalid afterward),
+    /// 2. stores the fresh keypair — the private key only in envelope-
+    ///    encrypted form — in the settings table,
+    /// 3. bumps the shared `vapid_keys` rotation epoch (the `pg_notify`
+    ///    fires at this commit, so replicas never observe a bump for a
+    ///    rotation that rolled back), and
+    /// 4. writes the audit row through `recorder` on the same transaction.
+    ///
+    /// Any failure before the commit rolls all four steps back: the old
+    /// identity, the old subscriptions, and the absence of an audit row stay
+    /// exactly as they were. After the commit the epoch is adopted locally
+    /// and the new identity is installed in this replica's cache; sibling
+    /// replicas drop their cached material through
+    /// [`vapid_keys::spawn_vapid_key_sync`] and the epoch check in
+    /// [`Self::keys`].
+    ///
+    /// The outcome, the audit event, and every error string carry public
+    /// material only.
+    ///
+    /// # Errors
+    /// Returns [`WebpushError::Configured`] when configuration supplies the
+    /// identity, [`WebpushError::Unavailable`] when no database or root key
+    /// protects a stored identity, [`WebpushError::Crypto`] on generation
+    /// failure, and [`WebpushError::Database`] if the transaction (including
+    /// the audit insert) fails — in which case nothing changed.
+    pub async fn rotate_vapid_identity(
+        &self,
+        actor: Option<Uuid>,
+        recorder: &AuditRecorder,
+    ) -> Result<VapidRotationOutcome, WebpushError> {
+        if self.identity_is_config_supplied() {
+            return Err(WebpushError::Configured);
+        }
         let pool = self.pool.as_ref().ok_or_else(|| {
             WebpushError::Unavailable(
-                "a database is required to store the generated VAPID identity".to_owned(),
+                "a database is required to rotate the stored VAPID identity".to_owned(),
             )
         })?;
-        let (public, private) = read_stored_keys(pool).await?;
-        match (public, private) {
-            (Some(public), Some(private)) => {
-                return decrypt_stored_keys(self, &public, &private).await;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(WebpushError::Unavailable(
-                    "the stored VAPID keypair is incomplete".to_owned(),
-                ));
-            }
-        }
+        // Fail before opening any transaction if the root key cannot protect
+        // the new private key.
+        let _keyring = keyring(self)?;
+        let keys = VapidKeyPair::generate()?;
+        let encrypted = encrypt_private_key(self, &keys.private_key_encoded())?;
+        let (previous_public_key, _) = read_stored_keys(pool).await?;
 
-        // Serialize first-time generation across replicas. The second read is
-        // intentional: another replica may have committed while we waited.
         let mut tx = pool.begin().await.map_err(db_error)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(VAPID_ADVISORY_LOCK)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+        // A keypair change invalidates every existing browser subscription:
+        // each push service pinned the subscription to the old VAPID public
+        // key, and sends authorized with the new key honestly fail there
+        // (HTTP 401/410). Delete them in the same transaction as the new
+        // identity so no replica can ever deliver against a half-rotated
+        // state.
+        let deleted = sqlx::query("DELETE FROM push_subscriptions")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        write_identity_tx(&mut tx, keys.public_key(), &encrypted).await?;
+        let rotation_epoch = bump_rotation_epoch_tx(&mut tx).await?;
+        let outcome = VapidRotationOutcome {
+            previous_public_key,
+            public_key: keys.public_key().to_owned(),
+            subscriptions_deleted: deleted.rows_affected(),
+            rotation_epoch,
+        };
+        let event = rotation_audit_event(actor, &outcome);
+        recorder
+            .record_tx(&mut *tx, &event)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+
+        // The notify fired at commit, so sibling replicas now drop cached
+        // material at older epochs. Adopt locally as well and install the
+        // new identity under its own epoch, keeping this replica's cache
+        // honest without a redundant reload.
+        vapid_keys::adopt_shared_epoch(rotation_epoch);
+        *self.keys.write().await = Some(CachedVapidIdentity {
+            keys,
+            generation: rotation_epoch,
+        });
+        recorder.export_after_commit(&event).await;
+        Ok(outcome)
+    }
+
+    /// [`Self::rotate_vapid_identity`] with the durable Postgres audit store
+    /// attached (no exporters), for assemblies — such as the CLI verb — that
+    /// hold only a pool and a root key.
+    ///
+    /// # Errors
+    /// As [`Self::rotate_vapid_identity`].
+    pub async fn rotate_vapid_identity_with_durable_audit(
+        &self,
+        actor: Option<Uuid>,
+    ) -> Result<VapidRotationOutcome, WebpushError> {
+        let pool = self.pool.clone().ok_or_else(|| {
+            WebpushError::Unavailable(
+                "a database is required to rotate the stored VAPID identity".to_owned(),
+            )
+        })?;
+        let recorder =
+            AuditRecorder::new(Arc::new(SqlAuditStore::new(pool))).without_exporters();
+        self.rotate_vapid_identity(actor, &recorder).await
+    }
+
+    async fn load_or_create_keys(&self) -> Result<CachedVapidIdentity, WebpushError> {
+        let pool = self.pool.as_ref().ok_or_else(|| {
+            WebpushError::Unavailable(
+                "a database is required to store the generated VAPID identity".to_owned(),
+            )
+        })?;
+        // Identity and rotation epoch are always read as one snapshot under
+        // the same advisory lock every durable transition commits with, so a
+        // cache entry can never be tagged fresher than the material it holds
+        // (a rotation committing mid-read blocks until this snapshot is
+        // taken; the worst outcome is a conservative re-read, never stale
+        // material trusted as current).
+        let mut tx = pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(VAPID_ADVISORY_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let generation = read_rotation_epoch_tx(&mut tx).await?;
         let (public, private) = read_stored_keys_tx(&mut tx).await?;
         match (public, private) {
             (Some(public), Some(private)) => {
                 let keys = decrypt_stored_keys(self, &public, &private).await?;
                 tx.commit().await.map_err(db_error)?;
-                return Ok(keys);
+                return Ok(CachedVapidIdentity { keys, generation });
             }
             (None, None) => {}
             _ => {
@@ -722,6 +922,7 @@ impl WebpushService {
                 ));
             }
         }
+
         let keys = VapidKeyPair::generate()?;
         let encrypted = encrypt_private_key(self, &keys.private_key_encoded())?;
         // A keypair change invalidates existing browser subscriptions. Remove
@@ -730,22 +931,13 @@ impl WebpushService {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-        for (key, value) in [
-            (VAPID_PUBLIC_KEY_SETTING, keys.public_key().to_owned()),
-            (VAPID_PRIVATE_KEY_SETTING, encrypted),
-        ] {
-            sqlx::query(
-                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-            )
-            .bind(key)
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
-        }
+        write_identity_tx(&mut tx, keys.public_key(), &encrypted).await?;
+        // Seed/advance the shared epoch under the same commit so every
+        // replica's cache tag has a durable counterpart to compare against.
+        let generation = bump_rotation_epoch_tx(&mut tx).await?;
         tx.commit().await.map_err(db_error)?;
-        Ok(keys)
+        vapid_keys::adopt_shared_epoch(generation);
+        Ok(CachedVapidIdentity { keys, generation })
     }
 }
 
@@ -1004,6 +1196,78 @@ async fn read_stored_keys_tx(
         .await
         .map_err(db_error)?;
     Ok((public, private))
+}
+
+async fn read_rotation_epoch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<u64, WebpushError> {
+    let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM coordination_state WHERE key = $1")
+        .bind(vapid_keys::VAPID_KEYS_KEY)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    Ok(epoch.unwrap_or(0).try_into().unwrap_or(u64::MAX))
+}
+
+/// Advance the shared VAPID rotation epoch and schedule the transactional
+/// `pg_notify` (delivered at this transaction's commit, suppressed on
+/// rollback). Returns the new epoch.
+async fn bump_rotation_epoch_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<u64, WebpushError> {
+    let epoch: i64 = sqlx::query_scalar("SELECT bump_coordination_state($1, $2)")
+        .bind(vapid_keys::VAPID_KEYS_KEY)
+        .bind(vapid_keys::VAPID_KEYS_CHANNEL)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    Ok(u64::try_from(epoch).unwrap_or(1).max(1))
+}
+
+/// Upsert both halves of a durable VAPID identity. `encrypted_private` must
+/// already be in envelope format; plaintext private key material must never
+/// be passed here.
+async fn write_identity_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    public_key: &str,
+    encrypted_private: &str,
+) -> Result<(), WebpushError> {
+    for (key, value) in [
+        (VAPID_PUBLIC_KEY_SETTING, public_key.to_owned()),
+        (VAPID_PRIVATE_KEY_SETTING, encrypted_private.to_owned()),
+    ] {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// Build the audit row for one committed rotation. Only public material and
+/// counters enter the event; the private key has no representation here, and
+/// [`AuditEvent::with_additional`] additionally redacts any secret-shaped
+/// key it could ever be given.
+fn rotation_audit_event(actor: Option<Uuid>, outcome: &VapidRotationOutcome) -> AuditEvent {
+    let mut event = AuditEvent::background(
+        AuditAction::Write,
+        AuditResource::new(VAPID_ROTATION_RESOURCE, "deployment").with_target("deployment"),
+    )
+    .with_additional(json!({
+        "public_key": &outcome.public_key,
+        "previous_public_key": &outcome.previous_public_key,
+        "subscriptions_deleted": outcome.subscriptions_deleted,
+        "rotation_epoch": outcome.rotation_epoch,
+    }));
+    if let Some(actor) = actor {
+        event = event.with_actor_id(actor);
+    }
+    event
 }
 
 fn keyring(service: &WebpushService) -> Result<Keyring, WebpushError> {

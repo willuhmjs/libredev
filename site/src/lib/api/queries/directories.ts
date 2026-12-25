@@ -16,6 +16,7 @@ import {
 	type UpdateGroupRequest,
 } from '../directories';
 import { listInbox } from '../notifications';
+import { NOTIFICATION_REST_POLL_INTERVAL_MS } from './notifications';
 import { listProvisionerKeys } from '../provisioners';
 import {
 	createToken,
@@ -261,6 +262,7 @@ export const inboxQueryOptions = () =>
 		queryKey: ['notifications', 'inbox'] as const,
 		queryFn: async () => (await listInbox({ limit: 10 })).items,
 		staleTime: 30_000,
+		refetchInterval: NOTIFICATION_REST_POLL_INTERVAL_MS,
 		retry: 0,
 	});
 

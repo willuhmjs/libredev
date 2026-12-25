@@ -23,6 +23,7 @@
 		{ label: 'Docs', path: resolve('/(app)/templates/[name]/docs', { name }) },
 		{ label: 'Versions', path: resolve('/(app)/templates/[name]/versions', { name }) },
 		{ label: 'Insights', path: resolve('/(app)/templates/[name]/insights', { name }) },
+		{ label: 'Embed', path: resolve('/(app)/templates/[name]/embed', { name }) },
 		{ label: 'Settings', path: resolve('/(app)/templates/[name]/settings', { name }) },
 	]);
 </script>

@@ -57,6 +57,9 @@ fn recovery_command_forms_parse() {
     }
 }
 
+/// Mounts the workspace detail read. Every id reference now costs two reads:
+/// the shared resolver's existence check plus the command's own fetch
+/// (reports/cli-organization-safe-resolution.md), so callers pass the total.
 async fn mount_workspace(server: &MockServer, expected: u64) {
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
@@ -101,7 +104,7 @@ fn permissions_view() -> Value {
 #[tokio::test]
 async fn sharing_status_lists_resolved_principals() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 1).await;
+    mount_workspace(&server, 2).await;
     Mock::given(method("GET"))
         .and(path(format!(
             "/api/v1/workspaces/{WORKSPACE_ID}/permissions"
@@ -132,7 +135,7 @@ async fn sharing_status_lists_resolved_principals() {
 #[tokio::test]
 async fn sharing_grant_and_revoke_resolve_names_and_send_permission_bodies() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 3).await;
+    mount_workspace(&server, 6).await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/organizations/{ORG_ID}/members")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -254,7 +257,7 @@ async fn sharing_grant_and_revoke_resolve_names_and_send_permission_bodies() {
 #[tokio::test]
 async fn sharing_authorization_failure_is_not_reported_as_success() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 1).await;
+    mount_workspace(&server, 2).await;
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/organizations/{ORG_ID}/members")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -291,7 +294,7 @@ async fn sharing_authorization_failure_is_not_reported_as_success() {
 #[tokio::test]
 async fn state_pull_decodes_raw_bytes_to_stdout_and_file() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 2).await;
+    mount_workspace(&server, 4).await;
     let raw = vec![0, 255, 10, 123, 125];
     let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
     Mock::given(method("GET"))
@@ -327,7 +330,7 @@ async fn state_pull_decodes_raw_bytes_to_stdout_and_file() {
 #[tokio::test]
 async fn state_push_supports_file_direct_replace_and_stdin_build_trigger() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 2).await;
+    mount_workspace(&server, 4).await;
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("input.tfstate");
     let file_bytes = b"{\"version\":4,\"resources\":[]}\n";
@@ -430,7 +433,7 @@ async fn state_push_rejects_invalid_reason_and_confirmation_without_mutation() {
     assert!(String::from_utf8_lossy(&err).contains("reason"));
     assert!(server.received_requests().await.unwrap().is_empty());
 
-    mount_workspace(&server, 1).await;
+    mount_workspace(&server, 2).await;
     Mock::given(method("PUT"))
         .and(path(format!("/api/v1/builds/{BUILD_ID}/state")))
         .respond_with(ResponseTemplate::new(200))
@@ -461,7 +464,7 @@ async fn state_push_rejects_invalid_reason_and_confirmation_without_mutation() {
 #[tokio::test]
 async fn state_authorization_failure_is_not_reported_as_success() {
     let server = MockServer::start().await;
-    mount_workspace(&server, 1).await;
+    mount_workspace(&server, 2).await;
     Mock::given(method("PUT"))
         .and(path(format!("/api/v1/builds/{BUILD_ID}/state")))
         .respond_with(ResponseTemplate::new(403).set_body_json(json!({

@@ -9,9 +9,18 @@
 //!   chaos hooks.
 //! - [`AgentControl`] covers the F1 agent control plane (spec 07
 //!   `/api/v1/agent/*` with the build-scoped `ldv_ag_` token) and the
-//!   transition driver. `as_agent_control()` returns `None` when the live
-//!   shape is not wired yet, and scenarios then report those checks
-//!   `BLOCKED` instead of inventing behavior.
+//!   transition driver. [`RestDriver`] implements it over the mounted
+//!   product surface: the harness obtains an agent credential through
+//!   `GET /workspaces/{id}/external-agent/{name}/credentials` (the only
+//!   route that hands out the build-scoped token), drives the real
+//!   hello/heartbeat/close epoch protocol, and reads connectivity and
+//!   metadata back through `GET /agents/{id}` / `/workspaces/{id}/agent-events`
+//!   — never from sleeps. `as_agent_control()` returns `None` when the
+//!   shape is not wired yet (the fake's knob), and scenarios then report
+//!   those checks `BLOCKED` instead of inventing behavior. When a live
+//!   dependency is genuinely missing (no readable agent credential, no
+//!   telemetry endpoint), the driver answers `DriverError::Unsupported`
+//!   with the reason and the scenario blocks that check honestly.
 //!
 //! [`FakeDriver`] is an in-memory double used by the unit tests and for
 //! harness dry-runs; it never touches the network.
@@ -20,9 +29,11 @@ use crate::config::{ChaosConfig, TargetConfig};
 use crate::setup::ResourceRef;
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
+use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -69,6 +80,12 @@ pub struct AgentHandle {
 #[derive(Debug, Clone)]
 pub struct ConnectionHandle {
     pub agent_id: String,
+    /// Harness session generation: bumped every time a connect or a
+    /// reconnect registers a new epoch for the same agent.
+    /// [`AgentControl::kill_connection`] only severs the session whose
+    /// generation matches the handle, so a stale handle can never tear
+    /// down a newer, live connection.
+    pub generation: u64,
 }
 
 /// Which SSE stream to follow. Paths are the router-mounted shapes pinned
@@ -94,6 +111,12 @@ pub enum StreamKind {
     /// credential must be configured or `open_stream` fails with the
     /// 403 — an honest subscription refusal, never a fake follower.
     FleetBuildUpdates,
+    /// `/api/v1/agents/{agentId}/metadata/watch` — the wake-driven
+    /// metadata projection the UI consumes (`agent_metadata` pubsub topic,
+    /// refetch-on-wake; the full set replays, so no resume input). Used by
+    /// the synthetic fanout flow as the real subscriber side; `resource_id`
+    /// is an agent id.
+    MetadataWatch,
     /// `/api/v1/notifications/stream` (deferred product; unsupported).
     Notifications,
 }
@@ -106,6 +129,7 @@ impl StreamKind {
             Self::AgentLogs => "agent_logs",
             Self::WorkspaceEvents => "workspace_events",
             Self::FleetBuildUpdates => "fleet_build_updates",
+            Self::MetadataWatch => "metadata_watch",
             Self::Notifications => "notifications",
         }
     }
@@ -121,6 +145,7 @@ impl StreamKind {
             Self::AgentLogs => Some(format!("/agents/{resource_id}/startup-logs?follow=true")),
             Self::WorkspaceEvents => Some(format!("/workspaces/{resource_id}/events")),
             Self::FleetBuildUpdates => Some("/admin/fleet-build-updates".to_owned()),
+            Self::MetadataWatch => Some(format!("/agents/{resource_id}/metadata/watch")),
             Self::Notifications => None,
         }
     }
@@ -208,6 +233,15 @@ pub trait LoadDriver: Send + Sync {
     /// Execute a configured chaos command.
     async fn run_chaos(&self, command: ChaosCommand) -> DriverResult<()>;
 
+    /// Release every harness-held agent control session (graceful close,
+    /// heartbeat tasks torn down). The fake has no sessions; the live
+    /// driver drains its registry. [`crate::run::run`] calls this on the
+    /// unconditional teardown path so no session, task, or socket
+    /// outlives the run on the success, error, or time-budget paths.
+    async fn release_agent_sessions(&self) -> DriverResult<()> {
+        Ok(())
+    }
+
     /// Agent control plane availability (F1 endpoints, spec 07). `None`
     /// means the checks that need it report BLOCKED.
     fn as_agent_control(&self) -> Option<&dyn AgentControl> {
@@ -226,36 +260,52 @@ pub trait LoadDriver: Send + Sync {
     }
 }
 
-/// F1 agent control plane and transition driving. Implemented by the fake
-/// today; the live implementation lands with the R5.3 realtime endpoints.
+/// F1 agent control plane and transition driving. The fake returns its
+/// knobs; [`RestDriver`] drives the mounted product surface with an
+/// explicit, harness-owned connection/kill lifecycle (see the
+/// `RestDriver` section and `reports/loadtest-live-agent-control.md`).
+/// Every observation must come from real product state; a missing
+/// dependency is an `Unsupported` error carrying the reason, never a
+/// fabricated measurement.
 #[async_trait]
 pub trait AgentControl: Send + Sync {
     /// Establish the agent's control connection (REST/SSE heartbeat per
-    /// spec 07; F1 dropped the yamux/WS RPC framing).
+    /// spec 07; F1 dropped the yamux/WS RPC framing). The implementation
+    /// must hold the session open (lease renewal) until it is killed or
+    /// the driver is released, and must not leak the session, its tasks,
+    /// or its sockets on any path.
     async fn connect_agent(&self, agent: &AgentHandle) -> DriverResult<ConnectionHandle>;
 
     /// Sever one harness-held connection (simulates an agent process kill
-    /// from the client side; replica kills use the chaos hook).
+    /// from the client side; replica kills use the chaos hook). The kill
+    /// is abrupt on purpose: no graceful close, so the deployment must
+    /// detect the disconnect from its own liveness state.
     async fn kill_connection(&self, conn: &ConnectionHandle) -> DriverResult<()>;
 
-    /// Seconds until the deployment marks the agent disconnected.
+    /// Seconds until the deployment marks the agent disconnected. The
+    /// wait must observe the deployment's actual connection state (the
+    /// derived agent row status or the agent-events watch), not a sleep.
     async fn wait_disconnect_detected(
         &self,
         agent: &AgentHandle,
         timeout: Duration,
     ) -> DriverResult<f64>;
 
-    /// Seconds until the agent is reconnected and its shard rehomed.
+    /// Reconnect the agent (a fresh hello epoch plus held lease) and
+    /// return the seconds until the deployment shows it connected and its
+    /// shard rehomed, together with the handle of the NEW session so the
+    /// caller can churn it again without racing a stale generation.
     async fn wait_reconnect_rehome(
         &self,
         agent: &AgentHandle,
         timeout: Duration,
-    ) -> DriverResult<f64>;
+    ) -> DriverResult<(f64, ConnectionHandle)>;
 
     /// Rows still marked connected past their disconnect timeout.
     async fn ghost_agent_rows(&self) -> DriverResult<u64>;
 
-    /// Put one agent metadata entry through the product API.
+    /// Put one agent metadata entry through the product API
+    /// (`POST /api/v1/agent/metadata`, agent-token authenticated).
     async fn write_agent_metadata(
         &self,
         agent: &AgentHandle,
@@ -264,7 +314,8 @@ pub trait AgentControl: Send + Sync {
     ) -> DriverResult<()>;
 
     /// Seconds until a written metadata value is visible through the
-    /// watch/refetch path the UI consumes.
+    /// watch/refetch path the UI consumes. The wait must observe the
+    /// product's metadata projection, not a sleep.
     async fn watch_metadata_visible(
         &self,
         agent: &AgentHandle,
@@ -282,11 +333,44 @@ pub trait AgentControl: Send + Sync {
         duration: Duration,
     ) -> DriverResult<u64>;
 
-    /// Publish synthetic pubsub load. Explicitly not a product
-    /// notification path (C14); every result uses it must be labeled
-    /// synthetic.
-    async fn publish_synthetic(&self, topic: &str, count: u32, payload: &[u8]) -> DriverResult<()>;
+    /// Publish synthetic pubsub load through the REAL publish path: each
+    /// message is one `POST /api/v1/agent/metadata` report through the
+    /// agent's own credential, which commits and wakes the product
+    /// pubsub (`agent_metadata` topic) exactly like any collector report.
+    /// The content is synthetic — explicitly not a product notification
+    /// path (C14) — so every result using it must be labeled synthetic.
+    /// Returns the number of messages actually published; `count` is
+    /// clamped to [`MAX_SYNTHETIC_MESSAGES`] and `payload` to
+    /// [`MAX_SYNTHETIC_PAYLOAD_BYTES`].
+    async fn publish_synthetic(
+        &self,
+        agent: &AgentHandle,
+        count: u32,
+        payload: &[u8],
+    ) -> DriverResult<u64>;
 }
+
+/// Poll cadence for every live wait (bounded; waits also carry caller
+/// deadlines so no poll loop can hang a scenario).
+pub const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Bounded read cap for one agent-API JSON response.
+const AGENT_RESPONSE_CAP: usize = 1024 * 1024;
+/// Storage-comfortable bound for one synthetic metadata value.
+pub const MAX_SYNTHETIC_PAYLOAD_BYTES: usize = 1024;
+/// Hard cap on synthetic messages one publish may drive.
+pub const MAX_SYNTHETIC_MESSAGES: u32 = 2_000;
+/// Hard cap on concurrent synthetic fanout subscribers the harness opens.
+pub const MAX_SYNTHETIC_WATCHERS: usize = 8;
+/// In-flight build-transition requests the live driver keeps outstanding.
+const MAX_TRANSITION_INFLIGHT: usize = 32;
+/// Minimum pacing tick for `drive_transitions` (guards absurd rates).
+const MIN_TRANSITION_TICK: Duration = Duration::from_millis(5);
+/// Heartbeat pump scheduling granularity (stop latency bound as well).
+const HEARTBEAT_TICK: Duration = Duration::from_millis(50);
+/// Prometheus gauge name for ghost connected rows (the
+/// `MetricNames::ghost_agent_rows` default; the control surface has no
+/// other honest read for deployment-wide ghost rows).
+const GHOST_ROWS_METRIC: &str = "libredev_agent_ghost_rows";
 
 // ---------------------------------------------------------------------------
 // Prometheus text parsing (no network; unit-tested)
@@ -426,6 +510,16 @@ pub struct FakeOptions {
     /// connected.
     pub stream_http_fail: bool,
     pub emit_resync: bool,
+    /// Deliver payloads WITHOUT a per-source `seq` (the real product's
+    /// `AgentLog`/`JobLog` shape). Payload-completeness checks must go
+    /// BLOCKED with the sequence reason on this knob — proving the
+    /// harness never substitutes row-id arithmetic for a real sequence.
+    pub omit_payload_seq: bool,
+    /// The agent control plane answers `Unsupported` with a reason
+    /// (simulates a deployment whose agent credential/epoch path the
+    /// harness cannot drive): dependent checks must block honestly
+    /// instead of measuring fabricated behavior.
+    pub agent_unavailable: bool,
     pub disconnect_detection_s: f64,
     pub rehome_s: f64,
     pub metadata_visible_s: f64,
@@ -454,6 +548,8 @@ impl Default for FakeOptions {
             emit_duplicate: false,
             stream_http_fail: false,
             emit_resync: false,
+            omit_payload_seq: false,
+            agent_unavailable: false,
             disconnect_detection_s: 1.0,
             rehome_s: 1.0,
             metadata_visible_s: 0.5,
@@ -472,6 +568,7 @@ struct FakeState {
     workspaces: AtomicU64,
     kill_generation: AtomicU64,
     publish_calls: AtomicU64,
+    agent_connections: AtomicU64,
     rollup_started: std::time::Instant,
     /// In-memory analogues of the server log tables, keyed
     /// `"<kind>:<resource_id>"`; streams opened against one resource share
@@ -566,10 +663,20 @@ const FAKE_LOG_RETENTION: usize = 100_000;
 
 /// Kind-appropriate JSON payload: mirrors the product wire shapes
 /// (`AgentLog`, `JobLog`, workspace event frames) plus the fake's exposed
-/// per-source `seq` that payload-continuity checks consume.
-fn fake_row_payload(kind: StreamKind, resource_id: &str, row_id: u64, seq: u64) -> Vec<u8> {
+/// per-source `seq` that payload-continuity checks consume. With
+/// `omit_seq` the `seq` field is left out entirely — the real product's
+/// `AgentLog`/`JobLog` shape — so the harness's payload-completeness
+/// BLOCKED path can be proven against the same wire the product ships.
+#[allow(clippy::needless_pass_by_value)]
+fn fake_row_payload(
+    kind: StreamKind,
+    resource_id: &str,
+    row_id: u64,
+    seq: u64,
+    omit_seq: bool,
+) -> Vec<u8> {
     let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let payload = match kind {
+    let mut payload = match kind {
         StreamKind::AgentLogs => serde_json::json!({
             "id": row_id,
             "created_at": created_at,
@@ -623,6 +730,11 @@ fn fake_row_payload(kind: StreamKind, resource_id: &str, row_id: u64, seq: u64) 
             "seq": seq,
         }),
     };
+    if omit_seq {
+        if let Some(map) = payload.as_object_mut() {
+            map.remove("seq");
+        }
+    }
     payload.to_string().into_bytes()
 }
 
@@ -664,6 +776,7 @@ impl FakeDriver {
                 workspaces: AtomicU64::new(0),
                 kill_generation: AtomicU64::new(0),
                 publish_calls: AtomicU64::new(0),
+                agent_connections: AtomicU64::new(0),
                 rollup_started: std::time::Instant::now(),
                 sources: HashMap::new(),
             }),
@@ -746,6 +859,7 @@ impl LoadDriver for FakeDriver {
         let state = Arc::clone(&self.state);
         let gap = self.opts.emit_gap;
         let resync = self.opts.emit_resync;
+        let omit_seq = self.opts.omit_payload_seq;
         let duplicate_on_resume = self.opts.emit_duplicate && resume.is_some();
         // Streams carry the kill generation they were opened under; a
         // later chaos kill drops them (reopened streams resume exactly).
@@ -783,7 +897,7 @@ impl LoadDriver for FakeDriver {
                             let created_at =
                                 chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
                             let payload =
-                                fake_row_payload(kind, &producer_resource, row_id, seq);
+                                fake_row_payload(kind, &producer_resource, row_id, seq, omit_seq);
                             log.rows.push_back(FakeRow {
                                 id: row_id,
                                 seq,
@@ -851,7 +965,7 @@ impl LoadDriver for FakeDriver {
                             event: None,
                             payload: row.payload,
                             emitted_at: Some(row.created_at),
-                            seq: Some(row.seq),
+                            seq: (!omit_seq).then_some(row.seq),
                         }))
                         .is_err()
                 {
@@ -899,7 +1013,10 @@ impl LoadDriver for FakeDriver {
                         event: None,
                         payload: row.payload,
                         emitted_at: Some(row.created_at),
-                        seq: Some(row.seq),
+                        // With `omit_seq` the frame carries no per-source
+                        // sequence anywhere (payload or id), matching the
+                        // real log routes.
+                        seq: (!omit_seq).then_some(row.seq),
                     };
                     if tx.send(Ok(event)).is_err() {
                         return;
@@ -986,12 +1103,22 @@ impl LoadDriver for FakeDriver {
 #[async_trait]
 impl AgentControl for FakeDriver {
     async fn connect_agent(&self, agent: &AgentHandle) -> DriverResult<ConnectionHandle> {
-        Ok(ConnectionHandle {
-            agent_id: agent.id.clone(),
-        })
+        self.fake_agent_gate()?;
+        Ok(self.fake_register_session(&agent.id))
     }
 
-    async fn kill_connection(&self, _conn: &ConnectionHandle) -> DriverResult<()> {
+    async fn kill_connection(&self, conn: &ConnectionHandle) -> DriverResult<()> {
+        self.fake_agent_gate()?;
+        // Mirrors the live driver's stale-generation refusal: a handle
+        // older than the newest registered session must never tear down
+        // the newer connection.
+        let newest = self.state.agent_connections.load(Ordering::SeqCst);
+        if conn.generation == 0 || conn.generation > newest {
+            return Err(DriverError::Api(format!(
+                "stale connection handle {}#{} (newest is {newest})",
+                conn.agent_id, conn.generation
+            )));
+        }
         Ok(())
     }
 
@@ -1000,18 +1127,21 @@ impl AgentControl for FakeDriver {
         _agent: &AgentHandle,
         _timeout: Duration,
     ) -> DriverResult<f64> {
+        self.fake_agent_gate()?;
         Ok(self.opts.disconnect_detection_s)
     }
 
     async fn wait_reconnect_rehome(
         &self,
-        _agent: &AgentHandle,
+        agent: &AgentHandle,
         _timeout: Duration,
-    ) -> DriverResult<f64> {
-        Ok(self.opts.rehome_s)
+    ) -> DriverResult<(f64, ConnectionHandle)> {
+        self.fake_agent_gate()?;
+        Ok((self.opts.rehome_s, self.fake_register_session(&agent.id)))
     }
 
     async fn ghost_agent_rows(&self) -> DriverResult<u64> {
+        self.fake_agent_gate()?;
         Ok(self.opts.ghost_rows)
     }
 
@@ -1021,7 +1151,7 @@ impl AgentControl for FakeDriver {
         _key: &str,
         _value: &str,
     ) -> DriverResult<()> {
-        Ok(())
+        self.fake_agent_gate()
     }
 
     async fn watch_metadata_visible(
@@ -1031,6 +1161,7 @@ impl AgentControl for FakeDriver {
         _value: &str,
         _timeout: Duration,
     ) -> DriverResult<f64> {
+        self.fake_agent_gate()?;
         Ok(self.opts.metadata_visible_s)
     }
 
@@ -1040,17 +1171,412 @@ impl AgentControl for FakeDriver {
         rate_per_s: u32,
         duration: Duration,
     ) -> DriverResult<u64> {
+        self.fake_agent_gate()?;
         Ok(u64::from(rate_per_s) * duration.as_secs().max(1))
     }
 
     async fn publish_synthetic(
         &self,
-        _topic: &str,
-        _count: u32,
+        _agent: &AgentHandle,
+        count: u32,
         _payload: &[u8],
-    ) -> DriverResult<()> {
+    ) -> DriverResult<u64> {
+        self.fake_agent_gate()?;
+        self.state.publish_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(u64::from(count.min(MAX_SYNTHETIC_MESSAGES)))
+    }
+}
+
+impl FakeDriver {
+    /// Honest-dependency knob: with `agent_unavailable` every control
+    /// call answers `Unsupported` (what a deployment without a drivable
+    /// agent credential path looks like), so scenarios must block.
+    fn fake_agent_gate(&self) -> DriverResult<()> {
+        if self.opts.agent_unavailable {
+            return Err(DriverError::Unsupported(
+                "fake knob agent_unavailable: the agent control plane is not drivable \
+                 (no build-scoped credential)"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
+
+    /// Register a fake session under a fresh generation, mirroring the
+    /// live driver's monotonic epoch handling.
+    fn fake_register_session(&self, agent_id: &str) -> ConnectionHandle {
+        ConnectionHandle {
+            agent_id: agent_id.to_owned(),
+            generation: self.state.agent_connections.fetch_add(1, Ordering::SeqCst) + 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live agent API wire layer (spec 07 `/api/v1/agent/*`)
+// ---------------------------------------------------------------------------
+//
+// DTOs mirrored from `libredev-agent-api` (its request/response shapes use
+// `deny_unknown_fields`, so bodies are hand-built with exactly the fields
+// the server accepts; `serde_json` skips `None` options on serialization).
+// The loadtest crate deliberately does not depend on `libredev-agent-api`:
+// the harness is a plain wire client and keeping the DTOs local preserves
+// its dependency budget (the report documents the trade-off; the
+// mock-server tests pin the exact shapes against the product routes).
+
+/// Agent-token prefix on this deployment (spec 07; mirrors
+/// `libredev_agent_token::TOKEN_PREFIX`).
+const AGENT_TOKEN_PREFIX: &str = "ldv_ag_";
+
+/// Harness `boot_id` reported at hello: a stable identity for this
+/// process run (the product agent reports its machine boot id; the
+/// harness has none, and the server only journals the string).
+fn harness_boot_id() -> String {
+    format!("loadtest-{}", std::process::id())
+}
+
+/// What the hello response said about the session. The epoch is mandatory
+/// on every later agent-API call; stale epochs are rejected server-side.
+#[derive(Debug, Clone)]
+struct AgentHello {
+    epoch: u64,
+    heartbeat_interval_ms: i64,
+}
+
+impl AgentHello {
+    /// Lease-renewal cadence, clamped to the product's heartbeat floor
+    /// (the server's own clamp) and a sane ceiling so a nonsense answer
+    /// cannot spin or stall the pump.
+    fn heartbeat_interval(&self) -> Duration {
+        let ms = u64::try_from(self.heartbeat_interval_ms).unwrap_or(10_000);
+        Duration::from_millis(ms.clamp(1_000, 600_000))
+    }
+}
+
+/// Body of `POST /api/v1/agent/hello` (`HelloRequest`; every field the
+/// server requires is present, `resume` stays null — the harness never
+/// resumes an epoch, each connect is a fresh hello).
+fn hello_body(agent: &AgentHandle) -> serde_json::Value {
+    serde_json::json!({
+        "agent_version": format!("{}-loadtest", env!("CARGO_PKG_VERSION")),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "pid": std::process::id(),
+        "boot_id": harness_boot_id(),
+        "hostname": format!("loadtest-{}", &agent.id),
+        "capabilities": ["metadata"],
+        "resume": null,
+    })
+}
+
+/// Body of `POST /api/v1/agent/startup` (`StartupRequest`; subsystems are
+/// the wire-enum strings, same set the product agent reports).
+fn startup_body(epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "epoch": epoch,
+        "version": format!("{}-loadtest", env!("CARGO_PKG_VERSION")),
+        "expanded_directory": "/tmp/libredev-loadtest",
+        "subsystems": ["envbox", "envbuilder", "exectrace"],
+    })
+}
+
+/// Body of `POST /api/v1/agent/heartbeat` (`HeartbeatRequest`; `seq` is
+/// this session's heartbeat counter and `uptime_ms` the session age —
+/// note this is the HEARTBEAT sequence, unrelated to the log-payload
+/// `seq` the payload-continuity checks require from the product).
+fn heartbeat_body(epoch: u64, seq: u64, uptime_ms: i64) -> serde_json::Value {
+    serde_json::json!({
+        "epoch": epoch,
+        "seq": seq,
+        "uptime_ms": uptime_ms.max(0),
+    })
+}
+
+/// Body of `POST /api/v1/agent/close` (`CloseRequest`) — graceful release
+/// only. A kill never sends this, so the deployment must detect the
+/// disconnect from its own lease/liveness state.
+fn close_body(epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "epoch": epoch,
+        "exit_code": 0,
+        "reason": "loadtest session released",
+    })
+}
+
+/// Body of `POST /api/v1/agent/metadata` (`MetadataRequest` with one
+/// `MetadataReport`; `value` is the collector's string result — the
+/// server persists latest-wins per key and wakes the `agent_metadata`
+/// pubsub topic).
+fn metadata_body(key: &str, value: &str) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": [{
+            "key": key,
+            "collected_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "age_ms": 0,
+            "value": value,
+        }],
+    })
+}
+
+/// One entry of the agent detail view's metadata list
+/// (`libredev_types::AgentMetadataEntry`; only the fields the harness
+/// compares are decoded).
+#[derive(Debug, Deserialize)]
+struct AgentMetadataEntryView {
+    key: String,
+    #[serde(default)]
+    value: String,
+}
+
+/// The agent detail projection the harness polls (`GET /agents/{id}`):
+/// the server-derived connection status (`AgentConnectionStatus` wire
+/// strings) plus the metadata rows the metadata-report route persists.
+#[derive(Debug, Deserialize)]
+struct AgentDetailView {
+    status: String,
+    #[serde(default)]
+    metadata: Vec<AgentMetadataEntryView>,
+}
+
+impl AgentDetailView {
+    fn connected(&self) -> bool {
+        self.status == "connected"
+    }
+
+    /// The lease state that proves the deployment noticed a disconnect:
+    /// `disconnected` (was connected, lease expired or closed) and
+    /// `timeout` (never completed hello inside the connection timeout)
+    /// both mean "the deployment no longer sees this agent connected".
+    fn disconnected(&self) -> bool {
+        self.status == "disconnected" || self.status == "timeout"
+    }
+
+    /// Latest reported value for `key` (the route persists latest-wins
+    /// per key; scanning back-to-front is belt-and-braces).
+    fn metadata_value(&self, key: &str) -> Option<&str> {
+        self.metadata
+            .iter()
+            .rev()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.value.as_str())
+    }
+}
+
+/// One workspace agent-events SSE frame
+/// (`types::AgentConnectionEvent`; only the fields a harness consumer
+/// keys on — `cause`, `lifecycle_state`, and the timestamps stay on the
+/// wire unread). Exposed for consumers following
+/// `StreamKind::WorkspaceEvents`-style agent watches in tests.
+#[derive(Debug, Deserialize)]
+pub struct AgentConnectionEventView {
+    pub agent_id: String,
+    pub status: String,
+}
+
+/// Decode one agent-events frame (the workspace agent-events stream
+/// carries these; the live waits poll the derived agent row, but the
+/// watch is the same predicate pushed — contract tests pin the shape).
+pub fn parse_agent_event(event: &StreamEvent) -> Option<AgentConnectionEventView> {
+    serde_json::from_slice(&event.payload).ok()
+}
+
+/// Parse the hello response; a 2xx without an epoch is a protocol error.
+fn parse_hello(value: &serde_json::Value) -> Option<AgentHello> {
+    Some(AgentHello {
+        epoch: value.get("epoch")?.as_u64()?,
+        heartbeat_interval_ms: value
+            .get("heartbeat_interval_ms")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(10_000),
+    })
+}
+
+/// Read a response body with a hard byte cap: a wedged or hostile
+/// endpoint must never grow harness memory without bound.
+async fn read_capped(response: reqwest::Response, cap: usize) -> DriverResult<String> {
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| DriverError::Transport(err.to_string()))?;
+        if bytes.len() + chunk.len() > cap {
+            return Err(DriverError::Api(format!(
+                "response exceeded {cap}-byte harness cap"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The live agent control plane as a wire client. The credential is the
+/// one the product itself hands out; the harness never mints tokens.
+/// An empty `token` means "use the client's default Authorization header"
+/// (the run's user credential) — that is how the user-auth credential and
+/// agent-detail reads authenticate.
+#[derive(Clone)]
+struct AgentApi {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl AgentApi {
+    fn new(http: reqwest::Client, base_url: &str) -> Self {
+        Self {
+            http,
+            base: format!("{base_url}{}", libredev_client::API_PREFIX),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn send_json(
+        &self,
+        get: bool,
+        token: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> DriverResult<(reqwest::StatusCode, String)> {
+        let mut request = if get {
+            self.http.get(self.url(path))
+        } else {
+            let mut request = self.http.post(self.url(path));
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            request
+        };
+        if !token.is_empty() {
+            // Per-request header wins over the client's default header.
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| DriverError::Transport(format!("agent api {path}: {err}")))?;
+        let status = response.status();
+        let text = read_capped(response, AGENT_RESPONSE_CAP).await?;
+        Ok((status, text))
+    }
+
+    fn decode_error(path: &str, status: reqwest::StatusCode, text: &str) -> DriverError {
+        let reason: Option<String> = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        DriverError::Api(format!(
+            "agent api {path} failed: HTTP {}{}",
+            status.as_u16(),
+            reason
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default()
+        ))
+    }
+
+    async fn get_value(&self, token: &str, path: &str) -> DriverResult<serde_json::Value> {
+        let (status, text) = self.send_json(true, token, path, None).await?;
+        if !status.is_success() {
+            return Err(Self::decode_error(path, status, &text));
+        }
+        serde_json::from_str(&text)
+            .map_err(|err| DriverError::Api(format!("decode agent api {path}: {err}")))
+    }
+
+    async fn post_unit(
+        &self,
+        token: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> DriverResult<()> {
+        let (status, text) = self.send_json(false, token, path, Some(body)).await?;
+        if !status.is_success() {
+            return Err(Self::decode_error(path, status, &text));
+        }
+        Ok(())
+    }
+
+    /// Fetch the agent's build-scoped token through the product route.
+    /// The route answers only for token-auth external agents; every
+    /// failure here means the harness cannot drive this agent's control
+    /// plane, which is an honest `Unsupported`, never a fake connect.
+    async fn credential(&self, workspace_id: &str, agent_name: &str) -> DriverResult<String> {
+        let path = format!("/workspaces/{workspace_id}/external-agent/{agent_name}/credentials");
+        let value = self
+            .get_value("", &path)
+            .await
+            .map_err(|err| unsupported_credential(workspace_id, agent_name, &err.to_string()))?;
+        value
+            .get("agent_token")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| token.starts_with(AGENT_TOKEN_PREFIX))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                unsupported_credential(
+                    workspace_id,
+                    agent_name,
+                    "the credentials response carried no build-scoped agent token",
+                )
+            })
+    }
+
+    async fn hello(&self, token: &str, agent: &AgentHandle) -> DriverResult<AgentHello> {
+        let (status, text) = self
+            .send_json(false, token, "/agent/hello", Some(&hello_body(agent)))
+            .await?;
+        if !status.is_success() {
+            return Err(Self::decode_error("/agent/hello", status, &text));
+        }
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|err| DriverError::Api(format!("decode hello: {err}")))?;
+        parse_hello(&value)
+            .ok_or_else(|| DriverError::Api("hello response carried no epoch".to_owned()))
+    }
+
+    async fn startup(&self, token: &str, epoch: u64) -> DriverResult<()> {
+        self.post_unit(token, "/agent/startup", &startup_body(epoch))
+            .await
+    }
+
+    async fn heartbeat(&self, token: &str, epoch: u64, seq: u64, uptime_ms: i64) -> DriverResult<()> {
+        self.post_unit(
+            token,
+            "/agent/heartbeat",
+            &heartbeat_body(epoch, seq, uptime_ms),
+        )
+        .await
+    }
+
+    /// Best-effort graceful close: releasing a session must never fail a
+    /// scenario, and a stale epoch (agent already re-hello'd) is rejected
+    /// server-side by design.
+    async fn close(&self, token: &str, epoch: u64) {
+        let _ = self.post_unit(token, "/agent/close", &close_body(epoch)).await;
+    }
+
+    async fn report_metadata(&self, token: &str, key: &str, value: &str) -> DriverResult<()> {
+        self.post_unit(token, "/agent/metadata", &metadata_body(key, value))
+            .await
+    }
+
+    async fn agent_detail(&self, token: &str, agent_id: &str) -> DriverResult<AgentDetailView> {
+        let path = format!("/agents/{agent_id}");
+        let value = self.get_value(token, &path).await?;
+        serde_json::from_value(value)
+            .map_err(|err| DriverError::Api(format!("decode agent detail: {err}")))
+    }
+}
+
+fn unsupported_credential(workspace_id: &str, agent_name: &str, reason: &str) -> DriverError {
+    DriverError::Unsupported(format!(
+        "no harness-drivable credential for agent {agent_name} in workspace {workspace_id}: the \
+         product hands out build-scoped agent tokens only for token-auth external agents, via \
+         GET /workspaces/{{id}}/external-agent/{{name}}/credentials ({reason})"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,14 +1584,32 @@ impl AgentControl for FakeDriver {
 // ---------------------------------------------------------------------------
 
 /// Live driver over the spec 02 admin API plus spec 21 s.2.2 SSE paths.
-/// F1 agent control (`AgentControl`) is deliberately not implemented until
-/// the R5.3 endpoint shapes land: `as_agent_control()` returns `None` so
-/// affected checks report BLOCKED.
+/// `AgentControl` is implemented over the mounted spec 07 surface with a
+/// harness-owned connect/kill lifecycle (`reports/loadtest-live-agent-control.md`):
+/// every session is registered in `agent_sessions` with a heartbeat lease
+/// task, torn down on kill, release, and drop — never leaked.
 pub struct RestDriver {
     client: libredev_client::Client,
     http: reqwest::Client,
     target: TargetConfig,
     chaos: ChaosConfig,
+    agent_api: AgentApi,
+    agent_sessions: Mutex<HashMap<String, AgentSession>>,
+    /// Cached agent credentials for control writes without a held
+    /// session (metadata storms write through the product route, they do
+    /// not need a live lease).
+    agent_token_cache: Mutex<HashMap<String, String>>,
+    agent_generation: AtomicU64,
+}
+
+/// One harness-held agent control session: the product-side effect is a
+/// live epoch lease kept by `heartbeat`; the harness-side effect is the
+/// task, which every teardown path aborts.
+struct AgentSession {
+    generation: u64,
+    token: String,
+    epoch: u64,
+    heartbeat: tokio::task::JoinHandle<()>,
 }
 
 impl RestDriver {
@@ -1090,11 +1634,16 @@ impl RestDriver {
             .default_headers(headers)
             .build()
             .expect("reqwest client with default builder settings");
+        let agent_api = AgentApi::new(http.clone(), base_url);
         Self {
             client,
             http,
             target,
             chaos,
+            agent_api,
+            agent_sessions: Mutex::new(HashMap::new()),
+            agent_token_cache: Mutex::new(HashMap::new()),
+            agent_generation: AtomicU64::new(0),
         }
     }
 
@@ -1346,6 +1895,391 @@ impl LoadDriver for RestDriver {
             )
         })?;
         Self::run_command(configured).await
+    }
+
+    async fn release_agent_sessions(&self) -> DriverResult<()> {
+        let closes = self.take_sessions();
+        self.agent_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        close_agent_sessions(self.agent_api.clone(), closes).await;
+        Ok(())
+    }
+
+    fn as_agent_control(&self) -> Option<&dyn AgentControl> {
+        Some(self)
+    }
+}
+
+impl RestDriver {
+    /// Abort every heartbeat task and hand back the (token, epoch) pairs
+    /// still worth a graceful close. The registry ends empty, so no
+    /// session can be torn down twice.
+    fn take_sessions(&self) -> Vec<(String, u64)> {
+        let mut sessions = self
+            .agent_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions
+            .drain()
+            .map(|(_, session)| {
+                session.heartbeat.abort();
+                (session.token, session.epoch)
+            })
+            .collect()
+    }
+
+    /// Current token for the agent: the live session's, the cached one,
+    /// or a fresh fetch through the product credentials route (which
+    /// answers `Unsupported` honestly when nothing is drivable).
+    async fn agent_token(&self, agent: &AgentHandle) -> DriverResult<String> {
+        if let Some(session) =
+            self.agent_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&agent.id)
+        {
+            return Ok(session.token.clone());
+        }
+        if let Some(token) = self
+            .agent_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&agent.id)
+        {
+            return Ok(token.clone());
+        }
+        let token = self
+            .agent_api
+            .credential(&agent.workspace_id, &agent.name)
+            .await?;
+        self.agent_token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(agent.id.clone(), token.clone());
+        Ok(token)
+    }
+
+    /// Register a live session: hello + startup, then a background
+    /// lease-renewal pump. A previous session for the same agent is
+    /// aborted first, so churn can never leave two pumps racing.
+    async fn register_session(&self, agent: &AgentHandle, token: String) -> DriverResult<ConnectionHandle> {
+        let hello = self.agent_api.hello(&token, agent).await?;
+        self.agent_api.startup(&token, hello.epoch).await?;
+        let interval = hello.heartbeat_interval();
+        let api = self.agent_api.clone();
+        let pump_token = token.clone();
+        let epoch = hello.epoch;
+        let heartbeat = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let mut seq = 0u64;
+            // A couple of transient failures must not fabricate a
+            // disconnect; three in a row means the lease is really gone
+            // (revoked token, stale epoch, dead target) and holding a
+            // zombie pump would only poison the measurement.
+            let mut misses = 0u8;
+            loop {
+                tokio::time::sleep(interval).await;
+                seq += 1;
+                let uptime_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+                match api.heartbeat(&pump_token, epoch, seq, uptime_ms).await {
+                    Ok(()) => misses = 0,
+                    Err(_) => {
+                        misses += 1;
+                        if misses >= 3 {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let generation = self.agent_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let previous = self
+            .agent_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                agent.id.clone(),
+                AgentSession {
+                    generation,
+                    token,
+                    epoch,
+                    heartbeat,
+                },
+            );
+        if let Some(previous) = previous {
+            previous.heartbeat.abort();
+        }
+        Ok(ConnectionHandle {
+            agent_id: agent.id.clone(),
+            generation,
+        })
+    }
+}
+
+/// Gracefully close drained sessions, bounded: one short request per
+/// session, all of them raced against a hard 10 s budget, then abandoned
+/// (server-side lease expiry is the backstop). Never fails — releasing a
+/// session must not change the scenario outcome.
+async fn close_agent_sessions(api: AgentApi, closes: Vec<(String, u64)>) {
+    let mut joins = tokio::task::JoinSet::new();
+    for (token, epoch) in closes {
+        let api = api.clone();
+        joins.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), api.close(&token, epoch)).await;
+        });
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while joins.join_next().await.is_some() {}
+    })
+    .await;
+    joins.abort_all();
+}
+
+impl Drop for RestDriver {
+    fn drop(&mut self) {
+        // Every path — success, error, panic unwind, time-budget
+        // timeout: heartbeat tasks die with the driver, unconditionally.
+        let closes = self.take_sessions();
+        if closes.is_empty() {
+            return;
+        }
+        // Best-effort graceful close: inside a runtime, hand it to a
+        // bounded background task; Drop must never block or panic.
+        // Without a runtime (aborted late), the reqwest client and its
+        // pooled sockets die here, and the server sees hello-lease
+        // expiry — the same path a killed agent process takes.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(close_agent_sessions(self.agent_api.clone(), closes));
+        }
+    }
+}
+
+/// Key under which synthetic fanout load is published. Distinct from any
+/// collector key so wake traffic is attributable to the harness only.
+pub const SYNTHETIC_METADATA_KEY: &str = "loadtest-synthetic-fanout";
+
+#[async_trait]
+impl AgentControl for RestDriver {
+    async fn connect_agent(&self, agent: &AgentHandle) -> DriverResult<ConnectionHandle> {
+        // The credential comes from the product route; a non-external
+        // (instance-identity) agent has no readable token and the fetch
+        // answers `Unsupported` — never a fake connect.
+        let token = self
+            .agent_api
+            .credential(&agent.workspace_id, &agent.name)
+            .await?;
+        self.register_session(agent, token).await
+    }
+
+    async fn kill_connection(&self, conn: &ConnectionHandle) -> DriverResult<()> {
+        let mut sessions = self
+            .agent_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.get(&conn.agent_id) {
+            Some(session) if session.generation == conn.generation => {
+                let session = sessions
+                    .remove(&conn.agent_id)
+                    .expect("just borrowed from this map");
+                // Abrupt on purpose: NO close request. The lease simply
+                // stops renewing, and the deployment must notice.
+                session.heartbeat.abort();
+                Ok(())
+            }
+            Some(session) => Err(DriverError::Api(format!(
+                "stale connection handle {}#{} (current generation is {}); refusing to kill a newer session",
+                conn.agent_id, conn.generation, session.generation
+            ))),
+            // Already gone (killed or released): the kill is idempotent.
+            None => Ok(()),
+        }
+    }
+
+    async fn wait_disconnect_detected(
+        &self,
+        agent: &AgentHandle,
+        timeout: Duration,
+    ) -> DriverResult<f64> {
+        // The deployment's own derived row status (`AGENT_STATUS_SQL`
+        // predicate, same source the UI and the agent-events watch use)
+        // — never a sleep, never an assumed lease window.
+        let started = tokio::time::Instant::now();
+        loop {
+            let detail = self.agent_api.agent_detail("", &agent.id).await?;
+            if detail.disconnected() {
+                return Ok(started.elapsed().as_secs_f64());
+            }
+            if started.elapsed() >= timeout {
+                return Err(DriverError::Api(format!(
+                    "agent {} still reported `{}` after {timeout:?}: disconnect was never detected",
+                    agent.id, detail.status
+                )));
+            }
+            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn wait_reconnect_rehome(
+        &self,
+        agent: &AgentHandle,
+        timeout: Duration,
+    ) -> DriverResult<(f64, ConnectionHandle)> {
+        // Reconnect the way the product agent does: a fresh credential
+        // read (rotation-tolerant), a fresh hello epoch, held lease —
+        // then wait for the deployment to say `connected`, timed from
+        // the reconnect, and hand back the NEW handle for the next cycle.
+        let started = tokio::time::Instant::now();
+        let conn = self.connect_agent(agent).await?;
+        loop {
+            let detail = self.agent_api.agent_detail("", &agent.id).await?;
+            if detail.connected() {
+                return Ok((started.elapsed().as_secs_f64(), conn));
+            }
+            if started.elapsed() >= timeout {
+                return Err(DriverError::Api(format!(
+                    "agent {} did not return `connected` within {timeout:?}",
+                    agent.id
+                )));
+            }
+            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn ghost_agent_rows(&self) -> DriverResult<u64> {
+        // Deployment-wide ghost rows have no per-agent control-surface
+        // read; the Prometheus gauge is the honest source, and an absent
+        // metrics endpoint is an honest `Unsupported`.
+        let metric = self.metric(GHOST_ROWS_METRIC).await?;
+        Ok(metric.total.max(0.0).round() as u64)
+    }
+
+    async fn write_agent_metadata(
+        &self,
+        agent: &AgentHandle,
+        key: &str,
+        value: &str,
+    ) -> DriverResult<()> {
+        let token = self.agent_token(agent).await?;
+        self.agent_api.report_metadata(&token, key, value).await
+    }
+
+    async fn watch_metadata_visible(
+        &self,
+        agent: &AgentHandle,
+        key: &str,
+        value: &str,
+        timeout: Duration,
+    ) -> DriverResult<f64> {
+        // The metadata projection the UI refetches on wake is exactly
+        // the agent detail view's entry list; timing until the written
+        // value shows there is the product's own visibility path.
+        let started = tokio::time::Instant::now();
+        loop {
+            let detail = self.agent_api.agent_detail("", &agent.id).await?;
+            if detail.metadata_value(key) == Some(value) {
+                return Ok(started.elapsed().as_secs_f64());
+            }
+            if started.elapsed() >= timeout {
+                return Err(DriverError::Api(format!(
+                    "metadata {key}={value} for agent {} never became visible within {timeout:?}",
+                    agent.id
+                )));
+            }
+            tokio::time::sleep(AGENT_POLL_INTERVAL).await;
+        }
+    }
+
+    async fn drive_transitions(
+        &self,
+        workspaces: &[WorkspaceHandle],
+        rate_per_s: u32,
+        duration: Duration,
+    ) -> DriverResult<u64> {
+        if workspaces.is_empty() || rate_per_s == 0 || duration.is_zero() {
+            return Ok(0);
+        }
+        let tick = (Duration::from_secs(1) / rate_per_s).max(MIN_TRANSITION_TICK);
+        let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_TRANSITION_INFLIGHT));
+        let succeeded = Arc::new(AtomicU64::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        let started = tokio::time::Instant::now();
+        let mut next = started;
+        let mut index = 0usize;
+        while started.elapsed() < duration {
+            let workspace = &workspaces[index % workspaces.len()];
+            // Alternate stop/start per slot so a cycle is bounded and a
+            // workspace is never left in a state the next request would
+            // reject for being already there (which is counted, not
+            // hidden: only accepted builds count as initiated).
+            let transition = if index % 2 == 0 {
+                libredev_client::types::Transition::Stop
+            } else {
+                libredev_client::types::Transition::Start
+            };
+            index += 1;
+            let Ok(id) = uuid::Uuid::parse_str(&workspace.id) else {
+                return Err(DriverError::Api(format!(
+                    "bad workspace id {}",
+                    workspace.id
+                )));
+            };
+            let permit = Arc::clone(&inflight)
+                .acquire_owned()
+                .await
+                .map_err(|_| DriverError::Api("transition pump closed".to_owned()))?;
+            let client = self.client.clone();
+            let counter = Arc::clone(&succeeded);
+            tasks.spawn(async move {
+                let _permit = permit;
+                let request = libredev_client::types::CreateBuildRequest {
+                    transition,
+                    template_version_id: None,
+                    rich_parameter_values: Vec::new(),
+                    variable_values: None,
+                };
+                if client.create_build(id, &request).await.is_ok() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            next += tick;
+            tokio::time::sleep_until(next).await;
+        }
+        // Bounded drain: whatever has not finished within the scenario
+        // budget is abandoned honestly (aborted tasks never counted).
+        let _ = tokio::time::timeout(
+            duration.max(Duration::from_secs(30)),
+            async { while tasks.join_next().await.is_some() {} },
+        )
+        .await;
+        tasks.abort_all();
+        Ok(succeeded.load(Ordering::SeqCst))
+    }
+
+    async fn publish_synthetic(
+        &self,
+        agent: &AgentHandle,
+        count: u32,
+        payload: &[u8],
+    ) -> DriverResult<u64> {
+        // Real publish path: each message is one product metadata report
+        // under the agent's own credential — commit plus `agent_metadata`
+        // wake, exactly the collector flow. The CONTENT is synthetic
+        // (never a product notification, C14 label preserved upstream).
+        let count = count.min(MAX_SYNTHETIC_MESSAGES);
+        let payload = &payload[..payload.len().min(MAX_SYNTHETIC_PAYLOAD_BYTES)];
+        let token = self.agent_token(agent).await?;
+        let text = String::from_utf8_lossy(payload);
+        let mut published = 0u64;
+        for seq in 0..u64::from(count) {
+            let value = format!("{text}#{seq}");
+            self.agent_api
+                .report_metadata(&token, SYNTHETIC_METADATA_KEY, &value)
+                .await?;
+            published += 1;
+        }
+        Ok(published)
     }
 }
 

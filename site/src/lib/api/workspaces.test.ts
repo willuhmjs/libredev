@@ -9,11 +9,15 @@ import {
 	findWorkspaceByName,
 	getAutostartPreflight,
 	getDeploymentQuietHours,
+	getUserDefaultSchedule,
 	getWorkspaceScheduling,
+	listAllWorkspaces,
 	listWorkspaces,
+	malformedWorkspaceIds,
 	setWorkspaceDormancy,
 	unfavoriteWorkspace,
 	updateDeploymentQuietHours,
+	updateUserDefaultSchedule,
 	updateWorkspace,
 	updateWorkspaceScheduling,
 	WORKSPACE_NAME_PATTERN,
@@ -594,5 +598,90 @@ describe('autostart preflight wire shapes', () => {
 		const preflight = await getAutostartPreflight('ws-1');
 		expect(preflight.target_version_id ?? null).toBeNull();
 		expect(preflight.blocked_reason).toContain('no active version');
+	});
+});
+
+describe('user default schedule bulk scope contract', () => {
+	const saved = {
+		autostart_schedule: 'CRON_TZ=UTC 30 9 * * 1-5',
+		ttl_ms: 7_200_000,
+		apply_to_existing_workspaces: true,
+		excluded_workspace_ids: ['8f14e45f-ceea-4e5a-9f19-2c6b8f8f0e4a'],
+	};
+
+	it('reads the stored default schedule document', async () => {
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(saved));
+		vi.stubGlobal('fetch', fetchMock);
+		await expect(getUserDefaultSchedule()).resolves.toEqual(saved);
+		expect(String(fetchMock.mock.calls[0][0])).toBe('/api/v1/users/me/workspace-schedule');
+	});
+
+	it('sends the complete bulk document as exactly one PUT — never a per-workspace loop', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(saved));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await updateUserDefaultSchedule('me', {
+			autostart_schedule: 'CRON_TZ=UTC 30 9 * * 1-5',
+			ttl_ms: 7_200_000,
+			apply_to_existing_workspaces: true,
+			excluded_workspace_ids: ['8f14e45f-ceea-4e5a-9f19-2c6b8f8f0e4a'],
+		});
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchMock.mock.calls[0];
+		expect(String(url)).toBe('/api/v1/users/me/workspace-schedule');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual(saved);
+	});
+
+	it('keeps omitted fields out of the merge body and explicit clears inside it', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(saved));
+		vi.stubGlobal('fetch', fetchMock);
+
+		// An omitted field is the merge-preserve signal; it must not ride the
+		// body as a fabricated default.
+		await updateUserDefaultSchedule('me', { autostart_schedule: '0 10 * * *' });
+		expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+			autostart_schedule: '0 10 * * *',
+		});
+
+		// Explicit false and the empty list are intentional clears, so they
+		// must survive JSON serialization exactly.
+		await updateUserDefaultSchedule('me', {
+			apply_to_existing_workspaces: false,
+			excluded_workspace_ids: [],
+			ttl_ms: null,
+		});
+		expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+			apply_to_existing_workspaces: false,
+			excluded_workspace_ids: [],
+			ttl_ms: null,
+		});
+	});
+
+	it('walks every cursor page so the scope selector sees all owned workspaces', async () => {
+		const first = { items: [workspace('alice', 'dev')], next_cursor: 'cursor-2' };
+		const second = { items: [workspace('alice', 'lab')], next_cursor: null };
+		const fetchMock = vi.fn<Fetch>(async (input) => {
+			const url = new URL(String(input), 'http://control.test');
+			return jsonResponse(url.searchParams.get('after') === 'cursor-2' ? second : first);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const all = await listAllWorkspaces();
+
+		expect(all.map((item) => item.name)).toEqual(['dev', 'lab']);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		const firstUrl = new URL(String(fetchMock.mock.calls[0][0]), 'http://control.test');
+		expect(firstUrl.searchParams.get('limit')).toBe('255');
+	});
+
+	it('names malformed exclusion ids so the form reports instead of losing them', () => {
+		expect(
+			malformedWorkspaceIds(['8f14e45f-ceea-4e5a-9f19-2c6b8f8f0e4a', 'dev', '', 'x'.repeat(36)])
+		).toEqual(['dev', '', 'x'.repeat(36)]);
+		expect(malformedWorkspaceIds([])).toEqual([]);
 	});
 });

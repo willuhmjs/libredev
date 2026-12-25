@@ -208,11 +208,13 @@ pub struct SiteRoleGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SiteRole {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
     pub name: String,
     pub display_name: String,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Uuid>))]
     pub organization_id: Option<Id>,
     pub is_system: bool,
     pub grants: Vec<SiteRoleGrant>,
@@ -496,10 +498,13 @@ impl AppearanceUpdate {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct GitSshPublicKey {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub user_id: Id,
     /// OpenSSH-format single-line public key (`ssh-ed25519 AAAA...`).
     pub public_key: String,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub created_at: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub updated_at: Timestamp,
 }
 

@@ -474,7 +474,16 @@ impl RbacTerminalAuthorizer {
                 )));
             }
         }
-        if user.role == Role::Owner || workspace.owner_id == user.id {
+        // The deployment-owner shortcut honors
+        // `disable_owner_role_workspace_execution`: with the flag set the
+        // owner role no longer executes in FOREIGN workspaces through this
+        // floor (the funnel below resolves with `deployment_owner = false`,
+        // so a policy-disabled owner reaches a foreign workspace only
+        // through a real role grant or ACL share). The workspace-owner floor
+        // is independent of the flag: owners always keep their own rows.
+        let owner_role_exec_disabled =
+            crate::authorization::resolve::owner_role_workspace_execution_disabled();
+        if (!owner_role_exec_disabled && user.role == Role::Owner) || workspace.owner_id == user.id {
             return Ok(());
         }
         // Database-bound roles (organization administrators, granted
@@ -1113,6 +1122,13 @@ async fn issue_ticket_inner(
     // redemption and the dial mint enforce the same ceiling.
     auth.require_scope("connection:use")?;
     let agent_id = parse_agent_id(raw_agent_id)?;
+    // Browser-only connection policy: a non-browser credential (bearer PAT,
+    // token echo header) never obtains a terminal ticket when the deployment
+    // or the agent's template is browser-only; the dashboard mints tickets
+    // with its cookie session and is unaffected. Gating at issuance is
+    // sufficient — the WebSocket rides the ticket, so a non-browser client
+    // cannot reach redemption at all.
+    crate::connection_policy::refuse_non_browser(state, auth, agent_id).await?;
     state
         .terminal
         .issue_ticket_with_selection(&auth.user, auth.authorization_scope(), agent_id, selection)

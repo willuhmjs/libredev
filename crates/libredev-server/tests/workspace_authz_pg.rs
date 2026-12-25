@@ -1403,6 +1403,9 @@ async fn bulk_default_schedule_enforces_pat_resources_atomically() {
 
     // An unrestricted full-scope PAT retains the valid bulk update path for
     // both rows, and the ordinary owner session retains the direct route.
+    // The exclusion from the previous save is cleared explicitly: omitted
+    // fields now preserve the stored document, so an intended clear must
+    // supply `excluded_workspace_ids: []` rather than leave the field out.
     let unrestricted = f.pat(&f.owner, &["libredev:all"], &[]).await;
     let (status, body) = f
         .request(
@@ -1412,7 +1415,8 @@ async fn bulk_default_schedule_enforces_pat_resources_atomically() {
             Some(json!({
                 "autostart_schedule": "0 10 * * *",
                 "ttl_ms": 3_600_000_i64,
-                "apply_to_existing_workspaces": true
+                "apply_to_existing_workspaces": true,
+                "excluded_workspace_ids": []
             })),
         )
         .await;
@@ -1674,6 +1678,98 @@ async fn bulk_default_schedule_database_fault_rolls_back_every_write() {
         stored_default_schedule(&f, f.owner.id).await.as_deref(),
         Some(original_default.as_str())
     );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn bulk_default_schedule_omitted_fields_preserve_scope_for_omitting_clients() {
+    let Some(f) = Fixture::start("workspace_authz_bulk_merge").await else {
+        return;
+    };
+    f.grant_role(
+        &f.owner,
+        f.organization_id,
+        "org",
+        "allow",
+        &["read", "update"],
+    )
+    .await;
+    let alpha = f.create_workspace(&f.owner, "merge-alpha").await;
+    let bravo = f.create_workspace(&f.owner, "merge-bravo").await;
+    let (first_id, second_id) = ordered_workspace_ids(workspace_id(&alpha), workspace_id(&bravo));
+    let second_before = stored_workspace_schedule(&f, second_id).await;
+    assert_eq!(stored_default_schedule(&f, f.owner.id).await, None);
+    let path = "/api/v1/users/me/workspace-schedule";
+
+    // Save a bulk-enabled default with an explicit exclusion; the included
+    // row adopts the schedule inside the same transaction.
+    let (status, body) = f
+        .request(
+            &f.owner,
+            reqwest::Method::PUT,
+            path,
+            Some(json!({
+                "autostart_schedule": "30 9 * * 1-5",
+                "ttl_ms": 7_200_000_i64,
+                "apply_to_existing_workspaces": true,
+                "excluded_workspace_ids": [second_id]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "bulk save: {body}");
+
+    // The exact legacy body that previously erased the saved bulk scope and
+    // exclusion list: a PUT that omits both fields must now preserve them,
+    // and the preserved exclusion must keep its row skipped by the bulk pass.
+    let (status, body) = f
+        .request(
+            &f.owner,
+            reqwest::Method::PUT,
+            path,
+            Some(json!({
+                "autostart_schedule": "0 10 * * *",
+                "ttl_ms": 3_600_000_i64
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "legacy omitting body: {body}");
+    let saved = stored_default_schedule(&f, f.owner.id)
+        .await
+        .expect("saved default after omitting PUT");
+    let saved: Value = serde_json::from_str(&saved).expect("saved default JSON");
+    assert_eq!(saved["apply_to_existing_workspaces"], true);
+    assert_eq!(saved["excluded_workspace_ids"], json!([second_id]));
+    let first_after = stored_workspace_schedule(&f, first_id).await;
+    assert_eq!(first_after.0.as_deref(), Some("0 10 * * *"));
+    assert_eq!(first_after.1, Some(3_600_000));
+    assert_eq!(
+        stored_workspace_schedule(&f, second_id).await,
+        second_before,
+        "the preserved exclusion must still be skipped"
+    );
+
+    // Malformed and not-owned exclusion ids are honest per-field validation
+    // errors: every stored row and the saved default stay exactly as they
+    // were, because the refusal happens before any write in the transaction.
+    let saved_before = stored_default_schedule(&f, f.owner.id)
+        .await
+        .expect("saved default before invalid saves");
+    let stranger = Uuid::now_v7();
+    for invalid in [json!(["not-a-uuid"]), json!([stranger])] {
+        let mut update = json!({ "autostart_schedule": "0 7 * * *" });
+        update["excluded_workspace_ids"] = invalid;
+        let (status, body) = f
+            .request(&f.owner, reqwest::Method::PUT, path, Some(update))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "invalid exclusion: {body}");
+        assert_eq!(body["validations"][0]["field"], "excluded_workspace_ids");
+        assert_eq!(
+            stored_default_schedule(&f, f.owner.id).await.as_deref(),
+            Some(saved_before.as_str()),
+            "a refused merge must not rewrite the stored default"
+        );
+        assert_eq!(stored_workspace_schedule(&f, first_id).await, first_after);
+    }
     f.finish().await;
 }
 

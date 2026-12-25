@@ -142,6 +142,19 @@ pub enum BootError {
     /// Notification transport configuration could not be constructed.
     #[error("notification transport configuration: {0}")]
     Notification(String),
+    /// Postgres authentication mode could not be mapped to the db lane's
+    /// closed set, or the `awsiamrds` mode is missing the credential-free
+    /// URL parts the RDS signer needs
+    /// (`reports/aws-rds-iam-postgresql-authentication.md`). The message is
+    /// credential-free; it never echoes configuration values.
+    #[error("postgres authentication configuration: {0}")]
+    PostgresAuth(String),
+    /// The additive CSP list is malformed, names an unsupported directive or
+    /// source, or composes into a baseline that forbids the addition. This
+    /// refuses the boot: an invalid additive policy is never a
+    /// logged-and-continued warning (`reports/additive-csp-policy-configuration.md`).
+    #[error("additive CSP configuration: {0}")]
+    Csp(#[from] crate::middleware::csp::CspError),
 }
 
 /// What the root-key refusal rule (spec 35 section 2 + 5.3) decided.
@@ -432,6 +445,34 @@ pub async fn assemble_with(
     options: ServerOptions,
 ) -> Result<ServerAssembly, BootError> {
     deployment.validate()?;
+    // Additive CSP registration (reports/additive-csp-policy-configuration.
+    // md): parse and compose once at the boot boundary. A malformed list or
+    // a composition the baseline forbids refuses the boot; an empty list
+    // composes to the byte-identical baselines and installs no request
+    // extension, so the default header stays exactly as before.
+    let additive_csp =
+        crate::middleware::csp::AdditiveCspPolicy::new(&deployment.http.additional_csp_policy)
+            .map_err(BootError::Csp)?;
+    if !additive_csp.is_empty() {
+        crate::middleware::csp::compose_csp(
+            crate::middleware::security_headers::CSP,
+            &additive_csp,
+            crate::middleware::csp::ResponseClass::Dashboard,
+        )
+        .map_err(BootError::Csp)?;
+        // The embedded web surface composes additions into its hash-extended
+        // baseline at request time; validate the same grammar now so boot —
+        // not the first HTML response — reports an unusable combination.
+        crate::embedded::csp_with_inline_hashes_and_additions(b"", &additive_csp)
+            .map_err(BootError::Csp)?;
+    }
+    // Adopt the closed static experiment policy at the replica boot boundary.
+    // Request projections use the same deployment snapshot; subsequent
+    // publishes and notification stores observe this process-local policy.
+    crate::realtime::wake::configure_experiments(&deployment.experiments);
+    libredev_notify::store::configure_fleet_notifications(
+        deployment.experiments.fleet_notifications,
+    );
 
     let migrations = if deployment.migrate_never {
         tracing::info!(
@@ -556,6 +597,18 @@ pub async fn assemble_with(
     // mutation adopt into every consumer hasher on commit (section 6 P5).
     .with_rotation_keyring(Arc::clone(&token_keyring))
     .with_token_ring(Arc::clone(&token_ring));
+    // Install the boot-validated additive CSP projection. Empty lists stay
+    // `None` so `base_router` mounts no extension and the emitted header is
+    // byte-identical to the pre-lane default.
+    state.csp_additions = (!additive_csp.is_empty()).then_some(additive_csp);
+    // Install the credential-free runtime PostgreSQL authentication
+    // projection for the `deployment/config` support surface
+    // (`reports/rds-production-metadata-integration.md`). This assembly only
+    // exists after `connect_pool` already adopted the same closed mode for
+    // the runtime connector, so the projection describes the path this
+    // process actually took; no request-handling code re-derives it from
+    // mutable local configuration.
+    state.postgres_authentication = postgres_support_metadata(state.config.as_ref());
     // App grant/sign-in keys use a purpose-separated deployment derivation,
     // not the dial key ring. The shared epoch and listener mirror the dial
     // lane's rotation/grace convention without sharing key material.
@@ -616,23 +669,42 @@ pub async fn assemble_with(
         notify_store.clone(),
     )));
     if let Some(smtp) = &state.config.smtp {
-        notify_dispatcher =
-            notify_dispatcher.with_channel(std::sync::Arc::new(libredev_notify::SmtpChannel::new(
-                notify_store.clone(),
-                libredev_notify::SmtpChannelConfig {
-                    host: smtp.host.clone(),
-                    port: smtp.port,
-                    username: smtp.username.clone(),
-                    password: smtp
-                        .password
-                        .as_ref()
-                        .map(|password| password.reveal().to_owned()),
-                    from: smtp.from.clone(),
-                    start_tls: smtp.start_tls,
-                    tls_server_name: smtp.tls_server_name.clone(),
-                    ca_file: smtp.ca_file.clone(),
-                },
-            )));
+        let channel_config = libredev_notify::SmtpChannelConfig {
+            host: smtp.host.clone(),
+            port: smtp.port,
+            username: smtp.username.clone(),
+            password: smtp
+                .password
+                .as_ref()
+                .map(|password| password.reveal().to_owned()),
+            from: smtp.from.clone(),
+            start_tls: smtp.start_tls,
+            tls_server_name: smtp.tls_server_name.clone(),
+            ca_file: smtp.ca_file.clone(),
+        };
+        // STARTTLS client-certificate pair (reports/smtp-client-certificate-
+        // authentication.md): both halves load together or the pair validates
+        // to a refusal; PEM content is read here and never passes through
+        // config `Debug`/TOML/audit surfaces. `MtlsError` is a static,
+        // credential-free message.
+        let client_identity = libredev_notify::SmtpClientCertificatePair::from_optional_files(
+            smtp.client_cert_file.as_deref(),
+            smtp.client_key_file.as_deref(),
+        )
+        .map_err(|error| BootError::Notification(error.to_string()))?;
+        let channel = match client_identity {
+            Some(pair) => {
+                pair.validate()
+                    .map_err(|error| BootError::Notification(error.to_string()))?;
+                libredev_notify::SmtpChannel::new_with_client_identity(
+                    notify_store.clone(),
+                    channel_config,
+                    pair,
+                )
+            }
+            None => libredev_notify::SmtpChannel::new(notify_store.clone(), channel_config),
+        };
+        notify_dispatcher = notify_dispatcher.with_channel(std::sync::Arc::new(channel));
     }
     if let Some(webhook) = &state.config.webhook {
         let endpoint = url::Url::parse(webhook.endpoint.reveal())
@@ -979,6 +1051,22 @@ pub async fn assemble_with(
         ),
     }
 
+    // Cross-replica VAPID rotation invalidation (Web Push lane): every
+    // durable VAPID identity replacement bumps the shared `vapid_keys`
+    // epoch and notifies `libredev_vapid_keys` inside its transaction; this
+    // listener adopts the epoch so no replica keeps signing pushes with key
+    // material a committed rotation invalidated. A listener failure
+    // degrades to the refresh-bounded reload backstop, never to boot
+    // failure.
+    match crate::ha::vapid_keys::spawn_vapid_key_sync(db.clone()).await {
+        Ok(epoch) => tracing::info!(epoch, "VAPID rotation epoch listener started"),
+        Err(error) => tracing::warn!(
+            %error,
+            "VAPID rotation listener unavailable; cached Web Push identities converge \
+             through the reload backstop instead of live adoption"
+        ),
+    }
+
     // Token-hash keyring epoch listener (spec 35 section 6 P5): the
     // rotation/retirement transaction notifies `libredev_token_hash_keyring`
     // with commit-bound delivery, and this supervisor reloads the durable
@@ -1124,14 +1212,230 @@ pub fn pool_config(deployment: &Deployment) -> Result<libredev_db::PoolConfig, B
 /// sequence is `connect_pool` -> migrations in [`assemble`] -> bind ->
 /// [`crate::serve`]).
 ///
+/// The authentication mode selects the path
+/// (`reports/aws-rds-iam-postgresql-authentication.md`): the default
+/// `password` mode keeps the existing [`pool_config`] +
+/// [`libredev_db::connect`] behavior untouched; `awsiamrds` mode derives the
+/// signer inputs from the credential-free URL and boots the refreshing
+/// adapter, which refuses the stock single-token pool path.
+///
 /// # Errors
 ///
 /// [`BootError::MissingDatabaseUrl`] when unconfigured, [`BootError::Pool`]
 /// when the idle/max-open relationship is invalid (no connection is
-/// attempted in that case) or the connection/retry budget fails.
+/// attempted in that case) or the connection/retry budget fails,
+/// [`BootError::PostgresAuth`] when `awsiamrds` mode lacks the URL or region
+/// parts the signer needs.
 pub async fn connect_pool(deployment: &Deployment) -> Result<PgPool, BootError> {
-    let config = pool_config(deployment)?;
-    Ok(libredev_db::connect(config).await?)
+    use std::str::FromStr as _;
+
+    let mode = libredev_db::PostgresAuthMode::from_str(
+        deployment
+            .postgres
+            .authentication_mode
+            .as_deref()
+            .unwrap_or("password"),
+    )
+    .map_err(|error| BootError::PostgresAuth(error.to_string()))?;
+    if mode == libredev_db::PostgresAuthMode::Password {
+        let config = pool_config(deployment)?;
+        return Ok(libredev_db::connect(config).await?);
+    }
+    let (config, connector) = aws_iam_pool_setup(deployment)?;
+    Ok(libredev_db::connect_refreshing(config, connector).await?)
+}
+
+/// Project the credential-free [`libredev_db::SupportBundleMetadata`] for the
+/// runtime PostgreSQL connector this deployment selects (`gate 100`,
+/// `reports/rds-production-metadata-integration.md`).
+///
+/// This is the same closed mode mapping [`connect_pool`] uses to choose the
+/// runtime path: boot refuses an unknown mode string before the pool is ever
+/// connected (`BootError::PostgresAuth`), so a deployment that reaches the
+/// serve boundary always maps to exactly one of the closed `password` /
+/// `awsiamrds` values. The refresh window is read through the public
+/// `CredentialConnector` support-metadata seam — the gate-95 pool lane
+/// constructs its connector with exactly that default window (AWS mode never
+/// overrides it in [`aws_iam_pool_setup`]) — so the projection cannot drift
+/// from the connector's own reported window.
+///
+/// `None` (nothing is invented, nothing is echoed) whenever the deployment
+/// never connects a runtime pool (`postgres.url` unset) or carries a mode
+/// string the closed parser refuses — a defensive branch for callers other
+/// than a booted assembly, since boot itself already refused that config.
+#[must_use]
+pub fn postgres_support_metadata(
+    deployment: &Deployment,
+) -> Option<libredev_db::SupportBundleMetadata> {
+    use std::str::FromStr as _;
+
+    deployment.postgres.url.as_ref()?;
+    let mode = libredev_db::PostgresAuthMode::from_str(
+        deployment
+            .postgres
+            .authentication_mode
+            .as_deref()
+            .unwrap_or("password"),
+    )
+    .ok()?;
+    let connector_default = libredev_db::CredentialConnector::password().support_bundle_metadata();
+    Some(libredev_db::SupportBundleMetadata {
+        authentication_mode: mode.as_str(),
+        refresh_before_seconds: connector_default.refresh_before_seconds,
+    })
+}
+
+/// Derive the AWS IAM RDS pool inputs from the credential-free deployment
+/// URL (`postgres.url` must carry the IAM database username and no password;
+/// [`libredev_config`] validation enforces both, and the checks here are the
+/// defensive re-derivation). Errors name the missing part, never the URL
+/// value.
+fn aws_iam_pool_setup(
+    deployment: &Deployment,
+) -> Result<
+    (
+        libredev_db::PoolConfig,
+        libredev_db::CredentialConnector,
+    ),
+    BootError,
+> {
+    use libredev_db::{PostgresAuthMode, RdsTokenRequest};
+
+    let Some(url) = deployment.postgres.url.as_ref() else {
+        return Err(BootError::MissingDatabaseUrl);
+    };
+    let url = url.reveal();
+    let parsed = url::Url::parse(url)
+        .map_err(|_| BootError::PostgresAuth("postgres.url is not parseable".to_owned()))?;
+    let hostname = parsed
+        .host_str()
+        .ok_or_else(|| {
+            BootError::PostgresAuth("postgres.url must include a host in awsiamrds mode".to_owned())
+        })?
+        .to_owned();
+    let username = parsed.username().to_owned();
+    if username.is_empty() {
+        return Err(BootError::PostgresAuth(
+            "postgres.url must include the IAM database username in awsiamrds mode".to_owned(),
+        ));
+    }
+    let region = deployment
+        .postgres
+        .aws_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|region| !region.is_empty())
+        .ok_or_else(|| {
+            BootError::PostgresAuth("postgres.aws_region is required in awsiamrds mode".to_owned())
+        })?
+        .to_owned();
+    let mut config = libredev_db::PoolConfig::new(url);
+    config.auth_mode = PostgresAuthMode::AwsIamRds;
+    config.max_connections = deployment.postgres.max_open_conns;
+    config.max_idle_connections = Some(deployment.postgres.max_idle_conns);
+    // `validate_bounds`, never the stock `validate`: the latter intentionally
+    // refuses AWS mode for the single-stored-options pool this mode must not
+    // use (the refreshing adapter owns the credential lifecycle instead).
+    config.validate_bounds()?;
+    let request = RdsTokenRequest::new(region, hostname, parsed.port().unwrap_or(5432), username);
+    let connector = libredev_db::CredentialConnector::aws_iam(
+        request,
+        Arc::new(AwsCliRdsTokenSigner),
+    );
+    Ok((config, connector))
+}
+
+/// Production [`libredev_db::RdsTokenSigner`] for the composition layer:
+/// shells out to the official AWS CLI (`rds generate-db-auth-token`), the
+/// same credential chain the CLI resolves (instance role, profile, or the
+/// `AWS_*` environment). The workspace carries no AWS SDK dependency, and
+/// this adapter keeps one out of the binary while never touching credentials
+/// in-process.
+///
+/// The token arrives as the CLI's stdout (a presigned `host:port/?...` URL);
+/// it is wrapped into an [`libredev_db::RdsToken`] with its own expiry
+/// (`X-Amz-Date` plus `X-Amz-Expires`). Failure mapping is the honest closed
+/// set: any CLI, parse, or expiry problem becomes
+/// [`libredev_db::RdsTokenError::SignerFailed`], and neither CLI arguments,
+/// stdout, nor stderr is ever logged or embedded in an error — CLI output can
+/// contain the signed token.
+///
+/// The binary is the `aws` on `PATH` by fixed name: LibreDev carries no
+/// `LIBREDEV_`-prefixed override for it (unregistered `LIBREDEV_*` variables
+/// refuse the boot), and the CLI's own configuration (profile, role
+/// assumption, partition endpoints) rides its standard `AWS_*` environment.
+struct AwsCliRdsTokenSigner;
+
+impl libredev_db::RdsTokenSigner for AwsCliRdsTokenSigner {
+    fn sign<'a>(
+        &'a self,
+        request: &'a libredev_db::RdsTokenRequest,
+    ) -> libredev_db::TokenFuture<'a> {
+        Box::pin(async move {
+            use libredev_db::RdsTokenError;
+
+            let request = request.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("aws")
+                    .arg("rds")
+                    .arg("generate-db-auth-token")
+                    .arg("--region")
+                    .arg(&request.region)
+                    .arg("--hostname")
+                    .arg(&request.hostname)
+                    .arg("--port")
+                    .arg(request.port.to_string())
+                    .arg("--username")
+                    .arg(&request.username)
+                    .arg("--output")
+                    .arg("text")
+                    .output()
+            })
+            .await
+            .map_err(|_| RdsTokenError::SignerFailed)?
+            .map_err(|_| RdsTokenError::SignerFailed)?;
+            if !output.status.success() {
+                return Err(RdsTokenError::SignerFailed);
+            }
+            let token = String::from_utf8(output.stdout)
+                .map_err(|_| RdsTokenError::SignerFailed)?
+                .trim()
+                .to_owned();
+            if token.is_empty() {
+                return Err(RdsTokenError::EmptyToken);
+            }
+            // The token is `host:port/?<presigned query>`; parse it as a URL
+            // to read its own expiry claims.
+            let expires_at = rds_token_expiry(&token).ok_or(RdsTokenError::SignerFailed)?;
+            Ok(libredev_db::RdsToken::new(token, expires_at))
+        })
+    }
+}
+
+/// Expiry of an AWS CLI `generate-db-auth-token` presigned token, read from
+/// its own `X-Amz-Date` plus `X-Amz-Expires` claims. `None` for any token
+/// shape problem; the input token is never echoed.
+fn rds_token_expiry(token: &str) -> Option<std::time::SystemTime> {
+    let parsed = format!("https://{token}")
+        .parse::<url::Url>()
+        .ok()?;
+    let mut signed_at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut expires_in: Option<u64> = None;
+    for (name, value) in parsed.query_pairs() {
+        match &*name {
+            "X-Amz-Date" => {
+                signed_at = chrono::DateTime::parse_from_str(&value, "%Y%m%dT%H%M%SZ")
+                    .map(|at| at.with_timezone(&chrono::Utc))
+                    .ok();
+            }
+            "X-Amz-Expires" => expires_in = value.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    let expires_at =
+        <chrono::DateTime<chrono::Utc> as Into<std::time::SystemTime>>::into(signed_at?)
+            + std::time::Duration::from_secs(expires_in?);
+    Some(expires_at)
 }
 
 /// Resolve the process root key under the refusal policy, warning loudly in
@@ -1857,5 +2161,197 @@ mod tests {
             chrono::TimeDelta::try_seconds(4_000_000_000).expect("in-range window"),
         );
         assert!(timeouts.enabled());
+    }
+
+    // --- Gate 86 deployment-security-config registration ------------------
+
+    #[test]
+    fn aws_iam_pool_setup_requires_the_credential_free_url_parts() {
+        // No URL at all: the classic refusal, ahead of every other question.
+        let deployment = Deployment::default();
+        assert!(matches!(
+            aws_iam_pool_setup(&deployment),
+            Err(BootError::MissingDatabaseUrl)
+        ));
+
+        // Missing username: the IAM database user must come from the URL.
+        let mut deployment = Deployment::default();
+        deployment.postgres.url =
+            Some(libredev_config::SecretString::new("postgres://db.internal/app"));
+        deployment.postgres.aws_region = Some("us-east-1".to_owned());
+        assert!(matches!(
+            aws_iam_pool_setup(&deployment),
+            Err(BootError::PostgresAuth(_))
+        ));
+
+        // Missing region: an honest credential-free refusal, no I/O.
+        let mut deployment = Deployment::default();
+        deployment.postgres.url =
+            Some(libredev_config::SecretString::new("postgres://iam@db.internal/app"));
+        assert!(matches!(
+            aws_iam_pool_setup(&deployment),
+            Err(BootError::PostgresAuth(_))
+        ));
+    }
+
+    #[test]
+    fn aws_iam_pool_setup_carries_bounds_and_refuses_inverted_pairs() {
+        use libredev_db::PoolError;
+
+        let mut deployment = Deployment::default();
+        deployment.postgres.url = Some(libredev_config::SecretString::new(
+            "postgres://iam@db-readonly.eu-west-1.rds.amazonaws.com:5432/app",
+        ));
+        deployment.postgres.aws_region = Some("eu-west-1".to_owned());
+        deployment.postgres.max_open_conns = 7;
+        deployment.postgres.max_idle_conns = 3;
+        let (config, connector) = aws_iam_pool_setup(&deployment)
+            .expect("a credential-free URL with a region passes the setup");
+        assert_eq!(config.max_connections, 7);
+        assert_eq!(config.max_idle_connections, Some(3));
+        // The adapter drives AWS mode through `validate_bounds`, never the
+        // stock `validate` (which intentionally refuses this mode).
+        assert_eq!(
+            connector.support_bundle_metadata().authentication_mode,
+            "awsiamrds"
+        );
+        assert!(config.validate().is_err(), "stock validate must still refuse");
+        config
+            .validate_bounds()
+            .expect("bounds are coherent in the adapter path");
+
+        // An inverted pair is refused before any token is generated.
+        deployment.postgres.max_idle_conns = 9;
+        assert!(matches!(
+            aws_iam_pool_setup(&deployment),
+            Err(BootError::Pool(PoolError::InvalidIdleBound { .. }))
+        ));
+    }
+
+    #[test]
+    fn password_mode_still_routes_through_the_stock_pool_config() {
+        // The AWS branch must not have disturbed the password path:
+        // `pool_config` keeps its URL requirement and bound checks.
+        let mut deployment = Deployment::default();
+        assert!(matches!(
+            pool_config(&deployment),
+            Err(BootError::MissingDatabaseUrl)
+        ));
+        deployment.postgres.url =
+            Some(libredev_config::SecretString::new("postgres://db.internal/none"));
+        deployment.postgres.authentication_mode = Some("password".to_owned());
+        pool_config(&deployment).expect("password mode is the untouched classic path");
+    }
+
+    // --- Gate 100 runtime support-metadata projection ----------------------
+
+    #[test]
+    fn postgres_support_metadata_projects_the_closed_runtime_mode() {
+        // Unset mode is the boot default: the password pool path, with the
+        // connector's actual default window (never an invented number).
+        let mut deployment = Deployment::default();
+        deployment.postgres.url =
+            Some(libredev_config::SecretString::new("postgres://db.internal/app"));
+        let expected_window = libredev_db::CredentialConnector::password()
+            .support_bundle_metadata()
+            .refresh_before_seconds;
+        let metadata = postgres_support_metadata(&deployment).expect("password mode projects");
+        assert_eq!(metadata.authentication_mode, "password");
+        assert_eq!(metadata.refresh_before_seconds, expected_window);
+
+        // An explicit `password` projects identically.
+        deployment.postgres.authentication_mode = Some("password".to_owned());
+        assert_eq!(postgres_support_metadata(&deployment), Some(metadata));
+
+        // `awsiamrds` projects the closed AWS mode string with the actual
+        // connector window the refreshing adapter is constructed with.
+        deployment.postgres.url = Some(libredev_config::SecretString::new(
+            "postgres://iam@db-readonly.eu-west-1.rds.amazonaws.com:5432/app",
+        ));
+        deployment.postgres.authentication_mode = Some("awsiamrds".to_owned());
+        deployment.postgres.aws_region = Some("eu-west-1".to_owned());
+        let metadata = postgres_support_metadata(&deployment).expect("awsiamrds mode projects");
+        assert_eq!(metadata.authentication_mode, "awsiamrds");
+        assert_eq!(metadata.refresh_before_seconds, expected_window);
+        // The projection matches what the constructed connector itself
+        // reports, so the deployment view cannot drift from the connector.
+        let (_, connector) = aws_iam_pool_setup(&deployment).expect("setup");
+        assert_eq!(connector.support_bundle_metadata(), metadata);
+    }
+
+    #[test]
+    fn postgres_support_metadata_invents_nothing_for_absent_or_unknown_input() {
+        // No URL at all: no runtime pool is ever connected, so no mode or
+        // window is projected (the CLI reports unavailable, not a default).
+        assert_eq!(postgres_support_metadata(&Deployment::default()), None);
+        let mut deployment = Deployment::default();
+        deployment.postgres.authentication_mode = Some("awsiamrds".to_owned());
+        deployment.postgres.aws_region = Some("eu-west-1".to_owned());
+        assert_eq!(postgres_support_metadata(&deployment), None);
+
+        // An unknown mode is refused without echoing it: the metadata never
+        // carries credential-shaped text. Boot refuses to serve this config
+        // anyway; this branch only proves the projection cannot leak.
+        let mut deployment = Deployment::default();
+        deployment.postgres.url = Some(libredev_config::SecretString::new(
+            "postgres://iam:secret@db.internal/app",
+        ));
+        deployment.postgres.authentication_mode =
+            Some("postgresql://user:token-secret@db.internal".to_owned());
+        assert_eq!(postgres_support_metadata(&deployment), None);
+    }
+
+    #[test]
+    fn rds_token_expiry_reads_the_presigned_claims() {
+        // A synthetic CLI token: 2026-01-01T12:00:00Z + 900 seconds.
+        let token = "mydb.abc123.eu-west-1.rds.amazonaws.com:5432/?DBUser=iam\
+                     &X-Amz-Algorithm=AWS4-HMAC-SHA256\
+                     &X-Amz-Credential=AKIA/20260101/eu-west-1/rds/aws4_request\
+                     &X-Amz-Date=20260101T120000Z&X-Amz-Expires=900\
+                     &X-Amz-SignedHeaders=host&X-Amz-Signature=deadbeef";
+        let expires = rds_token_expiry(token).expect("claims parse");
+        assert_eq!(
+            expires,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_269_700)
+        );
+
+        // Claim-less or malformed tokens answer `None`; the signer maps that
+        // to `SignerFailed` without echoing the (token-bearing) input.
+        assert!(rds_token_expiry("host:5432/").is_none());
+        assert!(rds_token_expiry("not a url at all").is_none());
+        assert!(
+            rds_token_expiry("host:5432/?X-Amz-Date=nonsense&X-Amz-Expires=900").is_none()
+        );
+    }
+
+    #[test]
+    fn additive_csp_boot_validation_accepts_origin_widening_only() {
+        use crate::middleware::csp::{AdditiveCspPolicy, ResponseClass, compose_csp};
+        use crate::middleware::security_headers::CSP;
+
+        // The exact sequence `assemble_with` runs after `validate`.
+        let empty = AdditiveCspPolicy::new(Vec::<String>::new()).expect("empty parses");
+        assert!(empty.is_empty());
+        assert_eq!(
+            compose_csp(CSP, &empty, ResponseClass::Dashboard).expect("empty composes"),
+            CSP,
+            "an empty additive list keeps the header byte-identical"
+        );
+
+        let widening = AdditiveCspPolicy::new(["script-src https://cdn.example.com"])
+            .expect("a plain origin parses");
+        let composed = compose_csp(CSP, &widening, ResponseClass::Dashboard).expect("composes");
+        assert!(composed.contains("https://cdn.example.com"));
+        crate::embedded::csp_with_inline_hashes_and_additions(b"", &widening)
+            .expect("the embedded baseline accepts the same additions");
+
+        // `frame-src 'none'` in the baseline cannot be replaced by an
+        // addition: boot must surface the refusal, matching the boot arm
+        // `BootError::Csp` (never a logged-and-continued warning).
+        let forbidden = AdditiveCspPolicy::new(["frame-src https://evil.example.com"])
+            .expect("the entry itself parses");
+        assert!(compose_csp(CSP, &forbidden, ResponseClass::Dashboard).is_err());
+        assert!(AdditiveCspPolicy::new(["script-src 'unsafe-inline'"]).is_err());
+        assert!(AdditiveCspPolicy::new(["mystery-src https://x.example"]).is_err());
     }
 }

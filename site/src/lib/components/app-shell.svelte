@@ -4,10 +4,18 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/stores';
 	import { onMount, type Snippet } from 'svelte';
+	import { readable } from 'svelte/store';
 	import { authorizationCheckQueryOptions, logout } from '$lib/api/queries/auth';
 	import { healthQueryOptions, regionsQueryOptions } from '$lib/api/queries/meta';
 	import { inboxQueryOptions } from '$lib/api/queries/directories';
 	import { notificationsUnreadCountQueryOptions } from '$lib/api/queries/notifications';
+	import {
+		notificationFollowStatus,
+		notificationStatusLabel,
+		stopNotificationFollow,
+		subscribeNotificationFollowStatus,
+	} from '$lib/api/queries/notification-follow';
+	import type { StreamStatus } from '$lib/api/stream';
 	import type { AuthorizationCheck, User } from '$lib/api/types.gen';
 	import { connectionLabel, connectionState } from '$lib/stores/connection.svelte';
 	import { reportRequestFailure, reportRequestSuccess } from '$lib/stores/connection.svelte';
@@ -80,6 +88,9 @@
 	let { children }: { children: Snippet } = $props();
 
 	const queryClient = useQueryClient();
+	const notificationStatus = readable<StreamStatus>(notificationFollowStatus(), (set) =>
+		subscribeNotificationFollowStatus(set)
+	);
 
 	const me = $derived($page.data.me as User | null | undefined);
 	const version = $derived(
@@ -186,6 +197,7 @@
 		{ label: 'Account settings', href: '/@me/settings' },
 		{ label: 'Tokens', href: '/@me/settings/tokens' },
 		{ label: 'Appearance', href: '/@me/settings/appearance' },
+		{ label: 'Install CLI', href: '/install' },
 		{ label: '', separator: true },
 		{ label: 'Sign out', destructive: true, onSelect: () => void signOut() },
 	]);
@@ -194,6 +206,7 @@
 		try {
 			await logout();
 		} finally {
+			stopNotificationFollow();
 			clearSession();
 			queryClient.clear();
 			await goto(resolve('/(auth)/login'));
@@ -360,6 +373,27 @@
 				>
 					<span class="size-1.5 rounded-full bg-current" aria-hidden="true"></span>
 					<span class="hidden sm:inline">{$connectionLabel}</span>
+				</span>
+
+				<span
+					class={cn(
+						'border-line inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs',
+						$notificationStatus === 'live' && 'ld-status--running',
+						$notificationStatus === 'reconnecting' && 'ld-status--starting',
+						($notificationStatus === 'polling' || $notificationStatus === 'idle') &&
+							'text-content-muted'
+					)}
+					role="status"
+					aria-live="polite"
+					title="Notification stream delivery; REST polling is the fallback"
+				>
+					<span class="size-1.5 rounded-full bg-current" aria-hidden="true"></span>
+					<span class="hidden xl:inline" aria-hidden="true">
+						{notificationStatusLabel($notificationStatus)}
+					</span>
+					<span class="sr-only">
+						Notification updates: {notificationStatusLabel($notificationStatus)}
+					</span>
 				</span>
 
 				<DropdownMenu

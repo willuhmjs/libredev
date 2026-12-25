@@ -581,8 +581,9 @@ async fn og_02_members_and_roles() {
     ctx.close().await;
 }
 
-/// OG-03: group CRUD, listing (org and global), member replacement, and
-/// cascade on delete.
+/// OG-03: group CRUD, listing (org and global), org-boundary member
+/// replacement (outsiders refused, legacy cross-org rows hidden then
+/// removable by omission), and cascade on delete.
 #[tokio::test]
 async fn og_03_group_lifecycle() {
     let Some(ctx) = Ctx::start("og03").await else {
@@ -592,6 +593,11 @@ async fn og_03_group_lifecycle() {
     seed_org(&ctx.pool, org, "og03-org").await;
     let bob = ctx.member("bob", "bob@example.com").await;
     let carol = ctx.member("carol", "carol@example.com").await;
+    // Group membership is an organization-boundary surface: the whole-set
+    // PUT refuses ids without a live `organization_members` row in the
+    // group's organization, so the replacement fixture joins that org.
+    seed_membership(&ctx.pool, org, bob.id).await;
+    seed_membership(&ctx.pool, org, carol.id).await;
 
     let (status, created) = ctx
         .send_auth(
@@ -708,6 +714,122 @@ async fn og_03_group_lifecycle() {
         "unknown member: {unknown_member}"
     );
     assert_eq!(unknown_member["validations"][0]["field"], "users");
+
+    // Tenant boundary (direct API, bypassing the settings UI's client
+    // check): a live user with no membership row in `org` cannot enter the
+    // group, even for the deployment owner. A mixed valid/invalid set is
+    // refused as a whole with the `users` validation, leaving membership
+    // exactly as it was (bob only, from the replacement above).
+    let mallory = ctx.member("mallory", "mallory@example.com").await; // in no org
+    let (status, outsider) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/groups/{group}/members"),
+            json!({"users": [bob.id, mallory.id]}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "outsider member: {outsider}"
+    );
+    assert_eq!(outsider["validations"][0]["field"], "users");
+    assert_eq!(
+        group_member_count(&ctx.pool, group).await,
+        1,
+        "refusal left bob only"
+    );
+
+    // A member of a DIFFERENT organization is an outsider here too, with
+    // the same refusal.
+    let foreign = fixed_id(2022);
+    seed_org(&ctx.pool, foreign, "og03-foreign").await;
+    let erin = ctx.member("erin", "erin@example.com").await;
+    seed_membership(&ctx.pool, foreign, erin.id).await;
+    let (status, cross_org) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/groups/{group}/members"),
+            json!({"users": [bob.id, erin.id]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "cross-org: {cross_org}");
+    assert_eq!(cross_org["validations"][0]["field"], "users");
+    assert_eq!(
+        group_member_count(&ctx.pool, group).await,
+        1,
+        "cross-org refusal left bob only"
+    );
+
+    // Duplicate ids stay refused under the whole-set live-count contract.
+    let (status, dup_members) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/groups/{group}/members"),
+            json!({"users": [bob.id, bob.id]}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "duplicate ids: {dup_members}"
+    );
+    assert_eq!(dup_members["validations"][0]["field"], "users");
+    assert_eq!(group_member_count(&ctx.pool, group).await, 1);
+
+    // Legacy cross-organization rows (written before the boundary) neither
+    // disclose profiles nor lock the group: the member read hides them, and
+    // because the replacement validates the FINAL set, an authorized
+    // caller cleans them up by omitting them.
+    sqlx::query("INSERT INTO group_members (group_id, user_id) VALUES ($1, $2)")
+        .bind(group)
+        .bind(mallory.id)
+        .execute(&ctx.pool)
+        .await
+        .expect("seed legacy outsider row");
+    let (status, listed) = ctx
+        .get_auth(&format!("/api/v1/groups/{group}/members"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "legacy listing: {listed}");
+    let listed_ids: Vec<String> = listed["users"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(
+        listed_ids,
+        [bob.id.to_string()],
+        "legacy outsider is hidden, never disclosed"
+    );
+    // Re-adding the outsider is refused even though the row already exists…
+    let (status, keep_outsider) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/groups/{group}/members"),
+            json!({"users": [bob.id, mallory.id]}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "keep legacy outsider: {keep_outsider}"
+    );
+    // …while an omission-style replacement removes it honestly and atomically.
+    let (status, cleaned) = ctx
+        .send_auth(
+            Method::PUT,
+            &format!("/api/v1/groups/{group}/members"),
+            json!({"users": [bob.id]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "legacy cleanup: {cleaned}");
+    assert_eq!(cleaned["users"].as_array().expect("array").len(), 1);
+    assert_eq!(
+        group_member_count(&ctx.pool, group).await,
+        1,
+        "legacy outsider row removed"
+    );
 
     // Rename conflict against a sibling group, then delete cascade.
     let (status, second) = ctx

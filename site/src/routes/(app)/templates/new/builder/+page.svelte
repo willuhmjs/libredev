@@ -24,6 +24,7 @@
 	import Card from '$lib/components/ui/card.svelte';
 	import Input from '$lib/components/ui/input.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
+	import { withTemplateIdentity } from '$lib/template-identity';
 	import {
 		addModule,
 		buildComposeRequest,
@@ -257,7 +258,15 @@
 			}
 			status = 'Activating the version…';
 			await activateTemplateVersion(template.id, version.id);
-			await goto(resolve('/(app)/templates/[name]', { name: trimmed }));
+			// Land with the new row's organization identity so the
+			// name-addressed route resolves this exact template.
+			await goto(
+				withTemplateIdentity(
+					resolve('/(app)/templates/[name]', { name: trimmed }),
+					template.organization_id,
+					template.id
+				)
+			);
 		} catch (error) {
 			failure = describeError(error);
 		} finally {

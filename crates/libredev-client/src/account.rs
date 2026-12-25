@@ -362,9 +362,10 @@ impl Client {
         let url = format!("{}{}{path}", self.base_url(), crate::API_PREFIX);
         let (cookie_header, csrf_header) =
             self.credential_headers_for_url(&reqwest::Method::GET, &url);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        // Same trust policy as every other dial of this client (custom CA
+        // bundles included): the probe must not build a second,
+        // default-roots-only trust decision.
+        let http = self.probe_client()?;
         let mut request = http.get(url);
         if let Some(value) = cookie_header
             && let Ok(value) = reqwest::header::HeaderValue::from_str(&value)

@@ -78,6 +78,12 @@ describe('monitoring insights dashboard', () => {
 		expect(page).toContain('Connection log');
 	});
 
+	it('links the read-only mesh coordinator debug view', () => {
+		expect(page).toContain("resolve('/(app)/monitoring/coordinator')");
+		expect(page).toContain('Mesh coordinator');
+		expect(page).toContain('Requires deployment read permission');
+	});
+
 	it('displays unknown end users honestly without any owner fallback', () => {
 		// Per-user tables bucket NULL attribution explicitly (0054): the
 		// shared helpers own the label, the honest subtitle, and a

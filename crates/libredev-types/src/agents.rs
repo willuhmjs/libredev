@@ -463,7 +463,7 @@ mod tests {
             "retention_secs": 86_400,
         });
         let agent: Agent = serde_json::from_value(value).expect("projected payload decodes");
-        let stats = agent.resource_stats.expect("projection present");
+        let stats = agent.resource_stats.as_ref().expect("projection present");
         assert!(stats.current.is_none(), "no sample is no-data, not zero");
         let reencoded = serde_json::to_value(&agent).expect("serialize");
         assert!(

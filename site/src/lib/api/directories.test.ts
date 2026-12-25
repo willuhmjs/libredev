@@ -290,6 +290,31 @@ describe('group administration routes', () => {
 		expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
 	});
 
+	it('keeps direct ID routes compatible with canonical-name resolution', async () => {
+		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
+		const fetchMock = vi.fn<Fetch>(async (_input, init) => {
+			if (init?.method === 'PUT') return jsonResponse({ users: [{ id: 'user-b' }] });
+			if (init?.method === 'DELETE') return jsonResponse({ id: 'group-a', deleted: true });
+			return jsonResponse({ id: 'group-a', name: 'target' });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		await updateGroup('group-a', { display_name: 'Target' });
+		await replaceGroupMembers('group-a', { users: ['user-b'] });
+		await deleteGroup('group-a');
+
+		expect(fetchMock.mock.calls.map((call) => String(call[0]))).toEqual([
+			'/api/v1/groups/group-a',
+			'/api/v1/groups/group-a/members',
+			'/api/v1/groups/group-a',
+		]);
+		expect(fetchMock.mock.calls.map((call) => call[1]?.method)).toEqual([
+			'PATCH',
+			'PUT',
+			'DELETE',
+		]);
+	});
+
 	it('surfaces API validation errors to the settings forms', async () => {
 		vi.stubGlobal('document', { cookie: 'libredev_csrf=proof' });
 		vi.stubGlobal(

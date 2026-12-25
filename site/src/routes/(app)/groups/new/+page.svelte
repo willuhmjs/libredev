@@ -21,6 +21,7 @@
 	import Input from '$lib/components/ui/input.svelte';
 	import QueryState from '$lib/components/query-state.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
+	import { withGroupOrganization } from '$lib/group-admin';
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
@@ -98,7 +99,16 @@
 				},
 			});
 			await queryClient.invalidateQueries({ queryKey: ['groups', organizationId] });
-			await goto(resolve('/(app)/groups/[name]', { name: group.name }));
+			// Land on the canonical-name route with the organization that owns
+			// the newly created row, even if the form selection differed from the
+			// app-wide switcher.
+			// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path with organization identity appended
+			await goto(
+				withGroupOrganization(
+					resolve('/(app)/groups/[name]', { name: group.name }),
+					group.organization_id
+				)
+			);
 		} catch (error) {
 			if (error instanceof ApiError) {
 				const validation = error.validations?.[0];
@@ -213,7 +223,10 @@
 					<Button
 						type="button"
 						variant="outline"
-						onclick={() => void goto(resolve('/(app)/groups'))}
+						onclick={() => {
+							// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path with organization identity appended
+							void goto(withGroupOrganization(resolve('/(app)/groups'), organizationId));
+						}}
 					>
 						Cancel
 					</Button>

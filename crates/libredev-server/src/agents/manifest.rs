@@ -4,8 +4,10 @@
 //! The response is the shared `libredev-agent-api` DTO serialized directly,
 //! so it cannot drift from what the agent's strict parser accepts. Template-
 //! declared environment, collector, and script configuration is read from the
-//! build projection. `disable_direct_connections` has no column and reads
-//! false. Mesh bootstrap is not a manifest field on this wire contract: the
+//! build projection. `disable_direct_connections` projects the browser-only
+//! connection posture: the deployment-wide `browser_only` configuration OR
+//! the template's `browser_only` column (see `crate::connection_policy`).
+//! Mesh bootstrap is not a manifest field on this wire contract: the
 //! DTO carries the mesh section on the `hello` response instead.
 
 use axum::Json;
@@ -260,7 +262,7 @@ pub(super) async fn manifest_handler(
         directory: context.directory.clone(),
         motd_file: context.motd_file.clone(),
         connection_timeout_seconds: i64::from(context.connection_timeout_s),
-        disable_direct_connections: false,
+        disable_direct_connections: state.config.browser_only || context.template_browser_only,
         apps,
         scripts,
         metadata,

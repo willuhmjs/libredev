@@ -267,6 +267,38 @@ enum NodeStatus {
     Lost,
 }
 
+/// Secret-free connection state exposed by [`Coordinator::sanitized_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinatorNodeStatus {
+    Live,
+    Lost,
+}
+
+/// One node in an in-process coordinator debug snapshot. Endpoints have
+/// already been reduced to credential-free presentation strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorNodeSnapshot {
+    pub node_id: Uuid,
+    pub status: CoordinatorNodeStatus,
+    pub endpoints: Vec<String>,
+}
+
+/// One authorized tunnel pair. This records coordination authorization, not
+/// proof that bytes currently flow in either direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoordinatorTunnelSnapshot {
+    pub source_node_id: Uuid,
+    pub destination_node_id: Uuid,
+}
+
+/// A consistent, deterministic view of the coordinator's in-memory topology.
+/// No connection, nonce, resume, identity, or protobuf node state is included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorSnapshot {
+    pub nodes: Vec<CoordinatorNodeSnapshot>,
+    pub tunnels: Vec<CoordinatorTunnelSnapshot>,
+}
+
 struct NodeState {
     node: pb::Node,
     connection: ConnectionId,
@@ -1440,6 +1472,49 @@ impl Coordinator {
             .collect()
     }
 
+    /// Project the current topology for the deployment-read debug view.
+    ///
+    /// One state lock makes nodes and authorized pairs a consistent snapshot.
+    /// The projection never clones `pb::Node`: key material, mesh addresses,
+    /// sequence numbers, and relay metadata stay inside the coordinator. Node
+    /// and tunnel rows are sorted so repeated reads have stable presentation.
+    /// Endpoint strings are sanitized here, before they can reach an HTTP or
+    /// logging boundary; the coordinator's own state machine is not mutated.
+    #[must_use]
+    pub fn sanitized_snapshot(&self) -> CoordinatorSnapshot {
+        let state = lock(&self.inner.state);
+        let mut nodes = state
+            .nodes
+            .iter()
+            .map(|(node_id, node)| CoordinatorNodeSnapshot {
+                node_id: *node_id,
+                status: match node.status {
+                    NodeStatus::Live => CoordinatorNodeStatus::Live,
+                    NodeStatus::Lost => CoordinatorNodeStatus::Lost,
+                },
+                endpoints: node
+                    .node
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| sanitize_endpoint(endpoint))
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        nodes.sort_by_key(|node| node.node_id);
+
+        let mut tunnels = state
+            .tunnels
+            .iter()
+            .map(|(source_node_id, destination_node_id)| CoordinatorTunnelSnapshot {
+                source_node_id: *source_node_id,
+                destination_node_id: *destination_node_id,
+            })
+            .collect::<Vec<_>>();
+        tunnels.sort_by_key(|tunnel| (tunnel.source_node_id, tunnel.destination_node_id));
+
+        CoordinatorSnapshot { nodes, tunnels }
+    }
+
     async fn recv(&self, id: ConnectionId) -> Result<pb::CoordResponse> {
         let incoming = {
             let state = lock(&self.inner.state);
@@ -1577,6 +1652,153 @@ fn response(body: pb::coord_response::Msg) -> pb::CoordResponse {
 
 fn error_response(message: &str) -> pb::CoordResponse {
     response(pb::coord_response::Msg::Error(message.into()))
+}
+
+const REDACTED_ENDPOINT: &str = "[redacted]";
+const MAX_ENDPOINT_BYTES: usize = 2_048;
+const MAX_ENDPOINT_AUTHORITY_BYTES: usize = 512;
+
+/// Reduce an advertised endpoint to a safe debug presentation without
+/// touching the stored value used by the dial state machine.
+///
+/// Direct endpoints must be a literal hostname/IP plus numeric port (IPv6 in
+/// brackets). URLs are reduced to `scheme://authority`: all userinfo, path,
+/// query, and fragment data is discarded. Anything ambiguous is redacted as a
+/// whole rather than risking a credential-bearing fragment.
+fn sanitize_endpoint(raw: &str) -> String {
+    let endpoint = raw.trim();
+    if endpoint.is_empty()
+        || endpoint.len() > MAX_ENDPOINT_BYTES
+        || endpoint.chars().any(char::is_control)
+    {
+        return REDACTED_ENDPOINT.to_owned();
+    }
+
+    if let Some(scheme_end) = endpoint.find("://") {
+        let scheme = &endpoint[..scheme_end];
+        if !valid_endpoint_scheme(scheme) {
+            return REDACTED_ENDPOINT.to_owned();
+        }
+        let rest = &endpoint[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        // The last '@' delimits userinfo in an authority. Removing everything
+        // through it also handles a username without a password.
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        if !valid_endpoint_authority(host, false) {
+            return REDACTED_ENDPOINT.to_owned();
+        }
+        // Deliberately omit the path as well as query/fragment: endpoint paths
+        // are not needed for topology diagnosis and may carry opaque tickets.
+        return format!("{scheme}://{host}");
+    }
+
+    // Non-URL endpoints may still arrive from a malformed or older peer.
+    // Drop suffix data and userinfo, then require the direct host:port shape.
+    let without_suffix = endpoint.split(['?', '#']).next().unwrap_or_default();
+    let host = without_suffix
+        .rsplit_once('@')
+        .map_or(without_suffix, |(_, host)| host);
+    if valid_endpoint_authority(host, true) {
+        host.to_owned()
+    } else {
+        REDACTED_ENDPOINT.to_owned()
+    }
+}
+
+fn valid_endpoint_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && chars.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
+}
+
+fn valid_endpoint_authority(authority: &str, require_port: bool) -> bool {
+    if authority.is_empty() || authority.len() > MAX_ENDPOINT_AUTHORITY_BYTES {
+        return false;
+    }
+
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some(close) = bracketed.find(']') else {
+            return false;
+        };
+        let host = &bracketed[..close];
+        let remainder = &bracketed[close + 1..];
+        if !valid_endpoint_ipv6(host) {
+            return false;
+        }
+        return match remainder {
+            "" => !require_port,
+            port => port
+                .strip_prefix(':')
+                .is_some_and(valid_endpoint_port),
+        };
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') {
+                return false;
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    if !valid_endpoint_hostname(host) {
+        return false;
+    }
+    match port {
+        Some(port) => valid_endpoint_port(port),
+        None => !require_port,
+    }
+}
+
+fn valid_endpoint_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !has_sensitive_endpoint_marker(host)
+        && host.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        })
+}
+
+fn valid_endpoint_ipv6(host: &str) -> bool {
+    if host.len() > 255 || host.contains('%') || has_sensitive_endpoint_marker(host) {
+        return false;
+    }
+    host.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// A credential-looking label is ambiguous even when it happens to resemble a
+/// valid host:port. Redact it rather than trying to guess which substring is
+/// operational data and which is a secret.
+fn has_sensitive_endpoint_marker(value: &str) -> bool {
+    let lowercase = value.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "nonce",
+        "credential",
+        "password",
+        "passwd",
+        "private_key",
+        "api_key",
+        "key",
+        "authorization",
+        "cookie",
+        "ldv_",
+    ]
+    .iter()
+    .any(|marker| lowercase.contains(*marker))
+}
+
+fn valid_endpoint_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 fn empty_node(node_id: Uuid, node_pub: [u8; 32]) -> pb::Node {
@@ -1854,4 +2076,149 @@ fn close_locked(state: &mut State, id: ConnectionId, reason: CloseReason) -> Opt
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_node(endpoints: &[&str]) -> pb::Node {
+        pb::Node {
+            node_seq: 9,
+            node_pub: b"CANARY_NODE_KEY_MATERIAL".to_vec(),
+            mesh_addr: "fd7a:115a:0000::CANARY_MESH_ADDRESS".to_owned(),
+            endpoints: endpoints
+                .iter()
+                .map(|endpoint| (*endpoint).to_owned())
+                .collect(),
+            preferred_relay: 7,
+            relay_latency_ms: std::collections::HashMap::from([(7, 12)]),
+            allow_direct: true,
+            as_of: None,
+        }
+    }
+
+    #[test]
+    fn sanitized_snapshot_projects_live_lost_nodes_and_authorized_pairs() {
+        let coordinator = Coordinator::default();
+        let live = Uuid::from_u128(1);
+        let lost = Uuid::from_u128(2);
+        {
+            let mut state = lock(&coordinator.inner.state);
+            state.nodes.insert(
+                live,
+                NodeState {
+                    node: snapshot_node(&[
+                        "127.0.0.1:51820",
+                        "https://alice:CANARY_USERINFO@mesh.example:443/CANARY_PATH?token=CANARY_QUERY#CANARY_FRAGMENT",
+                        "agent.example:51820?token=CANARY_QUERY",
+                        "alice:CANARY_PASSWORD@agent.example:51820",
+                        "CANARY_SESSION_NONCE",
+                    ]),
+                    connection: ConnectionId(1),
+                    destination: false,
+                    status: NodeStatus::Live,
+                },
+            );
+            state.nodes.insert(
+                lost,
+                NodeState {
+                    node: snapshot_node(&[
+                        "[fd7a:115a:0000::1]:51820",
+                        "wss://relay.example/CANARY_PATH?token=CANARY_QUERY",
+                        "https://user@mesh.example",
+                    ]),
+                    connection: ConnectionId(2),
+                    destination: true,
+                    status: NodeStatus::Lost,
+                },
+            );
+            state.tunnels.insert((lost, live));
+            state.tunnels.insert((live, lost));
+        }
+
+        let snapshot = coordinator.sanitized_snapshot();
+        assert_eq!(snapshot.nodes.len(), 2);
+        let live_node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.node_id == live)
+            .expect("live node");
+        assert_eq!(live_node.status, CoordinatorNodeStatus::Live);
+        assert_eq!(
+            live_node.endpoints,
+            vec![
+                "127.0.0.1:51820".to_owned(),
+                "https://mesh.example:443".to_owned(),
+                "agent.example:51820".to_owned(),
+                "agent.example:51820".to_owned(),
+                "[redacted]".to_owned(),
+            ]
+        );
+        let lost_node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.node_id == lost)
+            .expect("lost node");
+        assert_eq!(lost_node.status, CoordinatorNodeStatus::Lost);
+        assert_eq!(
+            lost_node.endpoints,
+            vec![
+                "[fd7a:115a:0000::1]:51820".to_owned(),
+                "wss://relay.example".to_owned(),
+                "https://mesh.example".to_owned(),
+            ]
+        );
+
+        assert_eq!(snapshot.tunnels.len(), 2);
+        assert!(snapshot.tunnels.iter().any(|tunnel| {
+            tunnel.source_node_id == live && tunnel.destination_node_id == lost
+        }));
+        assert!(snapshot.tunnels.iter().any(|tunnel| {
+            tunnel.source_node_id == lost && tunnel.destination_node_id == live
+        }));
+        let mut sorted_tunnels = snapshot.tunnels.clone();
+        sorted_tunnels.sort_by_key(|tunnel| {
+            (tunnel.source_node_id, tunnel.destination_node_id)
+        });
+        assert_eq!(snapshot.tunnels, sorted_tunnels);
+
+        let rendered = format!("{snapshot:?}");
+        assert!(
+            !rendered.contains("CANARY"),
+            "key material, nonces, credentials, paths, queries, and fragments must not survive: {rendered}"
+        );
+        assert!(!rendered.contains("node_pub"));
+        assert!(!rendered.contains("mesh_addr"));
+        assert!(!rendered.contains("relay_latency_ms"));
+    }
+
+    #[test]
+    fn endpoint_sanitizer_fails_closed_for_ambiguous_values() {
+        for (raw, expected) in [
+            ("  host.example:51820  ", "host.example:51820"),
+            ("host.example:51820?token=CANARY", "host.example:51820"),
+            ("user:pass@host.example:51820#CANARY", "host.example:51820"),
+            ("https://user:pass@host.example:443/a?token=CANARY", "https://host.example:443"),
+            ("wss://host.example/a#CANARY", "wss://host.example"),
+            ("CANARY_SESSION_NONCE", "[redacted]"),
+            ("CANARY_CREDENTIAL:123", "[redacted]"),
+            ("CANARY_KEY:123", "[redacted]"),
+            ("[CANARY:TOKEN]:123", "[redacted]"),
+            ("[fd7a::1%eth0]:123", "[redacted]"),
+            ("host.example:not-a-port", "[redacted]"),
+            ("host.example:70000", "[redacted]"),
+            ("https://user:pass@/CANARY", "[redacted]"),
+            ("", "[redacted]"),
+        ] {
+            assert_eq!(sanitize_endpoint(raw), expected, "raw endpoint: {raw}");
+        }
+    }
+
+    #[test]
+    fn a_wired_coordinator_can_have_an_available_empty_snapshot() {
+        let snapshot = Coordinator::default().sanitized_snapshot();
+        assert!(snapshot.nodes.is_empty());
+        assert!(snapshot.tunnels.is_empty());
+    }
 }

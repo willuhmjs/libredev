@@ -901,6 +901,7 @@ mod tests {
             read_timeout: Some(Duration::from_secs(1)),
             write_timeout: Some(Duration::from_secs(2)),
             idle_timeout: Some(Duration::from_secs(3)),
+            ..libredev_config::HttpConfig::default()
         });
         assert_eq!(resolved.read(), Some(Duration::from_secs(1)));
         assert_eq!(resolved.write(), Some(Duration::from_secs(2)));

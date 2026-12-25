@@ -100,6 +100,16 @@ pub enum Command {
     Logout,
     /// Show the identity and session behind the current token
     Whoami,
+    /// Output the Git SSH public key the deployment authenticates with
+    #[command(visible_alias = "pubkey")]
+    Publickey {
+        /// Rotate the keypair; requires an explicit confirmation
+        #[arg(long)]
+        reset: bool,
+        /// Non-interactive confirmation phrase; must be exactly `rotate`
+        #[arg(long, value_name = "PHRASE")]
+        confirm: Option<String>,
+    },
     /// Manage workspaces
     #[command(visible_alias = "ws")]
     Workspace(Box<WorkspaceArgs>),
@@ -130,6 +140,8 @@ pub enum Command {
     Ping(PingArgs),
     /// Measure bandwidth to a workspace agent
     Speedtest(SpeedtestArgs),
+    /// Run experimental load-test scenarios (unstable; not a stable public API)
+    Loadtest(Box<libredev_loadtest::cli::LoadtestArgs>),
     /// Administrative deployment diagnostics (deployment grants required)
     Debug(DebugArgs),
     /// Manage API tokens
@@ -154,6 +166,13 @@ pub enum Command {
     Audit(AuditArgs),
     /// Deployment insights
     Insights(InsightsArgs),
+    /// Show the deployment's effective static experiment state
+    Experiments(ExperimentsArgs),
+    /// Workspaces whose agents run on external machines
+    ExternalWorkspaces(Box<crate::external_workspaces::ExternalWorkspacesArgs>),
+    /// Manage deployment-wide prebuild reconciliation
+    #[command(visible_alias = "prebuild")]
+    Prebuilds(crate::prebuilds::PrebuildsArgs),
     /// Check connectivity, session, and server health (spec 17 section 2.2)
     Doctor(DoctorArgs),
     /// Print a redacted troubleshooting bundle (spec 17 section 2.5)
@@ -167,9 +186,9 @@ pub enum Command {
     /// Import data from other deployments
     #[command(hide = true)]
     Migrate(MigrateArgs),
-    /// Print the installed CLI version (no self-update channel exists)
+    /// Print the installed CLI version; use the deployment's `/install` page for updates
     Update,
-    /// Print the CLI version
+    /// Print the CLI version and, optionally, deployment-local installation metadata
     Version(VersionArgs),
     /// Generate a shell completion script
     Completion(CompletionArgs),
@@ -355,9 +374,27 @@ pub enum ServerCommand {
         #[arg(long, value_name = "ADDRESS")]
         health_address: Option<String>,
     },
+    /// Show pending database schema work without applying it (read-only
+    /// preflight; refuses on dirty state, lock contention, or drift)
+    MigrationPreflightCheck(MigrateDbArgs),
     /// Apply pending database migrations and exit (packaging verb)
     #[command(hide = true)]
     Migrate,
+    /// Analyze / repair OIDC identity links after an issuer migration
+    /// (direct-database break-glass action; there is no HTTP route)
+    OidcMigration {
+        /// Flags for the migration workflow (see `parse_invocation`):
+        /// --from/--to/--as/--confirm-issuer/--allow-insecure-http
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Rotate the deployment Web Push VAPID keypair (invalidates all
+    /// browser subscriptions; requires --confirm rotate)
+    RotateVapidKeypair {
+        /// Literal confirmation phrase; must be exactly `rotate`
+        #[arg(long, value_name = "PHRASE")]
+        confirm: Option<String>,
+    },
 }
 
 /// `libredev login`.
@@ -1430,6 +1467,12 @@ pub enum UsersCommand {
         /// Username, ID, or `me`
         user: Option<String>,
     },
+    /// Show the authenticated user's own OIDC claims
+    OidcClaims {
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t)]
+        output: OutputFormat,
+    },
     /// Edit a user's roles
     #[command(visible_alias = "edit-roles")]
     Edit {
@@ -2334,11 +2377,22 @@ pub enum PasswordPolicyChoice {
 }
 
 /// `libredev version`.
+///
+/// With `--install`, read the selected deployment's public
+/// `GET /api/v1/cli-install` metadata and show its canonical `/install` page,
+/// release version/commit, approved artifact paths, and SHA-256 verification
+/// steps. The command never downloads or executes an artifact. The origin is
+/// supplied by the deployment's canonical `access_url`/trusted-proxy handling,
+/// not by request Host or Forwarded headers. Refuse installation whenever an
+/// artifact is unavailable or its checksum/version/commit does not match.
 #[derive(Debug, Args)]
 pub struct VersionArgs {
     /// Output format
     #[arg(short, long, value_enum, default_value_t)]
     pub output: OutputFormat,
+    /// Show deployment-local installation discovery and verification instructions
+    #[arg(long)]
+    pub install: bool,
 }
 
 /// `libredev completion <shell>`.
@@ -2391,6 +2445,22 @@ pub struct SupportArgs {
     /// Output format for the basic bundle or full-bundle summary
     #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
     pub output: OutputFormat,
+}
+
+/// `libredev experiments`: the effective state of the closed static
+/// experiment catalog (gate 84, reports/static-experiments-effective-state.md).
+/// Default reads the deployment's existing `GET /buildinfo` surface; the
+/// `--bundle` form decodes a saved support bundle without any network access.
+/// No new server route backs this command.
+#[derive(Debug, Args)]
+pub struct ExperimentsArgs {
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t)]
+    pub output: OutputFormat,
+    /// Decode the effective state from a saved support-bundle JSON file
+    /// (`-` reads stdin) instead of querying the deployment's build info
+    #[arg(long, value_name = "FILE")]
+    pub bundle: Option<PathBuf>,
 }
 
 /// Per-command output format. JSON convenience flags are command-local.

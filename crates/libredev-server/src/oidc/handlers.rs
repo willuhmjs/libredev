@@ -1,7 +1,8 @@
 //! `GET /api/v1/auth/oidc/login`, `GET /api/v1/auth/oidc/callback`,
-//! `GET /api/v1/users/me/oidc-claims`, and
+//! `GET /api/v1/users/me/oidc-claims`,
+//! `GET /api/v1/debug/users/{user}/oidc-claims`, and
 //! `POST /api/v1/users/{user}/oidc/convert` (spec 10 "OIDC RP flow" plus
-//! password-proved account linking).
+//! password-proved account linking and deployment-read claim inspection).
 //!
 //! Login mints the one-shot flow state, seals it into the single
 //! `__Host-libredev_oidc_flow` cookie, and answers `302` with the provider
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Query, Request, State},
+    extract::{Extension, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
@@ -28,6 +29,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::add_extension::AddExtensionLayer;
+use uuid::Uuid;
 
 use crate::{
     ApiError, AppState,
@@ -102,26 +104,12 @@ pub fn oidc_routes(service: Arc<OidcService>, auth: AuthService) -> Router<AppSt
         .layer(from_fn(no_store))
 }
 
-/// OIDC routes wired against the application's stores: `user_identities`
-/// through PostgreSQL when a pool is connected (token columns envelope-
-/// encrypted under the deployment keyring; see [`super::store`]), otherwise
-/// an in-memory
-/// identity store linked to the deployment's credential store. Returns
-/// `None` (mount nothing, so the paths answer the 404 envelope) when OIDC
-/// is unconfigured or its effective settings are invalid; configuration
-/// failures are logged, never fatal at boot.
+/// Build the identity store shared by the owner and administrator reads.
+/// PostgreSQL is used whenever a pool is attached; memory-only deployments
+/// get one store linked to the same credential store as the OIDC service.
 #[must_use]
-pub fn oidc_routes_for(state: &AppState, auth: &AuthService) -> Option<Router<AppState>> {
-    let oidc = state.config.oidc.as_ref()?;
-    let settings =
-        match super::OidcSettings::from_deployment(oidc, state.config.access_url.as_ref()) {
-            Ok(settings) => settings,
-            Err(error) => {
-                tracing::error!(error = %error, "oidc configuration invalid; routes not mounted");
-                return None;
-            }
-        };
-    let identities: Arc<dyn OidcStore> = match &state.db {
+pub(crate) fn identity_store(state: &AppState, auth: &AuthService) -> Arc<dyn OidcStore> {
+    match &state.db {
         Some(pool) => match super::store::envelope_keyring(&state.config) {
             Some(keyring) => Arc::new(super::store::PgOidcStore::with_keyring(
                 pool.clone(),
@@ -132,13 +120,150 @@ pub fn oidc_routes_for(state: &AppState, auth: &AuthService) -> Option<Router<Ap
             None => Arc::new(super::store::PgOidcStore::new(pool.clone())),
         },
         None => Arc::new(InMemoryOidcStore::linked(auth.store().clone())),
+    }
+}
+
+/// OIDC routes wired against the application's stores: `user_identities`
+/// through PostgreSQL when a pool is connected (token columns envelope-
+/// encrypted under the deployment keyring; see [`super::store`]), otherwise
+/// an in-memory identity store linked to the deployment's credential store.
+/// Returns `None` (mount nothing, so the browser paths answer the 404
+/// envelope) when OIDC is unconfigured or its effective settings are invalid;
+/// configuration failures are logged, never fatal at boot. The administrator
+/// read is registered separately and remains available without a provider.
+#[must_use]
+pub fn oidc_routes_for(state: &AppState, auth: &AuthService) -> Option<Router<AppState>> {
+    oidc_routes_for_with_identities(state, auth, identity_store(state, auth))
+}
+
+/// Build the conditional browser/owner routes with an explicitly shared
+/// identity store. The router assembly uses this so the debug administrator
+/// read and the owner read cannot accidentally observe different memory stores.
+#[must_use]
+pub(crate) fn oidc_routes_for_with_identities(
+    state: &AppState,
+    auth: &AuthService,
+    identities: Arc<dyn OidcStore>,
+) -> Option<Router<AppState>> {
+    let oidc = state.config.oidc.as_ref()?;
+    let settings =
+        match super::OidcSettings::from_deployment(oidc, state.config.access_url.as_ref()) {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::error!(error = %error, "oidc configuration invalid; routes not mounted");
+                return None;
+            }
+        };
+    // PKI client-credential registration
+    // (`reports/oidc-pki-jwt-client-assertions.md`): `config.validate()` has
+    // already refused contradictory/missing credential pairs; here boot reads
+    // the PEM files once and routes through the single matrix in
+    // `pki::resolve_client_credential`. PEM bytes move only into
+    // `ClientAssertionKey` (redacted `Debug`/`Display`); they are never
+    // logged, and every `PkiError` surfaced below is static operator prose.
+    let assertion_mode = oidc.client_key_file.is_some();
+    if assertion_mode
+        && oidc
+            .flow_cookie_key
+            .as_ref()
+            .is_none_or(|key| key.reveal().is_empty())
+    {
+        // `flow::derive_flow_key` falls back to an ephemeral key for an empty
+        // secret, so an assertion deployment without an explicit flow key
+        // would sign flow cookies with per-process randomness (broken across
+        // restarts and replicas). Config validation refuses this pairing;
+        // this guard covers state-only assemblies that skip validation.
+        tracing::error!(
+            "oidc assertion mode requires an explicit oidc.flow_cookie_key; routes not mounted"
+        );
+        return None;
+    }
+    let read_pem = |path: &std::path::Path| -> Option<Vec<u8>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "oidc client credential file could not be read; routes not mounted"
+                );
+                None
+            }
+        }
     };
-    let service = match OidcService::new(
-        settings,
-        auth.store().clone(),
-        identities,
-        state.audit.clone(),
-    ) {
+    let credential = if assertion_mode {
+        let Some(key_pem) =
+            oidc.client_key_file.as_deref().and_then(read_pem)
+        else {
+            return None;
+        };
+        let certificate_pem = match oidc.client_cert_file.as_deref() {
+            Some(path) => match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    tracing::error!(
+                        error = %error,
+                        "oidc client credential file could not be read; routes not mounted"
+                    );
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let params = super::pki::AssertionParams {
+            subject: oidc.assertion_subject.clone(),
+            kid: oidc.assertion_kid.clone(),
+            thumbprint: match oidc.assertion_x5t.as_deref() {
+                None | Some("") | Some("none") => super::pki::X5tMode::None,
+                Some("sha1") => super::pki::X5tMode::Sha1,
+                Some("sha256") => super::pki::X5tMode::Sha256,
+                Some(other) => {
+                    tracing::error!(
+                        configured = other,
+                        "oidc.assertion_x5t must be none, sha1, or sha256; routes not mounted"
+                    );
+                    return None;
+                }
+            },
+            lifetime_secs: oidc
+                .assertion_lifetime_secs
+                .unwrap_or(super::pki::ASSERTION_LIFETIME_DEFAULT_SECS),
+        };
+        match super::pki::resolve_client_credential(
+            oidc.client_secret.reveal(),
+            Some(&key_pem),
+            certificate_pem.as_deref(),
+            params,
+        ) {
+            Ok(credential) => credential,
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    "oidc client assertion key invalid; routes not mounted"
+                );
+                return None;
+            }
+        }
+    } else {
+        super::pki::ResolvedCredential::ClientSecret
+    };
+    let service = match credential {
+        super::pki::ResolvedCredential::ClientAssertion(key) => {
+            OidcService::new_with_client_assertions(
+                settings,
+                key,
+                auth.store().clone(),
+                identities,
+                state.audit.clone(),
+            )
+        }
+        super::pki::ResolvedCredential::ClientSecret => OidcService::new(
+            settings,
+            auth.store().clone(),
+            identities,
+            state.audit.clone(),
+        ),
+    };
+    let service = match service {
         Ok(service) => Arc::new(service),
         Err(error) => {
             tracing::error!(error = %error, "oidc service could not be built; routes not mounted");
@@ -170,6 +295,47 @@ async fn personal_oidc_claims(
     let stored = service
         .identities()
         .identity_claims_by_user(auth.user.id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::from(libredev_common::Error::validation(
+                "OIDC claims are available only for accounts with a linked OIDC identity.",
+            ))
+        })?;
+    redacted_claims_response(stored).map(Json)
+}
+
+/// Site-scoped resource used by the existing debug health/profile reads.
+/// Keeping the spelling local avoids adding a new authorization resource or
+/// scope to the public vocabulary for this read-only inspection route.
+const DEPLOYMENT_RESOURCE: &str = "deployment";
+
+/// `GET /debug/users/{user}/oidc-claims`: deployment-read administrators can
+/// inspect another live account's merged claims. Authentication and the
+/// deployment `Read` decision happen before target lookup, so anonymous and
+/// non-administrator callers cannot use the response to discover accounts.
+/// The response uses the exact same recursive redaction projection as the
+/// owner route; the claims store remains read-only and token columns are not
+/// selected.
+pub(crate) async fn administrative_oidc_claims(
+    authorizer: Authorizer,
+    auth_service: AuthService,
+    Extension(identities): Extension<Arc<dyn OidcStore>>,
+    Path(raw): Path<String>,
+) -> Result<Json<libredev_types::oidc_claims::OidcClaimsResponse>, ApiError> {
+    authorizer.require(Action::Read, &Resource::new(DEPLOYMENT_RESOURCE))?;
+
+    let raw = raw.trim();
+    let target = if let Ok(id) = Uuid::parse_str(raw) {
+        auth_service.store().find_user_by_id(id).await?
+    } else {
+        auth_service.store().find_user_by_username(raw).await?
+    };
+    let target = target.ok_or_else(|| {
+        ApiError::from(libredev_common::Error::not_found())
+    })?;
+
+    let stored = identities
+        .identity_claims_by_user(target.id)
         .await?
         .ok_or_else(|| {
             ApiError::from(libredev_common::Error::validation(
@@ -963,10 +1129,10 @@ fn found_redirect(location: &str) -> Response {
     response
 }
 
-/// `Cache-Control: no-store` on both endpoints: the authorization redirect
-/// embeds one-time state and the callback rides on an authorization code,
-/// so neither may be cached or resumed (spec 10 OIDC hardening).
-async fn no_store(request: Request, next: Next) -> Response {
+/// `Cache-Control: no-store` on OIDC browser and claims responses: the
+/// authorization redirect embeds one-time state, the callback rides on an
+/// authorization code, and claims can contain sensitive identity data.
+pub(crate) async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response
         .headers_mut()

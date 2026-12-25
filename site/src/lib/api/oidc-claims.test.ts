@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	formatOidcClaims,
 	getMyOidcClaims,
+	getUserOidcClaims,
 	isSensitiveOidcClaimKey,
 	type OidcClaimsResponse,
 } from './oidc-claims';
@@ -48,6 +49,39 @@ describe('GET /users/me/oidc-claims contract', () => {
 
 		await expect(getMyOidcClaims()).resolves.toEqual({});
 		await expect(getMyOidcClaims()).rejects.toMatchObject({ status: 400 });
+	});
+});
+
+describe('GET /debug/users/{user}/oidc-claims contract', () => {
+	it('addresses the encoded target and preserves the top-level response', async () => {
+		const claims: OidcClaimsResponse = {
+			sub: 'subject-2',
+			nested: { groups: ['engineering'], access_token: '[redacted]' },
+		};
+		const fetchMock = vi.fn<Fetch>(async () => jsonResponse(claims));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(getUserOidcClaims('alice/ops')).resolves.toEqual(claims);
+		expect(fetchMock.mock.calls[0][0]).toBe(
+			'/api/v1/debug/users/alice%2Fops/oidc-claims'
+		);
+		const init = fetchMock.mock.calls[0][1];
+		expect(init?.method).toBe('GET');
+		expect(init?.body).toBeUndefined();
+		expect(init?.credentials).toBe('include');
+	});
+
+	it('surfaces the non-OIDC and forbidden status envelopes', async () => {
+		const fetchMock = vi
+			.fn<Fetch>()
+			.mockResolvedValueOnce(
+				jsonResponse({ message: 'No linked OIDC identity.', code: 'VALIDATION_FAILED' }, 400)
+			)
+			.mockResolvedValueOnce(jsonResponse({ message: 'Forbidden', code: 'FORBIDDEN' }, 403));
+		vi.stubGlobal('fetch', fetchMock);
+
+		await expect(getUserOidcClaims('password-user')).rejects.toMatchObject({ status: 400 });
+		await expect(getUserOidcClaims('password-user')).rejects.toMatchObject({ status: 403 });
 	});
 });
 

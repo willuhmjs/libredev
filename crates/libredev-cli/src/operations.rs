@@ -17,6 +17,7 @@ use anyhow::{Result, anyhow, bail};
 use libredev_common::buildinfo::BuildInfo;
 use libredev_common::redact;
 use libredev_config::ConfigLoader;
+use libredev_db::SupportBundleMetadata;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -398,9 +399,86 @@ async fn probe_json(cp: &dyn ControlPlane, ctx: &Context, path: &str) -> Value {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime PostgreSQL authentication metadata (gate 100)
+// ---------------------------------------------------------------------------
+
+/// The existing authenticated, secret-safe deployment-config view: the
+/// reviewed additive transport for the server's runtime PostgreSQL
+/// authentication metadata (`reports/rds-production-metadata-integration.md`
+/// records why this route — not `/buildinfo`, which is unauthenticated —
+/// carries the value).
+const POSTGRES_METADATA_PATH: &str = "/api/v1/deployment/config";
+
+/// Resolve the credential-free runtime [`SupportBundleMetadata`] from the
+/// server's authenticated deployment-config transport. This is runtime
+/// connector metadata projected by the server's own composition boundary;
+/// local CLI configuration is never consulted or substituted for it.
+///
+/// Every failure path — no deployment URL, transport error or authorization
+/// denial, non-JSON body, and any malformed or unknown metadata — answers
+/// `None` without retaining or echoing any response text, so a denial here
+/// can never enter the document's probe-error scan or a token-bearing server
+/// string cannot reach any output. The caller renders the honest closed
+/// `unavailable` projection instead.
+pub(crate) async fn postgres_authentication_metadata(
+    cp: &dyn ControlPlane,
+    ctx: &Context,
+) -> Option<SupportBundleMetadata> {
+    if ctx.url.is_none() {
+        return None;
+    }
+    const MAX_BYTES: usize = 1024 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let bytes = tokio::time::timeout(
+        TIMEOUT,
+        cp.get_bytes(ctx, POSTGRES_METADATA_PATH, MAX_BYTES, TIMEOUT),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let document = serde_json::from_slice::<Value>(&bytes).ok()?;
+    project_postgres_metadata(&document)
+}
+
+/// Closed projection of the allow-listed server options: only the exact mode
+/// strings `password` / `awsiamrds` and an unsigned-integer window are read,
+/// from the `config` map only. Unknown mode text is refused without being
+/// echoed (it could be credential-shaped or token-bearing), and nothing else
+/// in the response — including the redacted `postgres.url` entry — is ever
+/// copied. This mirrors the archive/netcheck projection semantics exactly so
+/// the legacy renderer carries identical semantics.
+fn project_postgres_metadata(document: &Value) -> Option<SupportBundleMetadata> {
+    let config = document.get("config")?.as_object()?;
+    let authentication_mode = match config.get("postgres.authentication_mode")?.as_str()? {
+        "password" => "password",
+        "awsiamrds" => "awsiamrds",
+        _ => return None,
+    };
+    let refresh_before_seconds = config.get("postgres.refresh_before_seconds")?.as_u64()?;
+    Some(SupportBundleMetadata {
+        authentication_mode,
+        refresh_before_seconds,
+    })
+}
+
+/// Project only the two closed boolean flags into support output. In
+/// particular, do not copy an arbitrary server-provided experiment object:
+/// support bundles must remain a small, credential-free diagnostic projection.
+fn support_experiments(buildinfo: &Value) -> Option<Value> {
+    let experiments = buildinfo.get("experiments")?.as_object()?;
+    Some(json!({
+        "fleet_build_updates": experiments.get("fleet_build_updates")?.as_bool()?,
+        "fleet_notifications": experiments.get("fleet_notifications")?.as_bool()?,
+    }))
+}
+
 /// `libredev support`: print a redacted troubleshooting bundle. The bundle
 /// is JSON by construction; `-o table` prints a human summary of what the
-/// bundle contains. Nothing leaves the machine except two GETs against the
+/// bundle contains. Nothing leaves the machine except three GETs against the
 /// operator-configured deployment URL, and the session token value is never
 /// read into the bundle.
 pub(crate) async fn support(
@@ -414,10 +492,11 @@ pub(crate) async fn support(
     let mut server = serde_json::Map::new();
     if let Some(url) = &ctx.url {
         server.insert("url".to_owned(), json!(url.as_str()));
-        server.insert(
-            "buildinfo".to_owned(),
-            probe_json(cp, ctx, "/api/v1/buildinfo").await,
-        );
+        let buildinfo = probe_json(cp, ctx, "/api/v1/buildinfo").await;
+        if let Some(experiments) = support_experiments(&buildinfo) {
+            server.insert("experiments".to_owned(), experiments);
+        }
+        server.insert("buildinfo".to_owned(), buildinfo);
         server.insert(
             "health".to_owned(),
             probe_json(cp, ctx, "/api/v1/health").await,
@@ -428,6 +507,16 @@ pub(crate) async fn support(
             json!("no deployment URL: pass --url, set LIBREDEV_URL, or run `libredev login`"),
         );
     }
+    // Additive runtime PostgreSQL authentication projection (gate 100): the
+    // same closed object shape and the same unavailable semantics the
+    // archive and netcheck render. The resolver discards every failure
+    // without echoing it, so this probe can never surface a denial envelope
+    // or credential-shaped server text the way the raw probe entries can.
+    let postgres_metadata = postgres_authentication_metadata(cp, ctx).await;
+    server.insert(
+        "postgres_authentication".to_owned(),
+        crate::support_bundle::postgres_authentication_projection(postgres_metadata.as_ref()),
+    );
 
     let config = match &args.server_config {
         Some(path) => match support_config_loader(path).resolve_validated() {
@@ -571,4 +660,387 @@ pub(crate) async fn support(
 /// ambient environment values never enter the bundle's scope.
 fn support_config_loader(path: &Path) -> ConfigLoader {
     ConfigLoader::new().config_path(path.to_path_buf())
+}
+
+#[cfg(test)]
+mod static_experiment_tests {
+    use super::*;
+
+    #[test]
+    fn support_experiment_projection_is_fixed_and_redacted() {
+        let buildinfo = json!({
+            "experiments": {
+                "fleet_build_updates": false,
+                "fleet_notifications": true,
+                "token": "ldv_at_secret_must_not_be_copied"
+            },
+            "token": "ldv_at_secret_must_not_be_copied"
+        });
+        let projected = support_experiments(&buildinfo).expect("closed projection");
+        assert_eq!(
+            projected,
+            json!({"fleet_build_updates": false, "fleet_notifications": true})
+        );
+        let bundle = redact::redacted_json(&json!({
+            "server": {"buildinfo": buildinfo, "experiments": projected.clone()}
+        }));
+        assert!(!bundle.to_string().contains("must_not_be_copied"));
+        assert_eq!(bundle["server"]["experiments"], projected);
+    }
+
+    #[test]
+    fn malformed_or_incomplete_experiment_projection_is_not_invented() {
+        assert!(support_experiments(&json!({})).is_none());
+        assert!(support_experiments(&json!({"experiments": {
+            "fleet_build_updates": false
+        }})).is_none());
+        assert!(support_experiments(&json!({"experiments": {
+            "fleet_build_updates": "false",
+            "fleet_notifications": true
+        }})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod postgres_metadata_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn context(dir: &std::path::Path, url: Option<&str>) -> Context {
+        Context {
+            url: url.map(|url| url::Url::parse(url).expect("url")),
+            token: Some("secret-token".to_owned()),
+            token_from_store: false,
+            stored_token_url: None,
+            refused_stored_token: None,
+            organization: None,
+            headers: Vec::new(),
+            proxy_headers: Vec::new(),
+            header_command: None,
+            global_config_dir: dir.to_owned(),
+            store: crate::session::SessionStore::new(dir),
+            verbose: 0,
+            no_open: false,
+            force_tty: false,
+            client_tls: None,
+        }
+    }
+
+    /// The reviewed transport's answer for one test. The denial is stored
+    /// closed and rebuilt per call because `ClientError` is not `Clone`.
+    enum Served {
+        Document(Value),
+        Denied,
+    }
+
+    impl Served {
+        fn answer(&self) -> std::result::Result<Value, ClientError> {
+            match self {
+                Served::Document(document) => Ok(document.clone()),
+                Served::Denied => Err(ClientError::Api {
+                    status: 403,
+                    message: "deployment configuration is not authorized".to_owned(),
+                }),
+            }
+        }
+    }
+
+    struct FakeControlPlane {
+        deployment_config: Served,
+        requested: Mutex<Vec<String>>,
+    }
+
+    impl FakeControlPlane {
+        fn serving(deployment_config: Value) -> Self {
+            Self {
+                deployment_config: Served::Document(deployment_config),
+                requested: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn denied() -> Self {
+            Self {
+                deployment_config: Served::Denied,
+                requested: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.requested.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ControlPlane for FakeControlPlane {
+        async fn send(
+            &self,
+            _ctx: &Context,
+            _method: &str,
+            path: &str,
+            _body: Option<Value>,
+        ) -> std::result::Result<Value, ClientError> {
+            self.requested
+                .lock()
+                .expect("lock")
+                .push(path.to_owned());
+            match path {
+                "/api/v1/buildinfo" => Ok(json!({
+                    "version": "0.1.0",
+                    "experiments": {
+                        "fleet_build_updates": false,
+                        "fleet_notifications": true
+                    }
+                })),
+                "/api/v1/health" => Ok(json!({"version": "0.1.0"})),
+                "/api/v1/deployment/config" => self.deployment_config.answer(),
+                other => Err(ClientError::Unsupported(format!("unexpected {other}"))),
+            }
+        }
+    }
+
+    fn served_document(mode: Value, seconds: Value) -> Value {
+        json!({
+            "read_only": true,
+            "config": {
+                "postgres.authentication_mode": mode,
+                "postgres.refresh_before_seconds": seconds,
+                "postgres.url": Value::Null,
+            },
+            "options": [],
+        })
+    }
+
+    fn assert_closed_projection(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let key = key.to_ascii_lowercase();
+                    for forbidden in [
+                        "token",
+                        "request",
+                        "signer",
+                        "factory",
+                        "url",
+                        "credential",
+                        "password",
+                    ] {
+                        assert!(!key.contains(forbidden), "forbidden key {key}");
+                    }
+                    assert_closed_projection(child);
+                }
+            }
+            Value::Array(rows) => {
+                for row in rows {
+                    assert_closed_projection(row);
+                }
+            }
+            Value::String(text) => {
+                let text = text.to_ascii_lowercase();
+                for forbidden in [
+                    "token",
+                    "request",
+                    "signer",
+                    "factory",
+                    "url",
+                    "credential",
+                    "postgres://",
+                    "postgresql://",
+                    "password",
+                    "ldv_at_",
+                    "hostile",
+                    "secret",
+                ] {
+                    assert!(!text.contains(forbidden), "forbidden value {text}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_projects_closed_metadata_from_the_reviewed_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some("https://example.test"));
+        let cp = FakeControlPlane::serving(served_document(
+            json!("awsiamrds"),
+            json!(45),
+        ));
+        let metadata = postgres_authentication_metadata(&cp, &ctx)
+            .await
+            .expect("closed metadata");
+        assert_eq!(
+            metadata,
+            SupportBundleMetadata {
+                authentication_mode: "awsiamrds",
+                refresh_before_seconds: 45,
+            }
+        );
+        assert_eq!(
+            cp.paths(),
+            vec!["/api/v1/deployment/config".to_owned()],
+            "the resolver reads only the reviewed transport"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_refuses_malformed_input_without_echoing_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some("https://example.test"));
+        for document in [
+            // Unknown/credential-shaped mode text: refused, never echoed.
+            served_document(json!("postgresql://user:hostile-secret@db.internal"), json!(30)),
+            // Non-string or missing mode.
+            served_document(json!(42), json!(30)),
+            served_document(Value::Null, json!(30)),
+            // Window must be an unsigned integer; strings, fractions, and
+            // negatives are not converted into a number or a default.
+            served_document(json!("password"), json!("30")),
+            served_document(json!("password"), json!(-5)),
+            served_document(json!("password"), json!(1.5)),
+            // Missing parts of the reviewed shape.
+            json!({"read_only": true, "config": {}}),
+            json!({"read_only": true}),
+            json!([]),
+            Value::Null,
+        ] {
+            let cp = FakeControlPlane::serving(document);
+            assert!(
+                postgres_authentication_metadata(&cp, &ctx)
+                    .await
+                    .is_none(),
+                "malformed metadata must answer None"
+            );
+        }
+        // A transport denial answers `None` without retaining the envelope.
+        let cp = FakeControlPlane::denied();
+        assert!(
+            postgres_authentication_metadata(&cp, &ctx)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_probes_nothing_without_a_deployment_url() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let cp = FakeControlPlane::serving(served_document(json!("awsiamrds"), json!(45)));
+        assert!(postgres_authentication_metadata(&cp, &ctx).await.is_none());
+        assert!(cp.paths().is_empty(), "no request without a URL");
+    }
+
+    fn support_args(output: cli::OutputFormat) -> cli::SupportArgs {
+        cli::SupportArgs {
+            workspace: None,
+            agent: None,
+            server_config: None,
+            output_file: None,
+            output,
+        }
+    }
+
+    #[tokio::test]
+    async fn support_document_carries_the_closed_projection_with_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some("https://example.test"));
+        let cp = FakeControlPlane::serving(served_document(json!("awsiamrds"), json!(45)));
+        let mut out = Vec::new();
+        let code = support(&cp, &ctx, &support_args(cli::OutputFormat::Json), &mut out)
+            .await
+            .expect("legacy support document");
+        assert_eq!(code, EXIT_OK);
+        let bundle: Value = serde_json::from_slice(&out).expect("bundle JSON");
+        let expected = json!({
+            "status": "available",
+            "authentication_mode": "awsiamrds",
+            "refresh_before_seconds": 45
+        });
+        assert_eq!(bundle["server"]["postgres_authentication"], expected);
+        // Byte-for-byte parity with the archive/netcheck gate-99 projection.
+        assert_eq!(
+            bundle["server"]["postgres_authentication"],
+            crate::support_bundle::postgres_authentication_projection(Some(
+                &SupportBundleMetadata {
+                    authentication_mode: "awsiamrds",
+                    refresh_before_seconds: 45,
+                }
+            ))
+        );
+        assert_closed_projection(&bundle["server"]["postgres_authentication"]);
+        // The gate-84 experiment entries are untouched by the additive field.
+        assert_eq!(
+            bundle["server"]["experiments"],
+            json!({"fleet_build_updates": false, "fleet_notifications": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn support_document_password_projection_uses_the_actual_window() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some("https://example.test"));
+        let cp = FakeControlPlane::serving(served_document(json!("password"), json!(12)));
+        let mut out = Vec::new();
+        support(&cp, &ctx, &support_args(cli::OutputFormat::Json), &mut out)
+            .await
+            .expect("legacy support document");
+        let bundle: Value = serde_json::from_slice(&out).expect("bundle JSON");
+        assert_eq!(
+            bundle["server"]["postgres_authentication"],
+            json!({
+                "status": "available",
+                "authentication_mode": "password",
+                "refresh_before_seconds": 12
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn support_document_denied_or_hostile_metadata_stays_honest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), Some("https://example.test"));
+        for cp in [
+            FakeControlPlane::denied(),
+            FakeControlPlane::serving(served_document(
+                json!("postgresql://user:hostile-secret@db.internal"),
+                json!(30),
+            )),
+        ] {
+            let mut out = Vec::new();
+            let code = support(&cp, &ctx, &support_args(cli::OutputFormat::Json), &mut out)
+                .await
+                .expect("an unavailable projection is honest, not an error");
+            assert_eq!(code, EXIT_OK);
+            let bundle: Value = serde_json::from_slice(&out).expect("bundle JSON");
+            let projection = &bundle["server"]["postgres_authentication"];
+            assert_eq!(projection["status"], "unavailable");
+            assert!(projection.get("authentication_mode").is_none());
+            assert!(projection.get("refresh_before_seconds").is_none());
+            let rendered = projection.to_string().to_ascii_lowercase();
+            assert!(!rendered.contains("password"), "synthetic mode: {rendered}");
+            assert!(!rendered.contains("hostile"), "echoed mode text: {rendered}");
+            assert!(!rendered.contains("secret"), "echoed credential: {rendered}");
+            assert_closed_projection(projection);
+            // A denial on this additive probe must never enter the raw
+            // probe-error envelopes the document carries elsewhere.
+            let document = bundle.to_string().to_ascii_lowercase();
+            assert!(!document.contains("hostile"), "document echoed mode text");
+        }
+    }
+
+    #[tokio::test]
+    async fn support_document_without_a_url_projects_unavailable_without_probing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctx = context(dir.path(), None);
+        let cp = FakeControlPlane::serving(served_document(json!("awsiamrds"), json!(45)));
+        let mut out = Vec::new();
+        let code = support(&cp, &ctx, &support_args(cli::OutputFormat::Json), &mut out)
+            .await
+            .expect("offline document");
+        assert_eq!(code, EXIT_OK);
+        let bundle: Value = serde_json::from_slice(&out).expect("bundle JSON");
+        let projection = &bundle["server"]["postgres_authentication"];
+        assert_eq!(projection["status"], "unavailable");
+        assert!(projection.get("authentication_mode").is_none());
+        assert!(cp.paths().is_empty(), "no probe without a URL");
+    }
 }

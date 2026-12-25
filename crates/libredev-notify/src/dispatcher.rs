@@ -139,9 +139,12 @@ impl Dispatcher {
                 }
             }
         }
-        // Check before leasing so a paused deployment leaves queued messages
-        // pending and can deliver them after resume.
-        if self.store.notifier_paused().await? {
+        // The static experiment gate and the persisted pause gate both run
+        // before leasing. Disabled work remains pending for a later enabled
+        // dispatcher; retention above is deliberately still allowed to run.
+        if !self.store.fleet_notifications_enabled()
+            || self.store.notifier_paused().await?
+        {
             return Ok(TickReport::default());
         }
         let claimed = self

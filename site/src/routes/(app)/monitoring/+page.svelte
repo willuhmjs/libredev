@@ -443,4 +443,14 @@
 			site-scope workspace read; ordinary members watch each workspace’s own event stream.
 		</p>
 	</a>
+	<a
+		class="border-line bg-surface hover:border-content-muted block rounded-md border p-5"
+		href={resolve('/(app)/monitoring/coordinator')}
+	>
+		<h2 class="text-content text-sm font-semibold">Mesh coordinator</h2>
+		<p class="text-content-muted mt-1 text-sm">
+			Read-only live peers, connection state, sanitized endpoints, and authorized tunnel pairs.
+			Requires deployment read permission.
+		</p>
+	</a>
 </div>

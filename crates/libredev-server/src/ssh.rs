@@ -72,6 +72,12 @@ async fn ssh_websocket_inner(
         .authorize_connect(&auth.user, token_scope.clone(), agent_id)
         .await
         .map_err(api_response)?;
+    // Browser-only connection policy (deployment-wide or template-scoped):
+    // non-browser credentials (bearer token, token echo header) are refused
+    // before any upgrade or capacity permit; cookie sessions pass untouched.
+    crate::connection_policy::refuse_non_browser(&state, auth, agent_id)
+        .await
+        .map_err(api_response)?;
     let permit = state.terminal.acquire_connection(auth.user.id)?;
     let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &state)
         .await

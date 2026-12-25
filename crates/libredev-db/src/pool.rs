@@ -1,20 +1,43 @@
 //! [`sqlx::PgPool`] bootstrap and the database healthcheck.
 
-use std::time::{Duration, Instant};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant, SystemTime};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool, Row};
+
+use crate::aws_iam::{
+    ConnectionCredentials, CredentialConnector, CredentialError, PostgresAuthMode, RdsToken,
+    REDACTED,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
     #[error("LIBREDEV_PG_CONNECTION_URL must be set")]
     MissingUrl,
 
+    #[error(
+        "AWS IAM RDS authentication requires the refreshing connector; \
+         the stock SQLx pool cannot refresh a token per reconnect"
+    )]
+    AwsIamRdsRequiresConnector,
+
+    #[error(
+        "`connect_refreshing` drives the AWS IAM RDS refresh path; password mode keeps \
+         its existing `connect` path (the URL credentials are the password behavior)"
+    )]
+    RefreshingAdapterAwsOnly,
+
     #[error("database connection deadline of {0:?} elapsed")]
     ConnectTimeout(Duration),
 
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
+
+    #[error(transparent)]
+    Connector(#[from] ConnectorError),
 
     #[error(
         "postgres.max_idle_conns ({max_idle}) exceeds postgres.max_open_conns \
@@ -51,10 +74,13 @@ impl Default for PoolRetryConfig {
 
 /// Tunables for the shared application pool. Defaults suit a single server
 /// replica; the CLI surfaces the hot ones as flags/env.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PoolConfig {
     /// `postgres://` (or `postgresql://`) connection URL.
     pub url: String,
+    /// Authentication mode. The default is password-compatible; AWS IAM RDS
+    /// requires the separate refreshing connector described below.
+    pub auth_mode: PostgresAuthMode,
     pub max_connections: u32,
     pub min_connections: u32,
     /// Maximum pooled idle connections (`postgres.max_idle_conns`).
@@ -75,11 +101,32 @@ pub struct PoolConfig {
     pub retry: PoolRetryConfig,
 }
 
+impl fmt::Debug for PoolConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PoolConfig")
+            // The URL is credential-bearing in password mode and must never
+            // become a diagnostic channel for an RDS token either.
+            .field("url", &REDACTED)
+            .field("auth_mode", &self.auth_mode)
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("max_idle_connections", &self.max_idle_connections)
+            .field("idle_reap_interval", &self.idle_reap_interval)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("retry", &self.retry)
+            .finish()
+    }
+}
+
 impl PoolConfig {
     #[must_use]
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            auth_mode: PostgresAuthMode::Password,
             max_connections: 10,
             min_connections: 1,
             max_idle_connections: None,
@@ -91,12 +138,30 @@ impl PoolConfig {
         }
     }
 
-    /// Rejects an idle bound that cannot be honored: the idle ceiling must
-    /// never exceed the open ceiling. Checked by [`connect`] before any
+    /// Rejects AWS IAM RDS mode in the stock SQLx constructor: its single
+    /// stored `PgConnectOptions` cannot refresh a token for each reconnect.
+    /// Use [`RefreshingConnectionConnector`] with a SQLx factory instead.
+    ///
+    /// Also rejects an idle bound that cannot be honored: the idle ceiling
+    /// must never exceed the open ceiling. Checked by [`connect`] before any
     /// network attempt and by server boot so an inverted deployment pair
     /// (`postgres.max_idle_conns` > `postgres.max_open_conns`) refuses the
     /// boot instead of silently degrading.
     pub fn validate(&self) -> Result<(), PoolError> {
+        if self.auth_mode == PostgresAuthMode::AwsIamRds {
+            // SQLx 0.9 stores one PgConnectOptions (and its password) in the
+            // pool. Refuse this path rather than authenticating every
+            // reconnect with one stale token or silently using the URL password.
+            return Err(PoolError::AwsIamRdsRequiresConnector);
+        }
+        self.validate_bounds()
+    }
+
+    /// Validate pool bounds independently of the authentication-mode constructor.
+    ///
+    /// The refreshing SQLx adapter uses this method so it can retain the idle
+    /// bound checks without calling the stock AWS-mode refusal in `validate`.
+    pub fn validate_bounds(&self) -> Result<(), PoolError> {
         if let Some(max_idle) = self.max_idle_connections {
             if max_idle > self.max_connections {
                 return Err(PoolError::InvalidIdleBound {
@@ -123,6 +188,436 @@ impl PoolConfig {
     }
 }
 
+/// Result future returned by a [`ConnectionFactory`].
+pub type ConnectorFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, ConnectorError>> + Send + 'a>>;
+
+/// Secret-safe failure from a connection factory or credential refresh.
+///
+/// Factory errors are intentionally opaque about credentials. A factory must
+/// not format a token into an error; callers can diagnose the safe category
+/// without risking a credential disclosure through `Display` or `Debug`.
+/// The `Sqlx` variant carries the driver error so pool callers keep the
+/// existing retry classification (`is_retryable`) when a factory connects
+/// through SQLx; driver errors carry server text, never connector credentials.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectorError {
+    #[error(transparent)]
+    Credentials(#[from] CredentialError),
+    #[error("PostgreSQL connection factory failed")]
+    ConnectionFailed,
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+}
+
+/// Connection-creation seam used by [`RefreshingConnectionConnector`].
+///
+/// Implement this for the SQLx integration lane. Each invocation receives a
+/// new [`ConnectionCredentials`] value; an AWS factory must use its token for
+/// that attempt and must never place it in a URL. Password factories can ignore
+/// the absence of a token and retain their existing URL behavior.
+pub trait ConnectionFactory: Send + Sync + 'static {
+    type Connection: Send + 'static;
+
+    fn connect<'a>(
+        &'a self,
+        credentials: ConnectionCredentials,
+    ) -> ConnectorFuture<'a, Self::Connection>;
+}
+
+/// A connector that refreshes credentials at every connection lifecycle edge.
+///
+/// This is the pool/connector seam, independent of a particular SQLx pool
+/// type. `connect` and `reconnect` always request fresh AWS credentials;
+/// `refresh_if_needed` requests a replacement when the current token enters
+/// its refresh window. No token is cached here.
+pub struct RefreshingConnectionConnector<F> {
+    credentials: CredentialConnector,
+    factory: F,
+}
+
+impl<F> RefreshingConnectionConnector<F>
+where
+    F: ConnectionFactory,
+{
+    #[must_use]
+    pub fn new(credentials: CredentialConnector, factory: F) -> Self {
+        Self { credentials, factory }
+    }
+
+    #[must_use]
+    pub fn credential_connector(&self) -> &CredentialConnector {
+        &self.credentials
+    }
+
+    /// Open a new connection with freshly selected credentials.
+    pub async fn connect(&self) -> Result<F::Connection, ConnectorError> {
+        self.connect_at(SystemTime::now()).await
+    }
+
+    /// Deterministic form of [`Self::connect`].
+    pub async fn connect_at(&self, now: SystemTime) -> Result<F::Connection, ConnectorError> {
+        let credentials = self.credentials.for_new_connection_at(now).await?;
+        self.factory.connect(credentials).await
+    }
+
+    /// Reconnect with fresh credentials, never the preceding connection's
+    /// token.
+    pub async fn reconnect(&self) -> Result<F::Connection, ConnectorError> {
+        self.reconnect_at(SystemTime::now()).await
+    }
+
+    /// Deterministic form of [`Self::reconnect`].
+    pub async fn reconnect_at(&self, now: SystemTime) -> Result<F::Connection, ConnectorError> {
+        let credentials = self.credentials.for_reconnect_at(now).await?;
+        self.factory.connect(credentials).await
+    }
+
+    /// Deterministic form of [`Self::connect`] that also hands back the
+    /// credentials used.
+    ///
+    /// A pool adapter cannot learn the token expiry through [`Self::connect`]
+    /// (the credentials move into the factory), but it needs the expiry to
+    /// clamp connection lifetimes and to time option rotation. The returned
+    /// credentials keep the secret-safe `Debug`/`Display` of
+    /// [`ConnectionCredentials`].
+    pub async fn connect_with_credentials_at(
+        &self,
+        now: SystemTime,
+    ) -> Result<(F::Connection, ConnectionCredentials), ConnectorError> {
+        let credentials = self.credentials.for_new_connection_at(now).await?;
+        let connection = self.factory.connect(credentials.clone()).await?;
+        Ok((connection, credentials))
+    }
+
+    #[must_use]
+    pub fn factory(&self) -> &F {
+        &self.factory
+    }
+
+    /// Replace a connection when its token is expired or entering the refresh
+    /// window. `Ok(None)` means no replacement is needed.
+    pub async fn refresh_if_needed(
+        &self,
+        current: &RdsToken,
+        now: SystemTime,
+    ) -> Result<Option<F::Connection>, ConnectorError> {
+        let Some(credentials) = self
+            .credentials
+            .refresh_if_needed_at(current, now)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.factory.connect(credentials).await.map(Some)
+    }
+}
+
+impl<F> fmt::Debug for RefreshingConnectionConnector<F> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RefreshingConnectionConnector")
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The SQLx connection factory for [`connect_refreshing`].
+///
+/// Every connect attempt builds a fresh clone of the base [`PgConnectOptions`].
+/// An AWS IAM token becomes the password of *that attempt's options only* —
+/// it never enters the URL, an error, a log, or this type's `Debug` (the base
+/// options are credential-free by construction in AWS mode; configuration
+/// validation refuses a URL password alongside `awsiamrds`). A password
+/// credential (no token) keeps the base options untouched, so the existing
+/// URL behavior is preserved.
+#[derive(Debug, Clone)]
+pub struct SqlxPgConnectionFactory {
+    base: PgConnectOptions,
+}
+
+impl SqlxPgConnectionFactory {
+    /// Wrap base options (parsed from a credential-free URL in AWS mode).
+    #[must_use]
+    pub const fn new(base: PgConnectOptions) -> Self {
+        Self { base }
+    }
+
+    /// Parse the base options from a connection URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolError::Sqlx`] with the SQLx configuration error (which
+    /// never echoes URL secrets) when the URL is not a PostgreSQL URL.
+    pub fn from_url(url: &str) -> Result<Self, PoolError> {
+        Ok(Self::new(url.parse::<PgConnectOptions>()?))
+    }
+
+    /// Build the options for one connection attempt.
+    ///
+    /// This is the only place a token leaves [`RdsToken`]: the returned
+    /// options are consumed by a single [`PgConnection::connect_with`] call
+    /// and the pool's rotation task may hand an equivalent value to
+    /// [`sqlx::Pool::set_connect_options`]. Never log the result and never
+    /// format it into an error.
+    #[must_use]
+    pub fn options_for(&self, credentials: &ConnectionCredentials) -> PgConnectOptions {
+        match credentials.aws_iam_token() {
+            Some(token) => self.base.clone().password(token.expose_secret()),
+            None => self.base.clone(),
+        }
+    }
+}
+
+impl ConnectionFactory for SqlxPgConnectionFactory {
+    type Connection = PgConnection;
+
+    fn connect<'a>(
+        &'a self,
+        credentials: ConnectionCredentials,
+    ) -> ConnectorFuture<'a, Self::Connection> {
+        Box::pin(async move {
+            let options = self.options_for(&credentials);
+            PgConnection::connect_with(&options)
+                .await
+                .map_err(ConnectorError::Sqlx)
+        })
+    }
+}
+
+/// Shortest pause between rotation attempts. When the signer fails, the task
+/// keeps retrying on this cadence instead of busy-looping, and never drops to
+/// the URL password (there is none in AWS mode).
+const ROTATION_MIN_TICK: Duration = Duration::from_secs(1);
+
+/// Bootstrap the shared pool for the AWS IAM RDS mode through the refreshing
+/// connector.
+///
+/// The stock [`connect`] intentionally refuses this mode: SQLx stores one
+/// `PgConnectOptions` per pool, so a single stored token would authenticate
+/// every later reconnect with a stale credential. This adapter uses the
+/// dynamic connect-options seam instead and keeps the connector in charge of
+/// the credential lifecycle:
+///
+/// 1. The initial probe goes through
+///    [`RefreshingConnectionConnector::connect_with_credentials_at`] under
+///    the same retry policy as [`connect`], so the probe authenticates with a
+///    freshly generated token.
+/// 2. The pool is built with that probe token's options, and a background
+///    rotation task replaces the pool's stored options via
+///    [`sqlx::Pool::set_connect_options`] every time the current token enters
+///    its refresh window. Every subsequent physical connection — lazy opens,
+///    minimum-connection maintenance, post-lifetime reconnects — therefore
+///    authenticates with a token outside its refresh window; no single
+///    options value is reused across reconnects.
+/// 3. `max_lifetime` is clamped inside the probe token's usable window (see
+///    [`clamped_max_lifetime`]), so connections retire while rotation is
+///    still active.
+///
+/// Bounds are validated with [`PoolConfig::validate_bounds`] — never the
+/// stock `validate`, which intentionally refuses AWS mode — and the
+/// idle-bound reaper is spawned exactly as in [`connect`].
+///
+/// # Errors
+///
+/// [`PoolError::RefreshingAdapterAwsOnly`] for a password-mode connector
+/// (password mode keeps the [`connect`] path); [`PoolError::InvalidIdleBound`]
+/// before any I/O; connector/signer failures as
+/// [`PoolError::Connector`]; probe and URL failures like [`connect`].
+pub async fn connect_refreshing(
+    config: PoolConfig,
+    connector: CredentialConnector,
+) -> Result<PgPool, PoolError> {
+    if connector.mode() != PostgresAuthMode::AwsIamRds {
+        return Err(PoolError::RefreshingAdapterAwsOnly);
+    }
+    connector
+        .validate()
+        .map_err(|error| PoolError::Connector(error.into()))?;
+    config.validate_bounds()?;
+    let factory = SqlxPgConnectionFactory::from_url(&config.url)?;
+    let refreshing = RefreshingConnectionConnector::new(connector, factory);
+    connect_refreshing_with_retry(&config, &refreshing).await
+}
+
+async fn connect_refreshing_with_retry(
+    config: &PoolConfig,
+    refreshing: &RefreshingConnectionConnector<SqlxPgConnectionFactory>,
+) -> Result<PgPool, PoolError> {
+    let max_attempts = config.retry.max_attempts.max(1);
+    let max_backoff = config.retry.max_backoff;
+    let max_duration = config.retry.max_duration;
+    let mut backoff = config.retry.initial_backoff.min(max_backoff);
+    let started = Instant::now();
+
+    for attempt in 1..=max_attempts {
+        let remaining = max_duration.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(PoolError::ConnectTimeout(max_duration));
+        }
+
+        let probe = async {
+            let (mut connection, credentials) =
+                refreshing.connect_with_credentials_at(SystemTime::now()).await?;
+            sqlx::query("SELECT 1").execute(&mut connection).await?;
+            connection.close().await?;
+            Ok::<_, ConnectorError>(credentials)
+        };
+
+        match sqlx::__rt::timeout(remaining, probe).await {
+            Ok(Ok(credentials)) => {
+                let options = refreshing.factory().options_for(&credentials);
+                let refresh_before = connector_refresh_before(refreshing.credential_connector());
+                let max_lifetime = credentials
+                    .aws_iam_token()
+                    .map_or(config.max_lifetime, |token| {
+                        clamped_max_lifetime(config.max_lifetime, token, refresh_before, SystemTime::now())
+                    });
+                let pool = PgPoolOptions::new()
+                    .max_connections(config.max_connections)
+                    .min_connections(config.effective_min_connections())
+                    .acquire_timeout(config.acquire_timeout)
+                    .idle_timeout(config.idle_timeout)
+                    .max_lifetime(max_lifetime)
+                    .test_before_acquire(true)
+                    .connect_lazy_with(options);
+                if let Some(max_idle) = config.max_idle_connections {
+                    crate::idle_reaper::spawn(pool.clone(), max_idle, config.idle_reap_interval);
+                }
+                if let Some(token) = credentials.aws_iam_token() {
+                    spawn_token_rotation(
+                        pool.clone(),
+                        refreshing.credential_connector().clone(),
+                        refreshing.factory().clone(),
+                        token.clone(),
+                    );
+                }
+                return Ok(pool);
+            }
+            Ok(Err(ConnectorError::Sqlx(err))) if is_retryable(&err) && attempt != max_attempts => {
+                let remaining = max_duration.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(PoolError::ConnectTimeout(max_duration));
+                }
+                tracing::warn!(
+                    attempt,
+                    max_attempts,
+                    backoff_ms = backoff.as_millis(),
+                    %err,
+                    "database bootstrap (awsiamrds) failed; retrying"
+                );
+                if backoff >= remaining {
+                    sqlx::__rt::sleep(remaining).await;
+                    return Err(PoolError::ConnectTimeout(max_duration));
+                }
+                sqlx::__rt::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(max_backoff);
+            }
+            // Driver failures that exhausted attempts or are permanently
+            // classified surface as the stock SQLx error shape.
+            Ok(Err(ConnectorError::Sqlx(err))) => return Err(PoolError::Sqlx(err)),
+            // Credential and signer failures are configuration/authentication
+            // errors: same as the stock path, they return immediately
+            // instead of burning retry budget, and `ConnectorError`'s
+            // `Display` is operator-safe (never a token).
+            Ok(Err(err)) => return Err(PoolError::Connector(err)),
+            Err(_) => return Err(PoolError::ConnectTimeout(max_duration)),
+        }
+    }
+
+    unreachable!("the final attempt either succeeds or returns an error")
+}
+
+/// The connector's refresh window, read through the credential-free support
+/// projection (the only public accessor for it).
+fn connector_refresh_before(connector: &CredentialConnector) -> Duration {
+    Duration::from_secs(connector.support_bundle_metadata().refresh_before_seconds)
+}
+
+/// Pool `max_lifetime` clamped inside the token's usable window.
+///
+/// A connection authenticates once, at connect; the danger is the pool
+/// opening connections from option sets that are about to rotate. Clamping
+/// the connection lifetime so it always ends before the current token enters
+/// its refresh window guarantees the rotation task replaces the stored
+/// options while its managed connections are still alive. The one-second
+/// floor keeps SQLx from rejecting a zero lifetime on a token that is already
+/// about to expire; the rotation task replaces it on the next tick.
+fn clamped_max_lifetime(
+    configured: Duration,
+    token: &RdsToken,
+    refresh_before: Duration,
+    now: SystemTime,
+) -> Duration {
+    let usable = token
+        .expires_at()
+        .duration_since(now)
+        .unwrap_or(Duration::ZERO)
+        .saturating_sub(refresh_before)
+        .max(Duration::from_secs(1));
+    configured.min(usable)
+}
+
+/// How long the rotation task sleeps before re-checking `token`.
+fn rotation_wait(token: &RdsToken, refresh_before: Duration, now: SystemTime) -> Duration {
+    token
+        .expires_at()
+        .checked_sub(refresh_before)
+        .and_then(|deadline| deadline.duration_since(now).ok())
+        .unwrap_or(Duration::ZERO)
+        .max(ROTATION_MIN_TICK)
+}
+
+/// Replace the pool's stored connect options before the current token enters
+/// its refresh window (see [`connect_refreshing`]).
+///
+/// The task exits when the pool closes, driven by the same `close_event` seam
+/// the idle reaper uses. Signer failures keep the previous options (they are
+/// still inside the window if the wake was early) and retry on the rotation
+/// tick; `ConnectorError`'s `Display` carries no credentials.
+fn spawn_token_rotation(
+    pool: PgPool,
+    credentials: CredentialConnector,
+    factory: SqlxPgConnectionFactory,
+    current: RdsToken,
+) {
+    sqlx::__rt::spawn(async move {
+        let refresh_before = connector_refresh_before(&credentials);
+        let mut current = current;
+        loop {
+            let wait = rotation_wait(&current, refresh_before, SystemTime::now());
+            if sqlx::__rt::timeout(wait, pool.close_event()).await.is_ok() {
+                break;
+            }
+            match credentials
+                .refresh_if_needed_at(&current, SystemTime::now())
+                .await
+            {
+                Ok(Some(next)) => {
+                    let Some(token) = next.aws_iam_token().cloned() else {
+                        continue;
+                    };
+                    pool.set_connect_options(factory.options_for(&next));
+                    current = token;
+                    tracing::debug!("rotated database pool connect options to a fresh IAM token");
+                }
+                Ok(None) => {
+                    // Clock skew or a deadline that rounded early: retry on
+                    // the rotation tick instead of busy-looping.
+                    sqlx::__rt::sleep(ROTATION_MIN_TICK).await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "RDS IAM token rotation failed; keeping the previous connect options"
+                    );
+                    sqlx::__rt::sleep(ROTATION_MIN_TICK).await;
+                }
+            }
+        }
+    });
+}
+
 /// Connects using `LIBREDEV_PG_CONNECTION_URL` and the default pool settings.
 pub async fn bootstrap_pool() -> Result<PgPool, PoolError> {
     let url = std::env::var("LIBREDEV_PG_CONNECTION_URL").map_err(|_| PoolError::MissingUrl)?;
@@ -132,6 +627,11 @@ pub async fn bootstrap_pool() -> Result<PgPool, PoolError> {
 /// Probes connectivity with a direct connection before constructing a lazy
 /// pool. One deadline covers every direct attempt, probe, and retry delay;
 /// configuration, authentication, and authorization errors return immediately.
+///
+/// AWS IAM RDS mode is rejected by [`PoolConfig::validate`] in this stock
+/// SQLx constructor. Use [`RefreshingConnectionConnector`] with a SQLx
+/// connection factory for that mode; falling back to the URL password here
+/// would violate the selected authentication mode.
 ///
 /// The idle bound (`max_idle_connections`) fails fast through
 /// [`PoolConfig::validate`] before any socket is opened. SQLx has no
@@ -773,5 +1273,293 @@ mod tests {
             result,
             Err(PoolError::Sqlx(sqlx::Error::Configuration(_)))
         ));
+    }
+
+    // --- AWS IAM RDS refreshing-adapter registration ---------------------
+
+    use crate::aws_iam::{RdsTokenError, RdsTokenRequest, RdsTokenSigner, TokenFuture};
+
+    /// Signer test double: hands out one uniquely valued token per call so
+    /// tests can count credential generations, or fails without any payload
+    /// (the honest `SignerFailed` shape).
+    struct RecordingSigner {
+        calls: AtomicUsize,
+        fail: bool,
+    }
+
+    impl RecordingSigner {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                fail: true,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl RdsTokenSigner for RecordingSigner {
+        fn sign<'a>(&'a self, _request: &'a RdsTokenRequest) -> TokenFuture<'a> {
+            Box::pin(async move {
+                if self.fail {
+                    return Err(RdsTokenError::SignerFailed);
+                }
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(RdsToken::new(
+                    format!("token-{attempt}"),
+                    SystemTime::now() + Duration::from_secs(900),
+                ))
+            })
+        }
+    }
+
+    fn aws_connector(signer: RecordingSigner) -> CredentialConnector {
+        CredentialConnector::aws_iam(
+            RdsTokenRequest::new("us-east-1", "db.internal", 5432, "iam_user"),
+            std::sync::Arc::new(signer),
+        )
+    }
+
+    fn aws_pool_config(url: String, retry: PoolRetryConfig) -> PoolConfig {
+        PoolConfig {
+            auth_mode: PostgresAuthMode::AwsIamRds,
+            retry,
+            ..PoolConfig::new(url)
+        }
+    }
+
+    #[tokio::test]
+    async fn stock_connect_still_refuses_the_aws_pool_config() {
+        // The registered adapter must not have weakened the stock refusal:
+        // a single stored PgConnectOptions cannot refresh tokens, so the
+        // plain `connect` path keeps rejecting AWS mode.
+        let config = aws_pool_config(
+            "postgres://iam_user@db.internal/app".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 1,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        assert!(matches!(
+            connect(config).await,
+            Err(PoolError::AwsIamRdsRequiresConnector)
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_refreshing_refuses_password_mode_and_inverted_bounds_before_io() {
+        // Password mode keeps its existing `connect` path; routing it
+        // through the rotation machinery is a configuration mistake.
+        let signer = std::sync::Arc::new(RecordingSigner::new());
+        let signer_calls = std::sync::Arc::clone(&signer);
+        let password_connector = CredentialConnector::password();
+        let config = aws_pool_config(
+            "postgres://iam_user@unreachable.invalid/app".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 1,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        assert!(matches!(
+            connect_refreshing(config.clone(), password_connector).await,
+            Err(PoolError::RefreshingAdapterAwsOnly)
+        ));
+        assert_eq!(signer_calls.calls(), 0, "refusal must not sign tokens");
+
+        // An inverted idle bound is a configuration refusal before any I/O,
+        // through `validate_bounds` (not the AWS-refusing `validate`).
+        let mut config = aws_pool_config(
+            "not a postgres URL".to_owned(),
+            PoolRetryConfig {
+                max_attempts: 5,
+                max_duration: Duration::from_millis(10),
+                ..PoolRetryConfig::default()
+            },
+        );
+        config.max_connections = 3;
+        config.max_idle_connections = Some(4);
+        assert!(matches!(
+            connect_refreshing(config, aws_connector(RecordingSigner::new())).await,
+            Err(PoolError::InvalidIdleBound {
+                max_idle: 4,
+                max_connections: 3
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn aws_probe_generates_a_fresh_token_for_every_attempt() {
+        // Each connection attempt must receive its own generated token:
+        // signer calls track connection attempts one-for-one.
+        let (url, attempts) = tcp_server(false).await;
+        let signer = std::sync::Arc::new(RecordingSigner::new());
+        let signer_shared = std::sync::Arc::clone(&signer);
+        let config = aws_pool_config(
+            url,
+            PoolRetryConfig {
+                max_attempts: 3,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                max_duration: Duration::from_secs(2),
+            },
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_refreshing(config, aws_connector_from(signer_shared)),
+        )
+        .await
+        .expect("attempts must be bounded");
+        assert!(result.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(signer.calls(), 3, "one fresh token per attempt");
+    }
+
+    fn aws_connector_from(signer: std::sync::Arc<RecordingSigner>) -> CredentialConnector {
+        CredentialConnector::aws_iam(
+            RdsTokenRequest::new("us-east-1", "db.internal", 5432, "iam_user"),
+            signer,
+        )
+    }
+
+    #[tokio::test]
+    async fn aws_probe_permanent_sqlstate_has_one_attempt_and_no_retry() {
+        let (url, attempts, server) = sqlstate_error_server("28P01").await;
+        let signer = std::sync::Arc::new(RecordingSigner::new());
+        let config = aws_pool_config(
+            url,
+            PoolRetryConfig {
+                max_attempts: 5,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                max_duration: Duration::from_secs(10),
+            },
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_refreshing(config, aws_connector_from(signer.clone())),
+        )
+        .await
+        .expect("a permanent authentication failure must return promptly");
+        match result {
+            Err(PoolError::Sqlx(sqlx::Error::Database(err))) => {
+                assert_eq!(err.code().as_deref(), Some("28P01"));
+            }
+            Err(err) => panic!("unexpected error: {err}"),
+            Ok(_) => panic!("a permanent 28P01 failure unexpectedly connected"),
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(signer.calls(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn aws_signer_failure_returns_immediately_without_retry_budget() {
+        let (url, attempts) = tcp_server(false).await;
+        let signer = std::sync::Arc::new(RecordingSigner::failing());
+        let config = aws_pool_config(
+            url,
+            PoolRetryConfig {
+                max_attempts: 5,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                max_duration: Duration::from_secs(10),
+            },
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_refreshing(config, aws_connector_from(signer.clone())),
+        )
+        .await
+        .expect("a signer failure must return promptly");
+        assert!(matches!(
+            result,
+            Err(PoolError::Connector(ConnectorError::Credentials(
+                CredentialError::Token(RdsTokenError::SignerFailed)
+            )))
+        ));
+        // No socket even needs to be opened: credential errors precede I/O.
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(signer.calls(), 1, "credential errors are not retried");
+        // The error string must never carry token material.
+        let text = format!("{}", result.unwrap_err());
+        assert!(!text.contains("token-"), "error leaked: {text}");
+    }
+
+    #[test]
+    fn factory_hands_each_attempt_its_own_options_without_touching_the_base() {
+        let factory = SqlxPgConnectionFactory::new(
+            "postgres://iam_user@db.internal:5432/app?sslmode=disable"
+                .parse::<PgConnectOptions>()
+                .expect("credential-free base URL"),
+        );
+        let base_debug = format!("{factory:?}");
+        assert!(!base_debug.contains("token"), "base is credential-free");
+
+        let token = RdsToken::new("super-secret-token", SystemTime::now() + Duration::from_secs(900));
+        let _attempt = factory.options_for(&ConnectionCredentials::AwsIamRds(token));
+        // The base options are never mutated by an attempt, and password
+        // credentials keep the base behavior byte-for-byte.
+        assert_eq!(format!("{factory:?}"), base_debug);
+        let password_options = factory.options_for(&ConnectionCredentials::Password);
+        assert_eq!(format!("{password_options:?}"), base_debug);
+    }
+
+    #[test]
+    fn clamped_max_lifetime_stays_inside_the_refresh_window() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let window = Duration::from_secs(30);
+        let token = RdsToken::new("t", now + Duration::from_secs(900));
+        // A 30-minute configured lifetime clamps to the token window minus
+        // the refresh margin: 900 - 30 seconds.
+        assert_eq!(
+            clamped_max_lifetime(Duration::from_mins(30), &token, window, now),
+            Duration::from_secs(870)
+        );
+        // Shorter configured lifetimes pass through untouched.
+        assert_eq!(
+            clamped_max_lifetime(Duration::from_secs(60), &token, window, now),
+            Duration::from_secs(60)
+        );
+        // A token already inside the window keeps a live pool: the one-second
+        // floor makes SQLx recycle immediately and rotation replaces options.
+        let dying = RdsToken::new("t", now + Duration::from_secs(5));
+        assert_eq!(
+            clamped_max_lifetime(Duration::from_mins(30), &dying, window, now),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn rotation_wait_targets_the_refresh_deadline() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let window = Duration::from_secs(30);
+        let token = RdsToken::new("t", now + Duration::from_secs(900));
+        assert_eq!(
+            rotation_wait(&token, window, now),
+            Duration::from_secs(870),
+            "wake exactly when the token enters its refresh window"
+        );
+        // Already expired: floor at the rotation tick, never a busy loop.
+        let expired = RdsToken::new("t", now - Duration::from_secs(10));
+        assert_eq!(rotation_wait(&expired, window, now), ROTATION_MIN_TICK);
+    }
+
+    #[test]
+    fn aws_support_projection_stays_credential_free() {
+        let connector = aws_connector(RecordingSigner::new());
+        let metadata = connector.support_bundle_metadata();
+        assert_eq!(metadata.authentication_mode, "awsiamrds");
+        assert!(!format!("{metadata:?}").contains("token-"));
     }
 }

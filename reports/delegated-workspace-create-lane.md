@@ -21,7 +21,7 @@ module mounts `/templates/...` routes from its own module).
 | Route | Handler | Path params |
 | --- | --- | --- |
 | `POST /api/v1/users/{user}/workspaces` | `create_workspace_for_user` | `{user}` — uuid **or** username (`resolve_user_id`) |
-| `GET /api/v1/templates/{template_id}/available-owners` | `available_owners` | `{template_id}` — uuid **or** template name (`fetch_template_by_ref`) |
+| `GET /api/v1/templates/{template_id}/available-owners` | `available_owners` | `{template_id}` — uuid (`fetch_template`) **or** template name (`fetch_template_by_org_and_name` / `fetch_visible_templates_by_name`, optional `?organization=`; UPDATE 2026-12-24 — refreshed after gate 77 removed the old `fetch_template_by_ref`; delegated-create owner-list scope below remains intentionally different) |
 
 Parameter names deliberately match the sibling `{user}` / `{template_id}`
 trees — axum `merge` panics on divergent names for the same segment shape.

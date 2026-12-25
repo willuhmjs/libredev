@@ -4,6 +4,7 @@
 //! module is self-contained and unit-tested on its own decision logic.
 
 pub mod canonicalization;
+pub mod csp;
 pub mod cors;
 pub mod csrf;
 pub mod metrics;

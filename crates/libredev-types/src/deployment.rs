@@ -175,6 +175,59 @@ pub struct RegionsResponse {
     pub regions: Vec<Region>,
 }
 
+wire_enum! {
+    /// Connection state of one node in the live mesh coordinator.
+    CoordinatorNodeStatus { Live, Lost }
+}
+
+/// One node in the read-only coordinator debug snapshot. The closed DTO
+/// deliberately has no protobuf node fields: public keys, sequence numbers,
+/// relay tokens, and session proof material never cross this boundary.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CoordinatorDebugNode {
+    pub node_id: uuid::Uuid,
+    pub status: CoordinatorNodeStatus,
+    /// Endpoint presentation only. The server removes userinfo, query,
+    /// fragment, and path data and replaces values it cannot prove safe.
+    pub endpoints: Vec<String>,
+}
+
+impl std::fmt::Debug for CoordinatorDebugNode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Endpoint strings are operationally sensitive and a client must not
+        // become a logging side channel even for a malformed upstream payload.
+        formatter
+            .debug_struct("CoordinatorDebugNode")
+            .field("node_id", &self.node_id)
+            .field("status", &self.status)
+            .field("endpoints", &self.endpoints.len())
+            .finish()
+    }
+}
+
+/// One authorized source/destination pair currently tracked by the
+/// coordinator. These are authorization facts, not an active data-flow gauge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CoordinatorDebugTunnel {
+    pub source_node_id: uuid::Uuid,
+    pub destination_node_id: uuid::Uuid,
+}
+
+/// Secret-free coordinator topology returned by `GET /debug/coordinator`.
+/// An available empty mesh is `nodes: []` and `tunnels: []`; disabled or
+/// unwired coordinators answer `503 UNAVAILABLE` instead of this DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CoordinatorDebugSnapshot {
+    pub nodes: Vec<CoordinatorDebugNode>,
+    pub tunnels: Vec<CoordinatorDebugTunnel>,
+}
+
 /// One explicitly allow-listed deployment option. A redacted option always
 /// has a null value on the wire, regardless of whether a secret was configured.
 /// This DTO is a projection, not a serialized server configuration object.
@@ -233,6 +286,36 @@ impl std::fmt::Debug for DeploymentConfig {
             .field("config", &config)
             .field("options", &self.options)
             .finish()
+    }
+}
+
+impl DeploymentConfig {
+    /// Read one projected boolean option, treating absence (a server older
+    /// than the option) as `false` — every projected boolean here has a
+    /// `false` default that keeps pre-option behavior. Malformed values
+    /// (null, strings, numbers, containers) also read as `false`: only an
+    /// actual JSON `true` enables a policy, so a bad projection fails closed.
+    fn boolean_option(&self, name: &str) -> bool {
+        self.config
+            .get(name)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Whether the deployment refuses non-browser workspace connections
+    /// (raw SSH tunnel, TCP port forward, non-session terminal tickets,
+    /// desktop SSH transports). Absent means an older server: false.
+    #[must_use]
+    pub fn browser_only(&self) -> bool {
+        self.boolean_option("browser_only")
+    }
+
+    /// Whether the owner role's site-wide workspace `connect` privilege is
+    /// removed. Workspace owners and explicitly granted roles keep their own
+    /// access regardless. Absent means an older server: false.
+    #[must_use]
+    pub fn disable_owner_role_workspace_execution(&self) -> bool {
+        self.boolean_option("disable_owner_role_workspace_execution")
     }
 }
 
@@ -482,5 +565,71 @@ mod tests {
         let (allowed, dropped) = filter_ssh_config_options(&options).expect("valid options");
         assert!(allowed.is_empty());
         assert_eq!(dropped.len(), 2);
+    }
+
+    fn config_with(name: &str, value: serde_json::Value) -> DeploymentConfig {
+        DeploymentConfig {
+            read_only: false,
+            config: BTreeMap::from([(name.to_owned(), value)]),
+            options: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn boolean_option_only_true_enables_and_every_other_value_fails_closed() {
+        assert!(config_with("opt", serde_json::json!(true)).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!(false)).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::Value::Null).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!("true")).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!(1)).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!(0)).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!([true])).boolean_option("opt"));
+        assert!(!config_with("opt", serde_json::json!({ "v": true })).boolean_option("opt"));
+        // Absence (older server predating the option) means false.
+        let empty = DeploymentConfig {
+            read_only: false,
+            config: BTreeMap::new(),
+            options: Vec::new(),
+        };
+        assert!(!empty.boolean_option("opt"));
+    }
+
+    #[test]
+    fn public_boolean_readers_follow_the_option_values() {
+        let enabled = config_with(
+            "browser_only",
+            serde_json::json!(true),
+        );
+        assert!(enabled.browser_only());
+        assert!(!enabled.disable_owner_role_workspace_execution());
+
+        let enabled_other = config_with(
+            "disable_owner_role_workspace_execution",
+            serde_json::json!(true),
+        );
+        assert!(enabled_other.disable_owner_role_workspace_execution());
+        assert!(!enabled_other.browser_only());
+
+        for malformed in [
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::json!([]),
+            serde_json::json!({}),
+        ] {
+            let shown = format!("{malformed:?}");
+            let reader_only = config_with("browser_only", malformed.clone()).browser_only();
+            let owner_execution = config_with(
+                "disable_owner_role_workspace_execution",
+                malformed,
+            )
+            .disable_owner_role_workspace_execution();
+            assert!(!reader_only, "{shown} must not enable browser_only");
+            assert!(
+                !owner_execution,
+                "{shown} must not disable owner role workspace execution"
+            );
+        }
     }
 }

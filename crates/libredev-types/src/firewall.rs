@@ -191,6 +191,7 @@ pub struct FirewallRuleView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FirewallPolicyView {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub organization_id: Id,
     pub enabled: bool,
     pub default_action: FirewallAction,
@@ -199,6 +200,7 @@ pub struct FirewallPolicyView {
     pub rules: Vec<FirewallRuleView>,
     #[serde(default)]
     #[cfg_attr(feature = "utoipa", schema(required))]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub updated_at: Option<Timestamp>,
 }
 
@@ -212,7 +214,9 @@ pub struct FirewallPolicyVersion {
     pub enabled: bool,
     /// Stored action text (`allow` / `deny`).
     pub default_action: String,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub created_by: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub created_at: Timestamp,
 }
 
@@ -221,16 +225,23 @@ pub struct FirewallPolicyVersion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NetworkSession {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub agent_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub workspace_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub organization_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub owner_id: Id,
     pub confined_process_name: String,
     /// Highest agent sequence ingested (reconnect-replay dedup watermark).
     pub last_sequence_number: i64,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub started_at: Timestamp,
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<DateTime<Utc>>))]
     pub updated_at: Option<Timestamp>,
 }
 
@@ -261,11 +272,17 @@ pub struct NetworkDecision {
     /// Server-assigned arrival cursor (the read cursor; not the agent's
     /// per-session `client_sequence_number`, which only dedups replays).
     pub sequence_number: i64,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub session_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub agent_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub workspace_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub organization_id: Id,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub owner_id: Id,
     pub client_sequence_number: i64,
     /// `allow` / `deny` (stored text).
@@ -283,6 +300,7 @@ pub struct NetworkDecision {
     /// Policy version in effect at capture, when attributed.
     #[serde(default)]
     pub policy_version: Option<i32>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub captured_at: Timestamp,
 }
 

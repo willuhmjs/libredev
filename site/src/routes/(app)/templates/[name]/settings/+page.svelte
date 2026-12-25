@@ -309,6 +309,22 @@
 					/>
 					<span>Allow renames</span>
 				</label>
+				<label class="flex items-center gap-2">
+					<input
+						type="checkbox"
+						bind:checked={form.browser_only}
+						class="border-line size-4 rounded"
+					/>
+					<span>Browser-only connections</span>
+				</label>
+				<span class="text-content-faint -mt-1 text-xs">
+					When checked, workspaces built from this template refuse non-browser connections —
+					the raw SSH tunnel, TCP port forwarding, terminal tickets minted with a
+					non-session token, and the desktop SSH transports. The dashboard in a browser
+					keeps working. Saved values apply to existing workspaces at their next
+					connection attempt. A deployment configured browser-only refuses these paths for
+					every template regardless of this setting.
+				</span>
 				<label class="grid gap-1.5">
 					<span class="text-content-muted">Maximum port sharing level</span>
 					<select

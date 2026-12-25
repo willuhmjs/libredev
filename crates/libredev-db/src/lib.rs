@@ -42,12 +42,18 @@
 // site; these pedantic lints add noise without improving callers.
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
+pub mod aws_iam;
 pub mod coord;
 pub mod idle_reaper;
 pub mod migrate;
 pub mod pool;
 pub mod testutil;
 
+pub use aws_iam::{
+    AuthModeParseError, ConnectionCredentials, CredentialConnector, CredentialError,
+    PostgresAuthMode, RdsToken, RdsTokenError, RdsTokenGenerator, RdsTokenRequest, RdsTokenSigner,
+    SignerTokenGenerator, SupportBundleMetadata, TokenFuture,
+};
 pub use coord::{Guard, LockSection, acquire as try_acquire_singleton, try_lock};
 pub use migrate::{
     MigrateDirection, MigrateError, MigrateOutcome, Migration, MigrationState, MigrationStatus,
@@ -55,7 +61,8 @@ pub use migrate::{
     migrate_status,
 };
 pub use pool::{
-    DbHealth, PoolConfig, PoolError, PoolRetryConfig, bootstrap_pool, connect, healthcheck,
-    single_connection_pool,
+    ConnectionFactory, ConnectorError, ConnectorFuture, DbHealth, PoolConfig, PoolError,
+    PoolRetryConfig, RefreshingConnectionConnector, SqlxPgConnectionFactory, bootstrap_pool,
+    connect, connect_refreshing, healthcheck, single_connection_pool,
 };
 pub use testutil::{FreshDb, RollbackTx, TestPg, TestPgError, TestPgSkipReason};

@@ -247,7 +247,7 @@ mod tests {
         // Future-proofing: a status newer than this build decodes to
         // Unknown instead of breaking the settings page.
         let newer: DotfilesStatus =
-            serde_json::from_value(json("reconciling")).expect("unknown fallback");
+            serde_json::from_value(json!("reconciling")).expect("unknown fallback");
         assert_eq!(newer, DotfilesStatus::Unknown);
     }
 

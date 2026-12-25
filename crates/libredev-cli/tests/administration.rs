@@ -167,6 +167,17 @@ async fn group_membership_uses_users_and_skips_an_existing_add() {
 #[tokio::test]
 async fn autoupdate_patches_the_policy_and_rename_keeps_its_own_body() {
     let server = MockServer::start().await;
+    // Each command verifies the id reference with one bounded read before
+    // it patches (reports/cli-organization-safe-resolution.md).
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": WORKSPACE_ID,
+            "name": "dev",
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
     for policy in ["always", "never"] {
         Mock::given(method("PATCH"))
             .and(path(format!("/api/v1/workspaces/{WORKSPACE_ID}")))

@@ -93,6 +93,10 @@ impl Drop for TraceHandle {
 pub fn init(
     options: &TraceOptions,
 ) -> Result<TraceHandle, Box<dyn std::error::Error + Send + Sync>> {
+    // Validate and open the log destination before constructing an exporter or
+    // changing the process-wide OpenTelemetry provider. An invalid log path
+    // therefore cannot cause partial exporter initialization.
+    let log_writer = crate::logging::make_writer(&options.log)?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
         .with_tonic()
         .build()?;
@@ -109,13 +113,14 @@ pub fn init(
 
     let tracer = provider.tracer("libredev");
     let filter = options.log.env_filter();
-    let formatter = match options.log.format.resolve() {
-        crate::LogFormat::Human => crate::logging::RedactingFormat::human(),
-        _ => crate::logging::RedactingFormat::json(),
-    };
+    let formatter = crate::logging::redacting_format(options.log.format);
     let subscriber = registry::Registry::default()
         .with(filter)
-        .with(fmt::layer().event_format(formatter))
+        .with(
+            fmt::layer()
+                .event_format(formatter)
+                .with_writer(log_writer),
+        )
         .with(tracing_opentelemetry::layer().with_tracer(tracer));
     tracing::subscriber::set_global_default(subscriber)?;
 

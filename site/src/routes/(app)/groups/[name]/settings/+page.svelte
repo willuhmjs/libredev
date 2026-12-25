@@ -28,27 +28,41 @@
 		addGroupMemberId,
 		GROUP_NAME_PATTERN,
 		groupIdentityPatch,
+		groupMutationTarget,
 		parseQuotaAllowance,
 		quotaAllowancePatch,
+		resolveGroupName,
 		removeGroupMemberId,
 		replaceGroupMemberIds,
 		userBelongsToOrganization,
+		withGroupOrganization,
 	} from '$lib/group-admin';
 	import { toast } from '$lib/toast';
 
 	const me = createQuery(() => meQueryOptions());
 	const context = useOrganizationContext(me.data);
 	const organizationId = $derived(context.organization?.id || context.organizationId || undefined);
-	const groups = reactiveQuery(() => groupsQueryOptions(organizationId));
+	// Canonicalize a slug deep link before comparing it with group.organization_id.
+	const organizationResolving = $derived(context.organizations.isPending && !context.organization);
+	const resolutionOrganizationId = $derived(organizationResolving ? '' : organizationId);
+	const groups = reactiveQuery(() =>
+		groupsQueryOptions(organizationResolving ? undefined : organizationId)
+	);
 	const name = $derived($page.params.name ?? '');
 	const groupList = $derived(groups.data ?? []);
-	const group = $derived(
-		groupList.find((item) => item.name === name || item.display_name === name)
+	// Only the canonical name identifies a route. In particular, a display
+	// name that collides with another group's slug must never win by list order.
+	const groupResolution = $derived(
+		resolveGroupName(groupList, name, resolutionOrganizationId ?? '')
 	);
+	const group = $derived(groupMutationTarget(groupResolution));
 	const members = reactiveQuery(() => groupMembersQueryOptions(group?.organization_id, group?.id));
 	const memberRows = $derived(members.data ?? []);
-	// A full-set replacement must never be based on a stale or failed read.
-	const membershipReady = $derived(Boolean(members.data) && !members.isPending && !members.isError);
+	// A full-set replacement must never be based on a stale, unresolved, or
+	// failed read. The mutation helpers below re-check the resolution too.
+	const membershipReady = $derived(
+		Boolean(group && members.data) && !members.isPending && !members.isError
+	);
 
 	// Permission checks only shape the controls. The server remains the RBAC
 	// authority for every update, replacement, and deletion request.
@@ -129,7 +143,20 @@
 	);
 
 	let deleteOpen = $state(false);
+	let deleteTarget = $state<Group | null>(null);
 	let deleteError = $state<string | null>(null);
+	const deleteReady = $derived(
+		Boolean(deleteTarget && groupMutationTarget(groupResolution, deleteTarget))
+	);
+	$effect(() => {
+		// Do not leave an old confirmation open across an organization switch,
+		// rename, or ambiguous/missing resolution.
+		if (deleteOpen && !deleteReady) {
+			deleteOpen = false;
+			deleteTarget = null;
+			deleteError = null;
+		}
+	});
 
 	function errorMessage(error: unknown, fallback: string): string {
 		if (error instanceof ApiError) {
@@ -164,17 +191,14 @@
 
 	async function submitIdentity(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
-		const current = group;
-		if (
-			!current ||
-			updateDenied ||
-			updateIdentity.isPending ||
-			identityNameError ||
-			!identityDirty
-		) {
-			return;
-		}
-		const request = identityRequest;
+		const current = groupMutationTarget(groupResolution);
+		if (!current || updateDenied || updateIdentity.isPending || identityNameError) return;
+		const request = groupIdentityPatch(current, {
+			name: identityName,
+			displayName,
+			avatarUrl,
+		});
+		if (Object.keys(request).length === 0) return;
 		identityFormError = null;
 		identitySaved = false;
 		try {
@@ -184,7 +208,13 @@
 				request,
 			});
 			if (updated.name !== current.name) {
-				await goto(resolve('/(app)/groups/[name]/settings', { name: updated.name }));
+				// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path with organization identity appended
+				await goto(
+					withGroupOrganization(
+						resolve('/(app)/groups/[name]/settings', { name: updated.name }),
+						current.organization_id
+					)
+				);
 			}
 			await refreshGroup(updated);
 			identitySaved = true;
@@ -196,11 +226,10 @@
 
 	async function submitQuota(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
-		const current = group;
-		if (!current || updateDenied || updateQuota.isPending || parsedQuota.error || !quotaDirty) {
-			return;
-		}
-		const request = quotaRequest;
+		const current = groupMutationTarget(groupResolution);
+		if (!current || updateDenied || updateQuota.isPending || parsedQuota.error) return;
+		const request = quotaAllowancePatch(current, quotaCredits);
+		if (Object.keys(request).length === 0) return;
 		quotaFormError = null;
 		quotaSaved = false;
 		try {
@@ -225,11 +254,14 @@
 
 	/** Save a complete replacement set and refresh both membership and count. */
 	async function saveMembership(
-		current: Group,
+		expected: Group,
 		users: string[],
 		message: string
 	): Promise<boolean> {
-		if (updateDenied || membershipBusy || !membershipReady) return false;
+		// Re-check after any asynchronous user lookup. An organization switch or
+		// an ambiguous route must not turn a stale event into another mutation.
+		const current = groupMutationTarget(groupResolution, expected);
+		if (!current || updateDenied || membershipBusy || !membershipReady) return false;
 		membershipSaving = true;
 		membershipError = null;
 		membershipSaved = false;
@@ -254,7 +286,7 @@
 
 	async function submitAddMember(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
-		const current = group;
+		const current = groupMutationTarget(groupResolution);
 		const identifier = memberIdentifier.trim();
 		if (!current || !identifier || updateDenied || membershipBusy || !membershipReady) return;
 		membershipResolving = true;
@@ -283,7 +315,7 @@
 	}
 
 	async function removeMember(user: User): Promise<void> {
-		const current = group;
+		const current = groupMutationTarget(groupResolution);
 		if (!current || updateDenied || membershipBusy || !membershipReady) return;
 		const label = userLabel(user);
 		if (!window.confirm(`Remove ${label} from this group?`)) return;
@@ -295,14 +327,17 @@
 	}
 
 	function requestDelete(): void {
-		if (deleteDenied || removeGroup.isPending) return;
+		const current = groupMutationTarget(groupResolution);
+		if (!current || deleteDenied || removeGroup.isPending) return;
+		deleteTarget = current;
 		deleteError = null;
 		deleteOpen = true;
 	}
 
 	async function confirmDelete(): Promise<void> {
-		const current = group;
-		if (!current || deleteDenied || removeGroup.isPending) return;
+		if (!deleteTarget || deleteDenied || removeGroup.isPending) return;
+		const current = groupMutationTarget(groupResolution, deleteTarget);
+		if (!current) return;
 		deleteError = null;
 		try {
 			await removeGroup.mutateAsync({
@@ -310,12 +345,14 @@
 				groupId: current.id,
 			});
 			deleteOpen = false;
+			deleteTarget = null;
 			await Promise.all([
 				queryClient.invalidateQueries({ queryKey: groupKeys.all }),
 				queryClient.invalidateQueries({ queryKey: quotaKeys.all }),
 			]);
 			toast.success(`Deleted ${current.display_name || current.name}`);
-			await goto(resolve('/(app)/groups'));
+			// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path with organization identity appended
+			await goto(withGroupOrganization(resolve('/(app)/groups'), current.organization_id));
 		} catch (error) {
 			deleteError = errorMessage(error, 'Could not delete the group.');
 		}
@@ -335,7 +372,10 @@
 		</div>
 		<a
 			class="text-action text-sm hover:underline"
-			href={resolve('/(app)/groups/[name]', { name: group.name })}
+			href={withGroupOrganization(
+				resolve('/(app)/groups/[name]', { name: group.name }),
+				group.organization_id
+			)}
 		>
 			Back to group
 		</a>
@@ -556,10 +596,14 @@
 {:else if me.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading account…</p>
 {:else if me.isError}
-	<EmptyState
-		title="Settings unavailable"
-		description={me.error?.message ?? 'Could not load the current account.'}
-	/>
+	<div role="alert">
+		<EmptyState
+			title="Settings unavailable"
+			description={me.error?.message ?? 'Could not load the current account.'}
+		/>
+	</div>
+{:else if organizationResolving}
+	<p class="text-content-muted text-sm" role="status">Loading organization…</p>
 {:else if !organizationId}
 	<EmptyState
 		title="No organization"
@@ -568,20 +612,31 @@
 {:else if groups.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading group settings…</p>
 {:else if groups.isError}
-	<EmptyState
-		title="Settings unavailable"
-		description={groups.error?.message ?? 'Could not load groups.'}
-	/>
+	<div role="alert">
+		<EmptyState
+			title="Settings unavailable"
+			description={groups.error?.message ?? 'Could not load groups.'}
+		/>
+	</div>
 {:else if groupList.length === 0}
 	<EmptyState
 		title="No groups"
 		description="The selected organization has no groups. Use the organization switcher to view another organization."
 	/>
+{:else if groupResolution.status === 'ambiguous'}
+	<div role="alert">
+		<EmptyState
+			title="Ambiguous group name"
+			description="More than one group in the selected organization has this canonical name. No group was selected; identity, quota, membership, and delete requests are disabled."
+		/>
+	</div>
 {:else}
-	<EmptyState
-		title="Group not in loaded results"
-		description="No group matched this name in the selected organization. It may live in another organization; use the organization switcher to view it."
-	/>
+	<div role="status">
+		<EmptyState
+			title="Group not found"
+			description="No group with canonical name “{name}” exists in the selected organization. Display names are search labels, not route identifiers; use the organization switcher to view another organization."
+		/>
+	</div>
 {/if}
 
 <Dialog
@@ -590,20 +645,29 @@
 	description="This deletes the group and all of its memberships."
 >
 	<p class="text-content">This action cannot be undone.</p>
-	{#if group}
-		<p class="mt-2 font-medium">{group.display_name || group.name} ({group.name})</p>
+	{#if deleteTarget}
+		<p class="mt-2 font-medium">
+			{deleteTarget.display_name || deleteTarget.name} ({deleteTarget.name})
+		</p>
 	{/if}
 	{#if deleteError}
 		<p class="mt-3 text-sm text-[var(--ld-danger)]" role="alert">{deleteError}</p>
 	{/if}
 	<div class="mt-6 flex justify-end gap-2">
-		<Button variant="outline" disabled={removeGroup.isPending} onclick={() => (deleteOpen = false)}>
+		<Button
+			variant="outline"
+			disabled={removeGroup.isPending}
+			onclick={() => {
+				deleteOpen = false;
+				deleteTarget = null;
+			}}
+		>
 			Cancel
 		</Button>
 		<Button
 			variant="destructive"
 			loading={removeGroup.isPending}
-			disabled={deleteDenied || !group}
+			disabled={deleteDenied || !deleteReady || removeGroup.isPending}
 			onclick={() => void confirmDelete()}
 		>
 			Delete group

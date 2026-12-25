@@ -29,12 +29,17 @@
 //! Topic vocabulary (spec 21 section 2.1 table): workspace build/status
 //! wakes publish to the per-owner `workspace_owner:<uuid>` channel (the
 //! UI-watch topic; owner-scoping bounds `LISTEN` cardinality) *and* the
-//! global `workspace_updates:all` channel (dashboards/watch-all).
-//! Notifications publish to `notification:<user_id>` and carry the row
+//! global `workspace_updates:all` channel (dashboards/watch-all), when the
+//! closed fleet-build-updates experiment is enabled. The owner channel is
+//! independent of that experiment. Notifications publish to
+//! `notification:<user_id>` and carry the row
 //! JSON (the one topic allowed to carry data, rule 1). Wakes carry no
 //! state a watcher may trust; every consumer refetches (rule 1).
 
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{
+    Arc, RwLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
@@ -52,6 +57,28 @@ use super::topic::Topic;
 /// every live hub is correct without any registration bookkeeping at the
 /// call sites (none of which hold a hub handle).
 static HUBS: RwLock<Vec<Weak<dyn Pubsub>>> = RwLock::new(Vec::new());
+
+/// Process-local effective fleet-build policy. Production has one serving
+/// assembly per replica process; boot adopts the resolved config. The atomic
+/// keeps the existing mutation call sites config-free while still making a
+/// reload/restart adoption visible to subsequent publishes.
+static FLEET_BUILD_UPDATES_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Adopt the effective static experiment policy for this replica process.
+/// Callers adopting a reloaded configuration must call this again; normal
+/// server boot assembly does so automatically.
+pub fn configure_experiments(experiments: &libredev_config::ExperimentsConfig) {
+    FLEET_BUILD_UPDATES_ENABLED.store(
+        experiments.fleet_build_updates,
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether this replica currently publishes the global fleet build topic.
+#[must_use]
+pub fn fleet_build_updates_enabled() -> bool {
+    FLEET_BUILD_UPDATES_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Register a freshly constructed backend. Called by every
 /// [`RealtimeHub`](super::RealtimeHub) constructor; prunes entries whose
@@ -104,26 +131,49 @@ pub fn notification(event: &NotificationStreamEvent) -> Vec<u8> {
     }
 }
 
+/// The owner topic is always preserved. Only the deployment-wide build-update
+/// topic belongs to the fleet experiment; disabling it must not suppress
+/// owner-scoped workspace lifecycle wakes.
+fn workspace_topics_with_policy(owner_id: Uuid, fleet_build_updates: bool) -> Vec<Topic> {
+    let mut topics = vec![Topic::workspace_owner(owner_id)];
+    if fleet_build_updates {
+        topics.push(Topic::workspace_updates_all());
+    }
+    topics
+}
+
+fn workspace_topics(owner_id: Uuid) -> Vec<Topic> {
+    workspace_topics_with_policy(owner_id, fleet_build_updates_enabled())
+}
+
 /// Publish a workspace wake on the caller's mutation transaction:
 /// `NOTIFY` rides the commit (durable transport) and the process hubs get
-/// the local fanout immediately (in-process transport). Both channels of
-/// the topic pair (`workspace_owner:<owner>`, `workspace_updates:all`)
-/// are emitted.
+/// the local fanout immediately (in-process transport). The owner channel is
+/// always emitted; `workspace_updates:all` is emitted only while the fleet
+/// build-updates experiment is enabled.
 pub async fn workspace_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     owner_id: Uuid,
     payload: &[u8],
 ) -> Result<(), libredev_common::Error> {
-    publish_in_tx(tx, &Topic::workspace_owner(owner_id), payload).await?;
-    publish_in_tx(tx, &Topic::workspace_updates_all(), payload).await
+    for topic in workspace_topics(owner_id) {
+        publish_in_tx(tx, &topic, payload).await?;
+    }
+    Ok(())
 }
 
 /// Post-commit local re-wake for a workspace topic pair (memory
 /// transport). See the module docs: commit-owning mutation sites call
-/// this so single-process watchers never wait on the backup poll.
+/// this so single-process watchers never wait on the backup poll. As in the
+/// transactional form, only the global fleet topic is experiment-gated.
 pub async fn workspace_local(owner_id: Uuid, payload: &[u8]) {
-    publish_local(&Topic::workspace_owner(owner_id), payload).await;
-    publish_local(&Topic::workspace_updates_all(), payload).await;
+    workspace_local_with_policy(owner_id, payload, fleet_build_updates_enabled()).await;
+}
+
+async fn workspace_local_with_policy(owner_id: Uuid, payload: &[u8], fleet_build_updates: bool) {
+    for topic in workspace_topics_with_policy(owner_id, fleet_build_updates) {
+        publish_local(&topic, payload).await;
+    }
 }
 
 /// Dual-transport publish inside a mutation transaction. Errors from the
@@ -135,6 +185,9 @@ pub async fn publish_in_tx(
     topic: &Topic,
     payload: &[u8],
 ) -> Result<(), libredev_common::Error> {
+    if topic == &Topic::workspace_updates_all() && !fleet_build_updates_enabled() {
+        return Ok(());
+    }
     super::pubsub::publish_in_tx(tx, topic, payload).await?;
     publish_local(topic, payload).await;
     Ok(())
@@ -144,6 +197,9 @@ pub async fn publish_in_tx(
 /// Postgres. A no-op when no hub has been constructed (state-only tests
 /// and binaries that never build an [`AppState`](crate::AppState)).
 pub async fn publish_local(topic: &Topic, payload: &[u8]) {
+    if topic == &Topic::workspace_updates_all() && !fleet_build_updates_enabled() {
+        return;
+    }
     let hubs: Vec<Arc<dyn Pubsub>> = HUBS
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -203,6 +259,75 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&payload).expect("json");
         assert_eq!(payload.len(), json!({ "id": row.id }).to_string().len());
         assert_eq!(value["id"], row.id.to_string());
+    }
+
+    #[test]
+    fn fleet_gate_removes_only_the_global_build_topic() {
+        let owner = Uuid::now_v7();
+        let disabled = workspace_topics_with_policy(owner, false);
+        assert_eq!(disabled, [Topic::workspace_owner(owner)]);
+        let enabled = workspace_topics_with_policy(owner, true);
+        assert_eq!(
+            enabled,
+            [Topic::workspace_owner(owner), Topic::workspace_updates_all()]
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_fleet_policy_preserves_owner_wakes_and_suppresses_global_wakes() {
+        let hub = super::super::RealtimeHub::in_memory(super::super::RealtimeOptions::default());
+        let owner = Uuid::now_v7();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut subscriptions = Vec::new();
+        for topic in [Topic::workspace_owner(owner), Topic::workspace_updates_all()] {
+            let tx = tx.clone();
+            let subscription = hub
+                .pubsub()
+                .subscribe(
+                    &topic,
+                    handler(move |event: Event| {
+                        let tx = tx.clone();
+                        async move {
+                            tx.send(event.topic().as_str().to_owned()).ok();
+                        }
+                    }),
+                )
+                .await
+                .expect("subscribe");
+            subscriptions.push(subscription);
+        }
+        // Keep both subscriptions alive until the assertions below.
+        let _subscriptions = subscriptions;
+        workspace_local_with_policy(owner, b"wake", false).await;
+        let owner_wake = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("owner wake")
+            .expect("channel open");
+        assert_eq!(owner_wake, Topic::workspace_owner(owner).as_str());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "the global build topic must be suppressed"
+        );
+        workspace_local_with_policy(owner, b"wake", true).await;
+        let mut topics = vec![
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .expect("enabled owner wake")
+                .expect("channel open"),
+            tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+                .await
+                .expect("enabled global wake")
+                .expect("channel open"),
+        ];
+        topics.sort_unstable();
+        let mut expected = vec![
+            Topic::workspace_owner(owner).as_str().to_owned(),
+            Topic::workspace_updates_all().as_str().to_owned(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(topics, expected);
     }
 
     #[tokio::test]

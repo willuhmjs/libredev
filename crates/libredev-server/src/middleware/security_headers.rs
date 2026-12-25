@@ -1,9 +1,11 @@
 //! Security headers on every response (spec 17 section 2.7 CSP row).
 //!
-//! The CSP is deliberately strict (`script-src 'self'`, no inline or remote
-//! scripts): the `SvelteKit` bundle is same-origin, and relaxing the policy is
-//! a security review, not a config knob. App-scoped relaxations for proxied
-//! workspace apps require a separate route and security review.
+//! The baseline CSP is deliberately strict (`script-src 'self'`, no inline or
+//! remote scripts): the `SvelteKit` bundle is same-origin. A separately
+//! validated additive policy may add network origins to the dashboard and
+//! embedded surface, but cannot replace baseline directives, inline hashes, or
+//! `report-uri`. App-scoped relaxations for proxied workspace apps require a
+//! separate route and security review.
 //!
 //! HSTS is the one conditional member of this module's owned header set. It is
 //! projected only after the transport has marked the request as HTTPS; request
@@ -19,12 +21,16 @@ use axum::{
 };
 use serde_json::Value;
 
-use crate::ApiError;
+use crate::{
+    ApiError,
+    middleware::csp::{AdditiveCspPolicy, ResponseClass, compose_csp},
+};
 
-/// CSP applied to every response. `frame-ancestors 'self'` mirrors the
-/// `X-Frame-Options` value; `base-uri`/`form-action` close the classic
-/// injection escalations. `report-uri` points at [`CSP_REPORT_PATH`]; the
-/// matrix test asserts this directive and the mounted route never drift apart.
+/// Baseline CSP applied to every dashboard response. `frame-ancestors 'self'`
+/// mirrors the `X-Frame-Options` value; `base-uri`/`form-action` close the
+/// classic injection escalations. `report-uri` points at [`CSP_REPORT_PATH`];
+/// the matrix test asserts this directive and the mounted route never drift
+/// apart. Validated additions are composed without changing this baseline.
 pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
 img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; \
 base-uri 'self'; form-action 'self'; frame-ancestors 'self'; frame-src 'none'; \
@@ -162,9 +168,9 @@ pub fn apply(headers: &mut HeaderMap) {
     apply_with_csp(headers, HeaderValue::from_static(CSP));
 }
 
-/// [`apply`] with an alternative CSP value: the embedded web surface adds
-/// the `SvelteKit` bootstrap script's `sha256` hashes to `script-src` (the
-/// only sanctioned relaxation; see `embedded::site_assets`).
+/// [`apply`] with an alternative CSP value. The embedded web surface uses this
+/// for its `SvelteKit` bootstrap script's `sha256` hashes; validated additive
+/// composition is handled by `request_csp` before this function is called.
 pub fn apply_with_csp(headers: &mut HeaderMap, csp: HeaderValue) {
     set(headers, header::CONTENT_SECURITY_POLICY, csp);
     set(
@@ -188,15 +194,46 @@ fn set(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) {
     headers.insert(name, value);
 }
 
+/// Select the CSP baseline and compose any validated additive policy.
+///
+/// With no extensions this returns the original static [`CSP`] value. An
+/// embedded `SiteCsp` remains the baseline when additions are present, so its
+/// inline-script hashes survive composition. If composition fails, the
+/// unmodified baseline is used: a bad additive policy must never produce a
+/// partially composed or weaker header. Config integration validates the same
+/// composition at boot and rejects invalid configuration before serving.
+fn request_csp(request: &Request) -> Option<HeaderValue> {
+    let site = request.extensions().get::<crate::embedded::SiteCsp>();
+    let additions = request.extensions().get::<AdditiveCspPolicy>();
+    match (site, additions) {
+        (None, None) => Some(HeaderValue::from_static(CSP)),
+        (Some(site), None) => HeaderValue::from_str(&site.0).ok(),
+        (site, Some(additions)) => {
+            let (baseline, response_class) = site.map_or_else(
+                || (CSP.to_owned(), ResponseClass::Dashboard),
+                |site| (site.0.clone(), ResponseClass::Embed),
+            );
+            match compose_csp(&baseline, additions, response_class) {
+                Ok(composed) => HeaderValue::from_str(&composed).ok(),
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        "invalid additive CSP composition; using unmodified baseline"
+                    );
+                    HeaderValue::from_str(&baseline).ok()
+                }
+            }
+        }
+    }
+}
+
 /// Middleware wrapper around [`apply`]. With the embedded web surface
-/// mounted, an `Extension<SiteCsp>` (installed by `base_router`) replaces
-/// the [`CSP`] value with the same policy extended by the bootstrap script
-/// hashes; without it nothing about this header changes.
+/// mounted, an `Extension<SiteCsp>` (installed by `base_router`) supplies the
+/// baseline extended by the bootstrap script hashes. An optional
+/// `Extension<AdditiveCspPolicy>` adds validated origins to either baseline;
+/// without either extension nothing about the default header changes.
 pub async fn security_headers(request: Request, next: Next) -> Response {
-    let csp = request
-        .extensions()
-        .get::<crate::embedded::SiteCsp>()
-        .and_then(|csp| HeaderValue::from_str(&csp.0).ok());
+    let csp = request_csp(&request);
     let hsts = request.extensions().get::<HstsPolicy>().cloned();
     let https = request.extensions().get::<HttpsRequest>().is_some();
     let mut response = next.run(request).await;
@@ -517,5 +554,75 @@ mod tests {
                 Some("strict-origin-when-cross-origin")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn additive_policy_extension_preserves_default_header_contract() {
+        use axum::{Router, body::Body, middleware::from_fn, routing::get};
+        use tower::ServiceExt;
+
+        let additions = AdditiveCspPolicy::new(["script-src https://scripts.example.com"])
+            .expect("valid additions");
+        let make_app = |with_additions: bool| {
+            let app = Router::new()
+                .route("/", get(|| async { StatusCode::OK }))
+                .layer(from_fn(security_headers));
+            if with_additions {
+                app.layer(axum::Extension(additions.clone()))
+            } else {
+                app
+            }
+        };
+        let request = || {
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("request")
+        };
+
+        let default = make_app(false)
+            .oneshot(request())
+            .await
+            .expect("default response");
+        assert_eq!(
+            default
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some(CSP)
+        );
+        assert_eq!(
+            default
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            default
+                .headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|value| value.to_str().ok()),
+            Some("SAMEORIGIN")
+        );
+        assert_eq!(
+            default
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+
+        let extended = make_app(true)
+            .oneshot(request())
+            .await
+            .expect("extended response");
+        let composed = extended
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|value| value.to_str().ok())
+            .expect("composed CSP");
+        assert!(composed.contains("script-src 'self' https://scripts.example.com;"));
+        assert!(composed.contains("report-uri /api/v1/csp-report"));
     }
 }

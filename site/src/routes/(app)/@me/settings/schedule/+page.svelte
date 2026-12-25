@@ -2,8 +2,12 @@
 	import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query';
 	import type { HTMLFormAttributes } from 'svelte/elements';
 	import { ApiError } from '$lib/api/client';
-	import type { UserDefaultSchedule } from '$lib/api/workspaces';
 	import {
+		malformedWorkspaceIds,
+		type UpdateUserDefaultScheduleRequest,
+	} from '$lib/api/workspaces';
+	import {
+		allWorkspacesQueryOptions,
 		updateUserDefaultScheduleMutationOptions,
 		updateUserQuietHoursMutationOptions,
 		userDefaultScheduleQueryOptions,
@@ -17,14 +21,16 @@
 	import {
 		quietHoursCron,
 		scheduleTimezone,
-		ttlHoursToMs,
+		scheduleTtlMs,
 		withScheduleTimezone,
+		withoutScheduleTimezone,
 	} from '$lib/schedule';
 
 	type FormSubmitEvent = Parameters<NonNullable<HTMLFormAttributes['onsubmit']>>[0];
 
 	const defaults = createQuery(() => userDefaultScheduleQueryOptions());
 	const quietHours = createQuery(() => userQuietHoursQueryOptions());
+	const ownedWorkspaces = createQuery(() => allWorkspacesQueryOptions());
 	const queryClient = useQueryClient();
 	const saveDefault = createMutation(() => updateUserDefaultScheduleMutationOptions());
 	const saveQuietHours = createMutation(() => updateUserQuietHoursMutationOptions());
@@ -36,6 +42,8 @@
 	let autostartTimezone = $state('UTC');
 	let autostopEnabled = $state(false);
 	let ttlHours = $state('');
+	let applyToExisting = $state(false);
+	let excludedIds = $state<string[]>([]);
 	let quietEnabled = $state(false);
 	let quietTime = $state('02:00');
 	let quietTimezone = $state('UTC');
@@ -49,13 +57,16 @@
 		if (schedule && !defaultsInitialized) {
 			defaultsInitialized = true;
 			autostartEnabled = Boolean(schedule.autostart_schedule);
-			autostartCron = schedule.autostart_schedule
-				? schedule.autostart_schedule.replace(/^CRON_TZ=\S+\s+/, '')
-				: '';
+			autostartCron = withoutScheduleTimezone(schedule.autostart_schedule);
 			autostartTimezone = scheduleTimezone(schedule.autostart_schedule);
 			autostopEnabled =
 				schedule.ttl_ms !== null && schedule.ttl_ms !== undefined && schedule.ttl_ms > 0;
 			ttlHours = autostopEnabled ? String((schedule.ttl_ms ?? 0) / 3_600_000) : '';
+			// Seed the complete stored document: a saved bulk scope or
+			// exclusion list must survive unrelated edits, so both ride every
+			// later save until the user changes them here.
+			applyToExisting = schedule.apply_to_existing_workspaces ?? false;
+			excludedIds = [...(schedule.excluded_workspace_ids ?? [])];
 		}
 		const quiet = quietHours.data;
 		if (quiet && !quietInitialized) {
@@ -65,6 +76,46 @@
 			quietTimezone = quiet.timezone || 'UTC';
 		}
 	});
+
+	// Owned, non-prebuild workspaces sorted for a stable selector: the
+	// server's bulk pass covers exactly this scope, so the list never hides a
+	// workspace a bulk save would touch. Workspaces can live in different
+	// organizations, so each option carries its owner and organization for
+	// identification.
+	const selectableWorkspaces = $derived(
+		(ownedWorkspaces.data ?? [])
+			.filter((workspace) => !workspace.is_prebuild)
+			.sort(
+				(left, right) =>
+					left.name.localeCompare(right.name) ||
+					left.owner.username.localeCompare(right.owner.username)
+			)
+	);
+	const excludedSet = $derived(new Set(excludedIds));
+	// Saved exclusions the list cannot name (deleted, filtered, or the list
+	// failed to load). They stay visible and removable — never silently
+	// dropped from the submitted document.
+	const unavailableExcludedIds = $derived(
+		ownedWorkspaces.isPending
+			? []
+			: excludedIds.filter(
+					(id) => !selectableWorkspaces.some((workspace) => workspace.id === id)
+				)
+	);
+	const allWorkspacesExcluded = $derived(
+		!ownedWorkspaces.isPending &&
+			!ownedWorkspaces.isError &&
+			selectableWorkspaces.length > 0 &&
+			selectableWorkspaces.every((workspace) => excludedSet.has(workspace.id))
+	);
+
+	function toggleExcluded(workspaceId: string, exclude: boolean): void {
+		if (exclude) {
+			if (!excludedIds.includes(workspaceId)) excludedIds = [...excludedIds, workspaceId];
+		} else {
+			excludedIds = excludedIds.filter((id) => id !== workspaceId);
+		}
+	}
 
 	function errorMessage(error: unknown): string {
 		if (error instanceof ApiError) {
@@ -81,15 +132,38 @@
 		defaultError = '';
 		defaultSuccess = '';
 		try {
-			const input: UserDefaultSchedule = {
+			const malformed = malformedWorkspaceIds(excludedIds);
+			if (malformed.length > 0) {
+				// Reject before the PUT so a typo never becomes a stored
+				// exclusion that silently excludes nothing.
+				const details = malformed
+					.map((id) => `“${id}” is not a valid workspace id`)
+					.join('; ');
+				defaultError = `excluded_workspace_ids: ${details}`;
+				return;
+			}
+			if (applyToExisting && allWorkspacesExcluded) {
+				defaultError =
+					'Every workspace is excluded, so applying to existing workspaces would do ' +
+					'nothing. Clear at least one exclusion, or turn the option off.';
+				return;
+			}
+			// The complete document always rides the single atomic PUT: the
+			// server merges sparse bodies, but this form owns every field and
+			// submits each one explicitly.
+			const input: UpdateUserDefaultScheduleRequest = {
 				autostart_schedule: autostartEnabled
 					? withScheduleTimezone(autostartCron, autostartTimezone)
 					: '',
-				ttl_ms: autostopEnabled ? ttlHoursToMs(ttlHours) : 0,
+				ttl_ms: scheduleTtlMs(autostopEnabled, ttlHours),
+				apply_to_existing_workspaces: applyToExisting,
+				excluded_workspace_ids: [...excludedIds],
 			};
-			await saveDefault.mutateAsync(input);
+			const saved = await saveDefault.mutateAsync(input);
 			await queryClient.invalidateQueries({ queryKey: workspaceKeys.all });
-			defaultSuccess = 'Default workspace schedule saved. New workspaces will use it.';
+			defaultSuccess = saved.apply_to_existing_workspaces
+				? 'Default workspace schedule saved. Your existing workspaces now use it; excluded workspaces kept their schedule.'
+				: 'Default workspace schedule saved. New workspaces will use it.';
 		} catch (error) {
 			defaultError = errorMessage(error);
 		}
@@ -112,7 +186,8 @@
 
 <h1 class="text-content text-lg font-semibold">Workspace schedules</h1>
 <p class="text-content-muted mt-1 text-sm">
-	Default start, stop, and quiet-hours policy for your new workspaces.
+	Default start and stop policy for your new workspaces, with an option to apply it to the
+	workspaces you already have.
 </p>
 
 {#if defaults.isPending || quietHours.isPending}
@@ -168,6 +243,94 @@
 					Turn automatic stop off to disable it for new workspaces. A template may still manage its
 					own policy.
 				</p>
+
+				<fieldset class="border-line rounded-md border px-4 pb-4 pt-1">
+					<legend class="text-content px-1 text-sm font-semibold">Existing workspaces</legend>
+					<div class="mt-2 flex items-start gap-2">
+						<input
+							id="apply-to-existing"
+							type="checkbox"
+							class="mt-0.5"
+							aria-describedby="apply-to-existing-help"
+							bind:checked={applyToExisting}
+						/>
+						<div class="flex flex-col">
+							<label class="text-content text-sm leading-6" for="apply-to-existing">
+								Apply to my existing workspaces
+							</label>
+							<p id="apply-to-existing-help" class="text-content-muted text-xs">
+								Saving with this option switches every workspace you own to this schedule in
+								the same server-side save. New workspaces always start from this default.
+							</p>
+						</div>
+					</div>
+
+					{#if ownedWorkspaces.isPending}
+						<p class="text-content-muted mt-3 text-sm" role="status">
+							Loading your workspaces…
+						</p>
+					{:else if ownedWorkspaces.isError}
+						<p class="mt-3 text-sm text-[var(--ld-danger)]" role="alert">
+							Could not load your workspace list, so exclusions cannot be changed right now.
+							Your saved exclusions are kept and still apply.
+						</p>
+					{:else if selectableWorkspaces.length === 0}
+						<p class="text-content-muted mt-3 text-sm" role="status">
+							You have no workspaces to exclude.
+						</p>
+					{:else}
+						<fieldset class="mt-3" data-testid="schedule-exclusion-fieldset">
+							<legend class="text-content-muted mb-1.5 text-xs font-medium">
+								Exclude workspaces from the bulk update
+							</legend>
+							<div class="space-y-1.5">
+								{#each selectableWorkspaces as workspace (workspace.id)}
+									<label
+										class="flex items-start gap-2 text-sm"
+										data-testid="schedule-exclusion-option"
+									>
+										<input
+											type="checkbox"
+											checked={excludedSet.has(workspace.id)}
+											onchange={(event) => toggleExcluded(workspace.id, event.currentTarget.checked)}
+										/>
+										<span>
+											<span class="text-content">{workspace.name}</span>
+											<span class="text-content-muted block text-xs">
+												@{workspace.owner.username} · organization {workspace.organization_id}
+											</span>
+										</span>
+									</label>
+								{/each}
+							</div>
+						</fieldset>
+					{/if}
+
+					{#if unavailableExcludedIds.length > 0}
+						<fieldset class="mt-3" data-testid="schedule-exclusion-unavailable">
+							<legend class="text-content-muted mb-1.5 text-xs font-medium">
+								Excluded but not listed
+							</legend>
+							<p class="text-content-muted mb-1.5 text-xs">
+								These saved exclusions do not match a listed workspace (deleted, or the list
+								failed to load). They are kept on every save until you clear them here.
+							</p>
+							<div class="space-y-1.5">
+								{#each unavailableExcludedIds as id (id)}
+									<label class="flex items-center gap-2 text-sm">
+										<input
+											type="checkbox"
+											checked
+											onchange={(event) => toggleExcluded(id, !event.currentTarget.checked)}
+										/>
+										<span class="text-content-muted break-all text-xs">{id}</span>
+									</label>
+								{/each}
+							</div>
+						</fieldset>
+					{/if}
+				</fieldset>
+
 				{#if defaultError}<p class="text-sm text-[var(--ld-danger)]" role="alert">
 						{defaultError}
 					</p>{/if}

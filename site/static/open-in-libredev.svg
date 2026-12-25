@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="196" height="48" viewBox="0 0 196 48" role="img" aria-labelledby="libredev-open-title libredev-open-description">
+  <title id="libredev-open-title">Open in LibreDev</title>
+  <desc id="libredev-open-description">Open a workspace in LibreDev</desc>
+  <rect x="1" y="1" width="194" height="46" rx="23" fill="#111827" stroke="#10b981" stroke-width="2"/>
+  <path d="M25 14v20M18 27l7 7 7-7" fill="none" stroke="#10b981" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="48" y="30" fill="#ffffff" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="17" font-weight="600">Open in <tspan fill="#10b981">libredev</tspan></text>
+</svg>

@@ -255,6 +255,12 @@ fn api_error(error: WebpushError) -> ApiError {
         WebpushError::Crypto(detail) => {
             Error::internal("Web Push is not configured correctly.").with_detail(detail)
         }
+        // No route performs rotation today (rotation is a confirmed operator
+        // verb); the mapping exists so the honest configuration refusal can
+        // never surface as an unclassified internal error.
+        WebpushError::Configured => Error::unavailable(
+            "The Web Push VAPID identity is fixed by server configuration. Remove the configured keys and restart to manage it as a stored identity.",
+        ),
         WebpushError::Database => Error::internal("The Web Push operation could not be completed."),
     };
     ApiError::from(common)

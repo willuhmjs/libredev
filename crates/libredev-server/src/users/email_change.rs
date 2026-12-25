@@ -518,22 +518,42 @@ async fn deliver_challenge_for_user(
     let smtp = state.config.smtp.as_ref().ok_or_else(|| {
         unavailable("Email delivery is not configured; no email change was made.")
     })?;
-    let channel = SmtpChannel::new(
-        libredev_notify::Store::new(db.clone()),
-        SmtpChannelConfig {
-            host: smtp.host.clone(),
-            port: smtp.port,
-            username: smtp.username.clone(),
-            password: smtp
-                .password
-                .as_ref()
-                .map(|password| password.reveal().to_owned()),
-            from: smtp.from.clone(),
-            start_tls: smtp.start_tls,
-            tls_server_name: smtp.tls_server_name.clone(),
-            ca_file: smtp.ca_file.clone(),
-        },
-    );
+    let channel_config = SmtpChannelConfig {
+        host: smtp.host.clone(),
+        port: smtp.port,
+        username: smtp.username.clone(),
+        password: smtp
+            .password
+            .as_ref()
+            .map(|password| password.reveal().to_owned()),
+        from: smtp.from.clone(),
+        start_tls: smtp.start_tls,
+        tls_server_name: smtp.tls_server_name.clone(),
+        ca_file: smtp.ca_file.clone(),
+    };
+    // Same client-identity selection as the boot dispatcher
+    // (`reports/smtp-client-certificate-authentication.md`): the pair loads
+    // and validates through the shared `SmtpClientCertificatePair` seam so
+    // this call site can never diverge from the dispatcher's identity. PEM
+    // bytes stay inside the pair; `MtlsError` is static, credential-free
+    // prose.
+    let client_identity = libredev_notify::SmtpClientCertificatePair::from_optional_files(
+        smtp.client_cert_file.as_deref(),
+        smtp.client_key_file.as_deref(),
+    )
+    .map_err(|error| unavailable(&error.to_string()))?;
+    let channel = match client_identity {
+        Some(pair) => {
+            pair.validate()
+                .map_err(|error| unavailable(&error.to_string()))?;
+            SmtpChannel::new_with_client_identity(
+                libredev_notify::Store::new(db.clone()),
+                channel_config,
+                pair,
+            )
+        }
+        None => SmtpChannel::new(libredev_notify::Store::new(db.clone()), channel_config),
+    };
     let body = format!(
         "A request was made to change the email address for {} to {}.\n\n\
          Challenge ID: {}\nChallenge: {}\nExpires: {}\n\n\

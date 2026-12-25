@@ -605,6 +605,52 @@ async fn regions_and_deployment_config_are_secret_safe_and_no_store() {
 }
 
 #[tokio::test]
+async fn deployment_config_connection_policy_options_decode_with_absence_as_false() {
+    // The connection-policy lane projects exactly these two boolean option
+    // names onto the safe config view; the SDK readers treat absence (an
+    // older server) as false — every projected boolean here keeps
+    // pre-option behavior when unset.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/deployment/config"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({
+                "read_only": false,
+                "config": {
+                    "browser_only": true,
+                    "disable_owner_role_workspace_execution": true
+                },
+                "options": []
+            })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = Client::new(server.uri(), "t");
+    let config = client.deployment_config().await.expect("policy config");
+    assert!(config.browser_only());
+    assert!(config.disable_owner_role_workspace_execution());
+
+    Mock::given(method("GET"))
+        .and(path("/api/v2/deployment/config"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "read_only": false,
+            "config": {},
+            "options": []
+        })))
+        .mount(&server)
+        .await;
+    let client = Client::new(format!("{}/api/v2", server.uri()), "t");
+    let legacy = client.deployment_config().await.expect("legacy config");
+    assert!(!legacy.browser_only(), "absence must read as false");
+    assert!(
+        !legacy.disable_owner_role_workspace_execution(),
+        "absence must read as false"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn health_settings_full_replace_unknown_sections_duplicates_and_no_store() {
     let server = MockServer::start().await;
     let route = "/api/v1/debug/health/settings";

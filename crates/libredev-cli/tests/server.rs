@@ -401,22 +401,71 @@ async fn ephemeral_auth_opt_in_passes_the_refusal_gate_and_reaches_the_database(
     );
 }
 
+#[test]
+fn log_file_is_accepted_and_boot_reaches_the_database() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config_dir = scratch.path().join("config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let log_path = scratch.path().join("boot.log");
+
+    // Use a child process: a successful in-process init would install the
+    // process-wide subscriber and interfere with unrelated boot tests. The
+    // refused loopback connection proves the old pre-tracing refusal is gone;
+    // creation of the configured file proves the sink was initialized first.
+    let mut command = Command::new(server_binary_path());
+    command.env_clear();
+    for key in ["PATH", "HOME", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let output = command
+        .env("LIBREDEV_CONFIG_DIR", &config_dir)
+        .env(
+            "LIBREDEV_PG_CONNECTION_URL",
+            "postgres://ld:secret@127.0.0.1:1/never-listening",
+        )
+        .env("LIBREDEV_DANGEROUS_EPHEMERAL_AUTH", "true")
+        .arg("server")
+        .arg("--log-file")
+        .arg(&log_path)
+        .output()
+        .expect("run libredev with a configured log file");
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("failed to connect the deployment database"),
+        "boot did not reach the database: {err}"
+    );
+    assert!(!err.contains("not wired in this build"), "old refusal: {err}");
+    assert!(log_path.is_file(), "configured log file was not opened");
+}
+
 #[tokio::test]
-async fn log_file_fails_closed_rather_than_being_ignored() {
+async fn invalid_log_file_fails_before_database_without_disclosing_the_path() {
     let dir = tempfile::tempdir().unwrap();
+    let secret = "credential-bearing-private-path";
+    let log_path = dir.path().join(secret).join("missing").join("boot.log");
     let env = Env::default()
         .with(
             "LIBREDEV_PG_CONNECTION_URL",
             "postgres://ld:secret@127.0.0.1:1/never-listening",
         )
         .with("LIBREDEV_DANGEROUS_EPHEMERAL_AUTH", "true")
-        .with("LIBREDEV_LOG_FILE", "/tmp/libredev-boot.log")
+        .with("LIBREDEV_LOG_FILE", log_path.to_str().unwrap())
         .with("LIBREDEV_CONFIG_DIR", dir.path().to_str().unwrap());
     let (code, _out, err) = run(&["server"], &env).await;
     assert_eq!(code, EXIT_ERROR);
-    // The refusal fires at the gate before the pool attempt, so the log
-    // message (not a connection error) is what surfaces.
-    assert!(err.contains("--log-file"), "stderr: {err}");
+    assert!(
+        err.contains("failed to initialize the configured log file"),
+        "stderr: {err}"
+    );
+    assert!(!err.contains(secret), "path leaked: {err}");
+    assert!(!err.contains("not wired in this build"), "old refusal: {err}");
+    assert!(
+        !err.contains("failed to connect the deployment database"),
+        "database was contacted before log validation: {err}"
+    );
 }
 
 #[tokio::test]

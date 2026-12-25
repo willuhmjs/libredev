@@ -1,11 +1,13 @@
 name: CI
 
 # One runner per change: keep the executable test suites, but leave lint,
-# formatting, dependency audits, and release binaries to local development so
-# hosted-runner minutes stay bounded. The OpenAPI snapshot check and the Helm
-# chart render tests are cheap, hermetic, and gate release correctness, so
-# they run here too. publish-image.yml calls this workflow via workflow_call
-# so the exact commit that publishes must pass these same jobs.
+# formatting, and dependency audits to local development so hosted-runner
+# minutes stay bounded. Release CLI artifact builds live in publish-image.yml
+# and run only after this workflow passes; they are not pull-request
+# publication steps. The OpenAPI snapshot check and the Helm chart render
+# tests are cheap, hermetic, and gate release correctness, so they run here
+# too. publish-image.yml calls this workflow via workflow_call so the exact
+# commit that publishes must pass these same jobs.
 on:
   pull_request:
   workflow_dispatch:

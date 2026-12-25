@@ -119,6 +119,7 @@ crate::wire_enum! {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NotificationTemplateView {
     /// Template id used in preference maps and the method route.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
     /// Stable public template name (`workspace-build-failed`, ...).
     pub name: String,
@@ -151,12 +152,15 @@ pub struct NotificationTemplateMethodUpdate {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NotificationPreferenceRow {
     /// Preference row id.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub id: Id,
     /// Template the row opts in or out of.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub notification_template_id: Id,
     /// Whether this template is disabled for the recipient.
     pub disabled: bool,
     /// Last preference update.
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub updated_at: Timestamp,
 }
 
@@ -266,6 +270,7 @@ pub struct DigestBuildFailure {
     /// rendered error log.
     pub reason: String,
     /// When the driving provisioner job terminalized as failed.
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub failed_at: Timestamp,
 }
 
@@ -274,6 +279,7 @@ pub struct DigestBuildFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DigestVersionFailures {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub version_id: Id,
     pub version_name: String,
     /// Exact count of failed builds for this version inside the window.
@@ -292,14 +298,18 @@ pub struct DigestVersionFailures {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WeeklyFailedBuildDigest {
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub template_id: Id,
     pub template_name: String,
     /// The template's organization; recipients were resolved inside exactly
     /// this tenant through template `update` authorization.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Uuid))]
     pub organization_id: Id,
     /// Digest window bounds, exclusive start and inclusive end. The next
     /// window for this template starts at `window_end`.
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub window_start: Timestamp,
+    #[cfg_attr(feature = "utoipa", schema(value_type = DateTime<Utc>))]
     pub window_end: Timestamp,
     /// Exact failed-build total across every version in the window.
     pub failed_builds: i64,

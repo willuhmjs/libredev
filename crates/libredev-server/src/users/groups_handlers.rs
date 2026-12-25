@@ -241,7 +241,11 @@ pub(crate) async fn delete_group(
     Ok(Json(json!({ "id": group_id, "deleted": true })))
 }
 
-/// `GET /groups/{group}/members`: full user payloads for live members.
+/// `GET /groups/{group}/members`: full user payloads for the group's live
+/// members who are also live members of its organization. Legacy
+/// cross-organization membership rows are filtered out of this projection
+/// (no profile disclosure) and stay hidden until an authorized replacement
+/// omits them.
 ///
 /// # Errors
 ///
@@ -259,7 +263,7 @@ pub(crate) async fn get_members(
             .with_id(group_id)
             .in_org(organization_id),
     )?;
-    let member_ids = store::group_member_ids(db, group_id).await?;
+    let member_ids = store::group_member_ids_in_organization(db, group_id, organization_id).await?;
     let users = crate::backfill::users::load(db, &member_ids).await?;
     Ok(Json(json!({ "users": users })))
 }
@@ -268,10 +272,16 @@ pub(crate) async fn get_members(
 /// membership feeds grant resolution, so the role cache is invalidated
 /// afterwards.
 ///
+/// The final set is validated against the group organization's live
+/// membership inside the replacement transaction (see
+/// [`store::require_organization_member_ids`]), before any delete, insert,
+/// or audit/outbox write. This server-side boundary is the authority the
+/// settings UI mirrors client-side; direct API callers cannot bypass it.
+///
 /// # Errors
 ///
-/// 400 unknown user ids, 403 missing permission, 404 unknown group,
-/// 500 storage or audit failure.
+/// 400 unknown user ids or ids outside the group's organization,
+/// 403 missing permission, 404 unknown group, 500 storage or audit failure.
 pub(crate) async fn replace_members(
     State(state): State<AppState>,
     authz: Authorizer,
@@ -295,6 +305,14 @@ pub(crate) async fn replace_members(
         .begin()
         .await
         .map_err(|error| internal("begin", &error))?;
+    // Queue concurrent replacements (and group mutations) on the group row
+    // lock, then re-derive the organization from the locked row, so the
+    // eligibility check below and the writes consuming it see one state.
+    let organization_id = store::lock_group_organization(&mut tx, group_id).await?;
+    // Refusals return here: the transaction rolls back untouched, so a
+    // mixed valid/invalid set leaves memberships, audit rows, and outbox
+    // entries exactly as they were.
+    store::require_organization_member_ids(&mut tx, organization_id, &body.users).await?;
     let (added, removed) = store::replace_group_members(&mut tx, group_id, &body.users).await?;
     let event = AuditEvent::from_auth(
         &parts,
@@ -313,7 +331,7 @@ pub(crate) async fn replace_members(
         .map_err(|error| internal("commit", &error))?;
     invalidate_role_cache();
 
-    let member_ids = store::group_member_ids(db, group_id).await?;
+    let member_ids = store::group_member_ids_in_organization(db, group_id, organization_id).await?;
     let users = crate::backfill::users::load(db, &member_ids).await?;
     Ok(Json(json!({ "users": users })))
 }

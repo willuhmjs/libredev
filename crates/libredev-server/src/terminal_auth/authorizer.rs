@@ -642,7 +642,17 @@ impl DialAuthorizer {
         // have the legacy owner path; every other caller needs the requested
         // workspace action (`connect` for interactive dials, `read` for this
         // diagnostic read) in their own organization.
-        if !deployment_owner && user_id != facts.owner_id {
+        // `disable_owner_role_workspace_execution` removes only the
+        // CONNECT half of the deployment-owner bypass: the owner role mints
+        // no interactive dial grant for a FOREIGN workspace unless a real
+        // role grant or ACL share allows it. Diagnostic `read` mints and the
+        // workspace-owner's own-row bypass stay untouched — the setting
+        // removes owner-role execution, not owner reads or ownership.
+        let owner_role_exec_disabled =
+            crate::authorization::resolve::owner_role_workspace_execution_disabled();
+        let owner_bypass = deployment_owner
+            && !(owner_role_exec_disabled && action == DialAction::Connect);
+        if !owner_bypass && user_id != facts.owner_id {
             let decision = self
                 .authz
                 .check_user(

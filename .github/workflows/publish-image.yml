@@ -1,19 +1,23 @@
 name: publish image
 
 # Release pipeline for the three images (control plane, provisionerd,
-# workspace). Design gates (release review):
-#   1. The full CI suite must pass for this exact commit before any image is
-#      built: the reusable CI workflow runs as the `ci` job and `publish`
-#      waits on it via `needs`.
+# workspace) and their deployment-local CLI artifacts. Design gates:
+#   1. The full CI suite must pass for this exact commit before any artifact or
+#      image is published: the reusable CI workflow runs as the `ci` job and
+#      both publication jobs wait on it via `needs`.
 #   2. A newer push must never cancel a release mid-flight: concurrency uses
 #      cancel-in-progress: false, so a new run queues behind an in-progress
-#      publish instead of cutting it off between image pushes.
-#   3. Only immutable `*-sha-<git sha>` tags are pushed by the builds. The
-#      mutable `-latest` tags are moved afterwards, only once all three SHA
-#      tags exist, so a mid-job failure can never leave some `-latest` tags
-#      on the new commit and some on an older one.
-#   4. The `verify` job re-reads the registry and confirms all three
-#      immutable SHA tags resolve before the workflow reports success.
+#      publish instead of cutting it off between artifact/image pushes.
+#   3. Only immutable `*-sha-<git sha>` image tags are pushed by the builds.
+#      The mutable `-latest` tags are moved in a separate job after all three
+#      SHA tags have been verified, so a mid-job failure cannot leave some
+#      `-latest` tags on the new commit and some on an older one.
+#   4. CLI artifacts are built after CI, checksummed, and staged into the
+#      existing Svelte static bundle before the control-plane image is built.
+#      They are never downloaded from an external distribution by the install
+#      page or installer.
+#   5. The workspace image continues to use the existing pinned base image;
+#      this workflow does not alter its pin or build it independently.
 # Note: making this gate blocking for merges to main still requires
 # repository branch protection to require the CI jobs (a repository setting,
 # not something workflows can enforce themselves).
@@ -27,7 +31,7 @@ permissions:
 
 concurrency:
   group: publish-image-${{ github.ref }}
-  # Queue instead of cancel: cancelling between the three image pushes would
+  # Queue instead of cancel: cancelling between artifact/image pushes could
   # publish a partial, half-old half-new release.
   cancel-in-progress: false
 
@@ -38,11 +42,103 @@ jobs:
     permissions:
       contents: read
 
-  publish:
-    name: publish GHCR image
+  cli-artifacts:
+    name: build checksummed CLI artifacts
+    # This job is never a pull-request publication path. It can run only after
+    # the exact commit has passed the complete reusable CI workflow.
     needs: ci
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            os: linux
+            arch: x86_64
+            extension: ""
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            os: linux
+            arch: aarch64
+            extension: ""
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            os: macos
+            arch: x86_64
+            extension: ""
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            os: macos
+            arch: aarch64
+            extension: ""
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            os: windows
+            arch: x86_64
+            extension: .exe
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            os: windows
+            arch: aarch64
+            extension: .exe
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+      - name: Build and verify the release CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          test -n "${version}"
+          export LIBREDEV_VERSION="${version}"
+          export GIT_COMMIT="${GITHUB_SHA}"
+          cargo build --release --locked -p libredev-cli --target "${{ matrix.target }}"
+          binary="target/${{ matrix.target }}/release/libredev${{ matrix.extension }}"
+          test -f "${binary}"
+          output="$("${binary}" version)"
+          printf '%s\n' "${output}"
+          grep -F -- "${version}" <<<"${output}"
+          grep -F -- "${GITHUB_SHA}" <<<"${output}"
+      - name: Package the binary and its SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/libredev${{ matrix.extension }}"
+          mkdir -p release
+          cp "${binary}" "release/libredev${{ matrix.extension }}"
+          (
+            cd release
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "libredev${{ matrix.extension }}" > SHA256SUMS
+            else
+              shasum -a 256 "libredev${{ matrix.extension }}" > SHA256SUMS
+            fi
+            test "$(wc -l < SHA256SUMS)" -eq 1
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os }}-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish GHCR images and stage CLI artifacts
+    # Both the complete CI gate and the post-CI artifact build are required.
+    needs: [ci, cli-artifacts]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - name: Set up BuildKit
@@ -72,8 +168,76 @@ jobs:
             echo '::error::Grant this repository Write access under the package settings for Manage Actions access.'
             exit 1
           fi
-      # Builds push immutable SHA tags only; the -latest promotion step below
-      # moves the mutable tags only after all three succeed.
+      - name: Download post-CI CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: /tmp/libredev-cli-artifacts
+          merge-multiple: false
+      - name: Stage verified versioned CLI artifacts in the site bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          commit="${GITHUB_SHA}"
+          test -n "${version}"
+          case "${version}${commit}" in
+            '' | *[!A-Za-z0-9._+-]* | *..*)
+              echo '::error::Unsafe release version or commit.'
+              exit 1
+              ;;
+          esac
+          if [ -e site/static/cli/manifest.json ]; then
+            echo '::error::Refusing to overwrite an existing release manifest.'
+            exit 1
+          fi
+          platforms=(
+            linux-x86_64 linux-aarch64
+            macos-x86_64 macos-aarch64
+            windows-x86_64 windows-aarch64
+          )
+          for platform in "${platforms[@]}"; do
+            artifact_dir="/tmp/libredev-cli-artifacts/cli-${platform}"
+            test -d "${artifact_dir}"
+            test -f "${artifact_dir}/SHA256SUMS"
+            binary="$(find "${artifact_dir}" -maxdepth 1 -type f -name 'libredev*' ! -name 'SHA256SUMS' -print -quit)"
+            test -n "${binary}"
+            filename="$(basename "${binary}")"
+            case "${platform}" in
+              windows-*) expected=libredev.exe ;;
+              *) expected=libredev ;;
+            esac
+            test "${filename}" = "${expected}"
+            destination="site/static/cli/${version}/${commit}/${platform}"
+            mkdir -p "${destination}"
+            cp "${binary}" "${destination}/${filename}"
+            cp "${artifact_dir}/SHA256SUMS" "${destination}/${filename}.sha256"
+            (cd "${destination}" && sha256sum --check "${filename}.sha256")
+          done
+          manifest="site/static/cli/manifest.json"
+          {
+            printf '{\n'
+            printf '  "version": "%s",\n' "${version}"
+            printf '  "commit": "%s",\n' "${commit}"
+            printf '  "artifacts": {\n'
+            first=1
+            for platform in "${platforms[@]}"; do
+              filename=libredev
+              case "${platform}" in windows-*) filename=libredev.exe ;; esac
+              checksum_file="site/static/cli/${version}/${commit}/${platform}/${filename}.sha256"
+              sha256="$(awk 'NR == 1 { print $1 }' "${checksum_file}")"
+              grep -Eq '^[0-9a-fA-F]{64}$' <<<"${sha256}"
+              if [ "${first}" -eq 0 ]; then printf ',\n'; fi
+              printf '    "%s": {"path": "cli/%s/%s/%s/%s", "sha256": "%s"}' \
+                "${platform}" "${version}" "${commit}" "${platform}" "${filename}" "${sha256}"
+              first=0
+            done
+            printf '\n  }\n}\n'
+          } > "${manifest}"
+          jq empty "${manifest}"
+      # Builds push immutable SHA tags only. The site-build stage in the
+      # existing Dockerfile copies site/, including the staged CLI files,
+      # into /embed/site without changing any workspace-image pin.
       - name: Build and push the control-plane image
         uses: docker/build-push-action@v7
         with:
@@ -110,25 +274,11 @@ jobs:
           build-args: |
             VERSION=${{ github.sha }}
             REVISION=${{ github.sha }}
-      - name: Move latest tags to this release
-        env:
-          IMAGE: ghcr.io/${{ github.repository }}
-        run: |
-          set -euo pipefail
-          promote() {
-            local mutable_tag="$1" immutable_tag="$2"
-            # The immutable tags were just pushed by this job; re-pull from
-            # the registry so the mutable tag points at the exact manifest
-            # that passed CI, never at a locally rebuilt one.
-            docker pull --platform linux/amd64 "${IMAGE}:${immutable_tag}"
-            docker tag "${IMAGE}:${immutable_tag}" "${IMAGE}:${mutable_tag}"
-            docker push "${IMAGE}:${mutable_tag}"
-          }
-          promote latest "sha-${GITHUB_SHA}"
-          promote provisionerd-latest "provisionerd-sha-${GITHUB_SHA}"
-          promote workspace-latest "workspace-sha-${GITHUB_SHA}"
+
   verify:
-    name: verify published tags
+    name: verify published immutable tags
+    # This job deliberately precedes `promote`: no mutable latest tag is
+    # moved until every immutable image has been read back from the registry.
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -175,3 +325,48 @@ jobs:
             fi
           done
           exit "${failed}"
+
+  promote:
+    name: promote verified latest tags
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote all three verified immutable tags
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          immutable=(
+            "sha-${GITHUB_SHA}"
+            "provisionerd-sha-${GITHUB_SHA}"
+            "workspace-sha-${GITHUB_SHA}"
+          )
+          mutable=(
+            "latest"
+            "provisionerd-latest"
+            "workspace-latest"
+          )
+          # Pull every immutable image before pushing any mutable tag. A
+          # missing or unverifiable member therefore causes zero promotions.
+          for tag in "${immutable[@]}"; do
+            docker pull --platform linux/amd64 "${IMAGE}:${tag}"
+          done
+          for index in 0 1 2; do
+            docker tag "${IMAGE}:${immutable[index]}" "${IMAGE}:${mutable[index]}"
+          done
+          # The verify job has already checked all three registry manifests;
+          # this is the only step that moves any -latest tag.
+          for tag in "${mutable[@]}"; do
+            docker push "${IMAGE}:${tag}"
+          done

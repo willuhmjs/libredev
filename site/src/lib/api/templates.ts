@@ -77,6 +77,16 @@ export interface TemplateRecord {
 	activity_bump_ms?: number;
 	/** Whether workspace users may cancel running jobs (default true). */
 	allow_user_cancel_jobs?: boolean;
+	/**
+	 * Whether this template's workspaces refuse non-browser connections
+	 * (raw SSH tunnel, TCP port forward, terminal tickets minted with a
+	 * non-session credential, desktop SSH transports). Optional for rollout
+	 * tolerance: absence means the deployment predates the column, which
+	 * allowed every connection path — never treat it as a restriction.
+	 * Browser dashboard traffic is unaffected; the deployment-wide
+	 * `browser_only` setting stacks on top regardless.
+	 */
+	browser_only?: boolean;
 	created_at: string;
 	updated_at: string;
 }
@@ -388,6 +398,12 @@ export interface CreateTemplateInput {
 	icon?: string;
 	provisioner?: string;
 	max_port_share_level?: AppSharingLevel;
+	/**
+	 * Initial browser-only connection policy. Omitted keeps the schema
+	 * default (false: every connection path stays available, subject to
+	 * RBAC). The template settings editor can change it later.
+	 */
+	browser_only?: boolean;
 }
 
 /** `POST /templates`: creates the template with no versions yet. */
@@ -473,6 +489,15 @@ export interface UpdateTemplateInput {
 	auto_delete_when_dormant_ms?: number;
 	activity_bump_ms?: number;
 	allow_user_cancel_jobs?: boolean;
+	/**
+	 * Browser-only connection policy. Absent keeps the stored value;
+	 * `true` makes this template's workspaces refuse non-browser
+	 * connections (raw SSH, TCP port forward, non-session terminal
+	 * tickets, desktop SSH transports), `false` restores them. Saved
+	 * values apply to EXISTING workspaces at their next connection
+	 * attempt — the boundary reads the template row live.
+	 */
+	browser_only?: boolean;
 }
 
 /** `PATCH /templates/{id}`: metadata update under template `update` RBAC. */

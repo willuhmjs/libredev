@@ -12,13 +12,14 @@
 use crate::wire_enum;
 use serde::{Deserialize, Serialize};
 
-/// Collected runtime profiles. The wire values are the path segments of
-/// `GET /debug/profile/{profile}`; only the [`ProfileKind::ALLOWED`] set is
-/// ever served, and Go-specific pprof families (`goroutine`, `block`,
-/// `mutex`, `threadcreate`, `trace`, `expvar`, `cmdline`) deliberately have
-/// no wire value here — a request naming one answers `404`, not a shim.
 wire_enum! {
     /// Allow-listed profile kinds.
+    ///
+    /// Collected runtime profiles. The wire values are the path segments of
+    /// `GET /debug/profile/{profile}`; only the [`ProfileKind::ALLOWED`] set is
+    /// ever served, and Go-specific pprof families (`goroutine`, `block`,
+    /// `mutex`, `threadcreate`, `trace`, `expvar`, `cmdline`) deliberately have
+    /// no wire value here — a request naming one answers `404`, not a shim.
     ProfileKind { Cpu, Wall, Heap, Alloc }
 }
 

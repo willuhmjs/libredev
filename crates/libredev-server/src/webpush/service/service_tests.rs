@@ -14,6 +14,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::*;
+use crate::audit::{AuditRecorder, InMemoryStore};
 
 #[derive(Default)]
 struct MemorySubscriptions {
@@ -326,4 +327,163 @@ fn oversized_notification_payload_is_permanent() {
         data: json!({}),
     };
     assert!(matches!(message.to_vec(), Err(WebpushError::Permanent(_))));
+}
+
+/// Config-supplied VAPID keys take precedence over the stored identity, so
+/// rotation must honestly refuse with a configuration/restart requirement
+/// instead of silently doing nothing or overwriting a value that would then
+/// be ignored.
+#[tokio::test]
+async fn rotation_refuses_a_config_supplied_identity() {
+    let (service, _store, _gate, _transport) = make_service([201], DeliveryState::Allowed);
+    assert!(service.identity_is_config_supplied());
+    let recorder = AuditRecorder::new(Arc::new(InMemoryStore::new()));
+
+    let error = service
+        .rotate_vapid_identity(None, &recorder)
+        .await
+        .expect_err("configured keys must refuse rotation");
+    assert!(matches!(error, WebpushError::Configured));
+
+    // The refusal is the honest operator instruction: name the settings and
+    // the restart, and never echo the configured key value.
+    let message = error.to_string();
+    assert!(message.contains("webpush.vapid_public_key"));
+    assert!(message.contains("webpush.vapid_private_key"));
+    assert!(message.contains("restart"));
+    let configured_private = service
+        .config
+        .webpush
+        .as_ref()
+        .expect("webpush config")
+        .vapid_private_key
+        .reveal()
+        .to_owned();
+    assert!(!configured_private.is_empty());
+    assert!(
+        !message.contains(&configured_private),
+        "the refusal leaked the configured private key"
+    );
+
+    // The refusal changed nothing: the configured identity keeps serving.
+    assert_eq!(
+        service.public_key().await.expect("public key"),
+        service
+            .config
+            .webpush
+            .as_ref()
+            .expect("webpush config")
+            .vapid_public_key
+    );
+}
+
+#[tokio::test]
+async fn rotation_reports_unavailable_without_a_database() {
+    let mut config = Deployment::default();
+    config.secret_key = Some(libredev_config::SecretKey::parse(&"00".repeat(32)).expect("root"));
+    let service = WebpushService::with_dependencies(
+        config,
+        None,
+        Arc::new(MemorySubscriptions::default()),
+        Arc::new(MemoryGate::new(DeliveryState::Allowed)),
+        Arc::new(MockTransport::default()),
+    );
+    let recorder = AuditRecorder::new(Arc::new(InMemoryStore::new()));
+    let error = service
+        .rotate_vapid_identity(None, &recorder)
+        .await
+        .expect_err("a stored identity needs the database to rotate");
+    assert!(matches!(error, WebpushError::Unavailable(_)));
+}
+
+#[tokio::test]
+async fn rotation_reports_unavailable_without_a_database_even_without_root_key() {
+    // A deployment with no config identity, no pool, and no root key must
+    // fail closed with an honest availability error whose text carries no
+    // key material of any kind.
+    let service = WebpushService::with_dependencies(
+        Deployment::default(),
+        None,
+        Arc::new(MemorySubscriptions::default()),
+        Arc::new(MemoryGate::new(DeliveryState::Allowed)),
+        Arc::new(MockTransport::default()),
+    );
+    let recorder = AuditRecorder::new(Arc::new(InMemoryStore::new()));
+    let error = service
+        .rotate_vapid_identity(None, &recorder)
+        .await
+        .expect_err("no database, no rotation");
+    let message = error.to_string();
+    assert!(matches!(error, WebpushError::Unavailable(_)));
+    assert!(!message.contains("private"), "error leaked key language: {message}");
+}
+
+#[test]
+fn rotation_outcome_carries_public_material_only() {
+    let outcome = VapidRotationOutcome {
+        previous_public_key: Some("previous-public".to_owned()),
+        public_key: "new-public".to_owned(),
+        subscriptions_deleted: 7,
+        rotation_epoch: 3,
+    };
+    let rendered = format!("{outcome:?}");
+    assert!(rendered.contains("new-public"));
+    // The struct has no field that could ever carry private key material.
+    assert!(!rendered.to_lowercase().contains("private"));
+}
+
+#[test]
+fn rotation_audit_event_records_public_material_and_actor() {
+    let actor = Uuid::now_v7();
+    let outcome = VapidRotationOutcome {
+        previous_public_key: None,
+        public_key: "new-public".to_owned(),
+        subscriptions_deleted: 4,
+        rotation_epoch: 1,
+    };
+    let event = rotation_audit_event(Some(actor), &outcome);
+    assert_eq!(event.user_id, Some(actor));
+    assert_eq!(event.resource_type.as_str(), VAPID_ROTATION_RESOURCE);
+    assert_eq!(event.resource_id, "deployment");
+    assert_eq!(event.description, "unknown wrote vapid keypair deployment");
+
+    let wire = serde_json::to_value(&event).expect("audit wire");
+    assert_eq!(wire["additional_fields"]["public_key"], json!("new-public"));
+    assert_eq!(wire["additional_fields"]["previous_public_key"], json!(null));
+    assert_eq!(wire["additional_fields"]["subscriptions_deleted"], json!(4));
+    assert_eq!(wire["additional_fields"]["rotation_epoch"], json!(1));
+    let serialized = wire.to_string();
+    assert!(!serialized.contains("vapid_private_key"));
+    assert!(!serialized.to_lowercase().contains("private"));
+}
+
+#[test]
+fn cached_vapid_identity_follows_the_shared_rotation_epoch() {
+    let keys = VapidKeyPair::generate().expect("VAPID identity");
+    let entry = CachedVapidIdentity {
+        keys: keys.clone(),
+        generation: 4,
+    };
+    assert!(entry.is_current(3), "a newer cache beats an older epoch");
+    assert!(entry.is_current(4), "a cache tagged at the epoch is current");
+    assert!(
+        !entry.is_current(5),
+        "a committed rotation must invalidate older cached material"
+    );
+
+    // A config-supplied identity is only changed by removing the settings
+    // and restarting, so rotation epochs never invalidate it.
+    let configured = CachedVapidIdentity {
+        keys,
+        generation: CONFIGURED_VAPID_GENERATION,
+    };
+    assert!(configured.is_current(u64::MAX));
+}
+
+#[test]
+fn stored_vapid_cache_survives_config_precedence_markers() {
+    // The configured identity carries the sentinel generation by
+    // construction; assert the constant is the top of the domain so no
+    // coordination epoch (which starts at 1) can ever evict it.
+    assert_eq!(CONFIGURED_VAPID_GENERATION, u64::MAX);
 }

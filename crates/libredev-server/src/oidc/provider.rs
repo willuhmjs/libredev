@@ -29,11 +29,11 @@ use openidconnect::core::{
 use openidconnect::{
     AdditionalClaims, AuthorizationCode, Client, ClientId, ClientSecret, CsrfToken,
     EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, Nonce,
-    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, Scope,
     StandardErrorResponse, StandardTokenResponse, TokenResponse, UserInfoClaims,
 };
 
-use crate::oidc::flow::FlowState;
+use crate::oidc::{flow::FlowState, pki};
 
 /// Non-standard claims returned by the provider (Keycloak's `groups`, for
 /// example). `CoreClient` hard-codes `EmptyAdditionalClaims`, whose flattened
@@ -114,6 +114,8 @@ pub enum ProviderError {
     Exchange(String),
     #[error("id_token failed verification: {0}")]
     Verification(String),
+    #[error("oidc client assertion could not be minted: {0}")]
+    Assertion(String),
 }
 
 /// Everything the flow needs from an identity provider.
@@ -136,6 +138,20 @@ pub trait OidcProvider: Send + Sync {
         nonce: &str,
     ) -> Result<TokenSet, ProviderError>;
 
+    /// Refresh the session tokens with a stored refresh token (the seam for
+    /// `offline_access` re-authentication). Provider-agnostic: implementations
+    /// without refresh support fail honestly; [`OpenidConnectProvider`]
+    /// performs the RFC 6749 §6 grant and injects a client assertion when
+    /// the deployment is configured for `private_key_jwt`.
+    ///
+    /// The returned [`TokenSet::id_token_claims`] is `Value::Null` when the
+    /// provider omits the `id_token` from the refresh response.
+    async fn refresh(&self, _refresh_token: &str) -> Result<TokenSet, ProviderError> {
+        Err(ProviderError::Configuration(
+            "refresh-token exchange is not implemented by this provider".to_owned(),
+        ))
+    }
+
     /// Fetch userinfo claims with the exchanged access token. Failures here
     /// are non-fatal at call sites configured for `--oidc-use-userinfo=auto`.
     async fn userinfo(&self, access_token: &str) -> Result<Value, ProviderError>;
@@ -146,6 +162,10 @@ pub trait OidcProvider: Send + Sync {
 pub struct ProviderSettings {
     pub issuer: String,
     pub client_id: String,
+    /// `client_secret` post/basic credential. Empty (and never displayed)
+    /// when the provider was built with [`ClientAuth::ClientAssertion`];
+    /// the two credentials are mutually exclusive — the boot sequence
+    /// resolves them through [`pki::resolve_client_credential`].
     pub client_secret: String,
     /// Statically derived redirect URI (never dynamic; spec 10 drops Coder's
     /// host allowlist).
@@ -157,6 +177,35 @@ pub struct ProviderSettings {
     pub offline_access: bool,
 }
 
+/// How this deployment authenticates to the provider's token endpoint.
+/// Selected once at boot; [`OpenidConnectProvider`] carries it into every
+/// token-endpoint call. `Debug` never renders credential material.
+#[derive(Clone)]
+pub enum ClientAuth {
+    /// The established `client_secret` flow (HTTP Basic per the
+    /// `openidconnect` crate default). Unchanged behavior.
+    ClientSecret,
+    /// RFC 7521/7523 `private_key_jwt`: each token request carries a freshly
+    /// minted RS256 assertion (`client_assertion_type=…jwt-bearer` plus
+    /// `client_assertion`) and no secret of any kind.
+    ClientAssertion(Arc<pki::ClientAssertionKey>),
+}
+
+impl std::fmt::Debug for ClientAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClientSecret => formatter.write_str("ClientAuth::ClientSecret(<redacted>)"),
+            Self::ClientAssertion(key) => {
+                formatter
+                    .debug_struct("ClientAuth::ClientAssertion")
+                    .field("key", key)
+                    .finish()
+            }
+        }
+    }
+}
+
+
 /// `openidconnect`-backed provider (the production implementation).
 ///
 /// Outbound calls never share a long-lived HTTP client: each fetch builds a
@@ -166,6 +215,7 @@ pub struct ProviderSettings {
 pub struct OpenidConnectProvider {
     settings: Arc<ProviderSettings>,
     client: OnceCell<DiscoveredClient>,
+    auth: ClientAuth,
 }
 
 impl std::fmt::Debug for OpenidConnectProvider {
@@ -174,13 +224,15 @@ impl std::fmt::Debug for OpenidConnectProvider {
             .debug_struct("OpenidConnectProvider")
             .field("issuer", &self.settings.issuer)
             .field("client_id", &self.settings.client_id)
+            .field("auth", &self.auth)
             .finish_non_exhaustive()
     }
 }
 
 impl OpenidConnectProvider {
-    /// Build the provider. Discovery is lazy (first use) and cached for the
-    /// process lifetime; the per-fetch HTTP clients need no construction.
+    /// Build the provider on the existing `client_secret` flow. Discovery is
+    /// lazy (first use) and cached for the process lifetime; the per-fetch
+    /// HTTP clients need no construction.
     ///
     /// # Errors
     ///
@@ -190,6 +242,37 @@ impl OpenidConnectProvider {
         Ok(Self {
             settings: Arc::new(settings),
             client: OnceCell::new(),
+            auth: ClientAuth::ClientSecret,
+        })
+    }
+
+    /// Build the provider for `private_key_jwt` (RFC 7523) client
+    /// authentication: every token request (code exchange and refresh)
+    /// carries a fresh assertion minted by `assertion_key` and no secret is
+    /// ever sent, so `settings.client_secret` must be empty. The exact
+    /// config→constructor registration (PEM fields, boot wiring) is the
+    /// queued config-integration handoff; see
+    /// `reports/oidc-pki-jwt-client-assertions.md`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Configuration`] when a client secret is still
+    /// configured: the two credentials are mutually exclusive and pairing
+    /// them would leak the assertion-mode deployment back into secret
+    /// authentication (Basic header on every token POST).
+    pub fn new_with_client_assertion(
+        settings: ProviderSettings,
+        assertion_key: Arc<pki::ClientAssertionKey>,
+    ) -> Result<Self, ProviderError> {
+        if !settings.client_secret.trim().is_empty() {
+            return Err(ProviderError::Configuration(
+                pki::PkiError::SecretAndAssertionConflict.to_string(),
+            ));
+        }
+        Ok(Self {
+            settings: Arc::new(settings),
+            client: OnceCell::new(),
+            auth: ClientAuth::ClientAssertion(assertion_key),
         })
     }
 
@@ -231,10 +314,20 @@ impl OpenidConnectProvider {
                 }
                 let redirect = RedirectUrl::new(self.settings.redirect_url.clone())
                     .map_err(|error| ProviderError::Configuration(error.to_string()))?;
+                // In assertion mode the crate gets no secret: the `oauth2`
+                // layer then authenticates token calls purely via the
+                // injected RFC 7523 parameters (never Basic, never a posted
+                // `client_secret`).
+                let secret = match &self.auth {
+                    ClientAuth::ClientSecret => {
+                        Some(ClientSecret::new(self.settings.client_secret.clone()))
+                    }
+                    ClientAuth::ClientAssertion(_) => None,
+                };
                 let client = Client::from_provider_metadata(
                     metadata,
                     ClientId::new(self.settings.client_id.clone()),
-                    Some(ClientSecret::new(self.settings.client_secret.clone())),
+                    secret,
                 )
                 .set_redirect_uri(redirect);
                 Ok(client)
@@ -292,6 +385,74 @@ async fn pinned_http(url: &Url) -> Result<openidconnect::reqwest::Client, String
     builder.build().map_err(|error| error.to_string())
 }
 
+/// Verify the `id_token` (when present) and assemble the [`TokenSet`] from
+/// a token-endpoint response. Shared by authorization-code exchange (nonce
+/// required) and refresh (nonce not applicable: signature, issuer, audience,
+/// `exp`, and `iat` skew still apply; `id_token_claims` becomes `Null` when
+/// the provider omits the token).
+fn token_set_from(
+    client: &DiscoveredClient,
+    response: &AppTokenResponse,
+    nonce: Option<&Nonce>,
+    client_id: &str,
+) -> Result<TokenSet, ProviderError> {
+    let id_token_claims = match response.id_token() {
+        Some(id_token) => {
+            let verifier = client
+                .id_token_verifier()
+                // Additional audiences are never trusted (OIDC Core 3.1.3.7).
+                .set_other_audience_verifier_fn(|_| false)
+                // Bounded clock skew on `iat`; `exp` is checked by the crate.
+                .set_issue_time_verifier_fn(|issue_time: DateTime<Utc>| {
+                    let skew = Utc::now().signed_duration_since(issue_time);
+                    if skew > ChronoDuration::seconds(MAX_CLOCK_SKEW_SECS) {
+                        return Err("id_token iat is too old for the accepted skew".to_owned());
+                    }
+                    if issue_time > Utc::now() + ChronoDuration::seconds(MAX_CLOCK_SKEW_SECS) {
+                        return Err("id_token iat is too far in the future".to_owned());
+                    }
+                    Ok(())
+                });
+            let claims = match nonce {
+                Some(nonce) => id_token.claims(&verifier, nonce),
+                None => id_token.claims(&verifier, |_presented: Option<&Nonce>| Ok(())),
+            }
+            .map_err(|error| ProviderError::Verification(error.to_string()))?;
+            // `azp` rules (spec 10): with a multi-valued audience the token
+            // must name this client as the authorized party.
+            if claims.audiences().len() > 1
+                && claims
+                    .authorized_party()
+                    .is_none_or(|party| party.as_str() != client_id)
+            {
+                return Err(ProviderError::Verification(
+                    "multi-audience id_token without a matching azp".to_owned(),
+                ));
+            }
+            serde_json::to_value(claims)
+                .map_err(|error| ProviderError::Verification(error.to_string()))?
+        }
+        None if nonce.is_some() => {
+            return Err(ProviderError::Verification(
+                "no id_token in response".to_owned(),
+            ));
+        }
+        None => Value::Null,
+    };
+    let refresh_expires_at = response
+        .expires_in()
+        .and_then(|secs| i64::try_from(secs.as_secs()).ok())
+        .map(|secs| Utc::now() + ChronoDuration::seconds(secs));
+    Ok(TokenSet {
+        id_token_claims,
+        access_token: Some(response.access_token().secret().to_owned()),
+        refresh_token: response
+            .refresh_token()
+            .map(|token| token.secret().to_owned()),
+        refresh_expires_at,
+    })
+}
+
 #[async_trait]
 impl OidcProvider for OpenidConnectProvider {
     fn issuer(&self) -> &str {
@@ -341,60 +502,76 @@ impl OidcProvider for OpenidConnectProvider {
         let http = pinned_http(&token_url)
             .await
             .map_err(ProviderError::Exchange)?;
-        let response = client
+        let request = client
             .exchange_code(AuthorizationCode::new(code.to_owned()))
             .map_err(|error| ProviderError::Exchange(error.to_string()))?
-            .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier.to_owned()))
+            .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier.to_owned()));
+        // RFC 7523 seam: assertion mode replaces the secret with a fresh
+        // signed assertion whose audience is the discovered token endpoint.
+        let request = match &self.auth {
+            ClientAuth::ClientSecret => request,
+            ClientAuth::ClientAssertion(key) => {
+                let assertion = key
+                    .mint(&self.settings.client_id, token_endpoint.as_str())
+                    .map_err(|error| ProviderError::Assertion(error.to_string()))?;
+                request
+                    .add_extra_param(
+                        "client_assertion_type".to_owned(),
+                        pki::CLIENT_ASSERTION_TYPE_JWT_BEARER.to_owned(),
+                    )
+                    .add_extra_param("client_assertion".to_owned(), assertion.as_str().to_owned())
+            }
+        };
+        let response = request
             .request_async(&http)
             .await
             .map_err(|error| ProviderError::Exchange(error.to_string()))?;
-        let id_token = response
-            .id_token()
-            .ok_or_else(|| ProviderError::Verification("no id_token in response".to_owned()))?;
-        let client_id = self.settings.client_id.clone();
-        let verifier = client
-            .id_token_verifier()
-            // Additional audiences are never trusted (OIDC Core 3.1.3.7).
-            .set_other_audience_verifier_fn(|_| false)
-            // Bounded clock skew on `iat`; `exp` is checked by the crate.
-            .set_issue_time_verifier_fn(move |issue_time: DateTime<Utc>| {
-                let skew = Utc::now().signed_duration_since(issue_time);
-                if skew > ChronoDuration::seconds(MAX_CLOCK_SKEW_SECS) {
-                    return Err("id_token iat is too old for the accepted skew".to_owned());
-                }
-                if issue_time > Utc::now() + ChronoDuration::seconds(MAX_CLOCK_SKEW_SECS) {
-                    return Err("id_token iat is too far in the future".to_owned());
-                }
-                Ok(())
-            });
-        let claims = id_token
-            .claims(&verifier, &Nonce::new(nonce.to_owned()))
-            .map_err(|error| ProviderError::Verification(error.to_string()))?;
-        // `azp` rules (spec 10): with a multi-valued audience the token must
-        // name this client as the authorized party.
-        if claims.audiences().len() > 1
-            && claims
-                .authorized_party()
-                .is_none_or(|party| party.as_str() != client_id.as_str())
-        {
-            return Err(ProviderError::Verification(
-                "multi-audience id_token without a matching azp".to_owned(),
-            ));
-        }
-        let id_token_claims = serde_json::to_value(claims)
-            .map_err(|error| ProviderError::Verification(error.to_string()))?;
-        let refresh_expires_at = response
-            .expires_in()
-            .and_then(|secs| i64::try_from(secs.as_secs()).ok())
-            .map(|secs| Utc::now() + ChronoDuration::seconds(secs));
-        Ok(TokenSet {
-            id_token_claims,
-            access_token: Some(response.access_token().secret().to_owned()),
-            refresh_token: response
-                .refresh_token()
-                .map(|token| token.secret().to_owned()),
-            refresh_expires_at,
-        })
+        token_set_from(
+            client,
+            &response,
+            Some(&Nonce::new(nonce.to_owned())),
+            &self.settings.client_id,
+        )
+    }
+
+    async fn refresh(&self, refresh_token: &str) -> Result<TokenSet, ProviderError> {
+        let client = self.client().await?;
+        // Same dial-time pinning discipline as `exchange` (spec 18 item 6).
+        let token_endpoint = client.token_uri().ok_or_else(|| {
+            ProviderError::Exchange("discovered metadata has no token endpoint".to_owned())
+        })?;
+        let token_url = Url::parse(token_endpoint.as_str())
+            .map_err(|error| ProviderError::Exchange(error.to_string()))?;
+        let http = pinned_http(&token_url)
+            .await
+            .map_err(ProviderError::Exchange)?;
+        let request = client
+            .exchange_refresh_token(&RefreshToken::new(refresh_token.to_owned()))
+            .map_err(|error| ProviderError::Exchange(error.to_string()))?;
+        let request = match &self.auth {
+            ClientAuth::ClientSecret => request,
+            ClientAuth::ClientAssertion(key) => {
+                // A refresh gets its own assertion: single-use `jti`, fresh
+                // expiry window, same token-endpoint audience.
+                let assertion = key
+                    .mint(&self.settings.client_id, token_endpoint.as_str())
+                    .map_err(|error| ProviderError::Assertion(error.to_string()))?;
+                request
+                    .add_extra_param(
+                        "client_assertion_type".to_owned(),
+                        pki::CLIENT_ASSERTION_TYPE_JWT_BEARER.to_owned(),
+                    )
+                    .add_extra_param("client_assertion".to_owned(), assertion.as_str().to_owned())
+            }
+        };
+        let response = request
+            .request_async(&http)
+            .await
+            .map_err(|error| ProviderError::Exchange(error.to_string()))?;
+        // A refresh response has no flow nonce to bind to; the crate still
+        // enforces signature, issuer, audience, and `exp` (plus our `iat`
+        // skew), and any re-emitted nonce is accepted as-is.
+        token_set_from(client, &response, None, &self.settings.client_id)
     }
 
     async fn userinfo(&self, access_token: &str) -> Result<Value, ProviderError> {

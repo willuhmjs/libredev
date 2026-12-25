@@ -10,16 +10,31 @@
 	import QueryState from '$lib/components/query-state.svelte';
 	import { useOrganizationContext } from '$lib/organization-context.svelte';
 	import { reactiveQuery } from '$lib/query.svelte';
+	import {
+		groupMutationTarget,
+		resolveGroupName,
+		withGroupOrganization,
+	} from '$lib/group-admin';
 
 	const me = createQuery(() => meQueryOptions());
 	const context = useOrganizationContext(me.data);
 	const organizationId = $derived(context.organization?.id || context.organizationId || undefined);
-	const groups = reactiveQuery(() => groupsQueryOptions(organizationId));
+	// A URL can carry an organization slug. Wait for the readable organization
+	// row to canonicalize it before matching group organization_id values.
+	const organizationResolving = $derived(context.organizations.isPending && !context.organization);
+	const resolutionOrganizationId = $derived(organizationResolving ? '' : organizationId);
+	const groups = reactiveQuery(() =>
+		groupsQueryOptions(organizationResolving ? undefined : organizationId)
+	);
 	const name = $derived($page.params.name ?? '');
 	const groupList = $derived(groups.data ?? []);
-	const group = $derived(
-		groupList.find((item) => item.name === name || item.display_name === name)
+	// The route segment is a canonical name, never a display-name alias.
+	// Filtering by organization as well as by name also protects against a
+	// stale or accidentally unscoped list during an organization switch.
+	const groupResolution = $derived(
+		resolveGroupName(groupList, name, resolutionOrganizationId ?? '')
 	);
+	const group = $derived(groupMutationTarget(groupResolution));
 	const members = reactiveQuery(() => groupMembersQueryOptions(group?.organization_id, group?.id));
 	const memberRows = $derived(members.data ?? []);
 
@@ -41,7 +56,10 @@
 		</div>
 		<a
 			class="text-action text-sm hover:underline"
-			href={resolve('/(app)/groups/[name]/settings', { name: group.name })}
+			href={withGroupOrganization(
+				resolve('/(app)/groups/[name]/settings', { name: group.name }),
+				group.organization_id
+			)}
 		>
 			Group settings
 		</a>
@@ -92,7 +110,10 @@
 			</div>
 			<a
 				class="text-action text-sm hover:underline"
-				href={resolve('/(app)/groups/[name]/settings', { name: group.name })}
+				href={withGroupOrganization(
+					resolve('/(app)/groups/[name]/settings', { name: group.name }),
+					group.organization_id
+				)}
 			>
 				Manage members
 			</a>
@@ -126,10 +147,14 @@
 {:else if me.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading account…</p>
 {:else if me.isError}
-	<EmptyState
-		title="Group unavailable"
-		description={me.error?.message ?? 'Could not load the current account.'}
-	/>
+	<div role="alert">
+		<EmptyState
+			title="Group unavailable"
+			description={me.error?.message ?? 'Could not load the current account.'}
+		/>
+	</div>
+{:else if organizationResolving}
+	<p class="text-content-muted text-sm" role="status">Loading organization…</p>
 {:else if !organizationId}
 	<EmptyState
 		title="No organization"
@@ -138,18 +163,29 @@
 {:else if groups.isPending}
 	<p class="text-content-muted text-sm" role="status">Loading group…</p>
 {:else if groups.isError}
-	<EmptyState
-		title="Group unavailable"
-		description={groups.error?.message ?? 'Could not load groups.'}
-	/>
+	<div role="alert">
+		<EmptyState
+			title="Group unavailable"
+			description={groups.error?.message ?? 'Could not load groups.'}
+		/>
+	</div>
 {:else if groupList.length === 0}
 	<EmptyState
 		title="No groups"
 		description="The selected organization has no groups. Use the organization switcher to view another organization."
 	/>
+{:else if groupResolution.status === 'ambiguous'}
+	<div role="alert">
+		<EmptyState
+			title="Ambiguous group name"
+			description="More than one group in the selected organization has this canonical name. No group was selected, so settings and membership changes are unavailable."
+		/>
+	</div>
 {:else}
-	<EmptyState
-		title="Group not in loaded results"
-		description="No group in the selected organization matched this name. It may have been deleted, live in another organization, or your account may not have read access to it."
-	/>
+	<div role="status">
+		<EmptyState
+			title="Group not found"
+			description="No group with canonical name “{name}” exists in the selected organization. Display names are search labels, not route identifiers; it may have been deleted or live in another organization."
+		/>
+	</div>
 {/if}

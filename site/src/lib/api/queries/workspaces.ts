@@ -23,6 +23,7 @@ import {
 	getUserDefaultSchedule,
 	getUserQuietHours,
 	getWorkspaceScheduling,
+	listAllWorkspaces,
 	listWorkspaces,
 	setWorkspaceDormancy,
 	unfavoriteWorkspace,
@@ -30,9 +31,9 @@ import {
 	updateUserQuietHours,
 	updateWorkspace,
 	updateWorkspaceScheduling,
+	type UpdateUserDefaultScheduleRequest,
 	type UpdateWorkspaceRequest,
 	type UpdateWorkspaceSchedulingRequest,
-	type UserDefaultSchedule,
 	type WorkspaceSchedulingView,
 	type WorkspaceView,
 } from '../workspaces';
@@ -206,6 +207,22 @@ export const workspaceQueryOptions = (workspaceId: string | undefined) =>
 		retry: 0,
 	});
 
+/**
+ * Every live workspace the caller owns, all cursor pages. The default
+ * schedule page's bulk-scope selector needs the complete set: a first-page
+ * selector could present "no exclusions" while unlisted workspaces silently
+ * receive the bulk update. Owned workspaces change rarely and the schedule
+ * write invalidates the whole workspace family, so this caches briefly and
+ * never polls.
+ */
+export const allWorkspacesQueryOptions = () =>
+	queryOptions({
+		queryKey: [...workspaceKeys.list(), 'all'] as const,
+		queryFn: () => listAllWorkspaces(),
+		staleTime: 30_000,
+		retry: 0,
+	});
+
 /** `GET /workspaces/{id}/scheduling`, including caller-specific RBAC policy. */
 export const workspaceSchedulingQueryOptions = (workspaceId: string | undefined) =>
 	queryOptions({
@@ -245,9 +262,17 @@ export const userDefaultScheduleQueryOptions = (user = 'me') =>
 		retry: 0,
 	});
 
+/**
+ * `PUT /users/{user}/workspace-schedule` in ONE request. The server sparse-
+ * merges the document, applies a bulk-enabled default to the user's existing
+ * workspaces, and commits or rolls everything back atomically; callers must
+ * never fan this out per workspace. The response is the complete post-merge
+ * document, so a partial submit still answers with the preserved bulk scope
+ * and exclusions.
+ */
 export const updateUserDefaultScheduleMutationOptions = (user = 'me') => ({
 	mutationKey: [...workspaceKeys.all, 'update-user-default-schedule', user] as const,
-	mutationFn: (input: UserDefaultSchedule) => updateUserDefaultSchedule(user, input),
+	mutationFn: (input: UpdateUserDefaultScheduleRequest) => updateUserDefaultSchedule(user, input),
 });
 
 export const userQuietHoursQueryOptions = (user = 'me') =>

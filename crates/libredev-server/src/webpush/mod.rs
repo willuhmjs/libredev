@@ -12,6 +12,7 @@ pub use routes::routes;
 pub use service::{
     DeleteSubscriptionInput, DeliveryGate, PgDeliveryGate, PgSubscriptionStore, PushRequest,
     PushResponse, PushTransport, ReqwestPushTransport, StoredSubscription, SubscriptionInput,
-    SubscriptionStore, VAPID_PRIVATE_KEY_SETTING, VAPID_PUBLIC_KEY_SETTING, WebpushError,
-    WebpushMessage, WebpushService, is_public_ip, validate_endpoint,
+    SubscriptionStore, VAPID_PRIVATE_KEY_SETTING, VAPID_PUBLIC_KEY_SETTING, VAPID_ROTATION_RESOURCE,
+    VapidRotationOutcome, WebpushError, WebpushMessage, WebpushService, is_public_ip,
+    validate_endpoint,
 };

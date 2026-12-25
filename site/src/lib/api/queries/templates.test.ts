@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+	deleteTemplateMutationOptions,
 	templateKeys,
+	templateByNameQueryOptions,
 	templatePresetsQueryOptions,
+	updateTemplateMutationOptions,
 	templateVersionPresetsQueryOptions,
 	templateVersionSourceQueryOptions,
 } from './templates';
@@ -114,5 +117,149 @@ describe('templateVersionSourceQueryOptions', () => {
 		expect(templateVersionSourceQueryOptions(undefined, 'version-1').enabled).toBe(false);
 		expect(templateVersionSourceQueryOptions('tpl-id', undefined).enabled).toBe(false);
 		expect(templateVersionSourceQueryOptions('tpl-id', 'version-1', false).enabled).toBe(false);
+	});
+});
+
+/** Wire-shaped row for listings; the resolver only reads id/name/org. */
+function templateRow(id: string, organizationId: string, name: string) {
+	return {
+		id,
+		organization_id: organizationId,
+		name,
+		display_name: '',
+		description: '',
+		icon: '',
+		provisioner: 'echo',
+		active_version_id: null,
+		created_by: 'user-id',
+		deprecated_reason: '',
+		allow_renames: true,
+	};
+}
+
+function listing(...rows: ReturnType<typeof templateRow>[]) {
+	return { items: rows, total: rows.length };
+}
+
+describe('templateByNameQueryOptions (organization-scoped identity)', () => {
+	// Two organizations, same template name — the exact ambiguity name-based
+	// routes used to resolve with a first-match heuristic.
+	const orgA = listing(
+		templateRow('tpl-a', 'org-a', 'coder'),
+		templateRow('tpl-a2', 'org-a', 'other')
+	);
+	const orgB = listing(templateRow('tpl-b', 'org-b', 'coder'));
+
+	function stubOrgScopedList() {
+		const fetchMock = vi.fn<Fetch>(async (input) => {
+			const url = String(input);
+			if (url.includes('organization=org-a')) return jsonResponse(orgA);
+			if (url.includes('organization=org-b')) return jsonResponse(orgB);
+			if (url.includes('organization=org-empty')) return jsonResponse(listing());
+			return jsonResponse({ message: 'organization required' }, 400);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		return fetchMock;
+	}
+
+	it('queries the organization-filtered list and resolves that organization row', async () => {
+		const fetchMock = stubOrgScopedList();
+
+		const resolved = await templateByNameQueryOptions('coder', 'org-a').queryFn({} as never);
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/templates?organization=org-a');
+		expect(resolved.id).toBe('tpl-a');
+		expect(resolved.organization_id).toBe('org-a');
+	});
+
+	it('never serves a same-named template from another organization', async () => {
+		stubOrgScopedList();
+
+		// The very same (name, org) pair resolves independently per org:
+		// org-b's "coder" is org-b's row, never org-a's.
+		const fromB = await templateByNameQueryOptions('coder', 'org-b').queryFn({} as never);
+		expect(fromB.id).toBe('tpl-b');
+		const fromA = await templateByNameQueryOptions('coder', 'org-a').queryFn({} as never);
+		expect(fromA.id).toBe('tpl-a');
+	});
+
+	it('matches case-insensitively (the uniqueness index is lower(name))', async () => {
+		stubOrgScopedList();
+		const resolved = await templateByNameQueryOptions('Coder', 'org-a').queryFn({} as never);
+		expect(resolved.id).toBe('tpl-a');
+	});
+
+	it('rejects with 404 when only another organization carries the name', async () => {
+		stubOrgScopedList();
+		await expect(templateByNameQueryOptions('coder', 'org-empty').queryFn({} as never)).rejects.toMatchObject(
+			{ status: 404, code: 'NOT_FOUND' }
+		);
+	});
+
+	it('fails closed on a duplicate-name listing instead of picking a row', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn<Fetch>(async () =>
+				jsonResponse(listing(templateRow('tpl-x', 'org-a', 'coder'), templateRow('tpl-y', 'org-a', 'coder')))
+			)
+		);
+		await expect(templateByNameQueryOptions('coder', 'org-a').queryFn({} as never)).rejects.toMatchObject(
+			{ status: 409, code: 'AMBIGUOUS_TEMPLATE_NAME' }
+		);
+	});
+
+	it('honours a pinned template id and refuses a same-named replacement row', async () => {
+		stubOrgScopedList();
+		const pinned = templateByNameQueryOptions('coder', 'org-a', { expectedTemplateId: 'tpl-a' });
+		await expect(pinned.queryFn({} as never)).resolves.toMatchObject({ id: 'tpl-a' });
+		// Template deleted and recreated under the same name: the pinned
+		// navigation errors rather than silently retargeting.
+		const stale = templateByNameQueryOptions('coder', 'org-a', { expectedTemplateId: 'tpl-gone' });
+		await expect(stale.queryFn({} as never)).rejects.toMatchObject({
+			status: 409,
+			code: 'TEMPLATE_IDENTITY_MISMATCH',
+		});
+	});
+
+	it('needs both a name and an organization before it runs', () => {
+		expect(templateByNameQueryOptions('', 'org-a').enabled).toBe(false);
+		expect(templateByNameQueryOptions('coder', '').enabled).toBe(false);
+		expect(templateByNameQueryOptions('coder', 'org-a').enabled).toBe(true);
+		expect(templateByNameQueryOptions('coder', 'org-a', { enabled: false }).enabled).toBe(false);
+	});
+
+	it('refuses to query without an organization even if invoked directly', async () => {
+		await expect(templateByNameQueryOptions('coder', '').queryFn({} as never)).rejects.toMatchObject(
+			{ status: 400, code: 'ORGANIZATION_REQUIRED' }
+		);
+	});
+});
+
+describe('templateKeys organization isolation', () => {
+	it('gives same-named templates in different organizations distinct cache entries', () => {
+		expect(templateKeys.byName('coder', 'org-a')).toEqual(['templates', 'by-name', 'org-a', 'coder']);
+		expect(templateKeys.byName('coder', 'org-a')).not.toEqual(templateKeys.byName('coder', 'org-b'));
+	});
+
+	it('keeps an id-pinned lookup distinct from an unpinned one', () => {
+		const pinned = templateKeys.byName('coder', 'org-a', 'tpl-a');
+		expect(pinned).toEqual(['templates', 'by-name', 'org-a', 'tpl-a', 'coder']);
+		expect(pinned).not.toEqual(templateKeys.byName('coder', 'org-a'));
+	});
+
+	it('keys every dependent read and mutation by globally-unique template id', () => {
+		// byName was the only organization-ambiguous lookup; once it
+		// resolves, dependent keys cannot collide across organizations.
+		expect(templateKeys.versions('tpl-a')).toEqual(['templates', 'versions', 'tpl-a']);
+		expect(templateKeys.byId('tpl-a')).not.toEqual(templateKeys.byId('tpl-b'));
+		expect(updateTemplateMutationOptions('tpl-a').mutationKey).toEqual([
+			'templates',
+			'update',
+			'tpl-a',
+		]);
+		expect(deleteTemplateMutationOptions('tpl-a').mutationKey).toEqual([
+			'templates',
+			'delete',
+			'tpl-a',
+		]);
 	});
 });
