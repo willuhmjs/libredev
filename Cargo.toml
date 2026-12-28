@@ -114,3 +114,19 @@ unsafe_code = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# Disk-footprint guard for local dev builds. `target/` reached 685G on a dev
+# machine: full debuginfo on every dependency, per-fingerprint incremental
+# caches that never get reused across the failpoint feature toggles used by
+# the integration lanes, and stale build/fingerprint dirs cargo never GCs
+# (3,479 had piled up for `libredev-server` alone). Line tables keep
+# backtraces useful without per-dependency variable debuginfo; incremental
+# is pointless for this repo's feature-flag-heavy verification workflow and
+# was the single largest grower. Weekly cleanup for what cargo still leaves
+# behind: `cargo sweep -t debug --time 604800`.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
