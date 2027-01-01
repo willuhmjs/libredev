@@ -29,7 +29,7 @@
 		"@xterm/addon-webgl": "^0.19.0",
 		"@xterm/xterm": "^6.0.0",
 		"front-matter": "^4.0.2",
-		"marked": "^18.4.2",
+		"marked": "^18.4.5",
 		"sanitize-html": "2.19.0"
 	},
 	"devDependencies": {
